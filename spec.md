@@ -18,23 +18,38 @@ tags:
 # Haste spec
 
 > [!info] Status
-> Draft, December 15, 2026. This merges Jack's Rune app spec (`rune-voice-cua-spec.md`) with the earlier voice computer-use spec, plus the decisions made on December 15, and the loop, steering and build-plan additions from later the same day. Docs only. Nothing gets built until Jack explicitly approves.
+> Draft, December 15, 2026. This merges Jack's Rune app spec (`rune-voice-cua-spec.md`) with the earlier voice computer-use spec, plus the decisions made on December 15, and the loop, steering and build-plan additions from later the same day. Updated later on December 15 to make Haste a dev-focused voice agent: dev-surface scope, an app allowlist, direct control before clicking, a tighter loop, and dev artifacts as output. Docs only. Nothing gets built until Jack explicitly approves.
 
 ## Pitch
 
-**Haste** is an open, lightweight desktop companion for Windows and macOS. You hold a global hotkey from any app, say what you want done, and Haste's own small agent does it in the background through **Cua Driver**. While it works, an agent cursor glides to where it acts and a small pill shows its status. It never takes your mouse, keyboard or window focus, so you keep working while it runs.
+**Haste** is an open, lightweight desktop companion for Windows and macOS, and a voice agent with a specialty: **Skydive for developers**, not a generalist voice agent. Your coding agents live in the terminal; Haste handles the GUI-only dev work outside it. You hold a global hotkey from any app, say what you want done, and Haste's own small agent does it in the background, using direct control where it can (the browser through the Chrome DevTools Protocol, Compi through Compi's daemon) and **Cua Driver** background screen control as the fallback. While it works, an agent cursor glides to where it acts and a small pill shows its status. It never takes your mouse, keyboard or window focus, so you keep working while it runs.
 
-- **Ambient.** Works from any app, over Chrome, Slack, Figma or Excel, and disappears when idle.
-- **Its own agent.** Haste runs a small agent loop of its own. There is no bundled general-purpose coding agent.
-- **Background only.** All GUI actions go through Cua Driver's background tools.
+- **Built for dev surfaces.** The browser (including devtools and dev dashboards), Compi, the editor, terminals and the file explorer. It disappears when idle.
+- **Its own agent.** Haste runs a small, tight agent loop of its own, with a system prompt built around dev tasks. There is no bundled general-purpose coding agent.
+- **Direct control first, background only.** The browser is driven through the Chrome DevTools Protocol and Compi through its daemon. Screen actions fall back to Cua Driver's background tools.
 - **No speech engine of its own.** It uses **Hex** (already running locally) for on-device dictation.
+
+## Skydive for developers
+
+Coding agents already handle code, the terminal and APIs. What they can't touch is the GUI-only work around development, and that's where time gets lost. Haste is the voice agent for that work: instead of being a generalist, it is fast and reliable at the dev surfaces a developer actually uses.
+
+- **Dashboard chores with no CLI.** Setting up an OAuth app, App Store Connect and signing, Cloudflare or Vercel settings, GitHub repo settings, Stripe test products. You say it, and it clicks through in the background while you keep coding.
+- **Checking what your agents built.** "Open the app, sign up as a new user, tell me what breaks." It clicks through the real UI and reports back with console errors and screenshots.
+- **Bug repros.** "Reproduce the checkout bug in Chrome and grab the network logs."
+- **Steering Compi by voice.** Kick off or nudge your Compi sessions, or check on a run, without leaving the file you're in.
+- **Staying in flow.** Your hands never leave the editor. The side quest happens in another window.
+
+### Scope
+
+- **In scope (dev surfaces):** the browser, including devtools and dev dashboards; Compi; the editor; terminals; the file explorer.
+- **Out of scope:** calendar, email, booking, shopping, and PM tools like Jira. Haste gets no prompting or tuning for these. It can still operate other apps, but it isn't designed for them, and acting outside the app allowlist needs an approval first (see Approvals and control).
 
 ## Why separate from Compi
 
 - **Form factor.** Compi is a multi-pane developer workspace. Haste is a tiny tray app plus a floating pill.
 - **No Compi bloat.** Voice, global hotkeys and overlay chrome stay out of Compi's daemon, protocol and installer.
 - **Fast Rune experiment.** A real Rune app can be built and dogfooded without rewriting Compi.
-- **No Compi hooks in v1.** Haste is fully separate from Compi. There is no bridge and no CLI shortcut.
+- **Separate process, Compi as a target.** Haste is its own app and process, not a mode inside Compi. It does control Compi as one of its dev surfaces, through Compi's daemon rather than by clicking Compi's UI, and it can send task results to a Compi session.
 
 ## User experience
 
@@ -59,7 +74,8 @@ The goal is very low friction: install once, sign in once, then hold and talk.
 4. You let go (or, after a double-tap lock, press again).
 5. Haste calls `hex dictation stop --print` and reads the transcript from stdout. It never pastes into the focused app, skips Hex's Paste Last, and treats exit code `4` (`no-speech`) as a silent no-op.
 6. Haste sends `{ transcript, active_window_context }` to its agent loop with the computer-use policy.
-7. The agent calls the model, runs actions in the background through Cua Driver, and sends results back until the task is done.
+7. The agent calls the model and runs actions until the task is done. It uses direct control where it can (the browser through the Chrome DevTools Protocol, Compi through Compi's daemon) and falls back to background screen actions through Cua Driver.
+   - When the task ends, the result comes back as dev artifacts (console errors, network logs, screenshots, repro steps), copied to the clipboard or sent to a Compi session.
    - The pill shows compact live status (tool running, done, needs approval) and collapses when finished.
    - The agent cursor glides to each action's position.
    - An approval shows up as a compact card in the pill, without stealing focus.
@@ -68,21 +84,27 @@ The goal is very low friction: install once, sign in once, then hold and talk.
 
 Some loop ideas below are borrowed from [Freefall](https://github.com/walidboulanouar/freefall) (MIT), an open-source voice computer-use agent.
 
-- **Observation.** Each observation is a screenshot plus the accessibility element list (element id, role, name, rect) from Cua Driver, so the model can target elements by id. If a target is stale (the element is gone or changed since the observation), the action is refused and the loop re-observes instead of clicking blind.
+- **Direct control before clicking.** The loop picks the most direct route to the target:
+  - **Browser:** driven through the **Chrome DevTools Protocol** (CDP) first, reading and acting on the DOM and accessibility tree rather than working from screenshots alone. CDP also gives Haste the console errors and network logs it reports back.
+  - **Compi:** driven through **Compi's daemon** rather than by clicking Compi's UI.
+  - **Fallback:** **Cua Driver** background screen control, for anything direct control can't reach. The never-take-real-input rule applies to every route.
+- **Dev-task system prompt.** The system prompt is built around dev tasks on dev surfaces, instead of a general computer-use prompt.
+- **Observation.** Each observation is a screenshot plus the accessibility element list (element id, role, name, rect) from Cua Driver, or the DOM/accessibility tree from CDP for the browser, so the model can target elements by id. If a target is stale (the element is gone or changed since the observation), the action is refused and the loop re-observes instead of clicking blind.
 - **Act while streaming.** Each tool call runs as soon as it finishes streaming from the model, rather than waiting for the full reply.
 - **Done verification.** Before accepting "done", the loop waits for the screen to settle. It refuses "done" if the last action changed nothing on screen, and runs a separate quick done check to confirm the task is really finished.
 - **Stuck detection.** If the same actions repeat with no screen change, the loop warns the model to try something else. If it stays stuck, the task stops as stuck and the pill says so.
 - **Unexpected change.** If the screen changes in a way the last action doesn't explain (the user did something, or an app reacted), the loop takes a fresh observation and replans.
-- **Per-task limits (settings, to tune).** Starting values: **25 turns**, **3 minutes** wall time, **8,000 output tokens** per task. Hitting a limit stops the task cleanly and reports it in the pill.
-- **Safety gate.** Every action passes through the existing approval rules (see Approvals and control) before it runs.
+- **Per-task limits (settings, to tune).** Starting values: about **12 turns** and **90 seconds** wall time, with a per-task output token cap kept (starting value to be tuned). Hitting a limit stops the task cleanly and reports it in the pill.
+- **Safety gate.** Every action passes through the app allowlist and the existing approval rules (see Approvals and control) before it runs.
+- **Dev artifacts as output.** When a task ends, the result comes back as dev artifacts: console errors, network logs, screenshots and repro steps. They are copied to the clipboard or sent to a Compi session, so a coding agent can pick them up.
 - **Cleanup.** Whenever a task ends (done, cancel, error, stuck, limit), Haste releases any input Cua Driver was holding (keys, buttons).
 
 ## Hard constraints
 
-- **Never take the user's real mouse, keyboard or focus.** All GUI automation goes through Cua Driver's background tools (`cua-driver mcp`). Never use `SendInput`, `SendKeys`, `SetCursorPos`, `SetForegroundWindow`, or Cua Driver foreground delivery. If background input isn't available for a target app, the agent asks the user instead.
+- **Never take the user's real mouse, keyboard or focus.** All GUI automation goes through Cua Driver's background tools (`cua-driver mcp`). Never use `SendInput`, `SendKeys`, `SetCursorPos`, `SetForegroundWindow`, or Cua Driver foreground delivery. If background input isn't available for a target app, the agent asks the user instead. Direct control (CDP, Compi's daemon) must not take real input or focus either.
 - **No bundled speech engine in v1.** Don't embed local speech models or decoders. Use Hex's CLI.
 - **Don't rebuild Compi.** No terminal multiplexer, worktree manager, git/diff viewer, or agent login/updater matrix in v1.
-- **Stay separate from Compi.** No Compi bridge or CLI shortcut in v1.
+- **Stay a separate app from Compi.** Haste runs as its own process and keeps voice, hotkeys and overlay chrome out of Compi. Controlling Compi through its daemon is a target-app route, not a merge.
 
 ## Architecture
 
@@ -94,8 +116,14 @@ flowchart LR
     H -->|transcript| A[Haste agent loop, Rust + tokio]
     X --> A
     A <-->|chat + tool calls| M[Model: ChatGPT plan or OpenRouter]
-    A -->|background GUI actions| C[Cua Driver, cua-driver mcp]
-    C --> D[(Windows / macOS desktop apps)]
+    A -->|direct control: DOM / accessibility tree| B[Browser via Chrome DevTools Protocol]
+    A -->|direct control| P[Compi daemon]
+    A -->|fallback: background screen actions| C[Cua Driver, cua-driver mcp]
+    B --> D[(Windows / macOS desktop apps)]
+    P --> D
+    C --> D
+    B -->|console errors, network logs| A
+    A -->|dev artifacts| R[Clipboard or Compi session]
     C -->|action positions| O[Overlay: agent cursor + status pill]
     A -->|status, approvals| O
 ```
@@ -109,7 +137,7 @@ flowchart LR
 | **Context capture** | Read the foreground window title, PID and app name on hotkey press (Win32 `GetForegroundWindow`, macOS `NSWorkspace`). Optional on-demand window screenshot. |
 | **Agent** | Haste's own small agent loop in Rust on tokio. It calls the model directly and runs the model's tool calls itself. |
 | **Model access** | **Sign in with ChatGPT** (primary) or the user's own **OpenRouter key** (fallback). See Model access. |
-| **Computer use** | **Cua Driver** ([cua.ai/cua-driver](https://cua.ai/cua-driver)) as `cua-driver mcp`, background tools only. The rule is restated in the system prompt. |
+| **Computer use** | Direct control first: the browser through the **Chrome DevTools Protocol** (DOM/accessibility tree), and Compi through **Compi's daemon**. **Cua Driver** ([cua.ai/cua-driver](https://cua.ai/cua-driver)) as `cua-driver mcp`, background tools only, is the fallback. The never-take-real-input rule is restated in the system prompt. |
 | **Secrets** | OS keychain: Windows Credential Manager and macOS Keychain. |
 
 ### Project conventions
@@ -173,6 +201,7 @@ The cursor glide is required in v1.
 - **Default.** The agent acts freely on clicks, scrolls, navigation and typing. It asks before actions that are hard to undo: sending a message, deleting something, submitting a form, or buying something.
 - **Asking.** The pill shows the pending action. The user holds the hotkey and says "yes" or "no", so they never have to click.
 - **Kill switch.** A kill hotkey stops the agent immediately.
+- **App allowlist.** The agent acts freely only in allowlisted apps. The allowlist is user-configurable in the settings panel and starts with the dev surfaces (the browser, Compi, the editor, terminals, the file explorer). Acting in any other app requires an approval first.
 - **Never real input.** The agent never takes the user's real mouse, keyboard or focus.
 
 ## Steering (mid-task)
@@ -195,7 +224,8 @@ Hold-to-talk stays the input model, with steering added on top.
 - Foreground mouse/keyboard takeover.
 - A multi-agent harness or managing logins for other agents.
 - Auto-updater or signed installers (local build and dogfood first).
-- Any Compi bridge or Compi integration.
+- Building Haste into Compi, or a Compi voice mode.
+- Being a generalist voice agent. Calendar, email, booking, shopping and PM tools like Jira get no prompting or tuning.
 - Spoken replies.
 - Continuous/live listening mode.
 
@@ -208,7 +238,7 @@ The icon set lives in `assets/`: `assets/app-icon` is the holographic hare app i
 - **First-run OS permissions.** On macOS, first launch walks the user through granting **Accessibility** and **Screen Recording** (and checks Cua Driver's own permissions). On Windows there is no equivalent consent prompt for these, but capturing or acting on apps running as administrator needs Haste/Cua Driver to run elevated too; detect this and tell the user.
 - **Code signing.** A downloadable app should be signed: a code-signing certificate on Windows to avoid SmartScreen warnings, and Developer ID signing plus notarization on macOS to pass Gatekeeper. Dogfood builds can stay unsigned.
 - **Privacy.** Screenshots and element lists go to the model. Say so plainly on first run. Add an **excluded apps** list (for example password managers): windows of those apps are never captured, and the agent doesn't act in them.
-- **Progress.** The status pill shows the current step while the task runs, and a one-line result when it ends (done, cancelled, stuck, error, limit hit).
+- **Progress.** The status pill shows the current step while the task runs, and a one-line result when it ends (done, cancelled, stuck, error, limit hit). Fuller results come back as dev artifacts (see Loop details).
 - **Rune overlay is the biggest risk.** Prove it first, before anything else is built on top of it.
 
 ## Install and distribution
@@ -228,8 +258,8 @@ The icon set lives in `assets/`: `assets/app-icon` is the holographic hare app i
 - Tray app on pinned Rune, with Haste's own hold-to-talk hotkey.
 - Hex dictation through `start` and `stop --print`.
 - Active-window context capture.
-- The agent loop calling the model through OpenRouter.
-- Cua Driver background actions, a basic status pill, and the kill hotkey.
+- The agent loop calling the model through OpenRouter, with the dev-task system prompt.
+- Direct control of the browser through CDP, with Cua Driver background actions as the fallback, a basic status pill, and the kill hotkey.
 
 **v1**
 
@@ -238,12 +268,14 @@ The icon set lives in `assets/`: `assets/app-icon` is the holographic hare app i
 - Double-tap to lock recording.
 - The full overlay: the eased-arc cursor, the trail, and the status pill.
 - Steering by talking again mid-task.
-- The settings panel with approval settings.
+- Compi control through Compi's daemon.
+- Dev artifacts (console errors, network logs, screenshots, repro steps) to the clipboard or a Compi session.
+- The settings panel with approval settings and the app allowlist.
 - Releases from GitHub Actions.
 
 ## Build plan (in Compi)
 
-Haste is built by Compi's agents in the Compi workspace, with Jack in the loop. Haste itself stays fully separate from Compi at runtime. The loop is small, so the goal is speed: ship a rough Windows build early, then fill in the rest.
+Haste is built by Compi's agents in the Compi workspace, with Jack in the loop. Haste itself stays a separate app from Compi at runtime, and controls Compi through Compi's daemon. The loop is small, so the goal is speed: ship a rough Windows build early, then fill in the rest.
 
 v1 is split into small vertical slices. Each slice is built and verified on its own, ends with an explicit approval from Jack, and has a concrete acceptance check.
 
@@ -252,9 +284,9 @@ v1 is split into small vertical slices. Each slice is built and verified on its 
 | 1 | **Rune overlay proof:** agent cursor glide plus non-activating status pill on Windows (then macOS). | Overlay draws over other apps, never takes focus, is click-through, and the cursor glides to given positions. Headless PNG renders of pill states reviewed. |
 | 2 | **Hotkey + Hex dictation:** hold-to-talk, double-tap lock, context + screenshot capture on press. | Transcript printed from `stop --print`; nothing pasted into the focused app; focus never stolen; Hex exit `4` is a clean no-op. |
 | 3 | **Model auth:** Sign in with ChatGPT, OpenRouter key fallback, keychain storage. | A test request succeeds on each path; tokens and key are in the OS keychain, not in plain files. |
-| 4 | **Loop with Cua Driver on one platform (Windows):** observation, streaming tool execution, done checks, stuck detection, limits, cleanup (see Loop details). | On Windows, a spoken command runs a multi-step background task to verified completion; real mouse, keyboard and focus are never touched. |
+| 4 | **Loop on one platform (Windows):** direct control first (browser through CDP, Compi through Compi's daemon), Cua Driver background actions as the fallback; dev-task system prompt; observation, streaming tool execution, done checks, stuck detection, tighter limits, cleanup; dev artifacts as output (see Loop details). | On Windows, a spoken dev command runs a multi-step background task to verified completion, using CDP for the browser; the result comes back as dev artifacts on the clipboard or in a Compi session; real mouse, keyboard and focus are never touched. |
 | 5 | **Steering and cancel:** mid-task steering, voice cancel, kill hotkey, cleanup. | Speaking mid-task redirects the task; "stop" and the kill hotkey end it; no held input is left behind. |
-| 6 | **Approvals and settings panel.** | A send/delete/submit/purchase action pauses and asks; voice "yes"/"no" works; settings change the behavior. |
+| 6 | **Approvals, app allowlist and settings panel.** | A send/delete/submit/purchase action pauses and asks; acting outside the allowlist asks first; voice "yes"/"no" works; settings change the behavior and the allowlist. |
 | 7 | **Second platform (macOS):** port and verify slices 1–6, including first-run permissions. | The live test passes on macOS. |
 | 8 | **Packaging and signing:** installers, startup registration, code signing/notarization. | A downloaded build installs and runs without SmartScreen/Gatekeeper warnings. |
 
@@ -267,12 +299,14 @@ Each slice is approved by Jack before the next one starts.
   - no text is pasted into the focused app;
   - focus is never stolen, and the real cursor never moves;
   - the active window name is captured;
-  - the agent runs a shell command and a Cua Driver background action;
+  - the agent runs a shell command, drives the browser through CDP, and falls back to a Cua Driver background action;
+  - a task result comes back as dev artifacts (console errors, network logs, screenshots, repro steps);
   - the agent cursor glides to where it acts;
   - a hard-to-undo action asks for approval, and "yes" or "no" by voice works;
   - `no-speech` (Hex exit `4`) is a clean no-op;
   - talking again mid-task steers it, and "stop" cancels it;
   - the agent refuses a stale target and re-observes;
+  - acting in an app outside the allowlist asks for approval first;
   - excluded apps are never captured.
 - **Keep-or-kill check:** dogfood for one week. Only invest in packaging or polish if Haste genuinely beats alt-tabbing to a coding agent plus Hex dictation.
 
@@ -283,7 +317,9 @@ Each slice is approved by Jack before the next one starts.
 - [ ] **Default hotkey.** Which key combination Haste uses by default on each platform.
 - [ ] **Rune overlay.** Does the windowed overlay work on a real desktop on both platforms, including click-through?
 - [ ] **Glide latency.** How much Cua's glide adds to clicks, and whether Haste's own cursor stays in sync.
-- [ ] **Per-task limits.** Final values for max turns, wall time and output tokens (starting values: 25 turns, 3 minutes, 8,000 output tokens; to tune).
+- [ ] **Per-task limits.** Final values for max turns, wall time and output tokens (starting values: about 12 turns, 90 seconds, and a token cap to tune).
+- [ ] **Default app allowlist.** Which apps are on the allowlist by default, beyond the dev surfaces.
+- [ ] **Browser CDP access.** How Haste connects to the user's running browser over the Chrome DevTools Protocol.
 - [ ] **Excluded apps.** The default list of apps Haste never captures.
 
 ## Decisions (December 15, 2026)
@@ -296,7 +332,7 @@ Each slice is approved by Jack before the next one starts.
 - Cursor glide overlay is required.
 - Approvals live in a simple settings panel. Default: ask before hard-to-undo actions, answered by voice.
 - No spoken replies.
-- Fully separate from Compi.
+- Fully separate from Compi as an app and process. Haste controls Compi through Compi's daemon as one of its dev surfaces.
 - Hold-to-talk with mid-task steering (not continuous listening).
 - Built in the Compi workspace by its agents, in small slices with Jack approving each one.
 
@@ -309,3 +345,9 @@ Each slice is approved by Jack before the next one starts.
 - A Compi CLI fast path.
 - Mac first.
 - Toggle-only trigger.
+- Positioning: a voice agent with a specialty, **Skydive for developers**, not a generalist voice agent. Your coding agents live in the terminal; Haste handles the GUI-only dev work outside it.
+- Scope: dev surfaces (the browser including devtools and dev dashboards, Compi, the editor, terminals, the file explorer). Calendar, email, booking, shopping and PM tools like Jira are out of scope: no prompting or tuning.
+- App allowlist: acts freely only in allowlisted apps (user-configurable in settings). Any other app needs an approval first.
+- Direct control before clicking: browser through the Chrome DevTools Protocol, Compi through Compi's daemon, Cua Driver background screen control as the fallback. Never takes the user's real mouse, keyboard or focus.
+- Tighter loop: about 12 turns and 90 seconds by default, with a token cap kept (tune later), and a dev-task system prompt.
+- Dev artifacts as output: console errors, network logs, screenshots and repro steps, copied to the clipboard or sent to a Compi session.
