@@ -18,7 +18,7 @@ tags:
 # Haste spec
 
 > [!info] Status
-> Draft, December 15, 2026. This merges Jack's Rune app spec (`rune-voice-cua-spec.md`) with the earlier voice computer-use spec, plus the decisions made on December 15. Docs only. Nothing gets built until Jack explicitly approves.
+> Draft, December 15, 2026. This merges Jack's Rune app spec (`rune-voice-cua-spec.md`) with the earlier voice computer-use spec, plus the decisions made on December 15, and the loop, steering and build-plan additions from later the same day. Docs only. Nothing gets built until Jack explicitly approves.
 
 ## Pitch
 
@@ -53,7 +53,7 @@ The goal is very low friction: install once, sign in once, then hold and talk.
 1. You are in any app.
 2. You press and hold Haste's global hotkey.
 3. Haste:
-   - Captures **ambient context** at that moment: the active window title and app/process name, plus an optional screenshot of that window. It does not change OS focus.
+   - Captures **ambient context** at that moment: the active window title and app/process name, plus a screenshot, captured immediately on press so the first model call doesn't wait after release. It does not change OS focus.
    - Shows a compact, non-activating **Rune floating pill** with the listening state.
    - Starts dictation with `hex dictation start`.
 4. You let go (or, after a double-tap lock, press again).
@@ -63,6 +63,19 @@ The goal is very low friction: install once, sign in once, then hold and talk.
    - The pill shows compact live status (tool running, done, needs approval) and collapses when finished.
    - The agent cursor glides to each action's position.
    - An approval shows up as a compact card in the pill, without stealing focus.
+
+## Loop details
+
+Some loop ideas below are borrowed from [Freefall](https://github.com/walidboulanouar/freefall) (MIT), an open-source voice computer-use agent.
+
+- **Observation.** Each observation is a screenshot plus the accessibility element list (element id, role, name, rect) from Cua Driver, so the model can target elements by id. If a target is stale (the element is gone or changed since the observation), the action is refused and the loop re-observes instead of clicking blind.
+- **Act while streaming.** Each tool call runs as soon as it finishes streaming from the model, rather than waiting for the full reply.
+- **Done verification.** Before accepting "done", the loop waits for the screen to settle. It refuses "done" if the last action changed nothing on screen, and runs a separate quick done check to confirm the task is really finished.
+- **Stuck detection.** If the same actions repeat with no screen change, the loop warns the model to try something else. If it stays stuck, the task stops as stuck and the pill says so.
+- **Unexpected change.** If the screen changes in a way the last action doesn't explain (the user did something, or an app reacted), the loop takes a fresh observation and replans.
+- **Per-task limits (settings, to tune).** Starting values: **25 turns**, **3 minutes** wall time, **8,000 output tokens** per task. Hitting a limit stops the task cleanly and reports it in the pill.
+- **Safety gate.** Every action passes through the existing approval rules (see Approvals and control) before it runs.
+- **Cleanup.** Whenever a task ends (done, cancel, error, stuck, limit), Haste releases any input Cua Driver was holding (keys, buttons).
 
 ## Hard constraints
 
@@ -162,6 +175,19 @@ The cursor glide is required in v1.
 - **Kill switch.** A kill hotkey stops the agent immediately.
 - **Never real input.** The agent never takes the user's real mouse, keyboard or focus.
 
+## Steering (mid-task)
+
+Hold-to-talk stays the input model, with steering added on top.
+
+- **Steer while working.** If a task is running and the user holds the hotkey and speaks, the new transcript is injected into the running task as a user steering message. The loop cancels the in-flight model call, takes a fresh observation, and replans with the new instruction.
+- **Cancel by voice.** "stop", "cancel" or "never mind" cancels the task.
+- **Approvals.** A spoken "yes" or "no" counts as an approval answer only while an approval is pending. Otherwise it is a normal steering message.
+- **Kill hotkey.** Cancels immediately.
+- **Cleanup.** On any end (done, cancel, error), release any input Cua was holding.
+- **Early capture.** On hotkey press, capture a screenshot and window context immediately, so the first model call doesn't wait after release.
+
+**Not in v1: continuous/live listening.** A continuous mode needs raw mic audio streamed to a realtime model. That is incompatible with Hex giving final text only on `stop --print`, and it can't use Sign in with ChatGPT. A local streaming speech-to-text engine could enable "act before you finish talking" later.
+
 ## Non-goals (v1)
 
 - Bundling Whisper/Parakeet or replacing Hex.
@@ -171,6 +197,19 @@ The cursor glide is required in v1.
 - Auto-updater or signed installers (local build and dogfood first).
 - Any Compi bridge or Compi integration.
 - Spoken replies.
+- Continuous/live listening mode.
+
+## Icon
+
+The icon set lives in `assets/`: `assets/app-icon` is the holographic hare app icon, and `assets/tray` has the monochrome tray hare plus the cyan active state (listening or working).
+
+## Other coverage
+
+- **First-run OS permissions.** On macOS, first launch walks the user through granting **Accessibility** and **Screen Recording** (and checks Cua Driver's own permissions). On Windows there is no equivalent consent prompt for these, but capturing or acting on apps running as administrator needs Haste/Cua Driver to run elevated too; detect this and tell the user.
+- **Code signing.** A downloadable app should be signed: a code-signing certificate on Windows to avoid SmartScreen warnings, and Developer ID signing plus notarization on macOS to pass Gatekeeper. Dogfood builds can stay unsigned.
+- **Privacy.** Screenshots and element lists go to the model. Say so plainly on first run. Add an **excluded apps** list (for example password managers): windows of those apps are never captured, and the agent doesn't act in them.
+- **Progress.** The status pill shows the current step while the task runs, and a one-line result when it ends (done, cancelled, stuck, error, limit hit).
+- **Rune overlay is the biggest risk.** Prove it first, before anything else is built on top of it.
 
 ## Install and distribution
 
@@ -202,6 +241,25 @@ The cursor glide is required in v1.
 - The settings panel with approval settings.
 - Releases from GitHub Actions.
 
+## Build plan (in Compi)
+
+Haste is built by Compi's agents in the Compi workspace, with Jack in the loop. Haste itself stays fully separate from Compi at runtime. The loop is small, so the goal is speed: ship a rough Windows build early, then fill in the rest.
+
+v1 is split into small vertical slices. Each slice is built and verified on its own, ends with an explicit approval from Jack, and has a concrete acceptance check.
+
+| # | Slice | Acceptance check |
+| --- | --- | --- |
+| 1 | **Rune overlay proof:** agent cursor glide plus non-activating status pill on Windows (then macOS). | Overlay draws over other apps, never takes focus, is click-through, and the cursor glides to given positions. Headless PNG renders of pill states reviewed. |
+| 2 | **Hotkey + Hex dictation:** hold-to-talk, double-tap lock, context + screenshot capture on press. | Transcript printed from `stop --print`; nothing pasted into the focused app; focus never stolen; Hex exit `4` is a clean no-op. |
+| 3 | **Model auth:** Sign in with ChatGPT, OpenRouter key fallback, keychain storage. | A test request succeeds on each path; tokens and key are in the OS keychain, not in plain files. |
+| 4 | **Loop with Cua Driver on one platform (Windows):** observation, streaming tool execution, done checks, stuck detection, limits, cleanup (see Loop details). | On Windows, a spoken command runs a multi-step background task to verified completion; real mouse, keyboard and focus are never touched. |
+| 5 | **Steering and cancel:** mid-task steering, voice cancel, kill hotkey, cleanup. | Speaking mid-task redirects the task; "stop" and the kill hotkey end it; no held input is left behind. |
+| 6 | **Approvals and settings panel.** | A send/delete/submit/purchase action pauses and asks; voice "yes"/"no" works; settings change the behavior. |
+| 7 | **Second platform (macOS):** port and verify slices 1–6, including first-run permissions. | The live test passes on macOS. |
+| 8 | **Packaging and signing:** installers, startup registration, code signing/notarization. | A downloaded build installs and runs without SmartScreen/Gatekeeper warnings. |
+
+Each slice is approved by Jack before the next one starts.
+
 ## Verification and dogfooding bar
 
 - **Headless Rune checks:** render pill states (idle, listening, thinking, tool-running, approval, error) and the cursor glide to PNG, and inspect the element tree with Rune's headless runner.
@@ -212,7 +270,10 @@ The cursor glide is required in v1.
   - the agent runs a shell command and a Cua Driver background action;
   - the agent cursor glides to where it acts;
   - a hard-to-undo action asks for approval, and "yes" or "no" by voice works;
-  - `no-speech` (Hex exit `4`) is a clean no-op.
+  - `no-speech` (Hex exit `4`) is a clean no-op;
+  - talking again mid-task steers it, and "stop" cancels it;
+  - the agent refuses a stale target and re-observes;
+  - excluded apps are never captured.
 - **Keep-or-kill check:** dogfood for one week. Only invest in packaging or polish if Haste genuinely beats alt-tabbing to a coding agent plus Hex dictation.
 
 ## Open questions
@@ -222,6 +283,8 @@ The cursor glide is required in v1.
 - [ ] **Default hotkey.** Which key combination Haste uses by default on each platform.
 - [ ] **Rune overlay.** Does the windowed overlay work on a real desktop on both platforms, including click-through?
 - [ ] **Glide latency.** How much Cua's glide adds to clicks, and whether Haste's own cursor stays in sync.
+- [ ] **Per-task limits.** Final values for max turns, wall time and output tokens (starting values: 25 turns, 3 minutes, 8,000 output tokens; to tune).
+- [ ] **Excluded apps.** The default list of apps Haste never captures.
 
 ## Decisions (December 15, 2026)
 
@@ -234,6 +297,8 @@ The cursor glide is required in v1.
 - Approvals live in a simple settings panel. Default: ask before hard-to-undo actions, answered by voice.
 - No spoken replies.
 - Fully separate from Compi.
+- Hold-to-talk with mid-task steering (not continuous listening).
+- Built in the Compi workspace by its agents, in small slices with Jack approving each one.
 
 ## Rejected options
 
