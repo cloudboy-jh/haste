@@ -1,0 +1,217 @@
+//! `haste doctor`: checks standalone voice (microphones + Parakeet model),
+//! Cua Driver MCP, Compi daemon IPC, hotkey availability, and OS keychain auth.
+
+use haste_core::agent::cua::{driver_version, resolve_driver, CuaClient};
+use haste_core::auth::chatgpt::ChatGptSession;
+use haste_core::auth::keychain;
+use haste_core::compi::CompiClient;
+use haste_core::error::{Error, Result};
+use haste_core::hotkey::{parse_chord, Hotkeys};
+use haste_core::storage::Settings;
+use haste_core::voice::{list_microphones, model_status};
+use serde_json::{json, Value};
+
+struct Check {
+    label: &'static str,
+    ok: bool,
+    line: String,
+    value: Value,
+}
+
+pub async fn run(json_output: bool) -> Result<()> {
+    let settings = Settings::load();
+    let checks = vec![
+        check_voice(),
+        check_cua().await,
+        check_compi().await,
+        check_hotkeys(&settings),
+        check_auth(),
+    ];
+
+    let ok = checks.iter().all(|c| c.ok);
+    if json_output {
+        let mut report = serde_json::Map::new();
+        for check in &checks {
+            report.insert(check.label.to_string(), check.value.clone());
+        }
+        report.insert("ok".to_string(), json!(ok));
+        let text = serde_json::to_string_pretty(&Value::Object(report))
+            .map_err(|e| Error::new(format!("could not encode report: {e}")))?;
+        println!("{text}");
+    } else {
+        for check in &checks {
+            if check.ok {
+                println!("{:9} ok — {}", format!("{}:", check.label), check.line);
+            } else {
+                println!("{:9} NO — {}", format!("{}:", check.label), check.line);
+            }
+        }
+    }
+
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::with_fix(
+            "doctor found items needing attention",
+            "fix the items marked NO, then re-run `haste doctor`",
+        ))
+    }
+}
+
+fn check_voice() -> Check {
+    let mics = list_microphones();
+    let st = model_status();
+    let ok = !mics.is_empty() && st.installed;
+    let line = format!(
+        "{} mic(s), {} — {}",
+        mics.len(),
+        st.name,
+        if st.installed {
+            format!(
+                "installed ({} MB)",
+                st.size_bytes.unwrap_or(0) / (1024 * 1024)
+            )
+        } else {
+            "not downloaded yet (`haste model download`)".to_string()
+        }
+    );
+    Check {
+        label: "voice",
+        ok,
+        line,
+        value: json!({
+            "microphones": mics,
+            "model": st,
+        }),
+    }
+}
+
+async fn check_cua() -> Check {
+    let mut check = Check {
+        label: "cua",
+        ok: false,
+        line: String::new(),
+        value: Value::Null,
+    };
+    let program = match resolve_driver() {
+        Ok(program) => program,
+        Err(e) => {
+            check.line = e.message.clone();
+            check.value = json!({"error": e.message});
+            return check;
+        }
+    };
+    let program_text = program.display().to_string();
+    let version = driver_version(&program).await.ok();
+    match CuaClient::connect().await {
+        Ok(client) => {
+            let tools = client.tools().len();
+            check.ok = tools > 0;
+            check.line = format!(
+                "{program_text} ({}), {tools} curated background tools live over mcp",
+                version.as_deref().unwrap_or("version unknown")
+            );
+            check.value = json!({
+                "program": program_text,
+                "version": version,
+                "tools": tools,
+            });
+        }
+        Err(e) => {
+            check.line = format!("{program_text}: {}", e.message);
+            check.value = json!({
+                "program": program_text,
+                "version": version,
+                "error": e.message,
+            });
+        }
+    }
+    check
+}
+
+async fn check_compi() -> Check {
+    match CompiClient::connect().await {
+        Ok(mut client) => {
+            let endpoint = client.endpoint().to_string();
+            let threads = client.list_threads().await.map(|t| t.len()).unwrap_or(0);
+            Check {
+                label: "compi",
+                ok: true,
+                line: format!("connected ({endpoint}), {threads} thread(s)"),
+                value: json!({
+                    "connected": true,
+                    "endpoint": endpoint,
+                    "threads": threads,
+                }),
+            }
+        }
+        Err(e) => Check {
+            label: "compi",
+            // Compi is optional (running target surface), report clearly without failing hard.
+            ok: true,
+            line: format!("not running ({}) — optional until you send to Compi", e.message),
+            value: json!({ "connected": false, "note": e.message }),
+        },
+    }
+}
+
+fn check_hotkeys(settings: &Settings) -> Check {
+    let mut check = Check {
+        label: "hotkeys",
+        ok: false,
+        line: String::new(),
+        value: Value::Null,
+    };
+    let (talk, kill) = match (
+        parse_chord(&settings.talk_hotkey),
+        parse_chord(&settings.kill_hotkey),
+    ) {
+        (Ok(talk), Ok(kill)) => (talk, kill),
+        _ => {
+            check.line = "could not parse configured chords".to_string();
+            check.value = json!({"error": check.line});
+            return check;
+        }
+    };
+    match Hotkeys::spawn(&talk, &kill) {
+        Ok((hotkeys, _rx)) => {
+            drop(hotkeys);
+            check.ok = true;
+            check.line = format!("{} and {} are free", talk.label(), kill.label());
+            check.value = json!({"talk": talk.label(), "kill": kill.label(), "available": true});
+        }
+        Err(e) => {
+            check.line = e.message.clone();
+            check.value = json!({"talk": talk.label(), "kill": kill.label(), "error": e.message});
+        }
+    }
+    check
+}
+
+fn check_auth() -> Check {
+    let cg = ChatGptSession::load().ok().flatten();
+    let cg_ok = cg.as_ref().is_some_and(|s| s.is_signed_in());
+    let or_ok = keychain::load_openrouter_key().ok().flatten().is_some();
+    let ok = cg_ok || or_ok;
+    let line = if cg_ok {
+        format!(
+            "Using ChatGPT plan ({})",
+            cg.as_ref()
+                .and_then(|s| s.email.as_deref())
+                .unwrap_or("signed in")
+        )
+    } else if or_ok {
+        "OpenRouter key configured in OS keychain / env".to_string()
+    } else {
+        "not signed in — run `haste auth chatgpt` or `haste auth openrouter`".to_string()
+    };
+    Check {
+        label: "auth",
+        ok,
+        line,
+        value: json!({
+            "chatgpt_signed_in": cg_ok,
+            "openrouter_configured": or_ok,
+        }),
+    }
+}

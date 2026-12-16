@@ -1,0 +1,484 @@
+//! Persisted settings, run history, and dev artifacts.
+//!
+//! Every file lives under `data_dir()`, which honors `HASTE_DATA_DIR` so
+//! `cargo dev` runs completely isolated from an installed Haste.
+
+use crate::agent::gate::default_dev_surfaces;
+use crate::agent::run::RunConfig;
+use crate::error::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Directory holding `settings.json`, `history.jsonl`, downloaded speech
+/// models, and the isolated browser profile.
+pub fn data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("HASTE_DATA_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("haste");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join("Library/Application Support/haste");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            return PathBuf::from(xdg).join("haste");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".local/share/haste");
+        }
+    }
+    PathBuf::from(".haste-data")
+}
+
+/// Keychain service name. Isolated per dev checkout when `HASTE_INSTANCE` is
+/// set so `cargo dev` never overwrites installed Haste tokens.
+pub fn keychain_service() -> String {
+    if let Ok(instance) = std::env::var("HASTE_INSTANCE") {
+        let trimmed = instance.trim();
+        if !trimmed.is_empty() {
+            return format!("haste.{trimmed}");
+        }
+    }
+    "haste".to_string()
+}
+
+pub fn models_dir() -> PathBuf {
+    data_dir().join("models")
+}
+
+pub fn screenshots_dir() -> PathBuf {
+    data_dir().join("screenshots")
+}
+
+pub fn browser_profile_dir() -> PathBuf {
+    data_dir().join("browser-profile")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    ChatGpt,
+    OpenRouter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    /// Free on clicks/typing inside allowlisted dev surfaces; ask on
+    /// hard-to-undo actions or apps outside the allowlist.
+    Standard,
+    /// Ask before every input action (strictest).
+    AlwaysAsk,
+}
+
+impl Default for ApprovalPolicy {
+    fn default() -> Self {
+        Self::Standard
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PillConfig {
+    /// Custom offset from bottom-center when the user drags the pill.
+    pub custom_x: Option<f32>,
+    pub custom_y: Option<f32>,
+    /// When pinned, the pill stays visible while idle and accepts
+    /// non-activating clicks.
+    pub pinned: bool,
+}
+
+impl Default for PillConfig {
+    fn default() -> Self {
+        Self {
+            custom_x: None,
+            custom_y: None,
+            pinned: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+    pub max_turns: u32,
+    pub max_wall_secs: u64,
+    pub max_output_tokens: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        let d = RunConfig::default();
+        Self {
+            max_turns: d.max_turns,
+            max_wall_secs: d.max_wall.as_secs(),
+            max_output_tokens: d.max_output_tokens,
+        }
+    }
+}
+
+impl LimitsConfig {
+    pub fn to_run_config(&self) -> RunConfig {
+        RunConfig {
+            max_turns: self.max_turns.max(1),
+            max_wall: Duration::from_secs(self.max_wall_secs.max(10)),
+            max_output_tokens: self.max_output_tokens.max(1024),
+            ..RunConfig::default()
+        }
+    }
+}
+
+pub fn default_excluded_apps() -> Vec<String> {
+    [
+        "1password",
+        "1password.exe",
+        "bitwarden",
+        "bitwarden.exe",
+        "keepass",
+        "keepass.exe",
+        "keepassxc",
+        "keepassxc.exe",
+        "keychain access",
+        "credentialuibroker.exe",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub talk_hotkey: String,
+    pub kill_hotkey: String,
+    pub launch_at_startup: bool,
+    pub pill: PillConfig,
+    pub microphone: Option<String>,
+    pub speech_model: String,
+    pub provider: Option<ProviderKind>,
+    pub chatgpt_model: Option<String>,
+    pub openrouter_model: String,
+    pub limits: LimitsConfig,
+    pub approval_policy: ApprovalPolicy,
+    pub app_allowlist: Vec<String>,
+    pub excluded_apps: Vec<String>,
+    pub first_run_complete: bool,
+    pub chatgpt_plan_notice_shown: bool,
+    pub cdp_port: u16,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            talk_hotkey: "ctrl+alt+space".to_string(),
+            kill_hotkey: "ctrl+alt+k".to_string(),
+            launch_at_startup: false,
+            pill: PillConfig::default(),
+            microphone: None,
+            speech_model: "parakeet-unified-en".to_string(),
+            provider: None,
+            chatgpt_model: None,
+            openrouter_model: crate::agent::model::DEFAULT_OPENROUTER_MODEL.to_string(),
+            limits: LimitsConfig::default(),
+            approval_policy: ApprovalPolicy::Standard,
+            app_allowlist: default_dev_surfaces(),
+            excluded_apps: default_excluded_apps(),
+            first_run_complete: false,
+            chatgpt_plan_notice_shown: false,
+            cdp_port: 9222,
+        }
+    }
+}
+
+impl Settings {
+    pub fn path() -> PathBuf {
+        data_dir().join("settings.json")
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&Self::path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&Self::path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Error::with_fix(
+                    format!("could not create {}: {e}", parent.display()),
+                    "check write permissions on the Haste data directory",
+                )
+            })?;
+        }
+        let body = serde_json::to_string_pretty(self)
+            .map_err(|e| Error::new(format!("could not encode settings: {e}")))?;
+        std::fs::write(path, body).map_err(|e| {
+            Error::with_fix(
+                format!("could not write {}: {e}", path.display()),
+                "check write permissions on the Haste data directory",
+            )
+        })
+    }
+
+    pub fn is_excluded(&self, process_name: &str) -> bool {
+        let needle = process_name.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return false;
+        }
+        self.excluded_apps
+            .iter()
+            .any(|p| p.trim().to_ascii_lowercase() == needle)
+    }
+
+    pub fn is_allowlisted(&self, process_name: &str) -> bool {
+        let needle = process_name.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return false;
+        }
+        self.app_allowlist
+            .iter()
+            .any(|p| p.trim().to_ascii_lowercase() == needle)
+    }
+}
+
+/// Dev artifacts gathered during a task, ready for clipboard export, Compi, or
+/// the History detail pane.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevArtifacts {
+    pub console_errors: Vec<String>,
+    pub network_logs: Vec<String>,
+    pub screenshots: Vec<PathBuf>,
+    pub repro_steps: Vec<String>,
+}
+
+impl DevArtifacts {
+    pub fn is_empty(&self) -> bool {
+        self.console_errors.is_empty()
+            && self.network_logs.is_empty()
+            && self.screenshots.is_empty()
+            && self.repro_steps.is_empty()
+    }
+
+    /// Render a compact Markdown bundle suitable for clipboard paste or a
+    /// Compi session prompt.
+    pub fn to_markdown(&self, transcript: &str, summary: &str) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("**Haste task:** {transcript}\n"));
+        if !summary.trim().is_empty() {
+            out.push_str(&format!("**Result:** {}\n", summary.trim()));
+        }
+        if !self.repro_steps.is_empty() {
+            out.push_str("\n### Steps\n");
+            for (i, step) in self.repro_steps.iter().enumerate() {
+                out.push_str(&format!("{}. {step}\n", i + 1));
+            }
+        }
+        if !self.console_errors.is_empty() {
+            out.push_str("\n### Console errors\n```\n");
+            for line in &self.console_errors {
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str("```\n");
+        }
+        if !self.network_logs.is_empty() {
+            out.push_str("\n### Network logs\n```\n");
+            for line in &self.network_logs {
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str("```\n");
+        }
+        if !self.screenshots.is_empty() {
+            out.push_str("\n### Screenshots\n");
+            for path in &self.screenshots {
+                out.push_str(&format!("- `{}`\n", path.display()));
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub timestamp_unix_ms: u64,
+    pub transcript: String,
+    pub target_window: String,
+    pub model: String,
+    pub status: String,
+    pub summary: String,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub artifacts: DevArtifacts,
+}
+
+impl HistoryEntry {
+    pub fn new_id() -> String {
+        let ms = now_unix_ms();
+        format!("run-{ms}")
+    }
+}
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Append-only JSONL history store (capped to the most recent 500 entries on
+/// rewrite).
+pub struct HistoryStore {
+    path: PathBuf,
+}
+
+impl HistoryStore {
+    pub fn default_store() -> Self {
+        Self {
+            path: data_dir().join("history.jsonl"),
+        }
+    }
+
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn append(&self, entry: &HistoryEntry) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| Error::new(format!("could not create {}: {e}", parent.display())))?;
+        }
+        let mut line = serde_json::to_string(entry)
+            .map_err(|e| Error::new(format!("could not encode history entry: {e}")))?;
+        line.push('\n');
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| Error::new(format!("could not open {}: {e}", self.path.display())))?;
+        file.write_all(line.as_bytes())
+            .map_err(|e| Error::new(format!("could not write {}: {e}", self.path.display())))
+    }
+
+    /// Returns entries newest first.
+    pub fn list(&self) -> Vec<HistoryEntry> {
+        let Ok(raw) = std::fs::read_to_string(&self.path) else {
+            return Vec::new();
+        };
+        let mut entries: Vec<HistoryEntry> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<HistoryEntry>(l).ok())
+            .collect();
+        entries.reverse();
+        entries
+    }
+
+    pub fn delete(&self, id: &str) -> Result<()> {
+        let mut entries = self.list();
+        entries.retain(|e| e.id != id);
+        entries.reverse();
+        self.write_all(&entries)
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        self.write_all(&[])
+    }
+
+    fn write_all(&self, entries: &[HistoryEntry]) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| Error::new(format!("could not create {}: {e}", parent.display())))?;
+        }
+        let mut out = String::new();
+        for entry in entries.iter().rev().take(500).rev() {
+            if let Ok(line) = serde_json::to_string(entry) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        std::fs::write(&self.path, out)
+            .map_err(|e| Error::new(format!("could not write {}: {e}", self.path.display())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_and_app_matching() {
+        let dir = std::env::temp_dir().join(format!("haste-test-{}", now_unix_ms()));
+        let path = dir.join("settings.json");
+        let mut s = Settings::default();
+        s.pill.pinned = true;
+        s.pill.custom_x = Some(120.0);
+        s.save_to(&path).unwrap();
+
+        let loaded = Settings::load_from(&path);
+        assert!(loaded.pill.pinned);
+        assert_eq!(loaded.pill.custom_x, Some(120.0));
+        assert!(loaded.is_allowlisted("Chrome.exe"));
+        assert!(loaded.is_excluded("1Password.exe"));
+        assert!(!loaded.is_excluded("chrome.exe"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_append_list_and_delete() {
+        let dir = std::env::temp_dir().join(format!("haste-hist-{}", now_unix_ms()));
+        let store = HistoryStore::at(dir.join("history.jsonl"));
+        let entry = HistoryEntry {
+            id: "run-1".into(),
+            timestamp_unix_ms: 1000,
+            transcript: "check console errors".into(),
+            target_window: "Chrome".into(),
+            model: "gpt-6.1".into(),
+            status: "done".into(),
+            summary: "Found 2 errors".into(),
+            duration_ms: 4200,
+            steps: vec!["cdp_logs".into()],
+            artifacts: DevArtifacts {
+                console_errors: vec!["TypeError: undefined".into()],
+                ..Default::default()
+            },
+        };
+        store.append(&entry).unwrap();
+        let list = store.list();
+        assert_eq!(list.len(), 1);
+        assert!(list[0]
+            .artifacts
+            .to_markdown(&list[0].transcript, &list[0].summary)
+            .contains("TypeError: undefined"));
+        store.delete("run-1").unwrap();
+        assert!(store.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

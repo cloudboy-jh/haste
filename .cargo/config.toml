@@ -1,0 +1,3 @@
+[alias]
+# Fast local development loop (isolated checkout instance + preview profile + watch/restart).
+dev = "run --quiet -p haste-dev --"

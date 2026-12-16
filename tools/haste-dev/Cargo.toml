@@ -1,0 +1,13 @@
+[package]
+name = "haste-dev"
+description = "Fast local dev runner for Haste (isolated checkout instance, preview profile, watch & hot-restart)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "haste-dev"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }

@@ -1,0 +1,410 @@
+use clap::{Parser, Subcommand};
+use haste_core::agent::cdp::CdpHandle;
+use haste_core::agent::cua::CuaClient;
+use haste_core::agent::gate::DefaultGate;
+use haste_core::agent::model::{ModelClient, OpenRouterClient, DEFAULT_OPENROUTER_MODEL};
+use haste_core::agent::tools::ToolRegistry;
+use haste_core::auth::chatgpt::{ChatGptAuth, ChatGptSession};
+use haste_core::auth::keychain;
+use haste_core::auth::openrouter;
+use haste_core::auth::responses::ChatGptResponsesClient;
+use haste_core::compi;
+use haste_core::context;
+use haste_core::error::{Error, Result};
+use haste_core::hotkey::{parse_chord, Hotkeys};
+use haste_core::overlay::ConsoleOverlay;
+use haste_core::session::{self, SessionDeps};
+use haste_core::storage::{DevArtifacts, HistoryStore, ProviderKind, Settings};
+use haste_core::voice::{ensure_model_downloaded, model_status, LocalVoiceEngine};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+
+mod doctor;
+
+#[derive(Parser)]
+#[command(
+    name = "haste",
+    version,
+    about = "Voice-driven dev companion (Skydive for developers): holographic Rune pill, embedded Parakeet STT, direct CDP/Compi control, Cua Driver fallback"
+)]
+struct Cli {
+    /// Machine-readable JSON output
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Launch the Rune desktop companion (tray, holographic pill, agent cursor, Settings)
+    App {
+        /// Open the Settings window immediately on launch
+        #[arg(long)]
+        settings: bool,
+    },
+    /// Render headless GPU PNG snapshots of every pill state, agent cursor, Settings tab, and onboarding
+    Snap {
+        /// Output directory for rendered PNGs
+        #[arg(long, default_value = "target/haste-snaps")]
+        out: PathBuf,
+    },
+    /// Run headless (console overlay + hotkeys + embedded voice + agent loop)
+    Run {
+        #[arg(long)]
+        hotkey: Option<String>,
+        #[arg(long)]
+        kill_hotkey: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Manage Sign in with ChatGPT and OpenRouter credentials (OS keychain)
+    Auth {
+        #[command(subcommand)]
+        action: AuthCmd,
+    },
+    /// Manage the on-device Parakeet speech model
+    Model {
+        #[command(subcommand)]
+        action: ModelCmd,
+    },
+    /// Print the active foreground window (title, process, pid)
+    Context,
+    /// Check voice model, microphones, Cua Driver MCP, Compi daemon, hotkeys, and auth
+    Doctor,
+}
+
+#[derive(Subcommand)]
+enum AuthCmd {
+    /// Sign in with ChatGPT (127.0.0.1 PKCE loopback, Responses API, OS keychain)
+    Chatgpt,
+    /// Sign in with OpenRouter (PKCE browser flow or --key paste, OS keychain)
+    Openrouter {
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// Show current sign-in status
+    Status,
+    /// Sign out and revoke tokens from the OS keychain
+    Signout,
+}
+
+#[derive(Subcommand)]
+enum ModelCmd {
+    /// Download Parakeet Unified English (~650 MB Q8_0 GGUF) for offline voice
+    Download,
+    /// Show speech model install status and path
+    Status,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let result = match cli.cmd {
+        // `App` owns the main thread for Rune/winit's native event loop.
+        Cmd::App { settings } => haste_ui::run_desktop_app(settings),
+        Cmd::Snap { out } => cmd_snap(cli.json, out),
+        Cmd::Context => cmd_context(cli.json),
+        other => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(async move {
+                match other {
+                    Cmd::Run {
+                        hotkey,
+                        kill_hotkey,
+                        model,
+                    } => cmd_run(cli.json, hotkey, kill_hotkey, model).await,
+                    Cmd::Auth { action } => cmd_auth(cli.json, action).await,
+                    Cmd::Model { action } => cmd_model(cli.json, action).await,
+                    Cmd::Doctor => doctor::run(cli.json).await,
+                    Cmd::App { .. } | Cmd::Snap { .. } | Cmd::Context => unreachable!(),
+                }
+            })
+        }
+    };
+
+    if let Err(err) = result {
+        eprintln!("error: {}", err.message);
+        if let Some(fix) = err.fix {
+            eprintln!("fix:   {fix}");
+        }
+        std::process::exit(1);
+    }
+}
+
+fn cmd_snap(json_out: bool, out: PathBuf) -> Result<()> {
+    let files = haste_ui::headless::render_all_snapshots(&out)?;
+    if json_out {
+        let paths: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+        println!("{}", json!({ "ok": true, "files": paths }));
+    } else {
+        println!("rendered {} snapshot(s) into {}:", files.len(), out.display());
+        for p in &files {
+            println!("  {}", p.display());
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_auth(json_out: bool, action: AuthCmd) -> Result<()> {
+    match action {
+        AuthCmd::Chatgpt => {
+            let auth = ChatGptAuth::new()?;
+            let session = auth.sign_in().await?;
+            let models = ChatGptResponsesClient::list_models(&auth)
+                .await
+                .unwrap_or_default();
+            let mut settings = Settings::load();
+            settings.provider = Some(ProviderKind::ChatGpt);
+            if settings.chatgpt_model.is_none() {
+                settings.chatgpt_model = models.first().map(|m| m.slug.clone());
+            }
+            settings.save()?;
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "provider": "chatgpt",
+                        "email": session.email,
+                        "plan_usage": session.plan_usage_enabled(),
+                        "models": models,
+                    })
+                );
+            } else {
+                println!(
+                    "Using ChatGPT plan ({}) — {} eligible model(s)",
+                    session.email.as_deref().unwrap_or("signed in"),
+                    models.len()
+                );
+            }
+        }
+        AuthCmd::Openrouter { key } => {
+            if let Some(k) = key {
+                openrouter::save_pasted_key(&k)?;
+            } else {
+                openrouter::sign_in_pkce().await?;
+            }
+            let mut settings = Settings::load();
+            settings.provider = Some(ProviderKind::OpenRouter);
+            settings.save()?;
+            if json_out {
+                println!("{}", json!({ "ok": true, "provider": "openrouter" }));
+            } else {
+                println!("OpenRouter key stored in OS keychain");
+            }
+        }
+        AuthCmd::Status => {
+            let cg = ChatGptSession::load()?;
+            let or = keychain::load_openrouter_key()?.is_some();
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "chatgpt_signed_in": cg.as_ref().is_some_and(|s| s.is_signed_in()),
+                        "chatgpt_plan_usage": cg.as_ref().is_some_and(|s| s.plan_usage_enabled()),
+                        "chatgpt_email": cg.as_ref().and_then(|s| s.email.clone()),
+                        "openrouter_configured": or,
+                    })
+                );
+            } else {
+                if let Some(s) = cg.filter(|s| s.is_signed_in()) {
+                    println!(
+                        "ChatGPT:    Using ChatGPT plan ({})",
+                        s.email.as_deref().unwrap_or("signed in")
+                    );
+                } else {
+                    println!("ChatGPT:    not signed in");
+                }
+                println!(
+                    "OpenRouter: {}",
+                    if or { "key in OS keychain" } else { "not configured" }
+                );
+            }
+        }
+        AuthCmd::Signout => {
+            if let Ok(auth) = ChatGptAuth::new() {
+                let _ = auth.sign_out().await;
+            }
+            let _ = keychain::clear_openrouter_key();
+            if json_out {
+                println!("{}", json!({ "ok": true }));
+            } else {
+                println!("Signed out and cleared keychain entries");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_model(json_out: bool, action: ModelCmd) -> Result<()> {
+    match action {
+        ModelCmd::Download => {
+            let path = ensure_model_downloaded(|dl, total| {
+                if !json_out {
+                    if let Some(t) = total {
+                        eprint!(
+                            "\rdownloading Parakeet Unified English: {:.1} / {:.1} MB",
+                            dl as f64 / 1_048_576.0,
+                            t as f64 / 1_048_576.0
+                        );
+                    }
+                }
+            })
+            .await?;
+            if !json_out {
+                eprintln!();
+            }
+            if json_out {
+                println!(
+                    "{}",
+                    json!({ "ok": true, "path": path.display().to_string() })
+                );
+            } else {
+                println!("Parakeet Unified English ready at {}", path.display());
+            }
+        }
+        ModelCmd::Status => {
+            let st = model_status();
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap());
+            } else {
+                println!(
+                    "{}: {} ({})",
+                    st.name,
+                    if st.installed { "installed" } else { "not downloaded" },
+                    st.path
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_run(
+    json_out: bool,
+    hotkey: Option<String>,
+    kill_hotkey: Option<String>,
+    model_override: Option<String>,
+) -> Result<()> {
+    let settings = Settings::load();
+    let talk = parse_chord(hotkey.as_deref().unwrap_or(&settings.talk_hotkey))?;
+    let kill = parse_chord(kill_hotkey.as_deref().unwrap_or(&settings.kill_hotkey))?;
+    if talk == kill {
+        return Err(Error::with_fix(
+            "the talk and kill chords are the same",
+            "pick a different `--kill-hotkey`",
+        ));
+    }
+
+    let model_client = build_model_client(&settings, model_override)?;
+    let model_id = model_client.model_id().to_string();
+
+    let artifacts = Arc::new(Mutex::new(DevArtifacts::default()));
+    let mut registry = match CuaClient::connect().await {
+        Ok(cua) => ToolRegistry::from_cua(cua),
+        Err(_) => ToolRegistry::empty(),
+    };
+    let cdp = CdpHandle::new(settings.cdp_port, artifacts.clone());
+    for t in cdp.tools() {
+        registry.add_local(t);
+    }
+    for t in compi::compi_tools() {
+        registry.add_local(t);
+    }
+    let tools = Arc::new(registry);
+
+    let gate = Arc::new(DefaultGate::from_settings(&settings));
+    let overlay = Arc::new(ConsoleOverlay::new(json_out));
+    let voice = Arc::new(LocalVoiceEngine::new(settings.microphone.clone()));
+    let history = Arc::new(HistoryStore::default_store());
+
+    let (hotkeys, rx) = Hotkeys::spawn(&talk, &kill)?;
+    if json_out {
+        println!(
+            "{}",
+            json!({
+                "event": "started",
+                "talk": talk.label(),
+                "kill": kill.label(),
+                "model": model_id,
+                "tools": tools.specs().len(),
+                "stt_installed": model_status().installed,
+            })
+        );
+    } else {
+        println!(
+            "haste: hold {} to speak (kill: {}), model {model_id}, {} tools",
+            talk.label(),
+            kill.label(),
+            tools.specs().len()
+        );
+        println!("haste: standalone Parakeet voice; Ctrl+C to quit");
+    }
+
+    let deps = SessionDeps {
+        voice,
+        overlay,
+        model: Arc::new(RwLock::new(Some(model_client))),
+        tools,
+        gate,
+        settings: Arc::new(RwLock::new(settings)),
+        artifacts,
+        history,
+    };
+    let result = session::run(deps, rx, None).await;
+    drop(hotkeys);
+    result
+}
+
+fn build_model_client(
+    settings: &Settings,
+    override_id: Option<String>,
+) -> Result<Arc<dyn ModelClient>> {
+    if settings.provider != Some(ProviderKind::OpenRouter) {
+        if let Ok(Some(sess)) = ChatGptSession::load() {
+            if sess.is_signed_in() {
+                let auth = ChatGptAuth::new()?;
+                let slug = override_id
+                    .or_else(|| settings.chatgpt_model.clone())
+                    .unwrap_or_else(|| "gpt-6.1-sol".to_string());
+                return Ok(Arc::new(ChatGptResponsesClient::new(auth, slug)?));
+            }
+        }
+    }
+    let key = keychain::load_openrouter_key()?.ok_or_else(|| {
+        Error::with_fix(
+            "no model provider is signed in",
+            "run `haste auth chatgpt`, `haste auth openrouter`, or set OPENROUTER_API_KEY",
+        )
+    })?;
+    let model_id = override_id
+        .or_else(|| std::env::var("HASTE_MODEL").ok())
+        .unwrap_or_else(|| {
+            if settings.openrouter_model.trim().is_empty() {
+                DEFAULT_OPENROUTER_MODEL.to_string()
+            } else {
+                settings.openrouter_model.clone()
+            }
+        });
+    Ok(Arc::new(OpenRouterClient::new(
+        key,
+        model_id,
+        settings.limits.max_output_tokens,
+    )?))
+}
+
+fn cmd_context(json_out: bool) -> Result<()> {
+    let ctx = context::capture()?;
+    if json_out {
+        let text = serde_json::to_string_pretty(&ctx)
+            .map_err(|e| Error::new(format!("could not encode context: {e}")))?;
+        println!("{text}");
+    } else {
+        println!("{}", ctx.summary());
+    }
+    Ok(())
+}

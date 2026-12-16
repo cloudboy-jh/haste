@@ -1,0 +1,17 @@
+[package]
+name = "haste-ui"
+description = "Haste Rune desktop UI: holographic wgpu pill overlay, gliding agent cursor, tray icon, and 4-tab Settings window"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+haste-core = { workspace = true }
+rune = { workspace = true }
+rune-kit = { workspace = true }
+rune-theme-opencode = { workspace = true }
+wgpu = { workspace = true }
+png = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

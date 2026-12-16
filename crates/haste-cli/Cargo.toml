@@ -1,0 +1,17 @@
+[package]
+name = "haste-cli"
+description = "Haste CLI & desktop companion entrypoint: app, snap, auth, model, run, context, doctor"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "haste"
+path = "src/main.rs"
+
+[dependencies]
+haste-core = { workspace = true }
+haste-ui = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
