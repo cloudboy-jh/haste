@@ -141,6 +141,8 @@ flowchart LR
 | **Computer use** | Direct control first: browser via CDP, Compi via Compi's daemon. Fallback: Cua Driver (`cua-driver mcp`, 48 curated background tools). |
 | **Secrets** | OS keychain: Windows Credential Manager and macOS Keychain (`keyring`). |
 
+Terms used for computer use (perception, control, the loop, speed and safety) are defined in [docs/computer-use-terms.md](docs/computer-use-terms.md).
+
 ### Project conventions
 
 Haste follows splice's conventions: one Rust binary (`haste`), `--json` on every command, failures printing `error:` / `fix:` lines to stderr and exiting 1, `AGENTS.md`, `SKILL.md`, and `spec.md` in the repo, and `cargo dev` matching Compi.
