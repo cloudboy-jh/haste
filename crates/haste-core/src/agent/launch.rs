@@ -4,6 +4,8 @@ use crate::error::{Error, Result};
 
 #[cfg(any(windows, test))]
 mod index;
+mod project;
+pub(super) use project::Project;
 
 const APPS: &[(&str, &str, &[&str])] = &[
     (
@@ -54,6 +56,39 @@ pub fn resolve(name: &str) -> Result<(String, String)> {
     application(name)
         .map(|(exe, display)| (exe.into(), display.into()))
         .ok_or_else(|| Error::new("Application discovery requires Windows."))
+}
+
+// Grammar-only aliases are not evidence that the target is available.
+pub(super) fn resolve_target(name: &str) -> Result<String> {
+    #[cfg(windows)]
+    {
+        let key = index::query_key(name)?;
+        win::catalog(|index| {
+            let exe = index.executable(&key)?;
+            index.target(exe)?;
+            Ok(exe.to_owned())
+        })
+    }
+    #[cfg(not(windows))]
+    resolve(name).map(|(exe, _)| exe)
+}
+
+pub(super) async fn open_project(project: Project) -> Result<String> {
+    #[cfg(windows)]
+    {
+        let reservation = crate::control::starting("code.exe").await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = reservation;
+            win::open_project(project)
+        })
+        .await
+        .map_err(|_| Error::new("Could not verify the VS Code window."))?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = project;
+        Err(Error::new("Opening projects in VS Code requires Windows."))
+    }
 }
 
 pub fn count() -> usize {
@@ -274,6 +309,7 @@ mod win {
 
     enum Mode<'a> {
         Browser(&'a Path, u16),
+        Project(&'a Path),
         Launch,
     }
 
@@ -290,6 +326,19 @@ mod win {
                 command.push(profile);
                 command.push("\" --no-first-run --no-default-browser-check --disable-background-timer-throttling --disable-renderer-backgrounding about:blank");
                 SW_SHOWMINNOACTIVE
+            }
+            Mode::Project(folder) => {
+                if !local_path(folder)
+                    || !bin
+                        .file_name()
+                        .is_some_and(|exe| exe.eq_ignore_ascii_case("code.exe"))
+                {
+                    return Err(Error::new("Invalid editor or project path."));
+                }
+                command.push(" --new-window \"");
+                command.push(folder);
+                command.push("\"");
+                SW_SHOWNOACTIVATE
             }
             Mode::Launch => SW_SHOWNOACTIVATE,
         };
@@ -338,6 +387,11 @@ mod win {
         })
         .await
         .map_err(|e| Error::new(format!("Application verification failed: {e}")))?
+    }
+
+    pub(super) fn open_project(project: super::Project) -> Result<String> {
+        let app = catalog(|index| index.target("code.exe").cloned())?;
+        process::open_project(&app, &project)
     }
 
     #[cfg(test)]
@@ -411,7 +465,10 @@ mod win {
             use tokio::sync::mpsc;
             use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-            assert_eq!(std::env::var("HASTE_TEST_SPOTIFY_STEAM").as_deref(), Ok("1"));
+            assert_eq!(
+                std::env::var("HASTE_TEST_SPOTIFY_STEAM").as_deref(),
+                Ok("1")
+            );
             let targets = ["spotify.exe", "steam.exe"].map(|exe| {
                 let app = catalog(|index| index.target(exe).cloned()).unwrap();
                 let prior = process::observe(exe, &app.path).unwrap();

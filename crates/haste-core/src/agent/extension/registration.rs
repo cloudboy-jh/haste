@@ -22,7 +22,7 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
 }
 
-fn read_id(browser: &str) -> Result<Option<String>> {
+pub(super) fn read_id(browser: &str) -> Result<Option<String>> {
     let mut buf = [0u16; 33];
     let mut bytes = size_of_val(&buf) as u32;
     let status = unsafe {
@@ -48,8 +48,8 @@ fn read_id(browser: &str) -> Result<Option<String>> {
 
 pub(super) fn paired(browser: &str) -> Result<String> {
     read_id(browser)?.ok_or_else(|| Error::with_fix(
-        format!("unavailable: no Haste extension registered for {browser}"),
-        format!("Load the unpacked extension/ folder, then run haste extension-install --id <id> --browser {browser} and reload the extension.")))
+        format!("unavailable: pair Haste Tabs for {browser} in Settings"),
+        format!("Load Haste Tabs unpacked, then run haste extension-install --id <id> --browser {browser} and reload the extension.")))
 }
 
 fn write_value(key: &str, name: &str, value: impl AsRef<OsStr>) -> Result<()> {
@@ -119,9 +119,13 @@ pub(super) fn install(id: &str, browser: &str) -> Result<()> {
         "allowed_origins": allowed,
     });
     let file = dir.join("com.haste.tabs.json");
+    let nonce = getrandom::u64().map_err(|_| Error::new("could not stage the host manifest"))?;
+    let pending = dir.join(format!("com.haste.tabs.{nonce}.tmp"));
     std::fs::create_dir_all(&dir)
-        .and_then(|_| std::fs::write(&file, manifest.to_string()))
+        .and_then(|_| std::fs::write(&pending, manifest.to_string()))
+        .and_then(|_| std::fs::rename(&pending, &file))
         .map_err(|e| {
+            let _ = std::fs::remove_file(&pending);
             Error::new(format!(
                 "could not write the native messaging manifest: {e}"
             ))
@@ -170,11 +174,17 @@ pub(super) fn launching_browser() -> Result<&'static str> {
                 .position(|&c| c == 0)
                 .ok_or_else(denied)?;
             let name = OsString::from_wide(&parent.szExeFile[..end]).to_ascii_lowercase();
-            if name == "brave.exe" {
-                return Ok("brave");
-            }
-            if name == "chrome.exe" {
-                return Ok("chrome");
+            let browser = if name == "brave.exe" {
+                Some("brave")
+            } else if name == "chrome.exe" {
+                Some("chrome")
+            } else {
+                None
+            };
+            if let Some(browser) = browser {
+                crate::agent::browser::verify_browser_process(browser, pid)
+                    .map_err(|_| denied())?;
+                return Ok(browser);
             }
             if depth != 0 || name != "cmd.exe" {
                 break;

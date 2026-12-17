@@ -311,7 +311,11 @@ impl Paint {
                 "Shortcut",
                 "Dictate into a text field or give a command elsewhere.",
             ),
-            Binding::Agent => (&ROUTE, "Agent command", "Give a command even when typing."),
+            Binding::Agent => (
+                &ROUTE,
+                "Agent command",
+                "Give a command even when typing, or reply to a task after choosing Steer.",
+            ),
             Binding::Dictate => (&MIC, "Dictate only", "Speak into the current text field."),
             Binding::Paste => (
                 &BOOK,
@@ -388,7 +392,7 @@ impl Paint {
 }
 
 impl SettingsState {
-    pub(super) fn cancel_recording(&mut self) {
+    pub(crate) fn cancel_recording(&mut self) {
         if self.shortcuts.iter().any(|rec| rec.is_recording()) {
             for rec in &mut self.shortcuts {
                 rec.cancel();

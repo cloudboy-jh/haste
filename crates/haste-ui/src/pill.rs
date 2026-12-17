@@ -14,7 +14,7 @@ use haste_core::auth::open_browser;
 use haste_core::clipboard;
 use haste_core::overlay::{PillState, TaskView};
 use haste_core::session::SessionCommand;
-use haste_core::storage::PillConfig;
+use haste_core::storage::{ListeningStyle, PillConfig};
 use rune::compose::{Compositor, Frame};
 use rune::tok::type_;
 use rune::{
@@ -34,6 +34,7 @@ const RESULT: Duration = Duration::from_millis(2200);
 const PROBLEM: Duration = Duration::from_secs(6);
 const AUTO_HIDE: rune::WakeKey = rune::WakeKey::new(1);
 const IDLE_SIZE: (f32, f32) = (136.0, 36.0);
+const CHROME_SIZE: (f32, f32) = (170.0, 40.0);
 
 #[derive(Clone)]
 pub struct PillCallbacks {
@@ -262,7 +263,10 @@ pub struct PillOverlayState {
     pub callbacks: PillCallbacks,
     pub handle: Option<OverlayHandle<PillOverlayState>>,
     holographic: bool,
-    reduce_motion: bool,
+    pub(crate) listening: ListeningStyle,
+    pub(crate) reduce_motion: bool,
+    // Gradient noise is not periodic. Keep it separate from the wrapped foil clock.
+    flow_time: f64,
     system_reduce_motion: bool,
     shown: bool,
     hide_armed: bool,
@@ -298,6 +302,8 @@ impl PillOverlayState {
             callbacks,
             handle: None,
             holographic: true,
+            listening: ListeningStyle::Holofilm,
+            flow_time: 0.0,
             reduce_motion: false,
             system_reduce_motion: false,
             shown: false,
@@ -456,6 +462,9 @@ impl PillOverlayState {
                 (194.0, 44.0)
             }
             PillState::Idle => IDLE_SIZE,
+            PillState::Listening { .. } if self.listening != ListeningStyle::Transcript => {
+                CHROME_SIZE
+            }
             PillState::Listening { .. } => (138.0, 40.0),
             PillState::Thinking | PillState::ToolRunning { .. } => (194.0, 44.0),
             PillState::NeedsApproval { .. } if !self.capsule_tasks().is_empty() => (238.0, 44.0),
@@ -501,6 +510,12 @@ impl PillOverlayState {
         ]);
     }
 
+    fn uses_chrome(&self) -> bool {
+        self.holographic
+            && self.listening != ListeningStyle::Transcript
+            && matches!(self.display_state(), PillState::Listening { .. })
+    }
+
     fn target_material(&self) -> Material {
         if matches!(self.display_state(), PillState::Cancelled)
             || (matches!(self.display_state(), PillState::Idle) && self.capsule_tasks().is_empty())
@@ -508,8 +523,10 @@ impl PillOverlayState {
             return Material::REST;
         }
         let mode = self.holo_mode();
-        let voice = if mode == HoloMode::Listening && self.holographic && !self.reduce_motion {
-            // Lift conversational levels without losing the peaks of the RMS envelope.
+        let voice = if self.uses_chrome() {
+            self.voice_level.clamp(0.0, 1.0)
+        } else if mode == HoloMode::Listening && self.holographic && !self.reduce_motion {
+            // Preserve the original transcript rim's response.
             let v = self.voice_level.clamp(0.0, 1.0);
             v * (2.0 - v)
         } else {
@@ -522,8 +539,32 @@ impl PillOverlayState {
         }
     }
 
-    fn advance(&mut self, dt: f32, reduced: bool) -> bool {
+    pub(crate) fn advance(&mut self, dt: f32, reduced: bool) -> bool {
         let target = self.target_material();
+        if self.uses_chrome() {
+            // The lab's attack/release (0.055/0.024 per 110 samples at 22.05 kHz)
+            // in seconds, independent of render cadence. Integrate the envelope
+            // over the frame rather than scaling elapsed time by the latest level.
+            let old = self.material.voice;
+            let rate = if target.voice > old {
+                11.339784
+            } else {
+                4.869581
+            };
+            let delta = (target.voice - old) * -(-rate * dt).exp_m1();
+            let voice = old + delta;
+            let settled = (target.voice - voice).abs() < 0.001;
+            self.material = Material {
+                voice: if settled { target.voice } else { voice },
+                ..target
+            };
+            if self.reduce_motion || reduced {
+                return !settled;
+            }
+            let energy = target.voice * dt - delta / rate;
+            self.flow_time += 0.73 * (f64::from(dt) + 0.24 * f64::from(energy));
+            return true;
+        }
         if !self.painted() || !self.holographic || self.reduce_motion || reduced {
             self.material = Material {
                 voice: 0.0,
@@ -542,13 +583,26 @@ impl PillOverlayState {
 
     pub fn uniforms(&self, viewport: (f32, f32), scale: f32) -> HoloUniforms {
         let [x, y, w, h] = self.drawn.get();
+        let (clock, response, finish) = if self.uses_chrome() {
+            (
+                self.flow_time as f32,
+                1.0 + 0.055 * self.material.voice,
+                2.0,
+            )
+        } else {
+            (
+                self.phase,
+                self.material.voice,
+                if self.holographic { 1.0 } else { 0.0 },
+            )
+        };
         HoloUniforms {
             size: [viewport.0, viewport.1, w, h],
             geom: [x + w * 0.5, y + h * 0.5, corner_radius(h), scale],
             anim: [
-                self.phase,
-                self.material.voice,
-                if self.holographic { 1.0 } else { 0.0 },
+                clock,
+                response,
+                finish,
                 if self.painted() {
                     self.material.emphasis
                 } else {
@@ -797,8 +851,10 @@ pub fn configure(
     let initial = previous.is_none();
     let (pinned, holographic, reduce_motion) =
         (config.pinned, config.holographic, config.reduce_motion);
+    let listening = config.listening;
     handle.update(move |s, _| {
         s.holographic = holographic;
+        s.listening = listening;
         s.reduce_motion = reduce_motion;
         if initial || reset {
             s.anchor = None;
@@ -893,9 +949,33 @@ fn alert(label: &str) -> El {
 }
 
 fn listening(s: &PillOverlayState, locked: bool, partial: &str) -> El {
+    let chrome = s.uses_chrome();
+    // The same hare is ink on reflective metal and violet on the dark pill.
+    let accent = if chrome { OBSIDIAN_BG } else { VIOLET };
+    let mut content = line().px(17.0).child(
+        el().key("hare")
+            .size(18.0, 18.0)
+            .pixels(&s.hare_active)
+            .pixels_tint(accent),
+    );
+    if s.listening != ListeningStyle::Holofilm {
+        let ink = if chrome { OBSIDIAN_BG } else { PEARL_TEXT };
+        content = content.child(live_words(partial, ink));
+    } else if chrome {
+        content = content.child(spacer().key("space"));
+    } else {
+        content = content.child(status("Listening…", PEARL_TEXT));
+    }
+    if locked {
+        content = content.child(dot(accent).key("lock-dot"));
+    }
+    content
+}
+
+fn live_words(partial: &str, ink: Color) -> El {
     let spoken = partial.trim();
-    let words = if spoken.is_empty() {
-        status("Listening…", PEARL_TEXT)
+    if spoken.is_empty() {
+        status("Listening…", ink)
     } else {
         // An intrinsic-width, unwrapped child overflows to the left. Leading
         // padding keeps the first letter opaque until there really is overflow.
@@ -906,27 +986,8 @@ fn listening(s: &PillOverlayState, locked: bool, partial: &str) -> El {
             .justify_end()
             .ml(-12.0)
             .clip_fade_x_edges(12.0, 0.0)
-            .child(
-                text(spoken)
-                    .nowrap()
-                    .pl(12.0)
-                    .font(type_::BODY)
-                    .color(PEARL_TEXT),
-            )
-    };
-    let mut content = line()
-        .px(17.0)
-        .child(
-            el().key("hare")
-                .size(18.0, 18.0)
-                .pixels(&s.hare_active)
-                .pixels_tint(VIOLET),
-        )
-        .child(words);
-    if locked {
-        content = content.child(dot(VIOLET).key("lock-dot"));
+            .child(text(spoken).nowrap().pl(12.0).font(type_::BODY).color(ink))
     }
-    content
 }
 
 fn working(s: &PillOverlayState, label: &str) -> El {
@@ -1236,6 +1297,8 @@ impl Compositor<PillOverlayState> for HoloPillCompositor {
         s.system_reduce_motion = system_reduce_motion;
         self.animating = s.advance(dt, reduce);
         let uniforms = s.uniforms(logical, scale);
+        let listening = matches!(s.state, PillState::Listening { .. })
+            && (reduce || s.motion.pill.value.get() > 0.0);
         let queue = f.queue;
         f.prepare_ui();
         f.ui.draw_with(f.encoder, f.target, [0.0; 4], &mut |pass, site| {
@@ -1256,6 +1319,9 @@ impl Compositor<PillOverlayState> for HoloPillCompositor {
                 }
                 painter.write_uniforms(queue, &local);
                 painter.draw_in_pass(pass);
+                if listening {
+                    haste_core::timing::listening_drawn();
+                }
             }
         });
     }
@@ -1396,7 +1462,7 @@ mod tests {
     }
 
     #[test]
-    fn reducing_motion_mid_speech_stops_the_envelope_and_clock() {
+    fn reduced_motion_freezes_flow_but_keeps_light_until_the_level_settles() {
         let mut state = PillOverlayState::new(false, PillCallbacks::default());
         state.set_pill_state(PillState::Listening {
             locked: true,
@@ -1404,13 +1470,57 @@ mod tests {
         });
         state.voice_level = 0.85;
         assert!(state.advance(0.016, false));
-        let phase = state.phase;
-        assert!(!state.advance(0.016, true));
-        assert_eq!(state.phase, phase);
-        assert_eq!(state.material.voice, 0.0);
-        state.holographic = false;
+        let [time, light, ..] = state.uniforms(PILL_SURFACE, 1.0).anim;
+        assert!(state.advance(0.016, true));
+        let [still, brighter, ..] = state.uniforms(PILL_SURFACE, 1.0).anim;
+        assert_eq!(still, time);
+        assert!(brighter > light);
+        state.reduce_motion = true;
+        state.voice_level = 0.0;
+        for _ in 0..120 {
+            state.advance(0.016, false);
+        }
         assert!(!state.advance(0.016, false));
-        assert_eq!(state.phase, phase);
+        let [still, baseline, ..] = state.uniforms(PILL_SURFACE, 1.0).anim;
+        assert_eq!((still, baseline), (time, 1.0));
+        state.holographic = false;
+        state.reduce_motion = false;
+        assert!(!state.advance(0.016, false));
+        assert!(!state.uses_chrome());
+    }
+
+    #[test]
+    fn level_steps_only_change_light_and_future_flow_speed_even_past_a_full_turn() {
+        let mut s = PillOverlayState::new(false, PillCallbacks::default());
+        s.set_pill_state(PillState::Listening {
+            locked: false,
+            partial: String::new(),
+        });
+        s.settle_geometry();
+        for _ in 0..200 {
+            s.advance(0.05, false);
+        }
+        let silent = s.uniforms(PILL_SURFACE, 1.0);
+        assert!((silent.anim[0] - 7.3).abs() < 1e-5);
+        assert_eq!(silent.anim[1], 1.0);
+        s.voice_level = 1.0;
+        s.advance(0.0, false);
+        assert_eq!(s.uniforms(PILL_SURFACE, 1.0).anim, silent.anim);
+        s.advance(0.02, false);
+        let onset = s.uniforms(PILL_SURFACE, 1.0);
+        let step = onset.anim[0] - silent.anim[0];
+        assert!(step > 0.73 * 0.02 && step < 0.73 * 1.24 * 0.02);
+        assert!(onset.anim[1] > 1.0 && onset.anim[1] < 1.055);
+        for _ in 0..50 {
+            s.advance(0.02, false);
+        }
+        let peak = s.uniforms(PILL_SURFACE, 1.0);
+        assert_eq!(peak.size, silent.size);
+        assert_eq!(peak.geom, silent.geom);
+        assert_eq!(peak.anim[1], 1.055);
+        s.advance(0.02, false);
+        let next = s.uniforms(PILL_SURFACE, 1.0);
+        assert!((next.anim[0] - peak.anim[0] - 0.73 * 1.24 * 0.02).abs() < 1e-5);
     }
 
     #[test]

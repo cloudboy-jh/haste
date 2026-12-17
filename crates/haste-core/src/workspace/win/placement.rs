@@ -12,9 +12,8 @@ use windows_sys::Win32::{
     },
     UI::WindowsAndMessaging::{
         GetAncestor, GetShellWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, IsIconic,
-        IsZoomed, SetWindowPlacement, SetWindowPos, GA_ROOT, GWL_EXSTYLE, HWND_NOTOPMOST,
-        HWND_TOPMOST, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
+        IsZoomed, SetWindowPlacement, SetWindowPos, GA_ROOT, GWL_EXSTYLE, SWP_ASYNCWINDOWPOS,
+        SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
         WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOOLWINDOW,
     },
 };
@@ -68,11 +67,6 @@ pub(crate) fn move_window(pid: u32, window_id: u64, destination: Display) -> Res
     let (after, current, number) = inspect()?;
     if current != monitor || after.process_name != window.process_name || !on_screen() {
         return Err(unverified());
-    }
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-    unsafe {
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
     }
     Ok(format!("{app} is on display {number}."))
 }

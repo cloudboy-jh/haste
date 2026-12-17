@@ -47,14 +47,15 @@ async fn read_request(pipe: &mut NamedPipeServer, browser: &str) -> io::Result<V
     let id = message["id"].as_str().unwrap_or_default();
     if id.len() != 32
         || !id.bytes().all(|b| b.is_ascii_hexdigit())
-        || message["args"]["browser"] != browser
+        || message["protocol"] != super::PROTOCOL
+        || message["command"]["browser"] != browser
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(request)
 }
 
-async fn serve(identity: Identity, name: &str, browser: &str) -> Result<()> {
+async fn serve(identity: Identity, name: &str, browser: &str, extension_id: &str) -> Result<()> {
     let mut pipe = identity.listen(name)?;
     let (sender, mut replies) = mpsc::channel(1);
     // Blocking stdin is owned by a single reader for the lifetime of this
@@ -72,13 +73,26 @@ async fn serve(identity: Identity, name: &str, browser: &str) -> Result<()> {
             connection = pipe.connect() => connection.map_err(|e| Error::new(format!("tab bridge connect: {e}")))?,
         }
         if let Ok(Ok(request)) = timeout(CLIENT_IO, read_request(&mut pipe, browser)).await {
+            if Identity::verify_client(&pipe).is_err() {
+                let _ = pipe.disconnect();
+                continue;
+            }
+            if registration::paired(browser)? != extension_id {
+                return Err(Error::new("The Haste Tabs pairing changed."));
+            }
             send_native(&request).map_err(|_| Error::new("native tab port disconnected"))?;
             // Only one command may be in flight. On timeout, terminate the
             // port so a late response can never belong to the next client.
-            let Some(reply) = timeout(NATIVE_IO, replies.recv())
-                .await
-                .map_err(|_| Error::new("native tab request timed out"))?
-            else {
+            let reply = tokio::select! {
+                biased;
+                // Dropping the client cancels the native port. The worker
+                // checks its AbortSignal before each remaining mutation.
+                _ = pipe.read_u8() => return Ok(()),
+                result = timeout(NATIVE_IO, replies.recv()) => {
+                    result.map_err(|_| Error::new("native tab request timed out"))?
+                }
+            };
+            let Some(reply) = reply else {
                 return Ok(());
             };
             let _ = timeout(CLIENT_IO, async {
@@ -108,7 +122,7 @@ pub(super) fn host() -> Result<()> {
         .enable_all()
         .build()
         .map_err(|e| Error::new(format!("could not start the tab bridge: {e}")))?
-        .block_on(serve(identity, &name, browser))
+        .block_on(serve(identity, &name, browser, &id))
 }
 
 pub(super) async fn exchange(browser: &str, request: &[u8]) -> Result<Vec<u8>> {
@@ -122,11 +136,20 @@ pub(super) async fn exchange(browser: &str, request: &[u8]) -> Result<Vec<u8>> {
     let mut pipe = loop {
         match ClientOptions::new().open(&name) {
             Ok(pipe) => break pipe,
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && Instant::now() < until => {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                if Instant::now() >= until {
+                    return Err(Error::new(
+                        "blocked: Haste Tabs is busy. Wait for the current action.",
+                    ));
+                }
                 sleep(Duration::from_millis(10)).await;
             }
-            Err(_) => return Err(Error::with_fix(format!("unavailable: Haste tab bridge not connected in {browser}"),
-                "Enable or reload Haste Tabs in the intended profile. Only one profile per browser can be connected.")),
+            Err(_) => {
+                return Err(Error::with_fix(
+                    format!("unavailable: reload Haste Tabs in your paired {browser} profile"),
+                    "Only one profile per browser can be connected.",
+                ))
+            }
         }
     };
     identity.verify(&pipe)?;

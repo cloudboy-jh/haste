@@ -2,23 +2,52 @@
 
 # Haste
 
-**Skydive for developers.** A lightweight voice companion for Windows (macOS planned) that handles GUI work and fast dictation without stealing your mouse, keyboard, or focus.
+**Voice control for the work around your code.** Haste is a standalone Windows app. Dictate into a field, move a window to another display, or ask about a Compi session while you keep typing. Haste works in the background without taking your mouse, keyboard, or focus.
 
-- **100% on-device speech:** Embedded Parakeet Unified English (`cpal` + `transcribe-cpp`) with live streaming text and Bluetooth-avoiding mic selection.
-- **Zero-LLM fast path:** App launching & surfacing (Win32 + Store), multi-monitor window moves (`Move Spotify to display two`, `Bring Spotify here`), and Brave/Chrome tab control run locally in milliseconds with 0 model calls.
-- **Smart dictation:** Hold **Left Alt** inside an editable field (including Compi's composer) to dictate straight into it; speak anywhere else to run a command.
-- **Background agent fallback:** Multi-step tasks use your ChatGPT plan (Responses API) or OpenRouter (stored in OS keychain) over CDP, Compi's daemon, Windows UI Automation, and Cua Driver MCP.
-- **Holographic Rune UI:** Bottom-center pill anchored to your cursor's monitor, gliding agent cursor, downward task/details drawer, and a local Profile tab with execution stats and diagnostics.
+## Same words, different outcomes
+
+In Smart mode, Haste checks where you’re typing when you press **Left Alt**. Try the same sentence in a writable field and on the desktop with Brave connected:
+
+![Haste inserts “Open three new tabs in Brave” as text in a verified field. From the desktop, it opens three background tabs without switching away from the current tab.](assets/haste-smart-mode.svg)
+
+Haste checks the field again before inserting text. For the browser command, it asks Brave to create each tab in the background and checks the new tab ID before requesting the next one. Neither path needs a remote model.
+
+## How Haste differs from OpenAI Skydive
+
+[OpenAI describes Skydive](https://openai.com/index/meet-skydive/#how-we-built-this) as streaming voice audio and live desktop video to its model. Haste transcribes speech on your PC with Parakeet. It never streams your microphone or a live desktop feed to a model.
+
+![Haste handles dictation and built-in commands locally. Agent tasks send text, window context and tool results to the chosen provider. Skydive streams voice and desktop video to OpenAI’s model.](assets/haste-model-boundary.svg)
+
+For a request like **“What’s happening in my Compi session?”**, Haste can send the transcript, active-window context and tool results to a model through ChatGPT or OpenRouter. Haste checks proposed actions against your app permissions and approval settings before running them.
+
+Haste talks to Brave and Chrome through Haste Tabs or an approved Chrome DevTools Protocol connection, and to Compi through its daemon. For desktop apps, it uses Windows UI Automation and Cua Driver’s background tools. **Ctrl+Alt+K** stops the task.
 
 ## Quick start (Windows)
 
 ```sh
-cargo run -p haste-cli -- model download  # Parakeet Unified English (~650 MB, offline)
-cargo run -p haste-cli -- auth chatgpt    # Continue with ChatGPT (or `auth openrouter`)
+cargo run -p haste-cli -- model status    # check for an existing compatible model
+cargo run -p haste-cli -- model download  # only if missing (731 MB)
+cargo run -p haste-cli -- auth chatgpt    # optional, for tasks that need a provider
 cargo dev                                 # Isolated live companion with hot reload
 ```
 
 Hold **Left Alt** to talk and release to send (double-tap for hands-free; **Ctrl+Alt+K** cancels).
+
+**Haste Voice** runs NVIDIA Parakeet Unified English (0.6B Q8_0) on your PC. Haste checks your selected path, its own models, Hex’s models and Hugging Face caches. It verifies the weights and uses a match in place. In **Dictation**, choose **Locate model** to supply another file or **Manage model** to change the location. `haste model locate <path>` and `haste model automatic` also work.
+
+The hare stays visible while the chrome responds to your voice. **Appearance → While listening** lets you add live words or switch to text. **Test microphone** shows the real pill for up to 10 seconds without transcription. For a failed insertion, focus the right field and use **Ctrl+Alt+Shift+V** to paste the last dictation. To answer a particular task, choose **Steer** and use the Agent shortcut (default **Right Ctrl**).
+
+If the pill doesn’t respond, open **Dictation → Microphone** and select a wired or built-in mic. **Test microphone** checks whether the device actually sends audio; `haste doctor` only checks whether Haste can select it. If the device opens but sends no audio, check its privacy switch or choose another input. Haste won’t switch devices mid-recording.
+
+### Pair a browser
+
+1. Run `python extension/package.py` and unpack `target/haste-tabs.zip` to a permanent folder.
+2. In the intended Chrome or Brave profile, open Extensions, enable Developer mode, choose **Load unpacked** and copy the Haste Tabs extension ID.
+3. In **Automation**, choose that browser and enable existing profile access. Paste the ID and select **Pair extension**. Reload the extension and select **Refresh** in Haste.
+
+Alternatively, enable remote debugging in your browser and choose **Connect**. Operations that require Haste Tabs will ask for the extension. Haste never silently moves a command to a different profile.
+
+With usage statistics enabled, **Profile → My system → Show details** reports median and p95 latency for the current session. **Copy diagnostics** includes these timings without audio or transcripts.
 
 ## Development
 
@@ -32,7 +61,7 @@ Hold **Left Alt** to talk and release to send (double-tap for hands-free; **Ctrl
 
 ## Next steps
 
-- **Browser extension pairing:** Package and test the Brave/Chrome companion extension (`extension/`) alongside CDP auto-connect for multi-window tab operations.
+- **Browser distribution:** Publish signed companion extension packages for Chrome and Brave.
 - **Workflow skills & learning:** Promote repeated local commands into one-phrase skills from Profile/Skills and surface strategy win-rates automatically.
 - **Multi-step agent reliability:** Expand structured UIA + Cua recovery for complex cross-app tasks outside the direct fast path.
 - **macOS port & packaging:** Native macOS Accessibility/Screen Recording onboarding, signed installers, and `v*` release builds.

@@ -3,13 +3,34 @@ use crate::storage::Settings;
 use serde_json::{json, Value};
 
 pub(super) fn request(text: &str) -> &str {
-    let text = text.trim();
-    for prefix in ["please ", "can you ", "could you "] {
+    let mut text = text.trim();
+    while let Some(rest) = [
+        "please ",
+        "please, ",
+        "can you ",
+        "could you ",
+        "would you ",
+    ]
+    .iter()
+    .find_map(|prefix| {
+        text.get(..prefix.len())
+            .filter(|s| s.eq_ignore_ascii_case(prefix))
+            .map(|_| text[prefix.len()..].trim_start())
+    }) {
+        text = rest;
+    }
+    text
+}
+
+// Only strip speech punctuation outside literal clipboard payloads.
+pub(super) fn spoken(text: &str) -> &str {
+    let text = text.trim_end_matches(['.', '!', '?']).trim_end();
+    if let Some(i) = text.len().checked_sub(" please".len()) {
         if text
-            .get(..prefix.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+            .get(i..)
+            .is_some_and(|s| s.eq_ignore_ascii_case(" please"))
         {
-            return text[prefix.len()..].trim_start();
+            return text[..i].trim_end_matches(',').trim_end();
         }
     }
     text
@@ -66,6 +87,13 @@ pub fn split_commands(text: &str) -> Vec<String> {
         let separator = rest.match_indices(char::is_whitespace).find_map(|(i, _)| {
             let after = rest[i..].trim_start();
             let before = &rest[..i];
+            if before.eq_ignore_ascii_case("please,")
+                || after
+                    .trim_end_matches(['.', '!', '?'])
+                    .eq_ignore_ascii_case("please")
+            {
+                return None;
+            }
             let before = before.strip_suffix([',', ';']).unwrap_or(before);
             for conjunction in ["and then ", "then ", "and "] {
                 if after
@@ -87,9 +115,28 @@ pub fn split_commands(text: &str) -> Vec<String> {
     parts
 }
 
+#[derive(Clone, Copy)]
+enum BrowserTarget {
+    Default,
+    Named(&'static str),
+    Unsupported,
+}
+
+impl BrowserTarget {
+    fn launched(exe: &str) -> Self {
+        match exe {
+            "msedge.exe" | "firefox.exe" => Self::Unsupported,
+            _ => browser_name(exe).map_or(Self::Default, Self::Named),
+        }
+    }
+}
+
 pub(super) fn plan(text: &str) -> Option<Vec<Direct>> {
     let commands = split_commands(text);
-    let mut browser = None;
+    if commands.len() > 20 {
+        return None;
+    }
+    let mut browser = BrowserTarget::Default;
     let mut actions = Vec::with_capacity(commands.len());
     for command in &commands {
         let raw = request(command);
@@ -100,14 +147,14 @@ pub(super) fn plan(text: &str) -> Option<Vec<Direct>> {
             actions.push(Direct::Action("clipboard_write", json!({"text":payload})));
             continue;
         }
-        let raw = raw.trim_end_matches(['.', '!', '?']).trim_end();
+        let raw = spoken(raw);
         let lower = raw.to_ascii_lowercase();
         let (mut phrase, monitor) = super::desktop::monitor_suffix(&lower);
         let mut explicit = false;
         for prep in [" in ", " on ", " using "] {
             if let Some((body, target)) = phrase.rsplit_once(prep) {
                 if let Some(name) = browser_name(target) {
-                    browser = Some(name);
+                    browser = BrowserTarget::Named(name);
                     explicit = true;
                     phrase = body.trim_end();
                     break;
@@ -115,6 +162,20 @@ pub(super) fn plan(text: &str) -> Option<Vec<Direct>> {
             }
         }
         if !explicit {
+            if let Some((target, editor)) = phrase.rsplit_once(" in ") {
+                if matches!(super::desktop::launch_target(target), Some("project"))
+                    && launch::application(editor).is_some_and(|(exe, _)| exe == "code.exe")
+                {
+                    if monitor.is_some() {
+                        return None;
+                    }
+                    actions.push(Direct::Action(
+                        "launch_app",
+                        json!({"name":"code.exe","project":true}),
+                    ));
+                    continue;
+                }
+            }
             if let Some(mut action) = native(phrase) {
                 if let Some(selector) = monitor {
                     let Direct::Action("native_action", args) = &mut action else {
@@ -141,12 +202,7 @@ pub(super) fn plan(text: &str) -> Option<Vec<Direct>> {
             args
         } else {
             if is_shortcut(phrase) {
-                // No accelerator is supplied: this cannot match a control.
-                // Reject the whole chain rather than executing a prefix.
-                return Some(vec![Direct::Action(
-                    "native_action",
-                    json!({"op":"shortcut"}),
-                )]);
+                return None;
             }
             let (destination, new_tab) = phrase
                 .strip_suffix(" in a new tab")
@@ -155,6 +211,13 @@ pub(super) fn plan(text: &str) -> Option<Vec<Direct>> {
             let parsed = Direct::isolated(original);
             if !explicit && !new_tab && parsed.is_none() {
                 if let Some(mut action) = super::desktop::named_action(phrase, monitor.is_some()) {
+                    match action {
+                        Direct::Launch(exe) => browser = BrowserTarget::launched(exe),
+                        // Never silently send follow-up tabs to the default
+                        // browser after an unrecognized app (e.g. Opera).
+                        Direct::Action("launch_app", _) => browser = BrowserTarget::Unsupported,
+                        _ => {}
+                    }
                     if let Some(selector) = monitor {
                         let Direct::Action("native_action", args) = &mut action else {
                             return None;
@@ -173,10 +236,7 @@ pub(super) fn plan(text: &str) -> Option<Vec<Direct>> {
             })?;
             match action {
                 Direct::Launch(exe) if !explicit && !new_tab && monitor.is_none() => {
-                    browser = match exe {
-                        "msedge.exe" | "firefox.exe" => Some(exe),
-                        _ => browser_name(exe),
-                    };
+                    browser = BrowserTarget::launched(exe);
                     actions.push(Direct::Launch(exe));
                     continue;
                 }
@@ -190,8 +250,18 @@ pub(super) fn plan(text: &str) -> Option<Vec<Direct>> {
         if let Some(selector) = monitor {
             args["monitor"] = json!(selector);
         }
-        if let Some(name) = browser {
-            args["browser"] = json!(browser_name(name)?);
+        if matches!(browser, BrowserTarget::Unsupported) {
+            return None;
+        }
+        if let BrowserTarget::Named(name) = browser {
+            args["browser"] = json!(name);
+            // The authorized session is already open. A separate OS launch could
+            // restore an unrelated profile or create an extra window before we
+            // even know whether the requested tab operation is possible.
+            if matches!(actions.last(), Some(Direct::Launch(exe)) if browser_name(exe) == Some(name))
+            {
+                actions.pop();
+            }
             // A trailing browser qualifies the entire preceding bare URL list.
             if explicit && args.get("url").is_some() {
                 for action in actions.iter_mut().rev() {
@@ -319,7 +389,7 @@ fn shortcut(phrase: &str) -> &str {
     .unwrap_or(phrase)
 }
 
-fn is_shortcut(phrase: &str) -> bool {
+pub(super) fn is_shortcut(phrase: &str) -> bool {
     shortcut(phrase) != phrase
         || [
             "ctrl+",
@@ -368,10 +438,7 @@ fn tabs(phrase: &str) -> Option<Value> {
         "go forward" | "forward" => return Some(tab("forward", 1)),
         "refresh" | "reload" | "refresh page" | "reload page" | "refresh the page"
         | "reload the page" => return Some(tab("reload", 1)),
-        "reopen closed tab"
-        | "reopen the last closed tab"
-        | "reopen last closed tab"
-        | "undo close tab" => return Some(tab("reopen", 1)),
+        "undo close tab" => return Some(tab("reopen", 1)),
         "new tab" => return Some(tab("create", 1)),
         _ => {}
     }
@@ -383,12 +450,32 @@ fn tabs(phrase: &str) -> Option<Value> {
             "open" | "start" | "create" | "add" | "make" => ("create", rest),
             "switch" | "go" => ("switch", rest.strip_prefix("to ")?),
             "select" => ("switch", rest),
-            "close" | "reopen" => (verb, rest),
+            "close" => ("close", rest),
+            "reopen" | "re-open" | "restore" => ("reopen", rest),
             "reload" | "refresh" => ("reload", rest),
             _ => return None,
         }
     };
-    let target = target.strip_prefix("the ").unwrap_or(target);
+    let target = target
+        .strip_prefix("the ")
+        .or_else(|| target.strip_prefix("my "))
+        .unwrap_or(target);
+    if op == "reopen" && matches!(target, "last tab" | "closed tab" | "last closed tab") {
+        return Some(tab("reopen", 1));
+    }
+    if op == "close" {
+        let count = if target == "last tab" {
+            Some(1)
+        } else {
+            target
+                .strip_prefix("last ")
+                .and_then(|s| s.strip_suffix(" tabs"))
+                .and_then(number)
+        };
+        if let Some(count) = count {
+            return Some(json!({"op":"close","count":count,"direction":"last"}));
+        }
+    }
     if op == "switch" {
         if let Some(direction @ ("next" | "previous" | "last")) = target.strip_suffix(" tab") {
             return Some(json!({"op":op,"count":1,"direction":direction}));
@@ -418,8 +505,11 @@ fn tabs(phrase: &str) -> Option<Value> {
         stem.strip_suffix(' ')?
     };
     if op == "create" {
-        quantity = quantity.strip_suffix(" new").unwrap_or(quantity);
-        if !plural && matches!(quantity, "a" | "new") {
+        quantity = [" new", " blank", " fresh"]
+            .iter()
+            .find_map(|suffix| quantity.strip_suffix(suffix))
+            .unwrap_or(quantity);
+        if !plural && matches!(quantity, "a" | "new" | "blank" | "fresh") {
             quantity = "";
         }
     }
@@ -446,13 +536,6 @@ fn native(phrase: &str) -> Option<Direct> {
             return action(json!({"op":"minimize"}))
         }
         _ => {}
-    }
-    if let Some(name) = phrase
-        .strip_prefix("focus ")
-        .or_else(|| phrase.strip_prefix("switch to "))
-    {
-        let (_, label) = launch::application(name)?;
-        return action(json!({"op":"focus","label":label}));
     }
     let keys = match shortcut(phrase) {
         "ctrl+s" | "control s" | "ctrl s" | "save document" => "ctrl+s",

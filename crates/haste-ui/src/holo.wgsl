@@ -2,7 +2,7 @@
 struct HoloUniforms {
     size: vec4<f32>,       // viewport size, pill size
     geom: vec4<f32>,       // center, corner radius, pixels per point
-    anim: vec4<f32>,       // phase in radians, voice, holographic, emphasis
+    anim: vec4<f32>,       // clock, voice (or light for chrome), finish, emphasis
     weights: vec4<f32>,    // working, approval, pearl, error
 };
 
@@ -15,8 +15,9 @@ struct VsOut {
 
 @vertex
 fn holo_vertex(@builtin(vertex_index) idx: u32) -> VsOut {
-    // Bound the two-dimensional work to the body plus the shadow's falloff.
-    let extent = u.size.zw * 0.5 + vec2<f32>(17.0);
+    // Only the rim finishes cast a halo.
+    let margin = select(17.0, 1.0, u.anim.z == 2.0);
+    let extent = u.size.zw * 0.5 + vec2<f32>(margin);
     let corner = vec2<f32>(f32(idx & 1u), f32(idx >> 1u));
     let pt = u.geom.xy + (corner * 2.0 - 1.0) * extent;
     var out: VsOut;
@@ -60,6 +61,17 @@ fn holo_fragment(in: VsOut) -> @location(0) vec4<f32> {
     let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
     if (d > 16.0 || u.anim.w == 0.0 || r <= 0.0) {
         return vec4<f32>(0.0);
+    }
+
+    if (u.anim.z == 2.0) {
+        // The lab's 0.15 pt half-coverage at 4x, scaled to device pixels.
+        let aa = 0.60 / u.geom.w;
+        if (d >= aa) {
+            return vec4<f32>(0.0);
+        }
+        let alpha = smoothstep(-aa, aa, -d);
+        let rgb = soft_flow(p, half_size, straight, -d, u.anim.x, u.anim.y);
+        return vec4<f32>(rgb * alpha, alpha);
     }
 
     let aa = 0.58 / u.geom.w;

@@ -8,7 +8,7 @@ mod skills;
 use crate::icons::app_icon_pixels;
 use haste_core::auth::chatgpt::ChatGptSession;
 use haste_core::storage::{HistoryEntry, Settings};
-use haste_core::voice::{list_microphones, model_status, ModelStatus};
+use haste_core::voice::ModelStatus;
 use rune::{col, el, icon, row, spacer, text, Cx, El, Icon, Pixels, TextEdit, TextStyle, Tx};
 use rune_kit::{Kit, ShortcutRecorderState};
 use rune_theme_opencode::icons;
@@ -65,12 +65,27 @@ impl Tab {
     }
 }
 
+pub enum SpeechAction {
+    Check,
+    Locate(String),
+    Automatic,
+    Download,
+}
+
+pub enum BrowserAction {
+    Check,
+    Pair(String),
+    Connect,
+}
+
 pub enum UiAction {
     SaveSettings(Settings),
     TogglePin(bool),
     Position(f32, f32, Option<(i32, i32)>),
-    DownloadSpeechModel,
-    ConnectBrowser(String),
+    Speech(SpeechAction),
+    TestMicrophone(bool),
+    RefreshMicrophones,
+    Browser(String, BrowserAction),
     SignInChatGpt,
     SignOutChatGpt,
     SignInOpenRouterPkce,
@@ -112,6 +127,14 @@ pub struct SettingsState {
     pub selected_history_id: Option<String>,
     pub microphones: Vec<String>,
     pub speech_model: ModelStatus,
+    pub speech_checking: bool,
+    pub speech_error: Option<String>,
+    pub locating: bool,
+    pub mic_testing: bool,
+    pub browser_status: Option<(String, String)>,
+    pub browser_busy: bool,
+    speech_path: TextEdit,
+    extension_id: TextEdit,
     pub download_progress: Option<f32>,
     pub notice: Option<String>,
     pub preview: bool,
@@ -167,7 +190,15 @@ impl SettingsState {
             exclude: TextEdit::new(""),
             search: TextEdit::new(""),
             microphones: Vec::new(),
-            speech_model: model_status(),
+            speech_model: ModelStatus::default(),
+            speech_checking: !preview,
+            speech_error: None,
+            locating: false,
+            mic_testing: false,
+            browser_status: None,
+            browser_busy: false,
+            speech_path: TextEdit::new(""),
+            extension_id: TextEdit::new(""),
             download_progress: None,
             preview,
             hotkey_error: None,
@@ -183,8 +214,31 @@ impl SettingsState {
         self.shortcuts = Binding::recorders(settings);
     }
 
+    pub(crate) fn stop_preview(&self) {
+        if self.mic_testing {
+            self.emit(UiAction::TestMicrophone(false));
+        }
+    }
+
+    pub(crate) fn speech(&mut self, action: SpeechAction) {
+        if !self.speech_checking {
+            self.speech_checking = true;
+            self.emit(UiAction::Speech(action));
+        }
+    }
+
+    fn browser(&mut self, action: BrowserAction) {
+        if !self.browser_busy {
+            self.browser_busy = true;
+            self.emit(UiAction::Browser(self.settings.browser.clone(), action));
+        }
+    }
+
     pub(crate) fn navigate(&mut self, tab: Tab) {
         self.cancel_recording();
+        if self.tab != tab {
+            self.stop_preview();
+        }
         if self.tab == Tab::Profile && tab != Tab::Profile {
             self.system.forget();
         }
@@ -193,7 +247,13 @@ impl SettingsState {
         self.clear_pending = false;
         self.confirm = None;
         match tab {
-            Tab::Dictation if !self.preview => self.microphones = list_microphones(),
+            Tab::Dictation if !self.preview => {
+                self.emit(UiAction::RefreshMicrophones);
+                self.speech(SpeechAction::Check);
+            }
+            Tab::Automation if !self.preview && self.settings.browser_access => {
+                self.browser(BrowserAction::Check);
+            }
             Tab::History => self.emit(UiAction::RefreshHistory),
             Tab::Profile => self.request_system(),
             Tab::Skills => self.library.refresh(),
@@ -249,7 +309,7 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         Tab::Automation => pages::automation(s, p, &mut layer),
         Tab::Skills => skills::page(s, p),
         Tab::Profile => data::profile(s, p),
-        Tab::Appearance => pages::appearance(s, p),
+        Tab::Appearance => pages::appearance(s, p, &mut layer),
         Tab::Model => pages::models(s, p, &mut layer),
         Tab::Safety => pages::safety(s, p, &mut layer),
         Tab::History => pages::history(s, p),
@@ -378,6 +438,55 @@ fn sidebar(s: &SettingsState, k: &Kit) -> El {
 mod tests {
     use super::*;
     use rune::{Env, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
+
+    #[test]
+    fn listening_preferences_survive_other_changes_and_leaving_stops_the_audition() {
+        let (send, received) = std::sync::mpsc::channel();
+        let mut state = SettingsState::new(
+            Settings {
+                first_run_complete: true,
+                ..Default::default()
+            },
+            vec![],
+            UiActions {
+                dispatch: Arc::new(move |action| send.send(action).unwrap()),
+            },
+        );
+        state.tab = Tab::Appearance;
+        state.preview = false;
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            WINDOW_SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.0);
+        rt.click("listening-style-trigger");
+        rt.click_by_role("option", "Holofilm + live transcript");
+        rt.click("Reduce motion");
+        let UiAction::SaveSettings(_) = received.try_recv().unwrap() else {
+            panic!()
+        };
+        let UiAction::SaveSettings(updated) = received.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            updated.pill.listening,
+            haste_core::storage::ListeningStyle::Both
+        );
+        assert!(updated.pill.reduce_motion);
+        rt.click_by_role("button", "Test microphone");
+        assert!(matches!(
+            received.try_recv(),
+            Ok(UiAction::TestMicrophone(true))
+        ));
+        rt.click("General");
+        assert!(matches!(
+            received.try_recv(),
+            Ok(UiAction::TestMicrophone(false))
+        ));
+    }
 
     #[test]
     fn history_search_keeps_focus_when_a_notice_appears() {

@@ -336,6 +336,46 @@ fn typed_actions_do_not_bypass_policy() {
 }
 
 #[test]
+fn closing_a_range_confirms_the_intended_end_of_the_strip() {
+    let gate = gate(ApprovalPolicy::Autonomous);
+    let args = json!({"op":"close","browser":"brave","direction":"last","count":2});
+    assert!(
+        matches!(gate.decide("browser_tabs", &args), Decision::Ask(s) if s.contains("last 2 tabs"))
+    );
+}
+
+#[test]
+fn configured_project_requires_its_own_approval_and_never_takes_a_path() {
+    let gate = gate(ApprovalPolicy::Autonomous);
+    let args = json!({"name":"code.exe","project":true});
+    let mut permissions = TaskPermissions::default();
+    assert!(matches!(
+        permissions.decide(&gate, "launch_app", &args),
+        Decision::Ask(s) if s.contains("project") && s.contains("VS Code")
+    ));
+    assert!(permissions.remember(&gate, "launch_app", &args, true));
+    assert!(matches!(
+        permissions.decide(&gate, "launch_app", &args),
+        Decision::Ask(_)
+    ));
+    for invalid in [
+        json!({"name":"code.exe","project":"C:/work"}),
+        json!({"name":"code.exe","project":true,"path":"C:/work"}),
+        json!({"name":"cmd.exe","project":true}),
+    ] {
+        assert!(matches!(
+            gate.decide("launch_app", &invalid),
+            Decision::Deny(_)
+        ));
+    }
+    gate.excluded.write().unwrap().push("code".into());
+    assert!(matches!(
+        gate.decide("launch_app", &args),
+        Decision::Deny(_)
+    ));
+}
+
+#[test]
 fn list_windows_allows_optional_null_fields_while_blocking_excluded_apps() {
     let gate = gate(ApprovalPolicy::Autonomous);
     assert!(matches!(
@@ -353,11 +393,17 @@ fn list_windows_allows_optional_null_fields_while_blocking_excluded_apps() {
         Decision::Allow
     ));
     assert!(matches!(
-        gate.decide("list_windows", &json!({"app":null,"pid":null,"on_screen_only":true,"session":"s1"})),
+        gate.decide(
+            "list_windows",
+            &json!({"app":null,"pid":null,"on_screen_only":true,"session":"s1"})
+        ),
         Decision::Allow
     ));
     assert!(matches!(
-        gate.decide("list_windows", &json!({"app":"1Password","pid":null,"session":"s1"})),
+        gate.decide(
+            "list_windows",
+            &json!({"app":"1Password","pid":null,"session":"s1"})
+        ),
         Decision::Deny(_)
     ));
 }

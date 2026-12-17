@@ -51,7 +51,6 @@ fn ordered_commands_carry_the_named_browser() {
     assert_eq!(
         calls,
         vec![
-            ("launch_app", json!({"name":"chrome.exe"})),
             (
                 "browser_tabs",
                 json!({"browser":"chrome","op":"create","count":2})
@@ -111,14 +110,14 @@ fn shortcuts_are_semantic_or_blocked_without_forwarding_input() {
         single("press control s"),
         ("native_action", json!({"op":"shortcut","keys":"ctrl+s"}))
     );
-    assert_eq!(
-        single("open Brave and press win+r"),
-        ("native_action", json!({"op":"shortcut"}))
-    );
-    assert_eq!(
-        single("focus Notepad"),
-        ("native_action", json!({"op":"focus","label":"Notepad"}))
-    );
+    for text in [
+        "open Brave and press win+r",
+        "focus Notepad",
+        "open Spotify and focus Brave",
+    ] {
+        assert!(Direct::plan(text).is_none(), "{text}");
+        assert!(Plan::parse(text).is_err(), "{text}");
+    }
 }
 
 #[test]
@@ -155,7 +154,112 @@ fn invalid_targets_counts_and_unrecognized_steps_do_not_produce_partial_plans() 
         "paste",
         "copy to clipboard:",
         "open three tabs in Brave and delete my files",
+        "open Opera and create three tabs",
     ] {
         assert!(Direct::plan(text).is_none(), "{text}");
+    }
+}
+
+#[test]
+fn everyday_commands_use_the_connected_browser_and_pointer_display() {
+    for text in [
+        "Open Spotify",
+        "Please launch Spotify Music",
+        "Open up my Spotify app",
+    ] {
+        assert_eq!(single(text), ("launch_app", json!({"name":"spotify.exe"})));
+    }
+    for (text, destination) in [
+        ("Move Spotify to display two", "display two"),
+        ("Bring Spotify here", "this"),
+    ] {
+        assert_eq!(
+            single(text),
+            (
+                "native_action",
+                json!({"op":"move","application":"spotify","monitor":destination})
+            )
+        );
+    }
+    for (text, op, count) in [
+        ("Find my localhost tab", "localhost", 1),
+        ("Close the last two tabs", "close", 2),
+        ("Reopen my last tab", "reopen", 1),
+    ] {
+        let (name, args) = single(text);
+        assert_eq!(name, "browser_tabs");
+        assert_eq!(args["op"], op);
+        assert_eq!(args["count"], count);
+        assert!(args.get("url").is_none());
+    }
+}
+
+#[test]
+fn browser_commands_keep_the_requested_identity_and_count() {
+    assert_eq!(
+        single("Could you please open my Brave browser and create three tabs?"),
+        (
+            "browser_tabs",
+            json!({"browser":"brave","op":"create","count":3})
+        )
+    );
+    let distinct = Direct::plan("Open Chrome and create three tabs in Brave").unwrap();
+    assert_eq!(
+        distinct[0].call(),
+        ("launch_app", json!({"name":"chrome.exe"}))
+    );
+    assert_eq!(distinct[1].call().1["browser"], "brave");
+    for (text, expected) in [
+        (
+            "Close the last two tabs in Brave",
+            json!({"op":"close","direction":"last","count":2,"browser":"brave"}),
+        ),
+        (
+            "Close my last tab in Chrome",
+            json!({"op":"close","direction":"last","count":1,"browser":"chrome"}),
+        ),
+        (
+            "Reopen my last tab in Chrome",
+            json!({"op":"reopen","count":1,"browser":"chrome"}),
+        ),
+        (
+            "Restore the last closed tab in Brave",
+            json!({"op":"reopen","count":1,"browser":"brave"}),
+        ),
+        (
+            "Find my local host tab in Brave",
+            json!({"op":"localhost","count":1,"browser":"brave"}),
+        ),
+    ] {
+        assert_eq!(single(text), ("browser_tabs", expected), "{text}");
+    }
+    for text in [
+        "close the last zero tabs",
+        "close the last 21 tabs",
+        "open Brave and close the last tabs",
+    ] {
+        assert!(Plan::parse(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn editor_commands_are_not_arbitrary_paths_or_ordinary_launches() {
+    for text in [
+        "Open my project in VS Code",
+        "Would you open the project in Visual Studio Code, please?",
+        "Launch my project in V S Code.",
+    ] {
+        assert_eq!(
+            single(text),
+            ("launch_app", json!({"name":"code.exe","project":true}))
+        );
+    }
+    for text in [
+        "Open my project in Brave",
+        "Open my project in VS Code on display 2",
+        "Open C:\\work in VS Code",
+        "Open my project in VS Code and execute the build",
+    ] {
+        assert!(Plan::parse(text).is_err(), "{text}");
     }
 }

@@ -359,6 +359,22 @@ impl DefaultGate {
                 ("clipboard".into(), Action::Routine("Replace the"), true)
             }
             "clipboard_read" | "clipboard_write" => return Err("Invalid clipboard request"),
+            // Only Direct can bind this marker to a locally validated folder.
+            // The path is never a tool argument or an app-wide permission.
+            "launch_app" if args.get("project").is_some() => {
+                if args["name"] != "code.exe"
+                    || args["project"] != true
+                    || args.as_object().is_none_or(|fields| fields.len() != 2)
+                {
+                    return Err("Only a configured project can be opened in VS Code");
+                }
+                self.check_app("code.exe")?;
+                (
+                    "code.exe".into(),
+                    Action::Confirm("Open the configured project in VS Code"),
+                    false,
+                )
+            }
             "launch_app" => {
                 let name = launch_name(args)?;
                 self.check_app(name)?;
@@ -397,6 +413,22 @@ impl DefaultGate {
         };
         let name = executable(&app);
         let (decision, action) = match action {
+            Action::Confirm(verb) if tool == "launch_app" => {
+                (Decision::Ask(format!("{verb}?")), Some(verb))
+            }
+            Action::Confirm(verb) if tool == "browser_tabs" => {
+                let count = args["count"].as_u64().unwrap_or(1);
+                let tabs = if count == 1 { "tab" } else { "tabs" };
+                let which = if args["direction"] == "last" {
+                    "the last "
+                } else {
+                    ""
+                };
+                (
+                    Decision::Ask(format!("Close {which}{count} {tabs} in {name}?")),
+                    Some(verb),
+                )
+            }
             Action::Confirm(verb) => (Decision::Ask(format!("{verb} {name}?")), Some(verb)),
             Action::Routine(verb) if policy == ApprovalPolicy::Strict => {
                 (Decision::Ask(format!("{verb} {name}?")), Some(verb))
@@ -439,7 +471,9 @@ impl DefaultGate {
             }
             if fields.get("app").is_some_and(|v| !v.is_null())
                 || fields.get("window").is_some_and(|v| !v.is_null())
-                || fields.get("screenshot_out_file").is_some_and(|v| !v.is_null())
+                || fields
+                    .get("screenshot_out_file")
+                    .is_some_and(|v| !v.is_null())
             {
                 return Err("Use a verified window, without file output");
             }

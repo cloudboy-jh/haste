@@ -218,6 +218,7 @@ pub fn record(app: &str, ok: bool, report: &Report, settings: &Settings) -> Resu
 }
 
 pub fn clear() -> Result<()> {
+    crate::timing::clear();
     Store::new(data_dir()).clear()
 }
 

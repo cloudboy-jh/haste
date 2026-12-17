@@ -67,7 +67,7 @@ async fn synthetic_speech_latency() {
                     TARGET_SAMPLE_RATE,
                     1,
                     SampleFormat::I16,
-                    |input, errors| {
+                    |input, errors, _| {
                         assert!(callback.send(input).is_ok());
                         Ok(errors)
                     },
@@ -103,7 +103,7 @@ async fn synthetic_speech_latency() {
     }
     release_times.sort_unstable();
     eprintln!(
-        "warm release to transcript: median {:?}, max {:?}",
+        "warm release to transcript: median {:?}, p95 {:?}",
         release_times[2], release_times[4]
     );
 }

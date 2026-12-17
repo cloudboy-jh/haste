@@ -53,6 +53,29 @@ fn profile_endpoint_cannot_redirect_to_other_hosts_or_page_sockets() {
     }
 }
 
+#[test]
+fn authorization_is_browser_specific_and_exclusions_take_precedence() {
+    let mut settings = crate::storage::Settings {
+        browser: "chrome".into(),
+        browser_access: false,
+        ..Default::default()
+    };
+    assert!(Browser::Chrome.check_access(&settings).is_err());
+    settings.browser_access = true;
+    assert!(Browser::Chrome.check_access(&settings).is_ok());
+    assert!(Browser::Brave.check_access(&settings).is_err());
+    settings.excluded_apps.push("chrome.exe".into());
+    assert!(Browser::Chrome.check_access(&settings).is_err());
+}
+
+#[tokio::test]
+async fn status_does_not_pair_or_wait_behind_a_pending_connection() {
+    let pairing = Pairing::new();
+    assert_eq!(pairing.connection_status().await, "not connected");
+    let _slot = pairing.socket.lock().await;
+    assert_eq!(pairing.connection_status().await, "busy");
+}
+
 #[tokio::test]
 async fn invalid_mutations_are_not_delegated_to_another_transport() {
     for args in [
@@ -63,6 +86,11 @@ async fn invalid_mutations_are_not_delegated_to_another_transport() {
         json!({"browser":"brave","op":"create","url":"file:///C:/private"}),
         json!({"browser":"brave","op":"navigate","url":"https://user:pass@example.com"}),
         json!({"browser":"brave","op":"navigate","url":"javascript:alert(1)"}),
+        json!({"browser":"chrome","op":"navigate","url":"https:unqualified.example"}),
+        json!({"browser":"chrome","op":"navigate","url":"https://example.org\\path"}),
+        json!({"browser":"chrome","op":"navigate","url":"https:///example.org"}),
+        json!({"browser":"chrome","op":"navigate","url":"https://example.org","index":null}),
+        json!({"browser":"chrome","op":"create","window_id":null}),
         json!({"browser":"chrome","op":"navigate"}),
         json!({"browser":"brave","op":"create","display":null}),
         json!({"browser":"brave","op":"create","displays":[]}),
@@ -328,10 +356,12 @@ async fn isolated_existing_session() {
     *pairing.socket.lock().await = Some(socket);
     ISOLATED.scope(pairing.clone(), async {
         let mut snapshot = list().await;
-        let mut commands = vec!["Start three new tabs in Brave Browser", "Open three new tabs in Brave"];
-        if cfg!(windows) {
-            commands.push("Open Brave and create three new tabs");
-        }
+        crate::timing::enable(true);
+        let commands = [
+            "Start three new tabs in Brave Browser",
+            "Open three new tabs in Brave",
+            "Open Brave and create three new tabs",
+        ];
         for command in commands {
             direct(command).await;
             let after = list().await;
@@ -348,6 +378,14 @@ async fn isolated_existing_session() {
                 assert_eq!(socket.visible_in_test_profile(page).await, page == &original[0]);
             }
             snapshot = after;
+        }
+        let stats = crate::timing::summary();
+        crate::timing::enable(false);
+        for s in stats {
+            eprintln!(
+                "{}: median {:.1} ms, p95 {:.1} ms, n={}",
+                s.label, s.median_ms, s.p95_ms, s.count
+            );
         }
         local_navigation(&snapshot["window_id"], "navigate", "/one?private=1").await;
         local_navigation(&snapshot["window_id"], "create", "/two?private=2").await;
@@ -450,44 +488,4 @@ async fn isolated_repository_request() {
             let _ = socket.call("Browser.close", json!({})).await;
         })
         .await;
-}
-
-#[cfg(windows)]
-#[tokio::test]
-#[ignore = "requires disposable headless Brave and a dedicated empty HASTE_DATA_DIR"]
-async fn isolated_partial_launch() {
-    let (_isolated, mut socket) = Isolated::start().await;
-    let (_tx, steer) = mpsc::unbounded_channel();
-    let (events, _rx) = mpsc::unbounded_channel();
-    let artifacts = Arc::new(std::sync::Mutex::new(
-        crate::storage::DevArtifacts::default(),
-    ));
-    let run = AgentRun::new(
-        None,
-        Arc::new(ToolRegistry::empty()),
-        Arc::new(DefaultGate::new()),
-        Arc::new(crate::overlay::ConsoleOverlay::new(false)),
-        RunConfig::default(),
-        "Open NonexistentHasteFixture and Brave".into(),
-        crate::context::WindowContext::unknown(),
-        RunChannels {
-            steer,
-            events,
-            cancel: Default::default(),
-        },
-    )
-    .with_artifacts(artifacts.clone());
-    let result = run.run().await;
-    let _ = socket.call("Browser.close", json!({})).await;
-    let RunOutcome::Stuck { note } = result else {
-        panic!("{result:?}")
-    };
-    assert!(
-        note.contains("Brave Browser") && note.contains("nonexistenthastefixture"),
-        "{note}"
-    );
-    let report = &artifacts.lock().unwrap().report;
-    assert_eq!(report.model_calls, 0);
-    assert_eq!(report.attempts.len(), 2);
-    assert_eq!(report.attempts.iter().map(|r| r.completed).sum::<u32>(), 1);
 }

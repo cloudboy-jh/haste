@@ -1,13 +1,15 @@
 use super::*;
+use crate::timing::{self, Metric};
 use crate::{control, dictation};
 use futures_util::future::BoxFuture;
-use std::future::pending;
+use std::future::{pending, ready, Future};
 use tokio::task::JoinHandle;
 
 pub(super) enum Route {
     Task(WindowContext),
     Reply(tasks::Reply),
-    Dictate(dictation::Target, control::Reservation, Option<WindowContext>),
+    Dictate(dictation::Target, control::Reservation),
+    Recover(Error),
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -21,18 +23,9 @@ fn intent(key: Talk, editable: bool, reply: Option<tasks::Reply>) -> Result<Inte
     match key {
         Talk::Dictation | Talk::Smart if editable => Ok(Intent::Dictate),
         Talk::Dictation => Err(Error::new("Select an editable field before dictating.")),
-        Talk::Smart | Talk::Agent => Ok(reply.map_or(Intent::Task, Intent::Reply)),
+        Talk::Smart => Ok(Intent::Task),
+        Talk::Agent => Ok(reply.map_or(Intent::Task, Intent::Reply)),
     }
-}
-
-#[cfg(any(windows, test))]
-fn verify_focus(press: &context::Press, window: u64, pid: u32) -> Result<()> {
-    if window == 0 || pid == 0 || (press.window_id, press.pid) != (window, pid) {
-        return Err(Error::new(
-            "Focus switched windows. Start again in the intended app.",
-        ));
-    }
-    Ok(())
 }
 
 fn resolve(
@@ -49,35 +42,58 @@ fn resolve(
     // safety, but it was never authorized to receive this dictation.
     let candidate = match key {
         Talk::Agent => None,
-        Talk::Smart => press.or(now),
+        Talk::Smart => press.filter(|p| p.focus != context::Focus::Idle).or(now),
         Talk::Dictation => press,
     }
-    .filter(|p| p.focus != context::Focus::Idle && p.pid != std::process::id());
-    let target = if let Some(candidate) = candidate {
+    .filter(|p| p.focus != context::Focus::Idle);
+    if candidate.is_some_and(|p| {
+        matches!(
+            p.focus,
+            context::Focus::Control(0) | context::Focus::Caret(0)
+        ) || (p.pid == std::process::id() && matches!(p.focus, context::Focus::Caret(_)))
+    }) {
+        return Err(Error::new("Cannot verify the focused text field."));
+    }
+    let destination = if let Some(candidate) = candidate.filter(|p| p.pid != std::process::id()) {
         // A negative probe in a different window says nothing about the
         // original field. Never turn a lost edit into a task or a spoken yes.
         if now != Some(candidate) {
             return Err(changed());
         }
+        // Don't let a background mutation slip between the snapshot and
+        // reservation. A busy non-editor can still originate a command.
+        let reservation = control::reserve(candidate.pid);
         let target = probe()?;
-        if current()? != now || (target.is_some() && press.is_none()) {
-            return Err(changed());
+        if let Some(target) = target {
+            if press != Some(candidate) || !target.matches_press(candidate) {
+                return Err(changed());
+            }
+            // Only a positively identified, permitted field can reach this
+            // path. Finish recognition for Paste Last if the edit was lost.
+            let reservation = match current() {
+                Ok(after) if after == now => reservation,
+                _ => Err(changed()),
+            };
+            Some((target, reservation))
+        } else {
+            if current()? != now {
+                return Err(changed());
+            }
+            if matches!(candidate.focus, context::Focus::Caret(_)) {
+                return Err(Error::new("Cannot verify the focused text field."));
+            }
+            None
         }
-        if target.is_none() && matches!(candidate.focus, context::Focus::Caret(_)) {
-            return Err(Error::new("Cannot verify the focused text field."));
-        }
-        target
     } else {
         None
     };
-    match intent(key, target.is_some(), reply)? {
+    match intent(key, destination.is_some(), reply)? {
         Intent::Dictate => {
-            let target = target.unwrap();
-            #[cfg(windows)]
-            verify_focus(&candidate.unwrap(), target.window_id(), target.pid())?;
-            let reservation = control::reserve(target.pid())?;
-            let fallback = (key == Talk::Smart && target.is_window_fallback()).then(window);
-            Ok(Route::Dictate(target, reservation, fallback))
+            let (target, reservation) = destination.unwrap();
+            Ok(match reservation {
+                Ok(guard) => Route::Dictate(target, guard),
+                Err(error) => Route::Recover(error),
+            })
         }
         Intent::Reply(reply) => Ok(Route::Reply(reply)),
         Intent::Task => Ok(Route::Task(if now == press {
@@ -128,11 +144,8 @@ fn route(
                 },
                 || authorized.context(),
             )?;
-            match &mut route {
-                Route::Task(context) | Route::Dictate(_, _, Some(context)) => {
-                    context.pointer_display = pointer_display;
-                }
-                _ => {}
+            if let Route::Task(context) = &mut route {
+                context.pointer_display = pointer_display;
             }
             Ok(route)
         })
@@ -146,9 +159,10 @@ struct Capture {
     machine: Machine,
     partial: String,
     started_at: Instant,
+    warm: bool,
     provisional_until: Option<Instant>,
     sent_at: Option<Instant>,
-    submit: Option<oneshot::Sender<()>>,
+    submit: Option<oneshot::Sender<Instant>>,
     updates: mpsc::UnboundedReceiver<VoiceUpdate>,
     result: BoxFuture<'static, Result<(Route, StopOutcome)>>,
 }
@@ -170,6 +184,17 @@ pub(super) enum Input {
     DeliveryCancelled,
 }
 
+struct Delivery {
+    cancel: CancellationToken,
+    job: JoinHandle<Result<()>>,
+}
+
+struct Speech {
+    sent_at: Instant,
+    duration_ms: u64,
+    warm: bool,
+}
+
 /// Only the originating shortcut can lock, release or discard its capture.
 /// Each capture owns its update channel, so buffered words cannot leak into
 /// the following gesture. Start, inference and polish never block the actor.
@@ -177,7 +202,7 @@ pub(super) enum Input {
 pub(super) struct Mic {
     capture: Option<Capture>,
     cleanup: Option<BoxFuture<'static, Result<()>>>,
-    delivery: Option<JoinHandle<Result<()>>>,
+    delivery: Option<Delivery>,
 }
 
 impl Mic {
@@ -204,8 +229,9 @@ impl Mic {
         if let Some(cleanup) = self.cleanup.as_mut() {
             return Input::Released(cleanup.await);
         }
-        if let Some(job) = self.delivery.as_mut() {
+        if let Some(Delivery { job, cancel }) = self.delivery.as_mut() {
             return Input::Delivered(match job.await {
+                _ if cancel.is_cancelled() => return Input::DeliveryCancelled,
                 Ok(result) => result,
                 Err(e) if e.is_cancelled() => return Input::DeliveryCancelled,
                 Err(_) => Err(Error::new("Dictation ended unexpectedly")),
@@ -243,15 +269,21 @@ impl Mic {
             reply.is_some_and(|r| r.answering),
         );
         let voice = deps.voice.clone();
+        let warm = voice.is_warm();
         let (tx, updates) = mpsc::unbounded_channel();
-        let (submit, release) = oneshot::channel();
+        let (submit, release) = oneshot::channel::<Instant>();
         let result = Box::pin(async move {
             let audio = async {
                 voice.start(tx).await?;
-                release
+                let sent_at = release
                     .await
                     .map_err(|_| Error::new("Voice gesture ended"))?;
-                voice.stop().await
+                let result = voice.stop().await?;
+                if matches!(&result, StopOutcome::Transcript(text) if !text.trim().is_empty()) {
+                    // Exclude a slow UIA probe still running in the other branch.
+                    timing::record_voice(Metric::Recognition, sent_at.elapsed(), warm);
+                }
+                Ok(result)
             };
             tokio::try_join!(destination, audio)
         });
@@ -260,6 +292,7 @@ impl Mic {
             machine,
             partial: String::new(),
             started_at,
+            warm,
             // Solo modifier presses can still turn into e.g. Alt+Tab. Wait
             // for a clean release or a sustained hold before cueing the mic.
             provisional_until: (event == Ev::SoloDown)
@@ -269,6 +302,7 @@ impl Mic {
             updates,
             result,
         };
+        timing::listening_started(started_at, warm);
         deps.overlay.set(capture.listening());
         self.capture = Some(capture);
     }
@@ -282,7 +316,7 @@ impl Mic {
             capture.provisional_until = None;
         }
         let actions = capture.machine.on(event, now, false, false);
-        if capture.machine.mode == Mode::TapPending {
+        if capture.machine.mode == Mode::TapPending && event == Ev::Up {
             capture.sent_at = Some(now);
         }
         for action in actions {
@@ -292,9 +326,9 @@ impl Mic {
                     deps.overlay.set(capture.listening());
                 }
                 Act::Stop(_) => {
-                    capture.sent_at.get_or_insert(now);
+                    let sent_at = *capture.sent_at.get_or_insert(now);
                     if let Some(submit) = capture.submit.take() {
-                        let _ = submit.send(());
+                        let _ = submit.send(sent_at);
                     }
                     capture.updates.close();
                     deps.overlay.set_level(0.0);
@@ -328,38 +362,67 @@ impl Mic {
         if let Some(delivery) = &self.delivery {
             // Keep the restart barrier until any in-progress synchronous
             // mutation returns and releases its reservation.
-            delivery.abort();
+            delivery.cancel.cancel();
         }
     }
 
-    fn paste(&mut self, deps: &SessionDeps) {
+    fn paste(&mut self, deps: &SessionDeps, activity: Option<mpsc::Sender<()>>) -> Result<()> {
         if self.owns_pill() {
-            return;
+            return Ok(());
         }
-        let settings = deps.settings.read().unwrap().clone();
+        let text = dictation::last()?;
+        // Sample the press here, not later on an arbitrary executor thread.
+        let target = route(
+            Talk::Dictation,
+            &deps.settings.read().unwrap(),
+            None,
+            activity,
+        );
         deps.overlay.set(PillState::Thinking);
-        self.delivery = Some(tokio::spawn(async move {
-            dictation::paste_last(&settings).await
-        }));
+        self.deliver(deps, target, text, None);
+        Ok(())
     }
 
     fn deliver(
         &mut self,
         deps: &SessionDeps,
-        target: dictation::Target,
-        reservation: control::Reservation,
-        text: String,
-        duration_ms: u64,
+        destination: impl Future<Output = Result<Route>> + Send + 'static,
+        text: Arc<str>,
+        speech: Option<Speech>,
     ) {
         let settings = deps.settings.read().unwrap().clone();
-        self.delivery = Some(tokio::spawn(async move {
-            let _reservation = reservation;
-            let inserted = target.insert(&text, &settings).await?;
-            if settings.statistics {
-                crate::events::dictation(inserted.split_whitespace().count(), duration_ms);
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let job = tokio::spawn(async move {
+            let result = async {
+                let route = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err(Error::new("Dictation cancelled")),
+                    route = destination => route?,
+                };
+                let (target, _reservation) = match route {
+                    Route::Dictate(target, reservation) => (target, reservation),
+                    Route::Recover(error) => return Err(error),
+                    Route::Reply(_) | Route::Task(_) => unreachable!(),
+                };
+                target.insert(&text, &settings, token).await
+            }
+            .await;
+            if let Some(speech) = speech {
+                let inserted = result.map_err(|e| dictation::retry(e, &settings))?;
+                timing::record_voice(Metric::Insertion, speech.sent_at.elapsed(), speech.warm);
+                if settings.statistics {
+                    crate::events::dictation(
+                        inserted.split_whitespace().count(),
+                        speech.duration_ms,
+                    );
+                }
+            } else {
+                result?;
             }
             Ok(())
-        }));
+        });
+        self.delivery = Some(Delivery { cancel, job });
     }
 }
 
@@ -369,7 +432,9 @@ impl Session {
             HotkeyEvent::Kill => return self.kill(),
             HotkeyEvent::PasteLast => {
                 self.notice = None;
-                self.mic.paste(&self.deps);
+                if let Err(error) = self.mic.paste(&self.deps, activity) {
+                    self.error(error);
+                }
                 return;
             }
             HotkeyEvent::Down(key) => (key, Ev::Down),
@@ -386,10 +451,12 @@ impl Session {
             }
         } else if self.mic.delivery.is_none() && matches!(edge, Ev::Down | Ev::SoloDown) {
             self.notice = None;
-            let reply = if key == Talk::Dictation {
-                None
-            } else {
+            // A pending prompt belongs to its explicitly armed Agent shortcut.
+            // Even a cancelled Smart gesture must leave that binding intact.
+            let reply = if key == Talk::Agent {
                 self.tasks.take_reply()
+            } else {
+                None
             };
             self.mic.begin(key, edge, &self.deps, reply, activity);
             if reply.is_some() {
@@ -407,6 +474,16 @@ impl Session {
             Input::Update(VoiceUpdate::Level(level)) => self.deps.overlay.set_level(level),
             Input::Update(VoiceUpdate::Partial(text)) => {
                 let capture = self.mic.capture.as_mut().unwrap();
+                if text.trim().is_empty() || capture.partial == text {
+                    return;
+                }
+                if capture.partial.is_empty() {
+                    timing::record_voice(
+                        Metric::FirstWord,
+                        capture.started_at.elapsed(),
+                        capture.warm,
+                    );
+                }
                 capture.partial = text;
                 self.deps.overlay.set(capture.listening());
             }
@@ -445,21 +522,20 @@ impl Session {
                 };
                 let sent_at = capture.sent_at.unwrap_or_else(Instant::now);
                 match route {
-                    Route::Dictate(_target, reservation, Some(fallback))
-                        if crate::agent::direct::Plan::parse(&text)
-                            .ok()
-                            .flatten()
-                            .is_some() =>
-                    {
-                        drop(reservation);
-                        self.start(text, fallback, sent_at);
-                    }
-                    Route::Dictate(target, reservation, _) => {
-                        let duration_ms = sent_at
-                            .saturating_duration_since(capture.started_at)
-                            .as_millis() as u64;
+                    Route::Dictate(..) | Route::Recover(_) => {
+                        let text = match dictation::remember(&text) {
+                            Ok(text) => text,
+                            Err(error) => return self.error(error),
+                        };
+                        let speech = Speech {
+                            sent_at,
+                            duration_ms: sent_at
+                                .saturating_duration_since(capture.started_at)
+                                .as_millis() as u64,
+                            warm: capture.warm,
+                        };
                         self.mic
-                            .deliver(&self.deps, target, reservation, text, duration_ms);
+                            .deliver(&self.deps, ready(Ok(route)), text, Some(speech));
                     }
                     Route::Task(context) => self.start(text, context, sent_at),
                     Route::Reply(reply) => self.direct(reply, text),
@@ -486,12 +562,19 @@ mod tests {
     }
 
     #[test]
-    fn dictation_checks_the_window_and_process_identity() {
-        let press = origin(Surface::App, Focus::Control(42));
-        assert!(verify_focus(&press, 41, 7).is_ok());
-        assert!(verify_focus(&press, 42, 7).is_err());
-        assert!(verify_focus(&press, 41, 8).is_err());
-        assert!(verify_focus(&press, 0, 0).is_err());
+    fn an_unverified_focus_handle_never_starts_a_command() {
+        for focus in [Focus::Control(0), Focus::Caret(0)] {
+            let press = Some(origin(Surface::App, focus));
+            assert!(resolve(
+                Talk::Smart,
+                None,
+                press,
+                || panic!("no confirmed focus"),
+                || Ok(press),
+                WindowContext::unknown,
+            )
+            .is_err());
+        }
     }
 
     #[test]
@@ -608,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn a_global_reply_stays_bound_even_without_a_foreground() {
+    fn only_the_agent_shortcut_can_answer_even_without_a_foreground() {
         let reply = tasks::Reply {
             id: 2,
             answering: true,
@@ -620,9 +703,13 @@ mod tests {
                 None,
                 || panic!("no field"),
                 || Ok(None),
-                || panic!("no metadata"),
+                WindowContext::unknown,
             );
-            assert!(matches!(route, Ok(Route::Reply(found)) if found == reply));
+            if key == Talk::Agent {
+                assert!(matches!(route, Ok(Route::Reply(found)) if found == reply));
+            } else {
+                assert!(matches!(route, Ok(Route::Task(_))));
+            }
         }
     }
 
@@ -654,7 +741,7 @@ mod tests {
         );
         assert_eq!(
             intent(Talk::Smart, false, Some(reply)).unwrap(),
-            Intent::Reply(reply)
+            Intent::Task
         );
         assert_eq!(
             intent(Talk::Agent, true, Some(reply)).unwrap(),
@@ -664,13 +751,13 @@ mod tests {
     }
 
     #[test]
-    fn smart_talk_on_haste_window_runs_as_task_instead_of_dictation_error() {
+    fn smart_talk_on_haste_window_only_runs_as_a_task_without_a_caret() {
         let own = Some(context::Press {
             window_id: 99,
             pid: std::process::id(),
             thread: 1,
             surface: context::Surface::App,
-            focus: context::Focus::Caret(99),
+            focus: context::Focus::Control(99),
         });
         let route = resolve(
             Talk::Smart,
@@ -690,5 +777,18 @@ mod tests {
             WindowContext::unknown,
         );
         assert!(dictated.is_err());
+        let caret = own.map(|press| Press {
+            focus: Focus::Caret(99),
+            ..press
+        });
+        assert!(resolve(
+            Talk::Smart,
+            None,
+            caret,
+            || panic!("Haste's own text field cannot be targeted"),
+            || Ok(caret),
+            WindowContext::unknown,
+        )
+        .is_err());
     }
 }

@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="388" viewBox="0 0 900 388" role="img" aria-labelledby="title desc">
+  <title id="title">Haste Smart mode: one sentence, two outcomes</title>
+  <desc id="desc">Say “Open three new tabs in Brave” with a verified text field focused and Haste inserts the words. Say it from the desktop and Haste requests three background tabs in a connected Brave window, checking each new tab ID. Neither example needs a remote model.</desc>
+  <defs>
+    <linearGradient id="foil" x1="0" y1="0" x2="1" y2="0.3">
+      <stop stop-color="#99e7e1"/><stop offset=".18" stop-color="#f5f4fa"/>
+      <stop offset=".36" stop-color="#ae97fa"/><stop offset=".62" stop-color="#efbadc"/>
+      <stop offset=".8" stop-color="#c4d5ff"/><stop offset="1" stop-color="#95e7e0"/>
+    </linearGradient>
+    <g id="tab">
+      <path d="M0 0v-17q0-7 7-7h49q7 0 7 7V0" fill="#343045" stroke="#9881d7" stroke-width="1.5"/>
+      <path d="m26-12 4 4 8-9" stroke="#d6c5ff" stroke-width="2.5" fill="none"/>
+    </g>
+    <style>
+      text { font-family: 'Segoe UI', Arial, sans-serif; text-anchor: middle; fill: #f5f3fb; font-size: 20px }
+      .heading { font-size: 24px; font-weight: 600 }
+      .note { fill: #c4c2d2; font-size: 18px }
+    </style>
+  </defs>
+  <rect width="900" height="388" rx="19" fill="#101015"/>
+  <text x="450" y="37" class="note">Haste Smart mode · Hold Left Alt and say</text>
+  <rect x="207" y="57" width="486" height="64" rx="32" fill="#191921" stroke="url(#foil)" stroke-width="3"/>
+  <path d="M237 86v6m7-11v16m7-23v30m7-24v18m7-14v10m7-16v22m7-15v8" stroke="url(#foil)" stroke-width="4" stroke-linecap="round"/>
+  <text x="477" y="97" class="heading">Open three new tabs in Brave</text>
+  <g fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M450 123v7q0 17-20 17H246q-16 0-16 16v11m-7-7 7 7 7-7" stroke="#89e2d6"/>
+    <path d="M450 123v7q0 17 20 17h184q16 0 16 16v11m-7-7 7 7 7-7" stroke="#c1a4ff"/>
+  </g>
+  <circle cx="450" cy="130" r="4" fill="#f4f2fa"/>
+  <text x="230" y="207" class="heading">In a text field</text>
+  <text x="670" y="207" class="heading">On the desktop</text>
+  <rect x="35" y="231" width="390" height="77" rx="10" stroke="#89e2d6" stroke-width="2" fill="#1c1c24"/>
+  <text x="230" y="276">Open three new tabs in Brave</text>
+  <path d="M371 255v28" stroke="#89e2d6" stroke-width="2"/>
+  <rect x="475" y="231" width="390" height="77" rx="10" fill="#1c1c24" stroke="#5b576d" stroke-width="1.5"/>
+  <path d="M487 266v-18q0-7 7-7h114q7 0 7 7v18" fill="#444451"/>
+  <text x="551" y="260" style="font-size:17px">Current tab</text>
+  <use href="#tab" x="623" y="265"/><use href="#tab" x="694" y="265"/><use href="#tab" x="765" y="265"/>
+  <path d="M476 266h388v32q0 9-9 9H485q-9 0-9-9Z" fill="#444451"/>
+  <rect x="518" y="275" width="330" height="22" rx="11" fill="#24242d"/>
+  <path d="M504 286h-16m7-7-7 7 7 7" fill="none" stroke="#d4d1e0" stroke-width="2"/>
+  <text x="230" y="342" style="fill:#89e2d6;font-weight:600">Dictation</text>
+  <text x="230" y="368" class="note">Insert the words. Leave Brave alone.</text>
+  <text x="670" y="342" style="fill:#cbb3ff;font-weight:600">Direct command</text>
+  <text x="670" y="368" class="note">Open and verify three background tabs.</text>
+</svg>

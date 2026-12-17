@@ -8,7 +8,9 @@ use haste_core::compi::CompiClient;
 use haste_core::error::{Error, Result};
 use haste_core::hotkey::{parse_chord, Hotkeys};
 use haste_core::storage::Settings;
-use haste_core::voice::{list_microphones, model_status};
+use haste_core::voice::{
+    list_microphones, model_status, selected_microphone, ENGINE_NAME, ENGINE_VERSION,
+};
 use serde_json::{json, Value};
 
 struct Check {
@@ -21,7 +23,7 @@ struct Check {
 pub async fn run(json_output: bool) -> Result<()> {
     let settings = Settings::load();
     let checks = vec![
-        check_voice(),
+        check_voice(&settings),
         check_cua().await,
         check_compi().await,
         check_hotkeys(&settings),
@@ -58,21 +60,34 @@ pub async fn run(json_output: bool) -> Result<()> {
     }
 }
 
-fn check_voice() -> Check {
+fn check_voice(settings: &Settings) -> Check {
     let mics = list_microphones();
     let st = model_status();
-    let ok = !mics.is_empty() && st.installed;
+    let mic = selected_microphone(settings.microphone.as_deref(), settings.avoid_bluetooth);
+    let ok = mic.is_ok() && st.installed;
+    let input = match &mic {
+        Ok(name) => name.clone(),
+        Err(e) => format!(
+            "{} · {}",
+            e.message,
+            e.fix.as_deref().unwrap_or("check the input in Dictation")
+        ),
+    };
     let line = format!(
-        "{} mic(s), {} — {}",
+        "{ENGINE_NAME} {ENGINE_VERSION} · {} mic(s) · {input} · {} · {}",
         mics.len(),
         st.name,
         if st.installed {
             format!(
-                "installed ({} MB)",
+                "{} ({} MiB)",
+                st.source,
                 st.size_bytes.unwrap_or(0) / (1024 * 1024)
             )
         } else {
-            "not downloaded yet (`haste model download`)".to_string()
+            format!(
+                "{} (use `haste model locate <path>` or `haste model download`)",
+                st.source
+            )
         }
     );
     Check {
@@ -80,6 +95,11 @@ fn check_voice() -> Check {
         ok,
         line,
         value: json!({
+            "engine": ENGINE_NAME,
+            "engine_version": ENGINE_VERSION,
+            "selected_input_available": mic.is_ok(),
+            "input": input,
+            "avoid_bluetooth": settings.avoid_bluetooth,
             "microphones": mics,
             "model": st,
         }),
@@ -149,7 +169,10 @@ async fn check_compi() -> Check {
             label: "compi",
             // Compi is optional (running target surface), report clearly without failing hard.
             ok: true,
-            line: format!("not running ({}) — optional until you send to Compi", e.message),
+            line: format!(
+                "not running ({}) — optional until you send to Compi",
+                e.message
+            ),
             value: json!({ "connected": false, "note": e.message }),
         },
     }

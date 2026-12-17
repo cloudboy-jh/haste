@@ -1,6 +1,6 @@
 use super::*;
 use haste_core::auth::{chatgpt::MANAGE_USAGE_URL, open_browser};
-use haste_core::storage::{ApprovalPolicy, ProviderKind};
+use haste_core::storage::{ApprovalPolicy, ListeningStyle, ProviderKind};
 use rune::{Color, ScrollSpec};
 use rune_kit::{Button, ButtonVariant, SegmentedControl, Select, SelectOption};
 
@@ -15,6 +15,20 @@ pub(super) fn general(s: &SettingsState, p: Paint) -> El {
         )
     } else if let Some(error) = &s.hotkey_error {
         ("Shortcut unavailable", error.as_str(), el(), k.c.danger.fg)
+    } else if s.speech_checking {
+        (
+            "Haste Voice",
+            "Checking local speech models…",
+            el(),
+            k.c.text_muted,
+        )
+    } else if let Some(error) = &s.speech_error {
+        (
+            "Haste Voice unavailable",
+            error.as_str(),
+            p.button("Review", |s| s.navigate(Tab::Dictation)),
+            k.c.danger.fg,
+        )
     } else if !s.signed_in() && !s.openrouter_configured && s.speech_model.installed {
         (
             "Local commands ready",
@@ -24,9 +38,9 @@ pub(super) fn general(s: &SettingsState, p: Paint) -> El {
         )
     } else if !s.speech_model.installed {
         (
-            "Speech setup",
-            "Download the on-device speech model to use voice shortcuts.",
-            p.button("Set up speech", |s| s.navigate(Tab::Dictation)),
+            "Set up Haste Voice",
+            "Locate an existing model or download one for offline use.",
+            p.button("Set up voice", |s| s.navigate(Tab::Dictation)),
             k.c.text_muted,
         )
     } else {
@@ -98,7 +112,7 @@ pub(super) fn general(s: &SettingsState, p: Paint) -> El {
 }
 
 pub(super) fn dictation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
-    let mics = std::iter::once(SelectOption::new("", "System default")).chain(
+    let mics = std::iter::once(SelectOption::new("", "Automatic")).chain(
         s.microphones
             .iter()
             .map(|name| SelectOption::new(name, name)),
@@ -129,9 +143,9 @@ pub(super) fn dictation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El 
     let audio = p.group("audio", [
         p.item(&MIC, "Microphone", "", mic),
         p.switch(&SPEECH, "Use another mic instead of Bluetooth",
-            "If the default is Bluetooth, use the only verified wired or built-in mic. Otherwise choose a safe input above.",
+            "Automatic uses the only verified wired or built-in mic if the default isn’t safe. Turn this off to use a Bluetooth mic.",
             s.settings.avoid_bluetooth, |cfg| cfg.avoid_bluetooth ^= true),
-        speech(s, p),
+        microphone_test(s, p),
         p.item(&icons::CUBE, "Speech device", "Automatic can fall back to CPU. GPU requires a supported build and graphics device.", device),
     ]);
     let mode = p.select(
@@ -156,6 +170,7 @@ pub(super) fn dictation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El 
         _ => "Adjust spacing, punctuation and spoken line breaks. Apply your vocabulary.",
     };
     p.page("dictation")
+        .child(p.section("Haste Voice", speech(s, p)))
         .child(p.section("Voice input", audio))
         .child(p.section(
             "Text insertion",
@@ -164,25 +179,107 @@ pub(super) fn dictation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El 
         .child(data::vocabulary(s, p))
 }
 
-fn speech(s: &SettingsState, p: Paint) -> El {
-    let name = &s.speech_model.name;
-    if s.speech_model.installed {
-        return p.item(&SPEECH, "Speech model", "", p.value(name));
-    }
-    let action = if let Some(f) = s.download_progress {
-        p.value(&format!("Downloading {:.0}%", f * 100.0))
+fn microphone_test(s: &SettingsState, p: Paint) -> El {
+    let control = if s.preview {
+        p.value("Unavailable in preview")
+    } else if s.mic_testing {
+        p.button("Stop test", |s| s.stop_preview())
     } else {
-        p.button("Download", |s| {
-            s.download_progress = Some(0.0);
-            s.emit(UiAction::DownloadSpeechModel);
+        p.button("Test microphone", |s| {
+            s.mic_testing = true;
+            s.notice = None;
+            s.emit(UiAction::TestMicrophone(true));
         })
     };
     p.item(
-        &SPEECH,
-        "Speech model",
-        &format!("{name} · About 650 MB, runs locally"),
-        action,
+        &MIC,
+        "Live pill preview",
+        "Speak for up to 10 seconds. Only the input level is used. Nothing is transcribed or saved.",
+        control,
     )
+}
+
+fn speech(s: &SettingsState, p: Paint) -> El {
+    let model = &s.speech_model;
+    let mut body = p.surface("speech").padding(16.0).gap(10.0);
+    if let Some(f) = s.download_progress {
+        return body.child(p.value(&format!("Downloading model · {:.0}%", f * 100.0)));
+    }
+    if s.speech_checking {
+        return body.child(p.caption("Checking local speech models…").role("status"));
+    }
+    let mut actions = row().gap(8.0).center_y().flex_wrap();
+    let detail = if model.installed {
+        format!("{} · {}", model.name, model.source)
+    } else {
+        format!("{} · About 731 MB", haste_core::voice::MODEL_DISPLAY_NAME)
+    };
+    let title = if model.installed {
+        if s.speech_error.is_some() {
+            "Model found · Couldn’t start recognition"
+        } else {
+            "Ready · On-device recognition"
+        }
+    } else {
+        actions = actions.child(p.button("Download model", |s| s.speech(SpeechAction::Download)));
+        if model.source.is_empty() {
+            "Choose a local model or download one"
+        } else {
+            model.source.as_str()
+        }
+    };
+    actions = actions.child(p.button(
+        if s.locating {
+            "Cancel"
+        } else if model.installed {
+            "Manage model"
+        } else {
+            "Locate model"
+        },
+        |s| s.locating ^= true,
+    ));
+    body = body.child(
+        row()
+            .center_y()
+            .gap(8.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .child(p.value(title))
+                    .child(p.caption(&detail)),
+            )
+            .child(actions),
+    );
+    if let Some(error) = &s.speech_error {
+        body = body.child(p.caption(error));
+    }
+    if s.locating {
+        if model.installed {
+            body = body.child(p.caption(&model.path));
+        }
+        body = body
+            .child(p.caption("Use an existing GGUF file in place. Haste won’t copy or change it."))
+            .child(
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        p.field("Path to GGUF file", &s.speech_path, |s| &mut s.speech_path)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(p.button("Use file", |s| {
+                        let path = s.speech_path.text.trim().trim_matches('"').to_owned();
+                        s.speech(SpeechAction::Locate(path));
+                    })),
+            )
+            .child(row().child(p.button("Use automatic discovery", |s| {
+                s.speech(SpeechAction::Automatic)
+            })));
+    }
+    body
 }
 
 pub(super) fn sound(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
@@ -300,16 +397,37 @@ pub(super) fn automation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El
     let mut rows = vec![
         p.item(&icons::GLOBE, "Preferred browser", "Used when a command doesn’t name a browser.", browser),
         p.switch(&icons::LOCK, "Allow existing profile access",
-            "Let Haste use an authorized debugging connection to your signed-in browser. Changing browsers turns this off.",
+            "Use Haste Tabs or an approved debugging connection. Changing browsers turns access off.",
             cfg.browser_access, |cfg| cfg.browser_access ^= true),
     ];
     if cfg.browser_access {
-        rows.push(p.item(&ROUTE, "Connect browser",
+        let status = s
+            .browser_status
+            .as_ref()
+            .filter(|(browser, _)| *browser == cfg.browser)
+            .map(|(_, status)| status.as_str())
+            .unwrap_or("Check whether this profile is connected.");
+        rows.push(p.item(
+            &icons::GLOBE,
+            "Connection",
+            status,
+            if s.browser_busy {
+                p.value("Checking…")
+            } else {
+                p.button("Refresh", |s| s.browser(BrowserAction::Check))
+            },
+        ));
+        rows.push(col().padding(16.0).gap(8.0)
+            .child(p.value("Pair Haste Tabs"))
+            .child(p.caption("In your browser’s Extensions page, enable Developer mode and load the unpacked Haste Tabs folder. Paste its extension ID here, then reload the extension after pairing."))
+            .child(row().center_y().gap(8.0)
+                .child(p.field("Extension ID", &s.extension_id, |s| &mut s.extension_id).grow(1.0).min_w(0.0))
+                .child(p.button("Pair extension", |s| {
+                    s.browser(BrowserAction::Pair(s.extension_id.text.trim().to_owned()));
+                }))));
+        rows.push(p.item(&ROUTE, "Connect via debugging instead",
             "Enable remote debugging at brave://inspect/#remote-debugging or chrome://inspect/#remote-debugging, then connect and approve in the browser.",
-            p.button("Connect", |s| {
-                s.notice = Some("Checking the browser connection…".into());
-                s.emit(UiAction::ConnectBrowser(s.settings.browser.clone()));
-            })));
+            p.button("Connect", |s| s.browser(BrowserAction::Connect))));
     }
     let limits = (1..=16).map(|n| {
         let value = n.to_string();
@@ -353,8 +471,33 @@ pub(super) fn automation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El
         ))
 }
 
-pub(super) fn appearance(s: &SettingsState, p: Paint) -> El {
+pub(super) fn appearance(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
     let cfg = &s.settings.pill;
+    let style = p.select(
+        s,
+        layer,
+        "While listening",
+        Select::options(
+            "listening-style",
+            [
+                SelectOption::new("holofilm", "Holofilm"),
+                SelectOption::new("both", "Holofilm + live transcript"),
+                SelectOption::new("transcript", "Live transcript"),
+            ],
+        ),
+        match cfg.listening {
+            ListeningStyle::Holofilm => "holofilm",
+            ListeningStyle::Both => "both",
+            ListeningStyle::Transcript => "transcript",
+        },
+        |cfg, value| {
+            cfg.pill.listening = match value {
+                "both" => ListeningStyle::Both,
+                "transcript" => ListeningStyle::Transcript,
+                _ => ListeningStyle::Holofilm,
+            };
+        },
+    );
     let pill = p.group(
         "pill",
         [
@@ -393,15 +536,15 @@ pub(super) fn appearance(s: &SettingsState, p: Paint) -> El {
         [
             p.switch(
                 &icons::MODELS,
-                "Holographic edges",
-                "Use an iridescent rim around the pill and cursor.",
+                "Holographic effects",
+                "Show liquid chrome while listening and an iridescent rim on the pill and cursor.",
                 cfg.holographic,
                 |c| c.pill.holographic ^= true,
             ),
             p.switch(
                 &SPEECH,
                 "Reduce motion",
-                "Skip glides and animated transitions.",
+                "Keep the chrome still. Speech changes only the light.",
                 cfg.reduce_motion,
                 |c| c.pill.reduce_motion ^= true,
             ),
@@ -412,6 +555,21 @@ pub(super) fn appearance(s: &SettingsState, p: Paint) -> El {
         .child(p.section("Status pill", pill))
         .child(p.section("Agent cursor", cursor))
         .child(p.section("Effects", effects));
+    page = page.child(p.section(
+        "Listening",
+        p.group(
+            "listening",
+            [
+                p.item(
+                    &SPEECH,
+                    "While listening",
+                    "Holofilm responds to your voice without showing words.",
+                    style,
+                ),
+                microphone_test(s, p),
+            ],
+        ),
+    ));
     if s.preview {
         page = page.child(p.caption(
             "In the preview terminal, enter p to cycle pill states or c to preview the cursor.",
@@ -889,11 +1047,11 @@ pub(super) fn onboarding(s: &SettingsState, p: Paint) -> El {
             .child(text("Welcome to Haste").font(TextStyle::new(22.0, 560.0)).color(k.c.text_base)))
         .child(text("Speech stays on this device. Direct commands and dictation work without an account. For other tasks, your provider may receive instructions, screenshots and app accessibility data.").font(k.ty.ui).color(k.c.text_muted).wrap())
         .child(p.section("Optional model provider", accounts(s, p)))
-        .child(p.section("On-device dictation", p.group("speech", [speech(s, p)])));
+        .child(p.section("Haste Voice", speech(s, p)));
     if let Some(note) = &s.notice {
         content = content.child(p.notice(note));
     }
-    let ready = s.speech_model.installed;
+    let ready = s.speech_model.installed && s.speech_error.is_none();
     content = content.child(
         row().center_y().child(spacer()).child(
             Button::new(if ready {

@@ -85,6 +85,15 @@ pub enum ApprovalPolicy {
     Strict,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListeningStyle {
+    #[default]
+    Holofilm,
+    Both,
+    Transcript,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PillConfig {
@@ -97,6 +106,7 @@ pub struct PillConfig {
     /// non-activating clicks.
     pub pinned: bool,
     pub holographic: bool,
+    pub listening: ListeningStyle,
     pub show_cursor: bool,
     pub reduce_motion: bool,
 }
@@ -109,6 +119,7 @@ impl Default for PillConfig {
             custom_display: None,
             pinned: false,
             holographic: true,
+            listening: ListeningStyle::default(),
             show_cursor: true,
             reduce_motion: false,
         }

@@ -1,6 +1,7 @@
+use super::model::{self, ModelKey};
 use crate::error::{Error, Result};
 use crate::storage::Settings;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use transcribe_cpp::{Backend, DeviceType, Model, ModelOptions};
@@ -32,6 +33,7 @@ impl Request {
 
 pub(super) struct Decoder {
     request: Request,
+    key: ModelKey,
     pub model: Model,
     pub threads: i32,
 }
@@ -40,7 +42,11 @@ pub(super) struct Decoder {
 pub(super) struct Cache(Arc<Mutex<Option<Arc<Decoder>>>>);
 
 impl Cache {
-    pub async fn prepare(&self, path: PathBuf) -> Result<(Arc<Decoder>, bool)> {
+    pub fn is_warm(&self) -> bool {
+        self.0.try_lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    pub async fn prepare(&self, path: Option<PathBuf>) -> Result<(Arc<Decoder>, bool)> {
         let cache = self.0.clone();
         tokio::task::spawn_blocking(move || {
             let settings = Settings::load();
@@ -50,16 +56,19 @@ impl Cache {
             let mut slot = cache
                 .lock()
                 .map_err(|_| Error::new("speech model loader panicked"))?;
-            if let Some(decoder) = slot.as_ref() {
-                if Arc::strong_count(decoder) > 1 {
-                    return Err(Error::new("previous speech session is still closing"));
-                }
-                if decoder.request == request {
+            if slot.as_ref().is_some_and(|d| Arc::strong_count(d) > 1) {
+                return Err(Error::new("previous speech session is still closing"));
+            }
+            let resolved = model::resolve(path);
+            if let (Some(decoder), Ok((key, _))) = (slot.as_ref(), &resolved) {
+                if decoder.request == request && decoder.key == *key {
                     return Ok((decoder.clone(), settings.avoid_bluetooth));
                 }
-                *slot = None;
             }
-            let decoder = Arc::new(load(&path, request)?);
+            *slot = None;
+            // Keep the verified file open until the native loader finishes.
+            let (key, _file) = resolved?;
+            let decoder = Arc::new(load(key, request)?);
             *slot = Some(decoder.clone());
             Ok((decoder, settings.avoid_bluetooth))
         })
@@ -86,11 +95,8 @@ fn fits_gpu(model_bytes: u64, free: u64, total: u64) -> bool {
     (total == 0 || total >= required) && (free == 0 || free >= required)
 }
 
-fn load(path: &Path, request: Request) -> Result<Decoder> {
-    let metadata = path.metadata().ok().filter(|m| m.is_file()).ok_or_else(|| Error::with_fix(
-        format!("speech model not found at {}", path.display()),
-        "run `haste model download` or open Settings → General to download Parakeet Unified English",
-    ))?;
+fn load(key: ModelKey, request: Request) -> Result<Decoder> {
+    let path = &key.path;
     static INIT: LazyLock<Result<()>> = LazyLock::new(|| {
         transcribe_cpp::init_logging();
         transcribe_cpp::init_backends_default()
@@ -102,7 +108,7 @@ fn load(path: &Path, request: Request) -> Result<Decoder> {
         let device = transcribe_cpp::devices()
             .into_iter()
             .filter(|d| matches!(d.device_type, DeviceType::Gpu | DeviceType::Igpu))
-            .filter(|d| fits_gpu(metadata.len(), d.memory_free, d.memory_total))
+            .filter(|d| fits_gpu(key.bytes(), d.memory_free, d.memory_total))
             .max_by_key(|d| {
                 (
                     d.device_type == DeviceType::Gpu,
@@ -120,6 +126,7 @@ fn load(path: &Path, request: Request) -> Result<Decoder> {
                 Ok(model) => {
                     return Ok(Decoder {
                         request,
+                        key,
                         model,
                         threads: thread_budget(cpus, true),
                     })
@@ -131,14 +138,14 @@ fn load(path: &Path, request: Request) -> Result<Decoder> {
                 ) if request == Request::Auto => (),
                 Err(e) => {
                     return Err(Error::with_fix(
-                        format!("could not load Parakeet on GPU: {e}"),
+                        format!("could not load Haste Voice on GPU: {e}"),
                         "check the model and GPU driver or choose CPU in Settings",
                     ))
                 }
             }
         } else if request == Request::Gpu {
             return Err(Error::with_fix(
-                "No supported GPU with enough memory for Parakeet",
+                "No supported GPU with enough memory for Haste Voice",
                 "free GPU memory, check the graphics driver, or choose Auto or CPU in Settings",
             ));
         }
@@ -149,12 +156,13 @@ fn load(path: &Path, request: Request) -> Result<Decoder> {
     };
     let model = Model::load_with(path, &options).map_err(|e| {
         Error::with_fix(
-            format!("could not load Parakeet on CPU: {e}"),
+            format!("could not load Haste Voice on CPU: {e}"),
             "check available memory and the model installed by `haste model download`",
         )
     })?;
     Ok(Decoder {
         request,
+        key,
         model,
         threads: thread_budget(cpus, false),
     })

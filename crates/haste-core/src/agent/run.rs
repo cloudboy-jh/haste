@@ -197,7 +197,16 @@ impl AgentRun {
         let isolated = transcript.strip_prefix("isolated browser: ");
         let mut plan_error = None;
         let direct = if let Some(text) = isolated {
-            Direct::parse(text).map(|action| Plan::Steps(vec![action]))
+            match Direct::parse(text) {
+                Some(action) => Some(Plan::Steps(vec![action])),
+                None => {
+                    if !matches!(Plan::parse(text), Ok(None)) {
+                        plan_error =
+                            Some("That command isn't available in an isolated browser.".into());
+                    }
+                    None
+                }
+            }
         } else {
             match crate::skills::expand(&transcript) {
                 Ok(Some(commands)) => {
@@ -264,7 +273,7 @@ impl AgentRun {
 
     pub(crate) fn model_id(&self) -> &str {
         if self.direct.is_some() || self.plan_error.is_some() {
-            "Local command"
+            "Haste Direct"
         } else {
             self.model
                 .as_ref()
@@ -335,37 +344,23 @@ impl AgentRun {
                     return self.open_projects(names, browser, monitor).await;
                 }
             };
-            let mut summaries = Vec::with_capacity(commands.len());
-            for command in &commands {
-                let (name, args) = command.call();
-                match self.dispatch(name, args, true).await {
-                    Ok(result) => match command.summary(&result) {
-                        Ok(summary) => summaries.push(summary),
-                        Err(e) => return RunOutcome::Stuck { note: e.message },
-                    },
-                    Err(Failure::Stop(outcome)) => return outcome,
-                    Err(Failure::Recover(note)) => return RunOutcome::Stuck { note },
-                    Err(Failure::Steer(text)) => {
-                        self.transcript = text;
-                        break;
+            let summary = match self.sequence(&commands).await {
+                Ok(summary) => summary,
+                Err(failure) => return desktop::interrupted(failure),
+            };
+            if commands.len() > 1
+                && self.settings.learning
+                && Settings::load().learning
+                && !cfg!(test)
+            {
+                let parts = super::direct::split_commands(&self.transcript);
+                if parts.len() == commands.len() {
+                    if let Err(e) = crate::skills::observe(&parts) {
+                        eprintln!("Haste: workflow observation failed: {e}");
                     }
                 }
             }
-            if summaries.len() == commands.len() {
-                if commands.len() > 1
-                    && self.settings.learning
-                    && Settings::load().learning
-                    && !cfg!(test)
-                {
-                    let parts = super::direct::split_commands(&self.transcript);
-                    if parts.len() == commands.len() {
-                        if let Err(e) = crate::skills::observe(&parts) {
-                            eprintln!("Haste: workflow observation failed: {e}");
-                        }
-                    }
-                }
-                return self.done(summaries.join(" "));
-            }
+            return self.done(summary);
         }
         let Some(model) = self.model.clone() else {
             return RunOutcome::Stuck {
@@ -377,7 +372,7 @@ impl AgentRun {
             ChatMessage::user(initial_user_message(&self.transcript, &self.context)),
         ];
         let mut tools = self.tools.specs();
-        tools.retain(|tool| self.isolated || !tool.name.starts_with("cdp_"));
+        tools.retain(|tool| self.isolated == tool.name.starts_with("cdp_"));
         let mut fallback = false;
         let mut turns: u32 = 0;
         let mut output_tokens: u64 = 0;
@@ -915,6 +910,129 @@ mod tests {
             text.contains("browser_tabs via policy: 0/3") && text.contains("blocked"),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_sequences_never_dispatch_a_prefix_or_ask_a_remote_model() {
+        for text in [
+            "Open Brave and create twenty one tabs",
+            "Open Brave and press win+r",
+            "Open my project in VS Code",
+            "Read my clipboard then open my project in VS Code",
+            "isolated browser: close my last tab in Brave",
+            "isolated browser: open Spotify and Steam",
+        ] {
+            let (_tx, steer) = mpsc::unbounded_channel();
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let model = ScriptedModel {
+                replies: Mutex::default(),
+                default: vec![StreamEvent::Text("NOT DONE: unexpected model call".into())],
+            };
+            let mut run = AgentRun::new(
+                Some(Arc::new(model)),
+                Arc::new(ToolRegistry::empty()),
+                Arc::new(crate::agent::gate::DefaultGate::new()),
+                Arc::new(SilentOverlay),
+                RunConfig::default(),
+                text.into(),
+                WindowContext::unknown(),
+                RunChannels {
+                    steer,
+                    events,
+                    cancel: Default::default(),
+                },
+            );
+            run.settings.project_roots.clear();
+            let artifacts = run.artifacts.clone();
+            assert_eq!(run.model_id(), "Haste Direct", "{text}");
+            let result = run.run().await;
+            assert!(
+                matches!(result, RunOutcome::Error { .. } | RunOutcome::Stuck { .. }),
+                "{text}"
+            );
+            assert!(
+                matches!(
+                    rx.recv().await,
+                    Some(RunEvent::Finished {
+                        first_action: None,
+                        ..
+                    })
+                ),
+                "{text}"
+            );
+            assert_eq!(artifacts.lock().unwrap().report.model_calls, 0, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_unresolvable_application_prevents_the_whole_launch_group() {
+        let (_tx, steer) = mpsc::unbounded_channel();
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let settings = Settings {
+            approval_policy: crate::storage::ApprovalPolicy::Strict,
+            ..Default::default()
+        };
+        let run = AgentRun::new(
+            None,
+            Arc::new(ToolRegistry::empty()),
+            Arc::new(crate::agent::gate::DefaultGate::from_settings(&settings)),
+            Arc::new(SilentOverlay),
+            RunConfig::default(),
+            "Open cmd and Brave".into(),
+            WindowContext::unknown(),
+            RunChannels {
+                steer,
+                events,
+                cancel: Default::default(),
+            },
+        );
+        let artifacts = run.artifacts.clone();
+        let result = run.run().await;
+        assert!(matches!(result, RunOutcome::Stuck { note } if note.contains("cmd")));
+        assert!(matches!(
+            rx.recv().await,
+            Some(RunEvent::Finished {
+                first_action: None,
+                ..
+            })
+        ));
+        let report = &artifacts.lock().unwrap().report;
+        assert_eq!(report.model_calls, 0);
+        assert!(report.attempts.iter().all(|attempt| attempt.completed == 0));
+    }
+
+    #[tokio::test]
+    async fn steering_during_direct_approval_does_not_escalate_to_the_model() {
+        let (tx, steer) = mpsc::unbounded_channel();
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let model = ScriptedModel {
+            replies: Mutex::default(),
+            default: vec![StreamEvent::Text("NOT DONE: unexpected model call".into())],
+        };
+        let run = AgentRun::new(
+            Some(Arc::new(model)),
+            Arc::new(ToolRegistry::empty()),
+            Arc::new(crate::agent::gate::DefaultGate::new()),
+            Arc::new(SilentOverlay),
+            RunConfig::default(),
+            "Close the last two tabs in Brave".into(),
+            WindowContext::unknown(),
+            RunChannels {
+                steer,
+                events,
+                cancel: Default::default(),
+            },
+        );
+        let artifacts = run.artifacts.clone();
+        let task = tokio::spawn(run.run());
+        let Some(RunEvent::NeedsApproval { action, respond }) = rx.recv().await else {
+            panic!("Closing tabs requires approval")
+        };
+        assert!(action.contains("last 2 tabs"));
+        tx.send(SteerMsg::Steer("never mind".into())).unwrap();
+        assert!(matches!(task.await.unwrap(), RunOutcome::Cancelled));
+        drop(respond);
+        assert_eq!(artifacts.lock().unwrap().report.model_calls, 0);
     }
 
     struct ScriptedModel {

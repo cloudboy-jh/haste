@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execute } from "./tabs.mjs";
 
+const id = "0123456789abcdef0123456789abcdef";
+
 function fixture() {
     const calls = [];
     const win = { id: 7, incognito: false, type: "normal", focused: true, tabs: [] };
@@ -16,7 +18,7 @@ function fixture() {
     const get = id => win.tabs.find(tab => tab.id === id);
     const api = {
         windows: {
-            getLastFocused: async () => structuredClone(win),
+            getAll: async () => [structuredClone(win)],
             get: async id => { assert.equal(id, win.id); return structuredClone(win); },
         },
         tabs: {
@@ -39,16 +41,16 @@ function fixture() {
         },
         webNavigation: { getFrame: async ({ tabId }) => structuredClone(get(tabId)) },
     };
-    const run = args => execute(api, { id: "request", args: { browser: "brave", count: 1, ...args } });
+    const run = (args, signal) => execute(api, { id, protocol: 2, command: { browser: "brave", count: 1, ...args } }, signal);
     return { api, calls, win, run, add };
 }
 
 test("creates exactly three inactive tabs in the specified existing window", async () => {
     const { api, win, calls, run } = fixture();
-    api.windows.getLastFocused = () => { throw new Error("must not guess another window"); };
+    api.windows.getAll = () => { throw new Error("must not guess another window"); };
     const result = await run({ op: "create", count: 3, window_id: 7 });
     assert.deepEqual(calls, Array(3).fill({ windowId: 7, active: false }));
-    assert.deepEqual(result, { id: "request", code: "ok", requested: 3, completed: 3, ids: [103, 104, 105], window_id: 7 });
+    assert.deepEqual(result, { id, code: "ok", requested: 3, completed: 3, ids: [103, 104, 105], window_id: 7 });
     assert.deepEqual(win.tabs.filter(t => t.active).map(t => t.id), [31]);
 });
 
@@ -99,7 +101,7 @@ test("refuses unsafe targets, URLs, selectors and counts before mutation", async
         { op: "create", index: 1 }, { op: "switch", index: 1, direction: "next" }, { op: "close", index: 4 },
     ]) assert.notEqual((await run(args)).code, "ok");
     win.incognito = true;
-    assert.equal((await run({ op: "create" })).code, "blocked");
+    assert.equal((await run({ op: "create", window_id: 7 })).code, "blocked");
     win.incognito = false;
     win.focused = false;
     assert.equal((await run({ op: "close", count: 3 })).code, "blocked");
@@ -147,7 +149,7 @@ test("list discloses origins only; localhost requires an exact loopback name", a
     const { run, add } = fixture();
     add(34, "http://[::1]:8000/priv");
     const list = await run({ op: "list" });
-    assert.deepEqual(list.tabs[0], { index: 1, id: 31, active: true, origin: "https://example.org" });
+    assert.deepEqual(list.tabs[0], { index: 1, id: 31, window_id: 7, active: true, origin: "https://example.org" });
     const local = await run({ op: "localhost" });
     assert.deepEqual(local.tabs.map(t => t.origin), ["http://localhost:9000", "http://[::1]:8000"]);
 });
@@ -201,7 +203,6 @@ function monitors() {
         { id: 41, index: 0, windowId: 8, active: true, audible: true, url: "https://www.youtube.com/watch?v=live" },
     ] };
     const windows = [foreground, win];
-    api.windows.getLastFocused = () => { throw new Error("must not fall back to focus"); };
     api.windows.getAll = async () => structuredClone(windows);
     api.windows.get = async id => structuredClone(windows.find(w => w.id === id));
     return { ...f, foreground, windows };
@@ -214,7 +215,7 @@ test("opens two distinct repositories on the negative display, preserving both p
     const repos = ["https://github.com/example/one", "https://github.com/example/two"];
     for (const url of repos) {
         const args = { browser: "brave", op: "create", url, display: { ...left }, displays };
-        const result = await execute(api, { id: "request", args: { browser: "brave", on_display: args } });
+        const result = await execute(api, { id, protocol: 2, command: args });
         assert.equal(result.code, "ok");
         assert.equal(result.window_id, 7);
         assert.deepEqual(result.ids, [win.tabs.at(-1).id]);
@@ -303,4 +304,120 @@ test("create must observe the requested destination in the committed frame and f
         assert.equal(result.completed, 0);
         assert.deepEqual(result.ids, []);
     }
+});
+
+test("last two closes the right edge rather than the selection, and never the whole strip", async () => {
+    const { calls, run, win } = fixture();
+    assert.equal((await run({ op: "close", count: 3, direction: "last" })).code, "blocked");
+    assert.equal((await run({ op: "close", count: 2, direction: "next" })).code, "invalid");
+    assert.equal((await run({ op: "close", count: 2, index: 2, direction: "last" })).code, "invalid");
+    const result = await run({ op: "close", count: 2, direction: "last" });
+    assert.equal(result.code, "ok");
+    assert.deepEqual(calls, [[32, 33]]);
+    assert.deepEqual(result.ids, [32, 33]);
+    assert.equal(win.tabs[0].id, 31);
+});
+
+test("discovery identifies localhost in a different window and never guesses a mutation target", async () => {
+    const { run, calls, foreground } = monitors();
+    for (const args of [{ op: "close", direction: "last" }, { op: "create" }, { op: "switch", index: 2 }]) {
+        assert.equal((await run(args)).code, "ambiguous");
+    }
+    assert.deepEqual(calls, []);
+    const found = await run({ op: "localhost" });
+    assert.equal(found.window_id, 7);
+    assert.equal(found.tabs[0].id, 32);
+    foreground.tabs[0].url = "https://localhost:3000/?password=private";
+    const multiple = await run({ op: "localhost" });
+    assert.equal(multiple.window_id, null);
+    assert.deepEqual(multiple.tabs.map(tab => tab.window_id), [8, 7]);
+    assert.equal(JSON.stringify(multiple).includes("private"), false);
+    assert.equal((await run({ op: "localhost", window_id: 8 })).tabs[0].id, 41);
+});
+
+test("lost native port stops the next creation, even with no pending response", async () => {
+    const { api, run, calls } = fixture();
+    const connection = new AbortController();
+    const create = api.tabs.create;
+    api.tabs.create = async options => {
+        const created = await create(options);
+        connection.abort();
+        return created;
+    };
+    const result = await run({ op: "create", count: 3 }, connection.signal);
+    assert.notEqual(result.code, "ok");
+    assert.equal(calls.length, 1);
+});
+
+test("rejects stale envelopes and unknown selectors before any tab API call", async () => {
+    const { api, calls, run } = fixture();
+    const command = { browser: "brave", op: "create" };
+    assert.equal((await execute(api, { id, args: command })).code, "invalid");
+    assert.equal((await execute(api, { id: "", protocol: 2, command })).code, "invalid");
+    assert.equal((await run({ ...command, monitor: "left" })).code, "invalid");
+    assert.deepEqual(calls, []);
+});
+
+test("a status challenge returns only identity and never reads a tab", async () => {
+    const api = { runtime: { id: "abcdefghijklmnopabcdefghijklmnop" } };
+    const command = { browser: "chrome", op: "status" };
+    assert.deepEqual(await execute(api, { id, protocol: 2, command }),
+        { id, protocol: 2, browser: "chrome", extension_id: api.runtime.id });
+});
+
+test("an intervening navigation cannot be reported as the requested one or closed by stale index", async () => {
+    const { api, run, win, calls } = fixture();
+    const frame = api.webNavigation.getFrame;
+    api.webNavigation.getFrame = async args => {
+        const committed = await frame(args);
+        if (calls.length) win.tabs[1].pendingUrl = "https://example.org/unrelated";
+        return committed;
+    };
+    assert.equal((await run({ op: "navigate", index: 2, url: "https://example.org" })).code, "unverified");
+    assert.equal((await run({ op: "close", index: 2 })).code, "stale");
+    assert.equal(calls.length, 1);
+});
+
+test("a lost create acknowledgement does not repeat the same recent session", async () => {
+    const { api, run, calls } = fixture();
+    const session = {};
+    api.storage = { session: { get: async () => session, set: async data => Object.assign(session, data) } };
+    api.sessions = { getRecentlyClosed: async () => [{ tab: { sessionId: "a", url: "https://example.org/a" } }] };
+    const create = api.tabs.create;
+    api.tabs.create = async options => { await create(options); throw new Error("lost reply"); };
+    assert.equal((await run({ op: "reopen" })).code, "unverified");
+    assert.equal((await run({ op: "reopen" })).code, "not_found");
+    assert.equal(calls.length, 1);
+});
+
+test("a pending new tab is observed without replay; an unrelated destination never counts", async () => {
+    const { api, run, calls, win } = fixture();
+    const get = api.windows.get;
+    let reads = 0;
+    api.windows.get = async id => {
+        const snapshot = await get(id);
+        if (!reads++) Object.assign(snapshot.tabs.at(-1), { url: "", pendingUrl: "chrome://newtab/" });
+        return snapshot;
+    };
+    assert.equal((await run({ op: "create" })).code, "ok");
+    assert.equal(calls.length, 1);
+    const create = api.tabs.create;
+    api.tabs.create = async options => {
+        const result = await create(options);
+        win.tabs.at(-1).url = "https://example.org/unrelated";
+        return result;
+    };
+    assert.equal((await run({ op: "create" })).code, "unverified");
+    assert.equal(calls.length, 2);
+});
+
+test("reopen never substitutes a tab from a different known window", async () => {
+    const { api, run, calls } = fixture();
+    api.storage = { session: { get: async () => ({}) } };
+    api.sessions = { getRecentlyClosed: async () => [
+        { tab: { sessionId: "a", windowId: 8, url: "https://example.org/" } },
+        { tab: { sessionId: "b", windowId: 7, url: "https://example.net/" } },
+    ] };
+    assert.equal((await run({ op: "reopen", window_id: 7 })).code, "blocked");
+    assert.deepEqual(calls, []);
 });

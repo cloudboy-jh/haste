@@ -2,7 +2,20 @@
 //! are derived from the target and never forwarded as tool arguments.
 use super::*;
 use crate::agent::direct;
+use crate::agent::gate::Assessment;
+use crate::agent::launch::Project;
 use std::borrow::Cow;
+
+enum Binding {
+    Tool,
+    Move(crate::workspace::Display),
+    Editor(Project),
+}
+
+struct Prepared {
+    binding: Binding,
+    assessment: Assessment,
+}
 
 pub(super) enum Failure {
     Recover(String),
@@ -97,11 +110,98 @@ impl AgentRun {
         }
     }
 
+    // Validate targets and collect all approvals before the first mutation.
+    // Keep resolved identities, not names to look up again after the prompt.
+    pub(super) async fn sequence(&mut self, commands: &[Direct]) -> Result<String, Failure> {
+        if let [command] = commands {
+            let (name, args) = command.call();
+            let result = self.dispatch(name, args, true).await?;
+            return Ok(command.summary(&result)?);
+        }
+        let mut ready = Vec::with_capacity(commands.len());
+        for command in commands {
+            let (name, mut args) = command.call();
+            let binding = match self.resolve_tool(name, &mut args, true).await {
+                Ok(binding) => binding,
+                Err(Failure::Recover(note)) => {
+                    self.record_miss(name, args["count"].as_u64().unwrap_or(1) as u32, &note)
+                        .await;
+                    return Err(Failure::Recover(note));
+                }
+                Err(stop) => return Err(stop),
+            };
+            if name == "browser_tabs" {
+                if let Err(error) = crate::agent::browser::check_access(
+                    args["browser"].as_str().unwrap_or_default(),
+                    &self.settings,
+                ) {
+                    self.record_miss(
+                        name,
+                        args["count"].as_u64().unwrap_or(1) as u32,
+                        &error.message,
+                    )
+                    .await;
+                    return Err(error.into());
+                }
+            }
+            let assessment = self.gate.assess(name, &args);
+            ready.push((
+                name,
+                args,
+                Prepared {
+                    binding,
+                    assessment,
+                },
+            ));
+        }
+        for (name, args, _) in &ready {
+            if let Err(failure) = self.authorize(name, args).await {
+                if let Failure::Recover(note) = &failure {
+                    self.record_miss(name, args["count"].as_u64().unwrap_or(1) as u32, note)
+                        .await;
+                }
+                return Err(failure);
+            }
+        }
+        let mut summary = String::new();
+        for (index, (command, (name, args, prepared))) in commands.iter().zip(ready).enumerate() {
+            let result = self
+                .traced(name, args, true, Some(prepared))
+                .await
+                .and_then(|result| command.summary(&result).map_err(Failure::from));
+            let step = match result {
+                Ok(step) => step,
+                Err(Failure::Recover(note)) if index > 0 => {
+                    return Err(Failure::Recover(format!(
+                        "Verified {index} of {} steps. {note} Check the result before retrying.",
+                        commands.len()
+                    )));
+                }
+                Err(failure) => return Err(failure),
+            };
+            if !summary.is_empty() {
+                summary.push(' ');
+            }
+            summary.push_str(&step);
+        }
+        Ok(summary)
+    }
+
     pub(super) async fn dispatch(
         &mut self,
         name: &str,
         args: Value,
         direct: bool,
+    ) -> Result<String, Failure> {
+        self.traced(name, args, direct, None).await
+    }
+
+    async fn traced(
+        &mut self,
+        name: &str,
+        args: Value,
+        direct: bool,
+        prepared: Option<Prepared>,
     ) -> Result<String, Failure> {
         self.wait_running().await;
         let count = args["count"]
@@ -118,7 +218,7 @@ impl AgentRun {
             self.artifacts.clone(),
             action,
             count,
-            self.dispatch_inner(name, args, direct),
+            self.dispatch_inner(name, args, direct, prepared),
             |result| match result {
                 Ok(_) => "ok",
                 Err(Failure::Recover(note)) => crate::control::code(note),
@@ -129,15 +229,15 @@ impl AgentRun {
         .await
     }
 
-    async fn dispatch_inner(
-        &mut self,
+    async fn resolve_tool(
+        &self,
         name: &str,
-        mut args: Value,
+        args: &mut Value,
         direct: bool,
-    ) -> Result<String, Failure> {
+    ) -> Result<Binding, Failure> {
         if !self.tools.has(name)
             || name == "cdp_inspect"
-            || !self.isolated && name.starts_with("cdp_")
+            || self.isolated != name.starts_with("cdp_")
             || !direct && matches!(name, "clipboard_read" | "clipboard_write")
             || name == "run_steps" && args.get("pid").is_none()
         {
@@ -146,6 +246,21 @@ impl AgentRun {
             ));
         }
         if name == "launch_app" {
+            if args.get("project").is_some() {
+                if !direct || args["project"] != true || args["name"] != "code.exe" {
+                    return Err(Failure::Recover(
+                        "Blocked: only Haste Direct can open the configured project.".into(),
+                    ));
+                }
+                let roots = self.settings.project_roots.clone();
+                let project = tokio::task::spawn_blocking(move || Project::bind(&roots))
+                    .await
+                    .map_err(|_| {
+                        Failure::Recover("Could not identify the configured project.".into())
+                    })??;
+                desktop::application("code.exe").await?;
+                return Ok(Binding::Editor(project));
+            }
             let name = args["name"]
                 .as_str()
                 .ok_or_else(|| Failure::Recover("Name the app to open.".into()))?;
@@ -160,9 +275,8 @@ impl AgentRun {
                     "Use a monitor name, not raw window geometry.".into(),
                 ));
             }
-            desktop::browser_location(&mut args, self.context.display)?;
+            desktop::browser_location(args, self.context.display)?;
         }
-        let mut destination = None;
         if name == "native_action" {
             if args["op"] == "focus" {
                 return Err(Failure::Recover(
@@ -180,29 +294,27 @@ impl AgentRun {
                 None
             };
             if direct {
-                desktop::native_target(&mut args, &self.context).await?;
+                desktop::native_target(args, &self.context).await?;
             }
             if let Some(selector) = move_selector {
-                let mut reference = self.context.pointer_display.or(self.context.display);
-                if selector.trim().eq_ignore_ascii_case("other") {
-                    let pid = args["pid"].as_u64().unwrap_or(0) as u32;
-                    let window_id = args["window_id"].as_u64().unwrap_or(0);
-                    if pid != 0 && window_id != 0 {
-                        if let Ok(windows) =
-                            tokio::task::spawn_blocking(crate::workspace::windows).await
-                        {
-                            if let Some(win) = windows
-                                .into_iter()
-                                .find(|w| w.pid == pid && w.window_id == window_id)
-                            {
-                                reference = Some(win.display);
-                            }
-                        }
-                    }
-                }
-                destination = Some(crate::workspace::resolve_display(&selector, reference)?);
+                let display = desktop::move_destination(&selector, args, &self.context).await?;
+                return Ok(Binding::Move(display));
             }
         }
+        Ok(Binding::Tool)
+    }
+
+    async fn dispatch_inner(
+        &mut self,
+        name: &str,
+        mut args: Value,
+        direct: bool,
+        prepared: Option<Prepared>,
+    ) -> Result<String, Failure> {
+        let (binding, approval) = match prepared {
+            Some(prepared) => (prepared.binding, Some(prepared.assessment)),
+            None => (self.resolve_tool(name, &mut args, direct).await?, None),
+        };
         let mut policy = Cow::Borrowed(&args);
         let mut expected = None;
         if matches!(name, "cdp_click" | "cdp_type") {
@@ -222,8 +334,13 @@ impl AgentRun {
         } else if let Some(cua) = self.tools.cua().filter(|cua| cua.has_tool(name)) {
             cua.policy_context(name, policy.to_mut())?;
         }
-        let assessed = self.gate.assess(name, &policy);
-        self.authorize(name, &policy).await?;
+        let assessed = if let Some(assessment) = approval {
+            assessment
+        } else {
+            let assessment = self.gate.assess(name, &policy);
+            self.authorize(name, &policy).await?;
+            assessment
+        };
         let _reservation = loop {
             self.wait_running().await;
             let guard = crate::control::acquire(name, &policy).await;
@@ -282,10 +399,10 @@ impl AgentRun {
         }
         self.first_action.get_or_insert_with(Instant::now);
         self.steps.push(name.to_owned());
-        let result = if let Some(display) = destination {
-            desktop::move_window(&args, display).await?
-        } else {
-            self.tools.run(name, args).await?
+        let result = match binding {
+            Binding::Move(display) => desktop::move_window(&args, display).await?,
+            Binding::Editor(project) => crate::agent::launch::open_project(project).await?,
+            Binding::Tool => self.tools.run(name, args).await?,
         };
         if matches!(
             name,

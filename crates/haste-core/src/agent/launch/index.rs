@@ -134,6 +134,12 @@ fn protected(stem: &str) -> bool {
         || stem.ends_with("updater")
 }
 
+pub(super) fn query_key(name: &str) -> Result<String> {
+    key(name).ok_or_else(|| {
+        Error::new("Use an unprotected app name, not a path, script or command line.")
+    })
+}
+
 fn ambiguous() -> Error {
     Error::new(
         "More than one application matches. Use a unique application name or executable basename.",
@@ -201,22 +207,24 @@ impl Index {
         }
     }
 
-    pub fn resolve(&self, name: &str) -> Result<(String, String)> {
-        let name = key(name).ok_or_else(|| {
-            Error::new("Use an unprotected app name, not a path, script or command line.")
-        })?;
-        let builtin = application(&name);
-        let exe = match self.aliases.get(&name) {
+    pub(super) fn executable<'a>(&'a self, name: &'a str) -> Result<&'a str> {
+        let builtin = application(name);
+        Ok(match self.aliases.get(name) {
             Some(None) => return Err(ambiguous()),
             Some(Some(alias)) if builtin.is_some_and(|(exe, _)| exe != alias) => {
                 return Err(ambiguous())
             }
             Some(Some(alias)) => alias.as_str(),
-            None => builtin.map(|(exe, _)| exe).unwrap_or(&name),
-        };
+            None => builtin.map(|(exe, _)| exe).unwrap_or(name),
+        })
+    }
+
+    pub fn resolve(&self, name: &str) -> Result<(String, String)> {
+        let key = query_key(name)?;
+        let exe = self.executable(&key)?;
         // Keep known names usable by the grammar even on a machine without
         // that browser. Only target() authorizes a discovered image at dispatch.
-        if let Some((exe, display)) = builtin.filter(|_| !self.images.contains_key(exe)) {
+        if let Some((exe, display)) = application(exe).filter(|_| !self.images.contains_key(exe)) {
             return Ok((exe.into(), display.into()));
         }
         Ok((exe.into(), self.target(exe)?.display.clone()))

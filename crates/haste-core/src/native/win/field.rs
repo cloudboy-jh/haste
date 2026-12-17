@@ -1,24 +1,29 @@
 use super::edit::Edit;
-use super::{owner, scoped, stale, uncertain, window_id, Automation, Element, Window};
+use super::{apartment, owner, scoped, stale, uncertain, window_id, Automation, Element, Window};
 use crate::error::{Error, Result};
-use crate::native::text::{invalid_selection, Snapshot, LIMIT};
+use crate::native::text::{invalid_selection, strip_range, Snapshot, LIMIT};
 use crate::native::Field;
 use crate::storage::Settings;
 use std::time::{Duration, Instant};
-use windows::core::BSTR;
+use tokio_util::sync::CancellationToken;
+use windows::core::{BOOL, BSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{
     SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize,
     SafeArrayGetLBound, SafeArrayGetUBound,
 };
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
-    IUIAutomationTextPattern, IUIAutomationTextRange, IUIAutomationValuePattern,
-    SupportedTextSelection_None, TextPatternRangeEndpoint_End as END,
+    IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
+    IUIAutomationValuePattern, SupportedTextSelection_None, TextPatternRangeEndpoint_End as END,
     TextPatternRangeEndpoint_Start as START, TextUnit_Character, TreeScope_Descendants,
-    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_TextPatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
+    UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId, UIA_IsTextPatternAvailablePropertyId,
+    UIA_IsValuePatternAvailablePropertyId, UIA_PaneControlTypeId, UIA_TextControlTypeId,
+    UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetGUIThreadInfo, GUITHREADINFO,
@@ -45,13 +50,17 @@ pub fn focused_with(settings: &Settings) -> Result<Option<Field>> {
     })
 }
 
-pub fn insert(field: &Field, text: &str) -> Result<()> {
+pub fn insert(field: &Field, text: &str, cancel: &CancellationToken) -> Result<()> {
     if text.is_empty() || text.len() > LIMIT || text.contains('\0') {
         return Err(Error::new(
             "Provide non-empty plain text without NUL characters",
         ));
     }
-    scoped(|uia| {
+    // The caller owns a blocking worker through verification, even on cancel.
+    apartment(|uia| {
+        if !crate::workspace::interactive() {
+            return Err(changed());
+        }
         let live = Live::find(uia, &Settings::load(), Some(field))?.ok_or_else(changed)?;
         let before = live.read()?;
         if &live.capture(&before) != field {
@@ -62,7 +71,14 @@ pub fn insert(field: &Field, text: &str) -> Result<()> {
             if live.read()? != before {
                 return Err(changed());
             }
-            live.validate(uia)
+            live.validate(uia)?;
+            if !crate::workspace::interactive() {
+                return Err(changed());
+            }
+            if cancel.is_cancelled() {
+                return Err(Error::new("Dictation cancelled"));
+            }
+            Ok(())
         };
         let expected = match &live.editor {
             Editor::Native(edit) => edit.replace(&before, text, recheck)?,
@@ -87,13 +103,16 @@ pub fn insert(field: &Field, text: &str) -> Result<()> {
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 };
-                if plain.text.is_some() && result.selection != expected.selection {
+                if result.selection != expected.selection {
                     let caret = plain.caret(&expected).map_err(|_| uncertain())?;
                     live.validate(uia).map_err(|_| uncertain())?;
                     if plain.read().map_err(|_| uncertain())? != result {
                         return Err(uncertain());
                     }
-                    live.check_focus().map_err(|_| uncertain())?;
+                    live.validate(uia).map_err(|_| uncertain())?;
+                    if cancel.is_cancelled() || !crate::workspace::interactive() {
+                        return Err(uncertain());
+                    }
                     unsafe { caret.Select() }.map_err(|_| uncertain())?;
                 }
                 expected
@@ -103,7 +122,7 @@ pub fn insert(field: &Field, text: &str) -> Result<()> {
         if live.read().map_err(|_| uncertain())? != expected {
             return Err(uncertain());
         }
-        Ok(())
+        live.validate(uia).map_err(|_| uncertain())
     })
 }
 
@@ -203,37 +222,34 @@ impl Live {
         if let Some(edit) = native {
             edit.check_password()?;
         }
-        let (element, handle, kind, window_fallback) =
-            if expected.is_some_and(|f| f.window_fallback) {
-                let root = window.root(uia)?;
-                let Some(el) = find_single_edit(uia, window, &root, expected)? else {
-                    return Ok(None);
-                };
-                let handle = window.bound(uia, &el)?;
-                (el, handle, UIA_EditControlTypeId, true)
-            } else {
-                let element = unsafe { uia.GetFocusedElement() }.map_err(|_| changed())?;
-                let handle = window.bound(uia, &element)?;
-                let kind = unsafe { element.CurrentControlType() }.map_err(|_| stale())?;
-                if kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId {
-                    (element, handle, kind, false)
-                } else if kind == UIA_WindowControlTypeId && expected.is_none() {
-                    // GPU/AccessKit apps like Compi keep UIA focus on the root
-                    // window while exposing one writable Edit control for input.
-                    let Some(el) = find_single_edit(uia, window, &element, None)? else {
-                        return Ok(None);
-                    };
-                    let handle = window.bound(uia, &el)?;
-                    (el, handle, UIA_EditControlTypeId, true)
-                } else {
-                    return Ok(None);
+        let active = unsafe { uia.GetFocusedElement() }.map_err(|_| changed())?;
+        let handle = window.bound(uia, &active)?;
+        let kind = unsafe { active.CurrentControlType() }.map_err(|_| stale())?;
+        let (element, handle, window_fallback) = if kind == UIA_WindowControlTypeId {
+            // Some AccessKit providers report the root here, but still mark
+            // their focused composer. A lone *unfocused* edit is not consent.
+            if handle != hwnd {
+                return Err(changed());
+            }
+            let Some(edit) = focused_child(uia, &active)? else {
+                if native.is_some() || editor_host(pid)? {
+                    return Err(unsupported());
                 }
+                return non_editor(uia, window, focus, &active);
             };
+            let handle = window.bound(uia, &edit)?;
+            (edit, handle, true)
+        } else {
+            if native.is_none() && !plain_edit(&active, kind, pid)? {
+                return non_editor(uia, window, focus, &active);
+            }
+            (active, handle, false)
+        };
         if !unsafe { element.CurrentIsEnabled() }
             .map_err(|_| stale())?
             .as_bool()
         {
-            return Ok(None);
+            return Err(unsupported());
         }
         let id = identity(&element)?;
         if expected.is_some_and(|f| f.runtime_id != id) {
@@ -242,10 +258,7 @@ impl Live {
         let editor = match native {
             Some(edit) if handle == focus => Editor::Native(edit),
             Some(_) => return Err(changed()),
-            None if kind == UIA_EditControlTypeId => Editor::Plain(Plain::new(&element)?),
-            // Arbitrary Document controls (including browser pages) are not
-            // plain text fields. Never round-trip rich content through SetValue.
-            None => return Ok(None),
+            None => Editor::Plain(Plain::new(&element)?),
         };
         let live = Self {
             window,
@@ -271,34 +284,35 @@ impl Live {
     fn validate(&self, uia: &Automation) -> Result<()> {
         self.check_focus()?;
         unsafe {
-            if self.window_fallback {
-                if identity(&self.element)? != self.id
-                    || !self
-                        .element
-                        .CurrentIsEnabled()
-                        .map_err(|_| changed())?
-                        .as_bool()
-                    || self
-                        .element
-                        .CurrentIsOffscreen()
-                        .map_err(|_| changed())?
-                        .as_bool()
+            let active = uia.GetFocusedElement().map_err(|_| changed())?;
+            let active = if self.window_fallback {
+                if self.window.element(&active)? != self.window.hwnd
+                    || active.CurrentControlType().map_err(|_| changed())?
+                        != UIA_WindowControlTypeId
                 {
                     return Err(changed());
                 }
-                return Ok(());
+                focused_child(uia, &active)?.ok_or_else(changed)?
+            } else {
+                active
+            };
+            let handle = self.window.bound(uia, &active)?;
+            if matches!(self.editor, Editor::Plain(_)) {
+                // The default value of an unsupported IsPassword property is
+                // false. Require the provider to actually report false.
+                let password = active
+                    .GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true)
+                    .map_err(|_| super::protected())?;
+                if boolean(&password) != Some(false) {
+                    return Err(super::protected());
+                }
             }
-            let active = uia.GetFocusedElement().map_err(|_| changed())?;
-            let handle = self.window.element(&active)?;
             if !uia
                 .CompareElements(&self.element, &active)
                 .map_err(|_| changed())?
                 .as_bool()
                 || identity(&active)? != self.id
-                || !active
-                    .CurrentHasKeyboardFocus()
-                    .map_err(|_| changed())?
-                    .as_bool()
+                || !has_edit_focus(&active, self.window_fallback)?
                 || !active.CurrentIsEnabled().map_err(|_| changed())?.as_bool()
                 || active
                     .CurrentIsOffscreen()
@@ -309,7 +323,7 @@ impl Live {
                 return Err(changed());
             }
         }
-        Ok(())
+        self.check_focus()
     }
 
     fn read(&self) -> Result<Snapshot> {
@@ -331,12 +345,140 @@ impl Live {
     }
 }
 
-fn find_single_edit(
+// A negative probe authorizes command routing. In a browser the HWND can
+// stay unchanged while UIA focus moves from a button into a text field.
+fn non_editor(
     uia: &Automation,
     window: Window,
-    root: &Element,
-    expected: Option<&Field>,
-) -> Result<Option<Element>> {
+    focus: HWND,
+    original: &Element,
+) -> Result<Option<Live>> {
+    unsafe {
+        let active = uia.GetFocusedElement().map_err(|_| changed())?;
+        window.bound(uia, &active)?;
+        if !uia
+            .CompareElements(original, &active)
+            .map_err(|_| changed())?
+            .as_bool()
+            || !active
+                .CurrentHasKeyboardFocus()
+                .map_err(|_| changed())?
+                .as_bool()
+            || !active.CurrentIsEnabled().map_err(|_| changed())?.as_bool()
+            || active
+                .CurrentIsOffscreen()
+                .map_err(|_| changed())?
+                .as_bool()
+            || gui_focus(window)? != focus
+            || GetForegroundWindow() != window.hwnd
+        {
+            return Err(changed());
+        }
+    }
+    Ok(None)
+}
+
+fn editor_host(pid: u32) -> Result<bool> {
+    let name = crate::context::process_name_for_pid(pid).ok_or_else(stale)?;
+    Ok(crate::native::terminal(&name)
+        || ["Code.exe", "Code - Insiders.exe", "Cursor.exe", "Compi.exe"]
+            .iter()
+            .any(|host| name.eq_ignore_ascii_case(host)))
+}
+
+fn boolean(value: &VARIANT) -> Option<bool> {
+    unsafe {
+        let attr = &value.Anonymous.Anonymous;
+        (attr.vt == VT_BOOL).then(|| attr.Anonymous.boolVal.0 != 0)
+    }
+}
+
+/// ValuePattern alone doesn't establish editable text (e.g. a slider), and
+/// TextPattern alone doesn't authorize rewriting a rich document or terminal.
+fn plain_edit(element: &Element, kind: UIA_CONTROLTYPE_ID, pid: u32) -> Result<bool> {
+    if kind == UIA_EditControlTypeId {
+        return Ok(true);
+    }
+    if ![
+        UIA_DocumentControlTypeId,
+        UIA_CustomControlTypeId,
+        UIA_PaneControlTypeId,
+        UIA_GroupControlTypeId,
+        UIA_TextControlTypeId,
+        UIA_ComboBoxControlTypeId,
+    ]
+    .contains(&kind)
+    {
+        return Ok(false);
+    }
+    unsafe {
+        let role = element.CurrentAriaRole().map_err(|_| stale())?.to_string();
+        if matches!(role.as_str(), "textbox" | "searchbox") {
+            if kind == UIA_DocumentControlTypeId {
+                return Err(unsupported());
+            }
+            return Ok(true);
+        }
+        // In a terminal even a read-only document can be a live shell prompt.
+        if editor_host(pid)? || kind == UIA_ComboBoxControlTypeId {
+            return Err(unsupported());
+        }
+        let available = |property| {
+            let status = element
+                .GetCurrentPropertyValue(property)
+                .map_err(|_| stale())?;
+            boolean(&status).ok_or_else(unsupported)
+        };
+        if available(UIA_IsValuePatternAvailablePropertyId)? {
+            let value: IUIAutomationValuePattern = element
+                .GetCurrentPatternAs(UIA_ValuePatternId)
+                .map_err(|_| stale())?;
+            if !value.CurrentIsReadOnly().map_err(|_| stale())?.as_bool() {
+                return Err(unsupported());
+            }
+        }
+        if available(UIA_IsTextPatternAvailablePropertyId)? {
+            let text: IUIAutomationTextPattern = element
+                .GetCurrentPatternAs(UIA_TextPatternId)
+                .map_err(|_| stale())?;
+            let read_only = text
+                .DocumentRange()
+                .and_then(|doc| doc.GetAttributeValue(UIA_IsReadOnlyAttributeId))
+                .map_err(|_| unsupported())?;
+            if boolean(&read_only) != Some(true) {
+                return Err(unsupported());
+            }
+        } else if kind == UIA_DocumentControlTypeId {
+            return Err(unsupported());
+        }
+    }
+    Ok(false)
+}
+
+fn has_edit_focus(element: &Element, root_reported: bool) -> Result<bool> {
+    unsafe {
+        if element
+            .CurrentHasKeyboardFocus()
+            .map_err(|_| changed())?
+            .as_bool()
+        {
+            return Ok(true);
+        }
+        if !root_reported {
+            return Ok(false);
+        }
+        // An AccessKit root may own keyboard focus while its input exposes
+        // the active system caret. A stored selection alone isn't evidence.
+        let text: IUIAutomationTextPattern2 = element
+            .GetCurrentPatternAs(UIA_TextPattern2Id)
+            .map_err(|_| unsupported())?;
+        let mut active = BOOL(0);
+        text.GetCaretRange(&mut active).map_err(|_| unsupported())?;
+        Ok(active.as_bool())
+    }
+}
+
+fn focused_child(uia: &Automation, root: &Element) -> Result<Option<Element>> {
     unsafe {
         let condition = uia
             .CreatePropertyCondition(
@@ -348,34 +490,25 @@ fn find_single_edit(
             .FindAll(TreeScope_Descendants, &condition)
             .map_err(|_| stale())?;
         let count = found.Length().map_err(|_| stale())?;
+        if !(0..=256).contains(&count) {
+            return Err(unsupported());
+        }
+        if count == 1 {
+            // Only a candidate: validate() requires positive keyboard or caret
+            // focus on every access, after checking ownership and protection.
+            return found.GetElement(0).map(Some).map_err(|_| stale());
+        }
         let mut candidate = None;
-        for index in 0..count.min(256) {
-            let Ok(el) = found.GetElement(index) else {
-                continue;
-            };
-            if el.CurrentProcessId().ok() != Some(window.pid as i32)
-                || !el.CurrentIsEnabled().ok().is_some_and(|b| b.as_bool())
-                || el.CurrentIsOffscreen().ok().is_some_and(|b| b.as_bool())
+        for index in 0..count {
+            let el = found.GetElement(index).map_err(|_| stale())?;
+            if el.CurrentHasKeyboardFocus().map_err(|_| stale())?.as_bool()
+                && candidate.replace(el).is_some()
             {
-                continue;
+                return Err(invalid_selection());
             }
-            let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            else {
-                continue;
-            };
-            if vp.CurrentIsReadOnly().ok().is_some_and(|b| b.as_bool()) {
-                continue;
-            }
-            if let Some(target) = expected {
-                if identity(&el).ok().as_deref() == Some(target.runtime_id.as_slice()) {
-                    return Ok(Some(el));
-                }
-            } else {
-                if candidate.is_some() {
-                    return Ok(None);
-                }
-                candidate = Some(el);
-            }
+        }
+        if count != 0 && candidate.is_none() {
+            return Err(unsupported());
         }
         Ok(candidate)
     }
@@ -383,7 +516,7 @@ fn find_single_edit(
 
 struct Plain {
     value: IUIAutomationValuePattern,
-    text: Option<IUIAutomationTextPattern>,
+    text: IUIAutomationTextPattern,
 }
 
 fn range_text(range: &IUIAutomationTextRange) -> Result<String> {
@@ -413,7 +546,8 @@ impl Plain {
                 .filter(|tp| {
                     tp.SupportedTextSelection()
                         .is_ok_and(|sel| sel != SupportedTextSelection_None)
-                });
+                })
+                .ok_or_else(invalid_selection)?;
             Ok(Self { value, text })
         }
     }
@@ -433,13 +567,7 @@ impl Plain {
                 return Err(Error::new("The field is too large to verify safely"));
             }
             let value = String::from_utf16(&value).map_err(|_| unsupported())?;
-            let Some(text) = &self.text else {
-                let end = value.len();
-                return Ok(Snapshot {
-                    value,
-                    selection: end..end,
-                });
-            };
+            let text = &self.text;
             let selections = text.GetSelection().map_err(|_| invalid_selection())?;
             if selections.Length().map_err(|_| invalid_selection())? != 1 {
                 return Err(invalid_selection());
@@ -465,15 +593,15 @@ impl Plain {
     /// TextUnit_Character may mean a grapheme, Unicode scalar or UTF-16 unit.
     /// Locate the exact prefix before selecting; never guess a caret offset.
     fn caret(&self, expected: &Snapshot) -> Result<IUIAutomationTextRange> {
-        let text = self.text.as_ref().ok_or_else(invalid_selection)?;
+        let text = &self.text;
         let prefix = &expected.value[..expected.selection.start];
         unsafe {
             let document = text.DocumentRange().map_err(|_| invalid_selection())?;
-            if range_text(&document)? != expected.value {
+            if !strip_range(&expected.value, &range_text(&document)?)?.is_empty() {
                 return Err(changed());
             }
             let mut low = 0;
-            let mut high = prefix.encode_utf16().count() as i32;
+            let mut high = (prefix.encode_utf16().count() + prefix.matches('\n').count()) as i32;
             let mut count = prefix.chars().count() as i32;
             while low <= high {
                 let candidate = document.Clone().map_err(|_| invalid_selection())?;
@@ -486,14 +614,15 @@ impl Plain {
                         .map_err(|_| invalid_selection())?;
                 }
                 let actual = range_text(&candidate)?;
-                if actual == prefix {
+                let offset = expected.value.len() - strip_range(&expected.value, &actual)?.len();
+                if offset == prefix.len() {
                     let point = candidate.Clone().map_err(|_| invalid_selection())?;
                     point
                         .MoveEndpointByRange(START, &candidate, END)
                         .map_err(|_| invalid_selection())?;
                     return Ok(point);
                 }
-                if actual.len() < prefix.len() {
+                if offset < prefix.len() {
                     low = count + 1;
                 } else {
                     high = count - 1;

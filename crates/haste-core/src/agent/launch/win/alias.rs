@@ -1,17 +1,9 @@
 //! A package-scoped App Execution Alias is a Windows entry point, not the
 //! installed image. Never execute a regular file substituted in LocalAppData.
-use super::{folder, Error, Result, StoreApp, CSIDL_LOCAL_APPDATA};
+use super::{folder, StoreApp, CSIDL_LOCAL_APPDATA};
 use std::fs::{File, OpenOptions};
 use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::PathBuf;
-use windows::core::HSTRING;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER,
-    COINIT_APARTMENTTHREADED,
-};
-use windows::Win32::UI::Shell::{
-    ApplicationActivationManager, IApplicationActivationManager, AO_NOERRORUI,
-};
 use windows_sys::Win32::{
     Storage::FileSystem::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
@@ -49,31 +41,11 @@ pub(super) fn find(exe: &str, store: &StoreApp) -> Option<(PathBuf, File)> {
                 std::ptr::null_mut(),
             )
         };
-        if ok != 0
-            && bytes % 2 == 0
-            && matches_store(&data[..bytes as usize / 2], store)
-        {
+        if ok != 0 && bytes % 2 == 0 && matches_store(&data[..bytes as usize / 2], store) {
             return Some((alias, file));
         }
     }
     None
-}
-
-pub(super) fn activate(aumid: &str) -> Result<()> {
-    let aumid = HSTRING::from(aumid);
-    unsafe {
-        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let result = (|| -> windows::core::Result<()> {
-            let manager: IApplicationActivationManager =
-                CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
-            let _pid = manager.ActivateApplication(&aumid, &HSTRING::new(), AO_NOERRORUI)?;
-            Ok(())
-        })();
-        if init.is_ok() {
-            CoUninitialize();
-        }
-        result.map_err(|e| Error::new(format!("Could not activate Store application: {e}")))
-    }
 }
 
 fn eq_wide_ignore_ascii_case(wide: &[u16], expected: &str) -> bool {
@@ -125,8 +97,10 @@ mod tests {
         };
         let mut data = vec![0x1b, 0x8000, 0, 0, 3, 0];
         data.extend(
-            format!("{family}\0{family}!Spotify\0C:\\Apps\\Spotify_1\\SpotifyMigrator.exe\0\u{30}\0")
-                .encode_utf16(),
+            format!(
+                "{family}\0{family}!Spotify\0C:\\Apps\\Spotify_1\\SpotifyMigrator.exe\0\u{30}\0"
+            )
+            .encode_utf16(),
         );
         data[2] = ((data.len() - 4) * 2) as u16;
         assert!(matches_store(&data, &store));

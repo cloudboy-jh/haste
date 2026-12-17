@@ -190,11 +190,14 @@ pub(super) fn toggle(s: &PillOverlayState) -> El {
     let count = tasks.len();
     let noun = if count == 1 { "task" } else { "tasks" };
     let arrow = if s.expanded { "▴" } else { "▾" };
-    let colors = if tasks.iter().any(|task| task.approval.is_some()) {
+    let mut colors = if tasks.iter().any(|task| task.approval.is_some()) {
         (GOLD_SOFT, GOLD, GOLD_BORDER)
     } else {
         ACCENT
     };
+    if s.uses_chrome() {
+        colors.0 = OBSIDIAN_CARD;
+    }
     action(
         "pill-tasks",
         &format!("{count} {noun}  {arrow}"),
@@ -435,6 +438,37 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
         rt
+    }
+
+    #[test]
+    fn long_partials_never_crowd_out_the_hare_or_lock_or_resize_chrome_only() {
+        use ListeningStyle::{Both, Holofilm, Transcript};
+        for (style, holographic, words) in [
+            (Holofilm, true, false),
+            (Holofilm, false, false),
+            (Both, true, true),
+            (Transcript, true, true),
+        ] {
+            let mut s = PillOverlayState::new(false, PillCallbacks::default());
+            s.listening = style;
+            s.holographic = holographic;
+            s.set_pill_state(PillState::Listening {
+                locked: true,
+                partial: "Still speaking ".repeat(30),
+            });
+            let rt = runtime(s);
+            let [_, _, width, height] = rt.state.uniforms(PILL_SURFACE, 1.0).size;
+            if words {
+                assert!(width > CHROME_SIZE.0 && width <= MAX_WIDTH);
+            } else {
+                assert_eq!((width, height), CHROME_SIZE);
+            }
+            assert_eq!(rt.find("live-words-clip").is_some(), words);
+            let left = (PILL_SURFACE.0 - width) * 0.5;
+            let (hare, _) = rt.find("hare").unwrap();
+            let (lock, _) = rt.find("lock-dot").unwrap();
+            assert!(left < hare && hare < lock && lock < left + width);
+        }
     }
 
     #[test]

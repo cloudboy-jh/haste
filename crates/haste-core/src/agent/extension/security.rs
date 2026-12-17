@@ -15,6 +15,7 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenSessionId, TokenUser, OWNER_SECURITY_INFORMATION,
     SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
+use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 fn security_error() -> Error {
@@ -80,7 +81,7 @@ impl Identity {
 
     pub(super) fn pipe_name(&self, browser: &str, id: &str) -> String {
         format!(
-            r"\\.\pipe\haste-tabs-v1-{}-{}-{browser}-{id}",
+            r"\\.\pipe\haste-tabs-v2-{}-{}-{browser}-{id}",
             self.sid, self.session
         )
     }
@@ -117,8 +118,21 @@ impl Identity {
         }
     }
 
+    pub(super) fn verify_client(server: &NamedPipeServer) -> Result<()> {
+        let mut pid = 0;
+        if unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut pid) } == 0 {
+            return Err(security_error());
+        }
+        crate::agent::browser::verify_bridge_process(pid).map_err(|_| security_error())
+    }
+
     pub(super) fn verify(&self, client: &NamedPipeClient) -> Result<()> {
         // SAFETY: owner points into descriptor until it is released below.
+        let mut pid = 0;
+        if unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) } == 0 {
+            return Err(security_error());
+        }
+        crate::agent::browser::verify_bridge_process(pid).map_err(|_| security_error())?;
         unsafe {
             let mut owner = null_mut();
             let mut descriptor = null_mut();
@@ -143,4 +157,19 @@ impl Identity {
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn local_pipe_verifies_both_peers_and_allows_only_one_profile() {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let identity = Identity::current().unwrap();
+    let name = identity.pipe_name("test", &getrandom::u64().unwrap().to_string());
+    let server = identity.listen(&name).unwrap();
+    assert!(identity.listen(&name).is_err());
+    let client = ClientOptions::new().open(&name).unwrap();
+    server.connect().await.unwrap();
+    identity.verify(&client).unwrap();
+    Identity::verify_client(&server).unwrap();
 }

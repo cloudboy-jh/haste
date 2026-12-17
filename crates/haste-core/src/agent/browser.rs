@@ -42,11 +42,13 @@ impl Browser {
         }
     }
 
-    fn check_access(self) -> Result<()> {
-        let settings = crate::storage::Settings::load();
-        if !settings.browser_access {
-            return Err(unavailable(format!(
-                "Enable access to {} in Settings.",
+    fn check_access(self, settings: &crate::storage::Settings) -> Result<()> {
+        if settings.is_excluded(self.name()) {
+            return Err(Error::new(format!("blocked: {} is excluded.", self.name())));
+        }
+        if !settings.browser_access || !settings.browser.eq_ignore_ascii_case(self.name()) {
+            return Err(Error::new(format!(
+                "blocked: Enable access to {} in Settings.",
                 self.name()
             )));
         }
@@ -77,10 +79,73 @@ impl Pairing {
     }
 }
 
+pub(super) fn check_access(browser: &str, settings: &crate::storage::Settings) -> Result<()> {
+    let browser = Browser::parse(browser)?;
+    #[cfg(test)]
+    if tests::pairing(browser).is_ok() {
+        return Ok(());
+    }
+    browser.check_access(settings)
+}
+
+/// Both transports use the same live permission and revocation signal.
+pub(super) fn extension_access(browser: &str) -> Result<watch::Receiver<()>> {
+    let browser = Browser::parse(browser)?;
+    let stop = browser.pairing().stop.subscribe();
+    browser.check_access(&crate::storage::Settings::load())?;
+    Ok(stop)
+}
+
+#[cfg(windows)]
+pub(super) fn verify_browser_process(browser: &str, pid: u32) -> Result<()> {
+    owner::Owner::from_pid(pid)?.verify_browser(Browser::parse(browser)?)
+}
+
+#[cfg(windows)]
+pub(super) fn verify_bridge_process(pid: u32) -> Result<()> {
+    owner::Owner::from_pid(pid)?.verify_haste()
+}
+
+impl Pairing {
+    // Never open a new socket here: a handshake can prompt for browser consent.
+    async fn connection_status(&self) -> &'static str {
+        let Ok(mut slot) = self.socket.try_lock() else {
+            return "busy";
+        };
+        let Some(mut socket) = slot.take() else {
+            return "not connected";
+        };
+        if matches!(
+            timeout(Duration::from_secs(1), socket.probe()).await,
+            Ok(Ok(()))
+        ) {
+            *slot = Some(socket);
+            "connected"
+        } else {
+            "disconnected"
+        }
+    }
+}
+
+/// Inspect existing transports only. No tab metadata, discovery or consent.
+pub async fn status(browser: &str) -> Result<String> {
+    let selected = Browser::parse(browser)?;
+    let access = selected.check_access(&crate::storage::Settings::load());
+    let (cdp, extension) = tokio::join!(
+        selected.pairing().connection_status(),
+        super::extension::status(browser)
+    );
+    let access = match &access {
+        Ok(()) => "Access enabled",
+        Err(error) => error.message.trim_start_matches("blocked: "),
+    };
+    Ok(format!("{access} · Haste Tabs {extension} · CDP {cdp}"))
+}
+
 /// For an explicit user pairing action only, never a tool or startup hook.
 pub async fn connect(browser: &str) -> Result<String> {
     let browser = Browser::parse(browser)?;
-    browser.check_access()?;
+    browser.check_access(&crate::storage::Settings::load())?;
     let pairing = browser.pairing();
     let mut stop = pairing.stop.subscribe();
     let mut slot = pairing
@@ -107,6 +172,7 @@ pub async fn connect(browser: &str) -> Result<String> {
         _ = stop.changed() => return Err(Error::new("Browser pairing cancelled.")),
         socket = open => socket?,
     };
+    browser.check_access(&crate::storage::Settings::load())?;
     *slot = Some(socket);
     Ok(format!(
         "Connected to your existing {} session.",
@@ -177,6 +243,11 @@ impl Request<'_> {
                             && url.username().is_empty()
                             && url.password().is_none()
                             && !raw.chars().any(char::is_control)
+                            && !raw.contains('\\')
+                            && !raw.chars().any(char::is_whitespace)
+                            && raw.split_once("://").is_some_and(|(scheme, rest)| {
+                                scheme.eq_ignore_ascii_case(url.scheme()) && !rest.starts_with('/')
+                            })
                     })
                     .ok_or_else(|| Error::new("Use an HTTP or HTTPS URL without credentials."))
             })
@@ -238,7 +309,22 @@ pub async fn execute(args: &Value) -> Result<String> {
         sent: false,
         code: "cancelled",
     };
-    let result = run(args, &mut attempt).await;
+    let result = if args
+        .as_object()
+        .is_some_and(|fields| fields.values().any(Value::is_null))
+    {
+        // A null index/window must not become an unscoped background creation.
+        Err(Error::new("Invalid browser tab selector."))
+    } else {
+        run(args, &mut attempt).await
+    };
+    if result.is_ok()
+        && args["browser"] == "brave"
+        && args["op"] == "create"
+        && attempt.requested == 3
+    {
+        crate::timing::record(crate::timing::Metric::ThreeTabs, attempt.started.elapsed());
+    }
     finish(&mut attempt, result)
 }
 
@@ -291,40 +377,11 @@ async fn run(args: &Value, attempt: &mut Attempt) -> Result<String> {
     let mut stop = pairing.stop.subscribe();
     let mut slot = pairing.socket.lock().await;
     #[cfg(not(test))]
-    request.browser.check_access()?;
+    request
+        .browser
+        .check_access(&crate::storage::Settings::load())?;
     // Take the socket for the entire action. Cancellation/timeout must not
     // leave a late response or a partially flushed command for the next call.
-    #[cfg(not(test))]
-    let mut socket = {
-        let mut reused = None;
-        if let Some(mut existing) = slot.take() {
-            if matches!(
-                timeout(Duration::from_secs(2), existing.probe()).await,
-                Ok(Ok(()))
-            ) {
-                reused = Some(existing);
-            }
-        }
-        match reused {
-            Some(existing) => existing,
-            None => {
-                let open = timeout(Duration::from_secs(15), wire::open(request.browser));
-                tokio::select! {
-                    biased;
-                    _ = stop.changed() => return Err(Error::new("Browser disconnected.")),
-                    result = open => result
-                        .map_err(|_| unavailable(format!(
-                            "Timed out connecting to {}. Approve the remote debugging prompt in {} or check {}://inspect/#remote-debugging.",
-                            request.browser.name(),
-                            request.browser.name(),
-                            request.browser.name().to_ascii_lowercase()
-                        )))?
-                        .map_err(unavailable)?,
-                }
-            }
-        }
-    };
-    #[cfg(test)]
     let mut socket = slot
         .take()
         .ok_or_else(|| unavailable(format!("Connect {} in Settings.", request.browser.name())))?;

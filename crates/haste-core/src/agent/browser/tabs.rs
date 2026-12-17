@@ -2,6 +2,7 @@ use super::{display::Layout, unavailable, Attempt, Op, Request, Socket};
 use crate::error::{Error, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use url::Url;
 
 #[derive(Deserialize)]
@@ -14,6 +15,8 @@ struct Tab {
     kind: String,
     url: String,
     embedder_data: Option<Strip>,
+    #[serde(skip)]
+    window_id: i32,
 }
 
 // Recent Chromium builds publish strip metadata on `tab` targets. It is not
@@ -28,8 +31,6 @@ struct Strip {
 struct Window {
     id: i32,
     tabs: Vec<Tab>,
-    tab_windows: std::collections::HashMap<String, i32>,
-    strict_window: bool,
 }
 
 impl Window {
@@ -43,22 +44,9 @@ impl Window {
         self.tabs.iter().any(|tab| tab.target_id == id)
     }
 
-    fn window_of(&self, id: &str) -> Option<i32> {
-        self.tab_windows.get(id).copied().or_else(|| {
-            self.contains(id).then_some(self.id)
-        })
-    }
-
     fn active(&self) -> Option<&str> {
-        self.active_in(self.id)
-    }
-
-    fn active_in(&self, window_id: i32) -> Option<&str> {
         let mut selected = None;
         for tab in &self.tabs {
-            if self.window_of(&tab.target_id) != Some(window_id) {
-                continue;
-            }
             if tab.embedder_data.as_ref()?.tab_active?
                 && selected.replace(tab.target_id.as_str()).is_some()
             {
@@ -81,16 +69,17 @@ impl Window {
             .map_err(unavailable)?;
         let tabs: Vec<Tab> = serde_json::from_value(targets["targetInfos"].take())
             .map_err(|_| unavailable("Cannot identify browser tabs."))?;
-        let strict = requested.is_some() || layout.is_some();
-        let mut window = None;
-        let mut selected: Vec<Tab> = Vec::new();
-        let mut tab_windows = std::collections::HashMap::new();
-        let mut placements = std::collections::HashMap::new();
-        let mut primary_context: Option<String> = None;
-        for tab in tabs {
-            if tab.kind != "tab" || tab.target_id.is_empty() {
+        let mut ids = HashSet::with_capacity(tabs.len());
+        for tab in &tabs {
+            if tab.kind != "tab" || tab.target_id.is_empty() || !ids.insert(&tab.target_id) {
                 return Err(unavailable("Cannot verify the browser tab identities."));
             }
+        }
+        drop(ids);
+        let mut window = None;
+        let mut selected: Vec<Tab> = Vec::new();
+        let mut placements = std::collections::HashMap::new();
+        for mut tab in tabs {
             let info = socket
                 .call(
                     "Browser.getWindowForTarget",
@@ -122,82 +111,68 @@ impl Window {
                     continue;
                 }
             }
-            if strict {
-                if *window.get_or_insert(id) != id
-                    || selected
-                        .first()
-                        .is_some_and(|first| first.browser_context_id != tab.browser_context_id)
-                {
-                    return Err(unavailable(
-                        "Multiple browser windows or profiles. Choose a window using the extension.",
-                    ));
-                }
-            } else {
-                let ctx = primary_context.get_or_insert_with(|| tab.browser_context_id.clone());
-                if tab.browser_context_id != *ctx {
-                    continue;
-                }
-                window.get_or_insert(id);
+            let first = *window.get_or_insert(id);
+            if creating && first != id {
+                return Err(unavailable(
+                    "Multiple browser windows. Choose a window or display with Haste Tabs.",
+                ));
             }
-            tab_windows.insert(tab.target_id.clone(), id);
+            if selected
+                .first()
+                .is_some_and(|first| first.browser_context_id != tab.browser_context_id)
+            {
+                return Err(unavailable("Multiple browser profiles. Use Haste Tabs."));
+            }
+            tab.window_id = id;
             selected.push(tab);
         }
         if requested.is_some() && requested != window {
             return Err(Error::new("The requested browser window was not found."));
         }
         let id = window.ok_or_else(|| unavailable("No existing browser window found."))?;
-        let selected = Self {
-            id,
-            tabs: selected,
-            tab_windows,
-            strict_window: strict,
-        };
-        if creating
-            && strict
-            && (layout.is_some() || selected.has_active_metadata())
-            && selected.active().is_none()
-        {
+        let selected = Self { id, tabs: selected };
+        if creating && selected.active().is_none() {
             return Err(unavailable(
                 "Cannot verify the selected tab. Use the extension.",
             ));
         }
         if let Some(layout) = layout {
-            let current = socket
-                .call("Browser.getWindowBounds", json!({"windowId":id}))
-                .await
-                .map_err(unavailable)?;
-            if !layout.matches(&current["bounds"])? {
-                return Err(unavailable("The browser window moved to another display."));
+            for (window_id, matches) in placements {
+                if !matches {
+                    continue;
+                }
+                let current = socket
+                    .call("Browser.getWindowBounds", json!({"windowId":window_id}))
+                    .await
+                    .map_err(unavailable)?;
+                if !layout.matches(&current["bounds"])? {
+                    return Err(unavailable("The browser window moved to another display."));
+                }
             }
         }
         Ok(selected)
     }
-    fn has_active_metadata(&self) -> bool {
-        self.tabs.iter().any(|tab| {
-            tab.embedder_data
-                .as_ref()
-                .and_then(|strip| strip.tab_active)
-                .is_some()
-        })
-    }
 
     fn verify_created(&self, after: &Self, id: &str) -> Result<()> {
+        let observed: HashSet<_> = after.tabs.iter().map(|tab| &tab.target_id).collect();
         if id.is_empty()
             || self.contains(id)
             || !after.contains(id)
             || self.context() != after.context()
-            || (self.strict_window && self.id != after.id)
+            || self.id != after.id
+            || observed.len() != self.tabs.len() + 1
+            || self
+                .tabs
+                .iter()
+                .any(|tab| !observed.contains(&tab.target_id))
+            || after.tabs.iter().any(|tab| tab.window_id != self.id)
         {
             return Err(Error::new(
                 "Could not verify the new tab in the same window and profile.",
             ));
         }
-        let target_window = after.window_of(id).unwrap_or(after.id);
-        if after.active_in(target_window) == Some(id)
-            || self
-                .active_in(target_window)
-                .is_some_and(|active| after.active_in(target_window) != Some(active))
-        {
+        let selected = self.active();
+        if selected.is_none() || after.active() != selected {
             return Err(Error::new("The active tab changed during the request."));
         }
         Ok(())
@@ -206,6 +181,7 @@ impl Window {
     fn listing(&self, localhost: bool) -> Result<String> {
         let mut tabs = Vec::new();
         let mut origins = Vec::new();
+        let mut windows = HashSet::new();
         for tab in &self.tabs {
             // Do not forward titles, credentials, paths, fragments or queries
             // from the user's live session into the agent or its history.
@@ -221,7 +197,8 @@ impl Window {
                 continue;
             }
             let origin = url.map(|url| url.origin().ascii_serialization());
-            let mut entry = json!({"id":tab.target_id,"origin":origin});
+            windows.insert(tab.window_id);
+            let mut entry = json!({"id":tab.target_id,"window_id":tab.window_id,"origin":origin});
             if let Some(data) = &tab.embedder_data {
                 if let Some(index) = data.tab_strip_index.and_then(|index| index.checked_add(1)) {
                     entry["index"] = json!(index);
@@ -231,7 +208,11 @@ impl Window {
                 }
             }
             if let Some(origin) = origin {
-                origins.push(origin);
+                let position = entry["index"].as_u64().map_or_else(
+                    || format!("window {}", tab.window_id),
+                    |index| format!("window {}, tab {index}", tab.window_id),
+                );
+                origins.push(format!("{origin} ({position})"));
             }
             tabs.push(entry);
         }
@@ -254,8 +235,9 @@ impl Window {
                 if count == 1 { "tab" } else { "tabs" }
             )
         };
+        let window_id = (windows.len() == 1).then(|| windows.into_iter().next().unwrap());
         Ok(
-            json!({"completed":1,"requested":1,"window_id":self.id,"summary":summary,"tabs":tabs})
+            json!({"completed":1,"requested":1,"window_id":window_id,"summary":summary,"tabs":tabs})
                 .to_string(),
         )
     }
@@ -266,26 +248,17 @@ impl Window {
 async fn observe_created(
     socket: &mut Socket,
     before: &Window,
-    requested: Option<i32>,
     id: &str,
-    destination: Option<&Url>,
+    destination: &str,
     layout: Option<&Layout>,
 ) -> Result<Window> {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(3);
-    let expected_window = if before.strict_window {
-        Some(before.id)
-    } else {
-        requested
-    };
     loop {
-        let after = Window::inspect(socket, expected_window, true, layout).await?;
+        let after = Window::inspect(socket, Some(before.id), true, layout).await?;
         before.verify_created(&after, id)?;
-        let Some(destination) = destination else {
-            return Ok(after);
-        };
         let tab = after.tabs.iter().find(|tab| tab.target_id == id).unwrap();
-        if Url::parse(&tab.url).is_ok_and(|actual| actual == *destination) {
+        if tab.url == destination {
             return Ok(after);
         }
         if !matches!(tab.url.as_str(), "" | "about:blank") || Instant::now() >= deadline {
@@ -332,16 +305,14 @@ pub(super) async fn perform(
         let Value::String(id) = result["targetId"].take() else {
             return Err(Error::new("The browser did not identify the new tab."));
         };
-        let after = observe_created(socket, &window, request.window_id, &id, url, layout).await?;
+        let after = observe_created(socket, &window, &id, destination, layout).await?;
         let verified = created
             .iter()
             .filter(|prior| {
-                after.tabs.iter().any(|tab| {
-                    tab.target_id == **prior
-                        && url.is_none_or(|expected| {
-                            Url::parse(&tab.url).is_ok_and(|actual| actual == *expected)
-                        })
-                })
+                after
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.target_id == **prior && tab.url == destination)
             })
             .count();
         if verified != created.len() {
@@ -378,6 +349,7 @@ mod tests {
             url: url.into(),
             browser_context_id: "ctx".into(),
             kind: "tab".into(),
+            window_id: 5,
             embedder_data: Some(Strip {
                 tab_strip_index: None,
                 tab_active: Some(active),
@@ -390,8 +362,6 @@ mod tests {
         let before = Window {
             id: 5,
             tabs: vec![tab("A", "about:blank", true)],
-            tab_windows: std::collections::HashMap::from([("A".into(), 5)]),
-            strict_window: true,
         };
         let mut after = Window {
             id: 5,
@@ -399,8 +369,6 @@ mod tests {
                 tab("A", "about:blank", true),
                 tab("B", "about:blank", false),
             ],
-            tab_windows: std::collections::HashMap::from([("A".into(), 5), ("B".into(), 5)]),
-            strict_window: true,
         };
         assert!(before.verify_created(&after, "A").is_err());
         assert!(before.verify_created(&after, "C").is_err());
@@ -416,8 +384,8 @@ mod tests {
 
     #[test]
     fn local_tabs_match_origins_only_and_never_disclose_private_urls() {
-        let window = Window {
-            id: 7,
+        let mut window = Window {
+            id: 5,
             tabs: vec![
                 tab("A", "http://localhost:3000/private?secret=1#abc", true),
                 tab("B", "https://localhost.example.com/localhost", false),
@@ -425,13 +393,14 @@ mod tests {
                 tab("D", "https://username:secret@127.0.0.1/private", false),
                 tab("E", "file:///private", false),
             ],
-            tab_windows: std::collections::HashMap::new(),
-            strict_window: false,
         };
+        window.tabs[2].window_id = 9;
         let local: Value = serde_json::from_str(&window.listing(true).unwrap()).unwrap();
+        assert!(local["window_id"].is_null());
+        assert_eq!(local["tabs"][1]["window_id"], 9);
         assert_eq!(
             local["summary"],
-            "Found http://localhost:3000, http://[::1]:8080, https://127.0.0.1"
+            "Found http://localhost:3000 (window 5), http://[::1]:8080 (window 9), https://127.0.0.1 (window 5)"
         );
         let all = window.listing(false).unwrap();
         for term in ["username", "secret", "private", "#abc"] {
@@ -440,30 +409,27 @@ mod tests {
     }
 
     #[test]
-    fn unconstrained_creation_allows_multiple_windows_in_the_same_profile() {
+    fn rejects_relocated_new_tabs_and_unrelated_strip_changes() {
         let before = Window {
             id: 5,
             tabs: vec![
                 tab("A", "about:blank", true),
-                tab("B", "about:blank", true),
+                tab("B", "about:blank", false),
             ],
-            tab_windows: std::collections::HashMap::from([("A".into(), 5), ("B".into(), 9)]),
-            strict_window: false,
         };
-        let after = Window {
+        let mut after = Window {
             id: 5,
             tabs: vec![
                 tab("A", "about:blank", true),
-                tab("B", "about:blank", true),
+                tab("B", "about:blank", false),
                 tab("C", "about:blank", false),
             ],
-            tab_windows: std::collections::HashMap::from([
-                ("A".into(), 5),
-                ("B".into(), 9),
-                ("C".into(), 9),
-            ]),
-            strict_window: false,
         };
         assert!(before.verify_created(&after, "C").is_ok());
+        after.tabs[2].window_id = 9;
+        assert!(before.verify_created(&after, "C").is_err());
+        after.tabs[2].window_id = 5;
+        after.tabs[1].target_id = "unrelated".into();
+        assert!(before.verify_created(&after, "C").is_err());
     }
 }

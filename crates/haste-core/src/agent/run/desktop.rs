@@ -6,7 +6,7 @@ use futures_util::stream;
 
 pub(super) async fn application(name: &str) -> Result<String, Failure> {
     let name = name.to_owned();
-    let (exe, _) = tokio::task::spawn_blocking(move || launch::resolve(&name))
+    let exe = tokio::task::spawn_blocking(move || launch::resolve_target(&name))
         .await
         .map_err(|_| Failure::Recover("Application discovery failed.".into()))??;
     Ok(exe)
@@ -122,7 +122,29 @@ pub(super) async fn native_target(
     Ok(())
 }
 
-fn interrupted(failure: Failure) -> RunOutcome {
+pub(super) async fn move_destination(
+    selector: &str,
+    args: &Value,
+    context: &WindowContext,
+) -> Result<workspace::Display, Failure> {
+    // "Here" means the pointer at capture, never the foreground app or primary
+    // monitor. "Other" is relative to the actual source window.
+    let reference = if selector.trim().eq_ignore_ascii_case("other") {
+        let pid = args["pid"].as_u64();
+        let window_id = args["window_id"].as_u64();
+        tokio::task::spawn_blocking(workspace::windows)
+            .await
+            .map_err(|_| Error::new("Could not identify the source display."))?
+            .iter()
+            .find(|w| Some(u64::from(w.pid)) == pid && Some(w.window_id) == window_id)
+            .map(|w| w.display)
+    } else {
+        context.pointer_display
+    };
+    Ok(workspace::resolve_display(selector, reference)?)
+}
+
+pub(super) fn interrupted(failure: Failure) -> RunOutcome {
     match failure {
         Failure::Stop(outcome) => outcome,
         Failure::Steer(_) => RunOutcome::Cancelled,
@@ -141,8 +163,9 @@ impl AgentRun {
                 Ok(exe) => exe,
                 Err(Failure::Recover(note)) => {
                     self.record_miss("launch_app", 1, &note).await;
-                    failures.push(format!("{name}: {note}"));
-                    continue;
+                    return RunOutcome::Stuck {
+                        note: format!("{name}: {note} Nothing was opened."),
+                    };
                 }
                 Err(e) => return interrupted(e),
             };
@@ -154,11 +177,14 @@ impl AgentRun {
             }
             let args = json!({"name":exe});
             let assessed = self.gate.assess("launch_app", &args);
-            match self.authorize("launch_app", &args).await {
-                Ok(()) => prepared.push((args, assessed)),
+            prepared.push((args, assessed));
+        }
+        for (args, _) in &prepared {
+            match self.authorize("launch_app", args).await {
+                Ok(()) => {}
                 Err(Failure::Recover(note)) => {
                     self.record_miss("launch_app", 1, &note).await;
-                    failures.push(format!("{name}: {note}"));
+                    return RunOutcome::Stuck { note };
                 }
                 Err(e) => return interrupted(e),
             }
@@ -240,7 +266,7 @@ impl AgentRun {
         }
     }
 
-    async fn record_miss(&self, action: &str, count: u32, message: &str) {
+    pub(super) async fn record_miss(&self, action: &str, count: u32, message: &str) {
         crate::control::trace(
             self.artifacts.clone(),
             action,

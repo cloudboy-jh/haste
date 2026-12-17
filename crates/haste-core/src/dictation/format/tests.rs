@@ -101,3 +101,58 @@ async fn malformed_terms_cannot_erase_or_inject_control_characters() {
     );
     assert!(!valid_text("truncated\0speech"));
 }
+
+#[tokio::test]
+async fn developer_phrases_are_bounded_and_personal_spelling_wins() {
+    let options = settings("smart", &["git hub=GHE"]);
+    assert_eq!(
+        prepare(
+            "git hub comma v s code and type script use the a p i",
+            (None, None),
+            &options,
+        )
+        .await,
+        "GHE, VS Code and TypeScript use the API"
+    );
+    assert_eq!(
+        prepare(
+            "api_key apiary https://github.com/period api.json --comma",
+            (None, None),
+            &options,
+        )
+        .await,
+        "api_key apiary https://github.com/period api.json --comma"
+    );
+    let polished = settings("polished", &[]);
+    assert_eq!(prepare("n p m", (None, None), &polished).await, "npm.");
+}
+
+#[tokio::test]
+async fn a_dictated_command_keeps_case_spacing_and_arguments() {
+    for mode in ["smart", "polished"] {
+        let options = settings(mode, &["status=state"]);
+        for text in [
+            "git status --short",
+            "cargo test  -- api",
+            "npm run build",
+            "curl https://example.org/period",
+            r#".\tool.exe --name "new line""#,
+        ] {
+            assert_eq!(prepare(text, (None, None), &options).await, text);
+        }
+    }
+}
+
+#[tokio::test]
+async fn short_spoken_punctuation_does_not_echo_asr_marks() {
+    let options = settings("smart", &[]);
+    for (raw, expected) in [
+        ("Really? question mark.", "Really?"),
+        ("yes! exclamation point.", "yes!"),
+        ("open paren hello close paren semi colon", "(hello);"),
+        ("wait, ellipsis.", "wait..."),
+        ("c plus plus comma c sharp", "C++, C#"),
+    ] {
+        assert_eq!(prepare(raw, (None, None), &options).await, expected);
+    }
+}

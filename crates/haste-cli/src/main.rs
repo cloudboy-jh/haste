@@ -15,7 +15,7 @@ use haste_core::hotkey::{parse_chord, Hotkeys};
 use haste_core::overlay::ConsoleOverlay;
 use haste_core::session::{self, SessionDeps};
 use haste_core::storage::{DevArtifacts, HistoryStore, ProviderKind, Settings};
-use haste_core::voice::{ensure_model_downloaded, model_status, LocalVoiceEngine};
+use haste_core::voice::{self, ensure_model_downloaded, model_status, LocalVoiceEngine};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -26,7 +26,7 @@ mod doctor;
 #[command(
     name = "haste",
     version,
-    about = "Voice-driven dev companion (Skydive for developers): holographic Rune pill, embedded Parakeet STT, direct CDP/Compi control, Cua Driver fallback"
+    about = "Voice control for developers: on-device dictation, local commands and background tasks"
 )]
 struct Cli {
     /// Machine-readable JSON output
@@ -71,7 +71,7 @@ enum Cmd {
         #[command(subcommand)]
         action: AuthCmd,
     },
-    /// Manage the on-device Parakeet speech model
+    /// Manage Haste Voice (on-device NVIDIA Parakeet)
     Model {
         #[command(subcommand)]
         action: ModelCmd,
@@ -99,8 +99,12 @@ enum AuthCmd {
 
 #[derive(Subcommand)]
 enum ModelCmd {
-    /// Download Parakeet Unified English (~650 MB Q8_0 GGUF) for offline voice
+    /// Reuse or download NVIDIA Parakeet Unified English (731 MB Q8_0 GGUF)
     Download,
+    /// Validate and use a local GGUF file without copying it
+    Locate { path: PathBuf },
+    /// Forget a manual selection and rediscover local models
+    Automatic,
     /// Show speech model install status and path
     Status,
 }
@@ -119,7 +123,15 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.cmd {
         Cmd::ExtensionInstall { id, browser } => {
-            haste_core::agent::extension::install(&id, &browser)
+            haste_core::agent::extension::install(&id, &browser).map(|()| {
+                if cli.json {
+                    println!("{}", json!({"ok": true, "browser": browser}));
+                } else {
+                    println!(
+                        "Paired Haste Tabs for {browser}. Reload the extension in that profile."
+                    );
+                }
+            })
         }
         // `App` owns the main thread for Rune/winit's native event loop.
         Cmd::App { settings } => haste_ui::run_desktop_app(settings),
@@ -295,22 +307,28 @@ async fn cmd_model(json_out: bool, action: ModelCmd) -> Result<()> {
                     json!({ "ok": true, "path": path.display().to_string() })
                 );
             } else {
-                println!("Parakeet Unified English ready at {}", path.display());
+                println!("Haste Voice ready at {}", path.display());
             }
         }
-        ModelCmd::Status => {
-            let st = model_status();
+        action => {
+            let st = match action {
+                ModelCmd::Locate { path } => voice::locate_model(&path)?,
+                ModelCmd::Automatic => voice::use_automatic_model()?,
+                ModelCmd::Status => model_status(),
+                ModelCmd::Download => unreachable!(),
+            };
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&st).unwrap());
+                let mut value = json!(st);
+                value["engine"] = json!(voice::ENGINE_NAME);
+                value["engine_version"] = json!(voice::ENGINE_VERSION);
+                println!("{value}");
             } else {
+                let state = if st.installed { "ready" } else { "unavailable" };
                 println!(
-                    "{}: {} ({})",
+                    "Haste Voice {}: {state} · {} · {} ({})",
+                    voice::ENGINE_VERSION,
                     st.name,
-                    if st.installed {
-                        "installed"
-                    } else {
-                        "not downloaded"
-                    },
+                    st.source,
                     st.path
                 );
             }
@@ -357,6 +375,9 @@ async fn cmd_run(
     let gate = Arc::new(DefaultGate::from_settings(&settings));
     let overlay = Arc::new(ConsoleOverlay::new(json_out));
     let voice = Arc::new(LocalVoiceEngine::new(settings.microphone.clone()));
+    if model_status().installed {
+        voice.warm_up().await?;
+    }
     let history = Arc::new(HistoryStore::default_store());
 
     let (hotkeys, rx) = Hotkeys::spawn_configured(&talk, &kill, &settings)?;
@@ -379,7 +400,7 @@ async fn cmd_run(
             kill.label(),
             tools.specs().len()
         );
-        println!("haste: standalone Parakeet voice; Ctrl+C to quit");
+        println!("haste: Haste Voice (NVIDIA Parakeet, on device); Ctrl+C to quit");
     }
 
     let deps = SessionDeps {

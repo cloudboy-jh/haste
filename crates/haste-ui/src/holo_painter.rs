@@ -10,7 +10,8 @@ pub struct HoloUniforms {
     pub size: [f32; 4],
     /// `[center_x, center_y, corner_radius, scale]`.
     pub geom: [f32; 4],
-    /// `[phase_rad, voice_level, holographic, emphasis]`.
+    /// `[clock, response, finish, emphasis]`. Flat (0) and foil (1) use
+    /// radians and voice level; Soft flow (2) uses time and illumination.
     pub anim: [f32; 4],
     /// Continuous weights for working, approval, pearl and error. The
     /// remaining weight is listening, including while changing modes.
@@ -52,7 +53,14 @@ impl HoloPainter {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("haste-holo-pill"),
             source: wgpu::ShaderSource::Wgsl(
-                concat!(include_str!("foil.wgsl"), "\n", include_str!("holo.wgsl")).into(),
+                concat!(
+                    include_str!("foil.wgsl"),
+                    "\n",
+                    include_str!("soft_flow.wgsl"),
+                    "\n",
+                    include_str!("holo.wgsl"),
+                )
+                .into(),
             ),
         });
 

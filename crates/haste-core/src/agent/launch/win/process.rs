@@ -17,9 +17,9 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowPlacement,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowPlacement, SetWindowPos,
-    GWL_EXSTYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowPlacement,
+    GWL_EXSTYLE, GW_OWNER, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT,
+    WS_EX_TOOLWINDOW,
 };
 
 fn session(pid: u32) -> Option<u32> {
@@ -92,6 +92,7 @@ pub(super) enum Presence {
     Window,
     Minimized,
     Background,
+    Multiple,
 }
 
 #[cfg(test)]
@@ -124,16 +125,6 @@ fn inspect(exe: &str, path: &Path) -> Result<Option<(Presence, Option<HWND>)>> {
     if search.pids.is_empty() {
         return Ok(None);
     }
-    // A launch can surface an owned dialog or tool window, not just its
-    // main window. Check the actual target process, not unrelated focus changes.
-    let foreground = unsafe { GetForegroundWindow() };
-    if !foreground.is_null() {
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(foreground, &mut pid) };
-        if search.pids.contains(&pid) {
-            return Ok(Some((Presence::Window, Some(foreground))));
-        }
-    }
     unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> i32 {
         // EnumWindows is synchronous; data remains valid through each callback.
         unsafe {
@@ -147,35 +138,42 @@ fn inspect(exe: &str, path: &Path) -> Result<Option<(Presence, Option<HWND>)>> {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
             if search.pids.contains(&pid) {
-                if IsIconic(hwnd) == 0 {
-                    search.found = Presence::Window;
-                    search.hwnd = Some(hwnd);
+                if search.hwnd.is_some() {
+                    search.found = Presence::Multiple;
+                    search.hwnd = None;
                     return 0;
                 }
-                search.found = Presence::Minimized;
-                search.hwnd.get_or_insert(hwnd);
+                search.found = if IsIconic(hwnd) == 0 {
+                    Presence::Window
+                } else {
+                    Presence::Minimized
+                };
+                search.hwnd = Some(hwnd);
             }
             1
         }
     }
     let enumerated = unsafe { EnumWindows(Some(visit), (&mut search as *mut Search) as LPARAM) };
-    if enumerated == 0 && search.found != Presence::Window {
+    if enumerated == 0 && search.found != Presence::Multiple {
         return Err(Error::new("Could not verify the application's windows."));
     }
     Ok(Some((search.found, search.hwnd)))
 }
 
-fn raise_no_activate(hwnd: HWND) {
-    if unsafe { GetForegroundWindow() } == hwnd {
-        return;
+fn check_focus(before: HWND, exe: &str) -> Result<()> {
+    let current = unsafe { GetForegroundWindow() };
+    if before != current && !current.is_null() {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(current, &mut pid) };
+        if crate::context::process_name_for_pid(pid)
+            .is_some_and(|name| name.eq_ignore_ascii_case(exe))
+        {
+            return Err(Error::new(
+                "uncertain: the application took focus. No further action was taken.",
+            ));
+        }
     }
-    // Toggle topmost with SWP_NOACTIVATE so the window surfaces above other
-    // normal windows without taking keyboard focus.
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-    unsafe {
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-    }
+    Ok(())
 }
 
 fn restore_no_activate(hwnd: HWND) -> bool {
@@ -191,7 +189,9 @@ fn restore_no_activate(hwnd: HWND) -> bool {
     unsafe { SetWindowPlacement(hwnd, &placement) != 0 }
 }
 
-fn unminimize(hwnd: HWND, label: &str) -> Result<String> {
+fn unminimize(hwnd: HWND, exe: &str, app: &App) -> Result<String> {
+    let label = &app.display;
+    let before = unsafe { GetForegroundWindow() };
     if !crate::workspace::interactive() {
         return Err(Error::new("Unlock Windows before opening an application."));
     }
@@ -202,33 +202,38 @@ fn unminimize(hwnd: HWND, label: &str) -> Result<String> {
     while unsafe { IsIconic(hwnd) } != 0 && start.elapsed() < Duration::from_secs(1) {
         std::thread::sleep(Duration::from_millis(25));
     }
-    raise_no_activate(hwnd);
+    check_focus(before, exe)?;
+    if inspect(exe, &app.path)? != Some((Presence::Window, Some(hwnd))) {
+        return Err(Error::new(format!(
+            "unverified: couldn't confirm {label}'s restored window."
+        )));
+    }
     Ok(format!("Opened {label}."))
 }
 
-fn show_existing(hwnd: Option<HWND>, label: &str) -> String {
-    if let Some(hwnd) = hwnd {
-        if crate::workspace::interactive() {
-            raise_no_activate(hwnd);
-        }
+fn existing(exe: &str, app: &App, seen: Presence, hwnd: Option<HWND>) -> Result<String> {
+    match (seen, hwnd) {
+        (Presence::Window, _) => Ok(format!("{} is already open.", app.display)),
+        (Presence::Minimized, Some(hwnd)) => unminimize(hwnd, exe, app),
+        (Presence::Background, _) => Ok(format!(
+            "{} is already running in the background.",
+            app.display
+        )),
+        (Presence::Multiple, _) => Err(Error::new(format!(
+            "ambiguous: multiple {} windows are open. Choose one window.",
+            app.display
+        ))),
+        _ => Err(Error::new(format!(
+            "{} is running in the background, but there is no window to restore.",
+            app.display
+        ))),
     }
-    format!("Showed {label} (already running).")
 }
 
 pub(super) fn open(exe: &str, app: &App) -> Result<String> {
     let label = &app.display;
-    let mut was_background = false;
-    match inspect(exe, &app.path)? {
-        Some((Presence::Window, hwnd)) => {
-            return Ok(show_existing(hwnd, label));
-        }
-        Some((Presence::Minimized, Some(hwnd))) => {
-            return unminimize(hwnd, label);
-        }
-        Some((Presence::Background, _)) | Some((Presence::Minimized, None)) => {
-            was_background = true;
-        }
-        None => {}
+    if let Some((seen, hwnd)) = inspect(exe, &app.path)? {
+        return existing(exe, app, seen, hwnd);
     }
     // Keep the verified image open without write/delete sharing through
     // CreateProcess. Recheck in case a window appeared before spawning.
@@ -237,65 +242,37 @@ pub(super) fn open(exe: &str, app: &App) -> Result<String> {
         .store
         .as_ref()
         .and_then(|store| super::alias::find(exe, store));
-    match inspect(exe, &app.path)? {
-        Some((Presence::Window, hwnd)) => {
-            return Ok(show_existing(hwnd, label));
-        }
-        Some((Presence::Minimized, Some(hwnd))) => {
-            return unminimize(hwnd, label);
-        }
-        _ => {}
+    if let Some((seen, hwnd)) = inspect(exe, &app.path)? {
+        return existing(exe, app, seen, hwnd);
     }
     if !crate::workspace::interactive() {
         return Err(Error::new("Unlock Windows before starting an application."));
     }
-    // Store apps cannot be launched directly from WindowsApps. Prefer a
-    // verified App Execution Alias, falling back to AUMID activation.
+    let before = unsafe { GetForegroundWindow() };
+    // AUMID activation has no no-activate contract. Never use it as a fallback.
     if let Some((entry, _alias_file)) = alias {
         spawn(&entry, Mode::Launch)?;
-    } else if let Some(store) = &app.store {
-        super::alias::activate(&store.aumid)?;
+    } else if app.store.is_some() {
+        return Err(Error::new(format!(
+            "unavailable: enable the App Execution Alias for {label} in Windows to start it without activation."
+        )));
     } else {
         spawn(&app.path, Mode::Launch)?;
     }
     drop(file);
 
-    // Successful launch is not proof of a running window. Wait through startup,
-    // PID handoff, or single-instance tray wakeup; never steal focus.
+    // Observe startup and PID handoff without issuing another launch.
     let start = Instant::now();
     let mut since = None;
-    let mut restored = false;
-    let timeout = if was_background {
-        Duration::from_secs(5)
-    } else {
-        Duration::from_secs(10)
-    };
     loop {
         std::thread::sleep(Duration::from_millis(100));
+        check_focus(before, exe)?;
         if let Some((seen, hwnd)) = inspect(exe, &app.path)? {
             match seen {
-                Presence::Window => {
-                    if let Some(hwnd) = hwnd {
-                        raise_no_activate(hwnd);
-                    }
-                    return Ok(format!("Opened {label}."));
-                }
-                Presence::Minimized => {
-                    if let Some(hwnd) = hwnd.filter(|_| !restored) {
-                        restored = restore_no_activate(hwnd);
-                    } else if since.get_or_insert_with(Instant::now).elapsed()
-                        >= Duration::from_millis(500)
-                    {
-                        return Ok(format!("Opened {label}."));
-                    }
-                }
+                Presence::Window => return Ok(format!("Opened {label}.")),
+                Presence::Minimized | Presence::Multiple => return existing(exe, app, seen, hwnd),
                 Presence::Background => {
-                    let settle = if was_background {
-                        Duration::from_secs(4)
-                    } else {
-                        Duration::from_secs(2)
-                    };
-                    if since.get_or_insert_with(Instant::now).elapsed() >= settle {
+                    if since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
                         return Ok(format!("Started {label} in the background."));
                     }
                 }
@@ -303,13 +280,75 @@ pub(super) fn open(exe: &str, app: &App) -> Result<String> {
         } else {
             since = None;
         }
-        if start.elapsed() >= timeout {
-            if was_background {
-                return Ok(format!("{label} is running in the background."));
-            }
+        if start.elapsed() >= Duration::from_secs(10) {
             return Err(Error::new(format!(
                 "Started {label}, but couldn't verify a running process within 10 seconds."
             )));
         }
     }
+}
+
+pub(super) fn open_project(app: &App, project: &super::super::Project) -> Result<String> {
+    const EXE: &str = "code.exe";
+    if app.store.is_some() {
+        return Err(Error::new(
+            "Install desktop VS Code to open a local project.",
+        ));
+    }
+    let folder = project
+        .path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| Error::new("Cannot identify the project folder."))?;
+    let _image = trust::verify(EXE, app)?;
+    // Reject a conflicting image before invoking Code's single-instance handoff.
+    inspect(EXE, &app.path)?;
+    let editor_windows = || {
+        crate::workspace::windows()
+            .into_iter()
+            .filter(|w| w.process_name.eq_ignore_ascii_case(EXE))
+    };
+    let matches_project = |window: &crate::workspace::Window| {
+        let mut title = [0u16; 1024];
+        let n = unsafe {
+            GetWindowTextW(
+                window.window_id as HWND,
+                title.as_mut_ptr(),
+                title.len() as i32,
+            )
+        };
+        n > 0
+            && (n as usize) < title.len() - 1
+            && String::from_utf16(&title[..n as usize])
+                .is_ok_and(|s| super::super::project::code_title_matches(&s, folder))
+    };
+    let previous: Vec<_> = editor_windows().collect();
+    if previous.iter().any(matches_project) {
+        return Err(Error::new(
+            "A VS Code window already has that project name. No duplicate was opened.",
+        ));
+    }
+    project.revalidate(&crate::storage::Settings::load().project_roots)?;
+    if !crate::workspace::interactive() {
+        return Err(Error::new("Unlock Windows before opening a project."));
+    }
+    let before = unsafe { GetForegroundWindow() };
+    spawn(&app.path, Mode::Project(&project.path))?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(150));
+        check_focus(before, EXE)?;
+        let mut matching = editor_windows()
+            .filter(|w| !previous.iter().any(|p| p.window_id == w.window_id) && matches_project(w));
+        if let Some(window) = matching.next() {
+            if matching.next().is_some()
+                || !image(window.pid, &mut [0u16; 32768])
+                    .is_some_and(|path| path.as_os_str().eq_ignore_ascii_case(&app.path))
+            {
+                break;
+            }
+            return Ok("Opened the configured project in VS Code.".into());
+        }
+    }
+    Err(Error::new("unverified: couldn't confirm the project in a new VS Code window. Check the editor before retrying."))
 }

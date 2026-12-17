@@ -21,6 +21,7 @@ pub mod skills;
 pub mod sound;
 pub mod storage;
 pub mod system;
+pub mod timing;
 pub mod voice;
 pub mod which;
 pub mod workspace;
@@ -52,5 +53,14 @@ pub fn system_profile(settings: &storage::Settings) -> Vec<(String, String)> {
         "Repositories indexed".into(),
         projects::count(settings).to_string(),
     ));
+    for sample in timing::summary() {
+        rows.push((
+            sample.label.to_owned(),
+            format!(
+                "Median {:.1} ms · p95 {:.1} ms · {} samples this session",
+                sample.median_ms, sample.p95_ms, sample.count
+            ),
+        ));
+    }
     rows
 }

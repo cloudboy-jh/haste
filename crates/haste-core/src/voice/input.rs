@@ -3,7 +3,7 @@
 
 use crate::error::{Error, Result};
 use cpal::traits::{DeviceTrait, HostTrait};
-use cpal::{Device, DeviceDescription, DeviceId, Host, InterfaceType};
+use cpal::{Device, DeviceDescription, DeviceId, DeviceType, Host, InterfaceType};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Transport {
@@ -21,6 +21,8 @@ fn bluetooth_hint(value: &str) -> bool {
         "handsfree",
         "hands‑free",
         "airpods",
+        "hands_free",
+        "hands–free",
         "bthhf",
         "bthle",
         "bthenum",
@@ -88,6 +90,7 @@ fn transport(id: &DeviceId, desc: &DeviceDescription) -> Transport {
         || [
             Some(desc.name()),
             desc.driver(),
+            desc.manufacturer(),
             desc.address(),
             Some(id.id()),
         ]
@@ -119,7 +122,20 @@ struct Input<T> {
     name: String,
     id: DeviceId,
     transport: Transport,
+    kind: DeviceType,
     device: T,
+}
+
+impl<T> Input<T> {
+    fn wired_microphone(&self) -> bool {
+        // Stereo Mix, line-in and digital passthrough can live on the very
+        // same hardware as a microphone. Don't automatically pick those.
+        self.transport == Transport::Wired
+            && matches!(
+                self.kind,
+                DeviceType::Microphone | DeviceType::Headset | DeviceType::Handset
+            )
+    }
 }
 
 fn inputs(host: &Host) -> Result<Vec<Input<Device>>> {
@@ -136,6 +152,7 @@ fn inputs(host: &Host) -> Result<Vec<Input<Device>>> {
             Some(Input {
                 name: desc.name().to_owned(),
                 transport: transport(&id, &desc),
+                kind: desc.device_type(),
                 id,
                 device,
             })
@@ -155,17 +172,23 @@ pub(super) fn names() -> Vec<String> {
     names
 }
 
-pub(super) fn open_target(preferred: Option<&str>, avoid_bluetooth: bool) -> Result<Device> {
+pub(super) fn open_target(
+    preferred: Option<&str>,
+    avoid_bluetooth: bool,
+) -> Result<(Device, String)> {
     let host = cpal::default_host();
+    let mut devices = inputs(&host)?;
+    // Resolve afresh for each hold or preview. Never pass CPAL's roaming
+    // default handle to the stream, even when avoidance is switched off.
     let default = if preferred.is_none() {
         host.default_input_device()
             .and_then(|device| device.id().ok())
     } else {
         None
     };
-    let mut devices = inputs(&host)?;
     let index = select(&devices, preferred, default.as_ref(), avoid_bluetooth)?;
-    Ok(devices.swap_remove(index).device)
+    let input = devices.swap_remove(index);
+    Ok((input.device, input.name))
 }
 
 fn select<T>(
@@ -181,7 +204,35 @@ fn select<T>(
             Some(name) => input.name.eq_ignore_ascii_case(name),
             None => Some(&input.id) == default,
         });
-    let Some((index, input)) = matches.next() else {
+    let selected = matches.next();
+    if matches.next().is_some() {
+        return Err(Error::with_fix(
+            "Multiple microphones match the selection",
+            "rename the inputs in Windows or choose a unique microphone in Settings",
+        ));
+    }
+    let unique = |candidate: &Input<T>| {
+        inputs
+            .iter()
+            .filter(|input| input.name.eq_ignore_ascii_case(&candidate.name))
+            .count()
+            == 1
+    };
+    if preferred.is_none()
+        && avoid_bluetooth
+        && selected.is_none_or(|(_, input)| input.transport != Transport::Wired)
+    {
+        let mut wired = inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, input)| input.wired_microphone());
+        if let (Some((index, candidate)), None) = (wired.next(), wired.next()) {
+            if unique(candidate) {
+                return Ok(index);
+            }
+        }
+    }
+    let Some((index, input)) = selected else {
         return Err(Error::with_fix(
             match preferred {
                 Some(name) => format!("Microphone “{name}” is unavailable"),
@@ -190,36 +241,19 @@ fn select<T>(
             "reconnect it or choose another microphone in Settings",
         ));
     };
-    if matches.next().is_some() {
-        return Err(Error::with_fix(
-            "Multiple microphones match the selection",
-            "rename the inputs in Windows or choose a unique microphone in Settings",
-        ));
-    }
     if avoid_bluetooth && input.transport != Transport::Wired {
-        if preferred.is_none() && input.transport == Transport::Bluetooth {
-            let mut wired = inputs
-                .iter()
-                .enumerate()
-                .filter(|(_, other)| other.transport == Transport::Wired);
-            if let (Some((index, _)), None) = (wired.next(), wired.next()) {
-                return Ok(index);
-            }
-        }
         let reason = match input.transport {
             Transport::Bluetooth => "Bluetooth capture can interrupt stereo playback",
             _ => "could not verify a non-Bluetooth connection",
         };
-        let alternative = inputs.iter().find(|other| {
-            other.transport == Transport::Wired
-                && inputs
-                    .iter()
-                    .filter(|i| i.name.eq_ignore_ascii_case(&other.name))
-                    .count()
-                    == 1
-        });
+        let alternative = inputs
+            .iter()
+            .find(|other| other.wired_microphone() && unique(other));
         let fix = match alternative {
-            Some(other) => format!("select “{}” in Settings to use it instead", other.name),
+            Some(other) => format!(
+                "select “{}” in Settings, or turn off Bluetooth avoidance to use “{}”",
+                other.name, input.name
+            ),
             None => "connect and select a built-in or wired microphone, or explicitly turn off Bluetooth avoidance in Settings".to_owned(),
         };
         return Err(Error::with_fix(
@@ -239,6 +273,7 @@ mod tests {
             name: name.to_owned(),
             id: DeviceId::new(cpal::ALL_HOSTS[0], id),
             transport,
+            kind: DeviceType::Microphone,
             device: (),
         }
     }
@@ -276,10 +311,39 @@ mod tests {
         ];
         assert!(select(&several, None, default, true).is_err());
         assert!(select(&devices, Some("Calls"), default, true).is_err());
+        assert_eq!(select(&devices, Some("Calls"), None, false).unwrap(), 0);
+        assert!(select(&devices, Some("unplugged"), default, true).is_err());
         assert_eq!(select(&devices, Some("desk"), default, true).unwrap(), 1);
         assert_eq!(select(&devices, None, default, false).unwrap(), 0);
         assert!(select(&devices, Some("unplugged"), default, false).is_err());
         assert!(select(&devices, None, None, false).is_err());
+    }
+
+    #[test]
+    fn changing_default_resolves_again_without_guessing_or_selecting_a_loopback() {
+        let devices = [
+            endpoint("1", "Wireless", Transport::Unknown),
+            endpoint("2", "Desk", Transport::Wired),
+            Input {
+                kind: DeviceType::Unknown,
+                ..endpoint("3", "Stereo Mix", Transport::Wired)
+            },
+        ];
+        let gone = endpoint("4", "Disconnected", Transport::Wired);
+        for default in [None, Some(&gone.id), Some(&devices[0].id)] {
+            assert_eq!(select(&devices, None, default, true).unwrap(), 1);
+        }
+        assert!(select(&devices[2..], None, None, true).is_err());
+        assert!(select(&devices, None, Some(&gone.id), false).is_err());
+        assert!(select(&devices, Some("Wireless"), None, true).is_err());
+        assert_eq!(
+            select(&devices, None, Some(&devices[0].id), false).unwrap(),
+            0
+        );
+        assert_eq!(
+            select(&devices, None, Some(&devices[1].id), false).unwrap(),
+            1
+        );
     }
 
     #[test]

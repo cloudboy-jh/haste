@@ -13,6 +13,8 @@ mod security;
 #[cfg(windows)]
 mod windows;
 
+const PROTOCOL: u32 = 2;
+
 fn valid_browser(browser: &str) -> bool {
     matches!(browser, "brave" | "chrome")
 }
@@ -43,14 +45,17 @@ pub fn host() -> Result<()> {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Tab {
     id: u32,
+    window_id: u32,
     index: u32,
     active: bool,
     origin: String,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Reply {
     id: String,
     requested: u32,
@@ -64,15 +69,30 @@ struct Reply {
 
 impl Reply {
     fn matches(&self, id: &str, args: &Value, count: u32) -> bool {
-        if self.id != id || self.requested != count || self.completed > count {
+        if self.id != id
+            || self.requested != count
+            || self.completed > count
+            || !matches!(
+                self.code.as_str(),
+                "ok" | "invalid"
+                    | "blocked"
+                    | "display"
+                    | "ambiguous"
+                    | "not_found"
+                    | "stale"
+                    | "partial"
+                    | "uncertain"
+                    | "unverified"
+            )
+        {
             return false;
         }
         if self.completed == 0 {
             return self.code != "ok" && self.ids.is_empty() && self.tabs.is_empty();
         }
-        if self.window_id.unwrap_or_default() == 0
-            || (!args["window_id"].is_null()
-                && args["window_id"].as_u64() != self.window_id.map(u64::from))
+        let valid = |id: u32| (1..=i32::MAX as u32).contains(&id);
+        if (!args["window_id"].is_null()
+            && args["window_id"].as_u64() != self.window_id.map(u64::from))
             || (self.code == "ok" && self.completed != count)
         {
             return false;
@@ -80,13 +100,20 @@ impl Reply {
         let mut seen = HashSet::new();
         let local = args["op"] == "localhost";
         if local || args["op"] == "list" {
-            return self.completed == 1
+            let mut positions = HashSet::new();
+            let mut selected = HashSet::new();
+            let mut windows = HashSet::new();
+            let verified = self.completed == 1
                 && self.ids.is_empty()
                 && !self.tabs.is_empty()
                 && self.tabs.iter().all(|tab| {
-                    tab.id != 0
-                        && tab.index != 0
+                    windows.insert(tab.window_id);
+                    valid(tab.id)
+                        && valid(tab.index)
+                        && valid(tab.window_id)
                         && seen.insert(tab.id)
+                        && positions.insert((tab.window_id, tab.index))
+                        && (!tab.active || selected.insert(tab.window_id))
                         && ((!local && tab.origin == "(internal)")
                             || url::Url::parse(&tab.origin).is_ok_and(|url| {
                                 matches!(url.scheme(), "http" | "https")
@@ -98,10 +125,18 @@ impl Reply {
                                         ))
                             }))
                 });
+            return verified
+                && (local || windows == selected)
+                && if windows.len() == 1 {
+                    self.window_id == Some(self.tabs[0].window_id)
+                } else {
+                    self.window_id.is_none()
+                };
         }
-        self.tabs.is_empty()
+        self.window_id.is_some_and(valid)
+            && self.tabs.is_empty()
             && self.ids.len() == self.completed as usize
-            && self.ids.iter().all(|&id| id != 0 && seen.insert(id))
+            && self.ids.iter().all(|&id| valid(id) && seen.insert(id))
     }
 
     fn outcome(&self, op: &str) -> Result<String> {
@@ -113,7 +148,8 @@ impl Reply {
                 .iter()
                 .map(|tab| {
                     format!(
-                        "{}: {}{}",
+                        "Window {}, tab {}: {}{}",
+                        tab.window_id,
                         tab.index,
                         tab.origin,
                         if tab.active { " (selected)" } else { "" }
@@ -140,6 +176,7 @@ fn failure(code: &str, done: u32, requested: u32) -> Error {
         "invalid" => "invalid tab request",
         "blocked" => "cannot safely change a foreground, private, pinned, audible or last tab",
         "display" => "cannot identify one visible browser window on the requested display",
+        "ambiguous" => "multiple browser windows; specify a window or display",
         "not_found" => "no matching tab in the selected window or recent sessions",
         "stale" => "browser window or selection changed before the action",
         "partial" => "tab action only partially verified; not retrying",
@@ -157,6 +194,74 @@ async fn exchange(_: &str, _: &[u8]) -> Result<Vec<u8>> {
 }
 #[cfg(windows)]
 use windows::exchange;
+
+fn request_id() -> Result<String> {
+    let mut entropy = [0u8; 16];
+    getrandom::fill(&mut entropy).map_err(|_| Error::new("could not generate a tab request ID"))?;
+    Ok(format!("{:032x}", u128::from_ne_bytes(entropy)))
+}
+
+fn envelope(id: &str, command: &Value) -> Result<Vec<u8>> {
+    // No `args` field: an outdated extension must refuse the entire command,
+    // not ignore selectors introduced in a newer protocol.
+    #[derive(Serialize)]
+    struct Request<'a> {
+        id: &'a str,
+        protocol: u32,
+        command: &'a Value,
+    }
+    serde_json::to_vec(&Request {
+        id,
+        protocol: PROTOCOL,
+        command,
+    })
+    .map_err(|_| Error::new("invalid tab request"))
+}
+
+#[cfg(any(windows, test))]
+fn verified_status(bytes: &[u8], id: &str, browser: &str, extension: &str) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Status<'a> {
+        protocol: u32,
+        id: &'a str,
+        browser: &'a str,
+        extension_id: &'a str,
+    }
+    serde_json::from_slice::<Status<'_>>(bytes).is_ok_and(|reply| {
+        reply.protocol == PROTOCOL
+            && reply.id == id
+            && reply.browser == browser
+            && reply.extension_id == extension
+    })
+}
+
+#[cfg(windows)]
+pub(super) async fn status(browser: &str) -> &'static str {
+    let extension = match registration::read_id(browser) {
+        Ok(Some(id)) => id,
+        Ok(None) => return "not paired",
+        Err(_) => return "registration invalid — pair again",
+    };
+    let probe = async {
+        let id = request_id()?;
+        let bytes = envelope(&id, &serde_json::json!({"browser":browser, "op":"status"}))?;
+        let response = exchange(browser, &bytes).await?;
+        Ok::<_, Error>(verified_status(&response, &id, browser, &extension))
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(2), probe).await {
+        Ok(Ok(true)) => "connected",
+        Ok(Ok(false)) => "incompatible — update and reload",
+        Ok(Err(error)) if error.message.starts_with("blocked:") => "paired, busy",
+        Ok(Err(_)) => "paired, offline — reload in one profile",
+        Err(_) => "paired, not responding",
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) async fn status(_: &str) -> &'static str {
+    "requires Windows"
+}
 
 pub async fn execute(args: &Value) -> Result<String> {
     let start = Instant::now();
@@ -196,47 +301,20 @@ pub async fn execute(args: &Value) -> Result<String> {
         record(0, "invalid");
         return Err(failure("invalid", 0, count));
     }
-    let mut entropy = [0u8; 16];
-    getrandom::fill(&mut entropy).map_err(|_| {
-        record(0, "error");
-        Error::new("could not generate a tab request ID")
-    })?;
-    let id = format!("{:032x}", u128::from_ne_bytes(entropy));
-    // Older workers ignore unknown fields. Omit the top-level operation for a
-    // scoped request so they refuse it instead of using the last focused window.
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum Command<'a> {
-        Default(&'a Value),
-        Scoped {
-            browser: &'a str,
-            on_display: &'a Value,
-        },
+    let mut stop =
+        super::browser::extension_access(browser).inspect_err(|_| record(0, "blocked"))?;
+    let id = request_id().inspect_err(|_| record(0, "error"))?;
+    let bytes = envelope(&id, args).inspect_err(|_| record(0, "invalid"))?;
+    let response = tokio::select! {
+        biased;
+        _ = stop.changed() => Err(Error::new("Browser disconnected; check the result before repeating.")),
+        response = exchange(browser, &bytes) => response,
     }
-    #[derive(Serialize)]
-    struct Request<'a> {
-        id: &'a str,
-        args: Command<'a>,
-    }
-    let args_for_bridge = if args.get("display").is_some() || args.get("displays").is_some() {
-        Command::Scoped {
-            browser,
-            on_display: args,
-        }
-    } else {
-        Command::Default(args)
-    };
-    let bytes = serde_json::to_vec(&Request {
-        id: &id,
-        args: args_for_bridge,
-    })
-    .map_err(|_| {
-        record(0, "invalid");
-        Error::new("invalid tab request")
-    })?;
-    let response = exchange(browser, &bytes).await.inspect_err(|err| {
+    .inspect_err(|err| {
         let code = if err.message.starts_with("unavailable:") {
             "unavailable"
+        } else if err.message.starts_with("blocked:") {
+            "blocked"
         } else if err.message.contains("timed out") {
             "timeout"
         } else {
@@ -254,6 +332,9 @@ pub async fn execute(args: &Value) -> Result<String> {
     record(reply.completed, &reply.code);
     if reply.code != "ok" {
         return Err(failure(&reply.code, reply.completed, count));
+    }
+    if browser == "brave" && op == "create" && count == 3 {
+        crate::timing::record(crate::timing::Metric::ThreeTabs, start.elapsed());
     }
     reply.outcome(op)
 }
@@ -301,7 +382,7 @@ mod tests {
     fn listing_cannot_return_a_path_or_an_impostor_loopback_host() {
         let args = json!({"op":"localhost"});
         let mut reply: Reply = serde_json::from_value(json!({"id":"request", "code":"ok", "requested":1,
-            "completed":1, "ids":[], "window_id":7, "tabs":[{"origin":"http://[::1]:8888", "index":1, "active":true, "id":2}]})).unwrap();
+            "completed":1, "ids":[], "window_id":7, "tabs":[{"origin":"http://[::1]:8888", "window_id":7, "index":1, "active":true, "id":2}]})).unwrap();
         assert!(reply.matches("request", &args, 1));
         for malicious in [
             "http://localhost/private",
@@ -311,5 +392,46 @@ mod tests {
             reply.tabs[0].origin = malicious.into();
             assert!(!reply.matches("request", &args, 1));
         }
+    }
+
+    #[test]
+    fn status_is_bound_to_the_browser_extension_and_current_challenge() {
+        let extension = "abcdefghijklmnopabcdefghijklmnop";
+        let response =
+            json!({"id":"current","protocol":2,"browser":"chrome","extension_id":extension});
+        let bytes = serde_json::to_vec(&response).unwrap();
+        assert!(verified_status(&bytes, "current", "chrome", extension));
+        assert!(!verified_status(&bytes, "stale", "chrome", extension));
+        assert!(!verified_status(&bytes, "current", "brave", extension));
+        assert!(!verified_status(
+            &bytes,
+            "current",
+            "chrome",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
+    }
+
+    #[test]
+    fn listing_verifies_each_window_and_position_and_rejects_replayable_error_codes() {
+        let args = json!({"op":"list"});
+        let mut reply: Reply = serde_json::from_value(json!({
+            "id":"current", "requested":1, "completed":1, "code":"ok", "ids":[],
+            "tabs":[
+                {"id":1,"window_id":7,"index":1,"active":true,"origin":"https://example.org"},
+                {"id":2,"window_id":8,"index":1,"active":true,"origin":"(internal)"}
+            ]
+        }))
+        .unwrap();
+        assert!(reply.matches("current", &args, 1));
+        assert!(!reply.matches("current", &json!({"op":"list", "window_id":7}), 1));
+        reply.window_id = Some(7);
+        assert!(!reply.matches("current", &args, 1));
+        reply.tabs[1].window_id = 7;
+        reply.tabs[1].active = false;
+        assert!(!reply.matches("current", &args, 1));
+        reply.tabs.clear();
+        reply.completed = 0;
+        reply.code = "unavailable".into();
+        assert!(!reply.matches("current", &args, 1));
     }
 }

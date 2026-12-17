@@ -31,9 +31,27 @@ impl Field {
         self.adjacent
     }
 
-    pub(crate) fn is_window_fallback(&self) -> bool {
-        self.window_fallback
+    pub(crate) fn matches_press(&self, press: crate::context::Press) -> bool {
+        use crate::context::Focus;
+        self.pid != 0
+            && self.window_id != 0
+            && self.focus_handle != 0
+            && self.pid == press.pid
+            && self.window_id == press.window_id
+            && self.thread == press.thread
+            && matches!(press.focus, Focus::Control(h) | Focus::Caret(h) if h == self.focus_handle)
     }
+}
+
+pub(crate) fn terminal(app: &str) -> bool {
+    [
+        "WindowsTerminal.exe",
+        "WindowsTerminalPreview.exe",
+        "OpenConsole.exe",
+        "conhost.exe",
+    ]
+    .iter()
+    .any(|host| app.eq_ignore_ascii_case(host))
 }
 
 impl std::fmt::Debug for Field {
@@ -74,7 +92,7 @@ mod unsupported {
         Err(windows_only())
     }
 
-    pub fn insert(_: &Field, _: &str) -> Result<()> {
+    pub fn insert(_: &Field, _: &str, _: &tokio_util::sync::CancellationToken) -> Result<()> {
         Err(windows_only())
     }
 }

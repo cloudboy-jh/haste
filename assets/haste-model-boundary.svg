@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="450" viewBox="0 0 900 450" role="img" aria-labelledby="title desc">
+  <title id="title">What reaches a remote model during voice use?</title>
+  <desc id="desc">Haste transcribes audio locally with Parakeet. Dictation and built-in commands need no remote model. For agent tasks, Haste shares the transcript, window context and tool results with the selected provider. During a Skydive voice session, audio and live desktop video stream to OpenAI’s model.</desc>
+  <defs>
+    <style>
+      text { font: 19px 'Segoe UI', Arial, sans-serif; fill: #efedf6 }
+      .heading { font-size: 26px; font-weight: 600 }
+      .label { font-size: 17px; fill: #c0becf }
+      .strong { font-weight: 600; font-size: 21px }
+      path { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round }
+    </style>
+    <path id="audio" stroke="currentColor" d="M0 0v5m6-9V9m6-19v25m6-31v37m6-27v17m6-12v7m6-12V9m6-23v33m6-29v25m6-17v9m6-6v3"/>
+    <g id="desktop" stroke="#bcbccb" fill="#222229" stroke-width="1.6">
+      <rect width="44" height="28" rx="3"/>
+      <path d="M1 7h42M14 8v19" style="stroke-width:1.5"/>
+    </g>
+  </defs>
+  <rect width="900" height="450" rx="19" fill="#101015"/>
+  <path d="M626 0h255q19 0 19 19v412q0 19-19 19H626Z" style="fill:#201e2d"/>
+  <path stroke="#69647b" d="M626 0v450" stroke-dasharray="4 7" style="stroke-width:1.5"/>
+  <text x="32" y="36" class="label">On your computer</text>
+  <text x="665" y="36" class="label">Remote model</text>
+  <path d="M32 54h836M32 274h836" stroke="#474554" style="stroke-width:1"/>
+  <text x="32" y="94" class="heading">Haste</text>
+  <use href="#audio" x="34" y="155" color="#9fe7da"/>
+  <path d="M105 158h31m-7-7 7 7-7 7" stroke="#9fe7da"/>
+  <text x="152" y="154" class="strong">Parakeet</text>
+  <text x="152" y="180" class="label">Speech to text</text>
+  <path d="M274 158h13q14 0 14-14v-29q0-14 14-14h19m-7-7 7 7-7 7" stroke="#9fe7da"/>
+  <path d="M287 158q14 0 14 14v30q0 14 14 14h19m-7-7 7 7-7 7" stroke="#c5adff"/>
+  <text x="350" y="96" class="strong">Dictation or command</text>
+  <text x="350" y="123" style="fill:#9fe7da">Handled locally</text>
+  <path d="M496 117h87m0-8v16" stroke="#9fe7da"/>
+  <text x="350" y="193" class="strong">Agent task</text>
+  <text x="350" y="221" class="label">Transcript, window context</text>
+  <text x="350" y="244" class="label">and tool results</text>
+  <path d="M573 216h78m-7-7 7 7-7 7" stroke="#c5adff"/>
+  <text x="665" y="209" class="strong">ChatGPT or</text>
+  <text x="665" y="236" class="strong">OpenRouter</text>
+  <text x="32" y="317" class="heading">OpenAI Skydive</text>
+  <text x="32" y="361">Voice audio</text>
+  <text x="32" y="413">Live desktop video</text>
+  <g color="#bcbccb">
+    <use href="#audio" x="240" y="352"/><use href="#audio" x="314" y="352"/>
+    <use href="#audio" x="388" y="352"/><use href="#audio" x="462" y="352"/>
+    <use href="#desktop" x="240" y="392"/><use href="#desktop" x="300" y="392"/>
+    <use href="#desktop" x="360" y="392"/><use href="#desktop" x="420" y="392"/>
+    <use href="#desktop" x="480" y="392"/>
+  </g>
+  <path d="M540 355h37q13 0 13 13t13 13h48m-7-7 7 7-7 7M540 406h37q13 0 13-13t13-12" stroke="#bcbccb"/>
+  <text x="665" y="388" class="strong">OpenAI model</text>
+</svg>

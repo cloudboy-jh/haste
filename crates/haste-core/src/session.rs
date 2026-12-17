@@ -3,6 +3,7 @@
 //! automatic History, including interrupted tasks.
 
 mod mic;
+mod mic_test;
 mod tasks;
 
 use crate::agent::gate::SafetyGate;
@@ -66,6 +67,8 @@ pub enum Act {
 #[derive(Debug)]
 pub enum SessionCommand {
     Cancel,
+    TestMicrophone(oneshot::Sender<Result<f32>>),
+    StopMicrophoneTest,
     /// Preview only. A live decision must identify the displayed approval.
     Approve(bool),
     Select(u64),
@@ -325,6 +328,8 @@ pub async fn run(
         activity.is_some()
     };
     let mut activity = None;
+    let mut test: Option<mic_test::MicTest> = None;
+    crate::timing::enable(deps.settings.read().unwrap().statistics);
     let (updates, mut activity_rx) = mpsc::unbounded_channel();
     let mut session = Session {
         deps,
@@ -345,6 +350,9 @@ pub async fn run(
             ev = hotkeys.recv() => match ev {
                 Some(ev) => {
                     if !acquire(&mut activity) { break; }
+                    if test.take().is_some() {
+                        session.project(None);
+                    }
                     session.hotkey(ev, activity.clone());
                 }
                 None => break,
@@ -357,9 +365,36 @@ pub async fn run(
             } => {
                 if let Some(cmd) = cmd {
                     if !acquire(&mut activity) { break; }
-                    session.command(cmd);
+                    match cmd {
+                        SessionCommand::TestMicrophone(done) => {
+                            if test.is_some() || session.mic.busy() || !session.tasks.is_empty() {
+                                let _ = done.send(Err(Error::new("Finish the current recording or task first.")));
+                            } else {
+                                session.notice = None;
+                                test = Some(mic_test::start(&session.deps, done));
+                            }
+                        }
+                        SessionCommand::StopMicrophoneTest => {
+                            if test.take().is_some() {
+                                session.project(None);
+                            }
+                        }
+                        other => {
+                            test = None;
+                            session.command(other);
+                        }
+                    }
                 } else {
                     commands = None;
+                }
+            }
+            level = async { test.as_mut().unwrap().levels.recv().await }, if test.is_some() => {
+                match level {
+                    Some(level) => session.deps.overlay.set_level(level),
+                    None => {
+                        test = None;
+                        session.project(None);
+                    }
                 }
             }
             _ = async {
@@ -412,7 +447,7 @@ pub async fn run(
         // Keep the same lease through mic startup, tap grace, final
         // transcription, approval, tool cleanup and the history write. The
         // pill may already show Idle while cancellation is still draining.
-        if !session.mic.busy() && session.tasks.is_empty() {
+        if test.is_none() && !session.mic.busy() && session.tasks.is_empty() {
             activity = None;
         }
     }

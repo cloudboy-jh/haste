@@ -1,7 +1,7 @@
 //! Parse only the spoken structure here. Installed apps and Git remotes are
 //! resolved on a blocking worker, never on the hotkey or UI thread.
-use super::grammar::{browser_name, number, request, split_commands};
-use super::Direct;
+use super::grammar::{browser_name, number, request, split_commands, spoken};
+use super::{launch, Direct};
 use crate::error::{Error, Result};
 use serde_json::json;
 
@@ -78,8 +78,9 @@ fn clean_app_label(raw: &str) -> &str {
     name.trim()
 }
 
-fn launch_target(text: &str) -> Option<&str> {
+pub(super) fn launch_target(text: &str) -> Option<&str> {
     [
+        "open up ",
         "open ",
         "opens ",
         "launch ",
@@ -131,6 +132,8 @@ fn application_name(name: &str) -> bool {
                     | "repository"
                     | "repositories"
                     | "clipboard"
+                    | "project"
+                    | "projects"
             )
         })
         && !matches!(
@@ -163,6 +166,16 @@ fn application_name(name: &str) -> bool {
                     | "do"
                     | "don't"
                     | "go"
+                    | "focus"
+                    | "inspect"
+                    | "reload"
+                    | "refresh"
+                    | "back"
+                    | "forward"
+                    | "undo"
+                    | "redo"
+                    | "copy"
+                    | "paste"
             )
         )
 }
@@ -231,10 +244,7 @@ fn repositories(body: &str, monitor: Option<&str>) -> Result<Option<Plan>> {
 
 impl Plan {
     pub(crate) fn parse(text: &str) -> Result<Option<Self>> {
-        let lower = request(text)
-            .trim_end_matches(['.', '!', '?'])
-            .trim_end()
-            .to_ascii_lowercase();
+        let lower = spoken(request(text)).to_ascii_lowercase();
         let (body, monitor) = monitor_suffix(&lower);
         if let Some(projects) = repositories(body, monitor)? {
             return Ok(Some(projects));
@@ -264,7 +274,53 @@ impl Plan {
                 return Ok(Some(Self::Apps(names)));
             }
         }
-        Ok(Direct::plan(text).map(Self::Steps))
+        if let Some(actions) = Direct::plan(text) {
+            return Ok(Some(Self::Steps(actions)));
+        }
+        // Don't escalate malformed local commands to a planner that might
+        // reinterpret a count or execute only the recognized prefix.
+        let first = lower.split_whitespace().next().unwrap_or_default();
+        let local = super::grammar::is_shortcut(&lower)
+            || launch_target(&lower).is_some() && !matches!(first, "show" | "shows")
+            || matches!(
+                first,
+                "move"
+                    | "bring"
+                    | "pull"
+                    | "minimize"
+                    | "minimise"
+                    | "focus"
+                    | "copy"
+                    | "reopen"
+                    | "re-open"
+            )
+            || (matches!(
+                first,
+                "add"
+                    | "create"
+                    | "make"
+                    | "find"
+                    | "locate"
+                    | "look"
+                    | "switch"
+                    | "close"
+                    | "restore"
+                    | "select"
+                    | "list"
+                    | "reload"
+                    | "refresh"
+            ) && lower
+                .split_whitespace()
+                .any(|s| matches!(s, "tab" | "tabs")))
+            || split_commands(text)
+                .first()
+                .is_some_and(|part| part.len() < text.trim().len() && Direct::plan(part).is_some());
+        if local {
+            return Err(Error::new(
+                "Haste Direct couldn't validate the whole command. Check the app, browser and count. Nothing was run.",
+            ));
+        }
+        Ok(None)
     }
 }
 
@@ -288,9 +344,8 @@ pub(super) fn named_action(phrase: &str, has_monitor: bool) -> Option<Direct> {
         .find_map(|prefix| phrase.strip_prefix(prefix))
         .map(clean_app_label)
         {
-            return application_name(name).then(|| {
-                Direct::Action("native_action", json!({"op":"move","application":name}))
-            });
+            return application_name(name)
+                .then(|| Direct::Action("native_action", json!({"op":"move","application":name})));
         }
     }
     if let Some(name) = ["minimize ", "minimizes ", "minimise ", "minimises "]
@@ -306,6 +361,9 @@ pub(super) fn named_action(phrase: &str, has_monitor: bool) -> Option<Direct> {
         }
     }
     let name = launch_target(phrase)?;
+    if let Some((exe, _)) = launch::application(name) {
+        return Some(Direct::Launch(exe));
+    }
     application_name(name).then(|| Direct::Action("launch_app", json!({"name":name})))
 }
 
@@ -328,21 +386,26 @@ mod tests {
             };
             assert_eq!(names, expected);
         }
-        for text in [
-            "open Spotify then open Steam",
-            "Open Brave and create three new tabs",
-        ] {
-            let Some(Plan::Steps(actions)) = Plan::parse(text).unwrap() else {
-                panic!("{text}")
-            };
-            assert_eq!(actions.len(), 2);
-        }
+        let Some(Plan::Steps(actions)) = Plan::parse("open Spotify then open Steam").unwrap()
+        else {
+            panic!("expected ordered actions")
+        };
+        assert_eq!(actions.len(), 2);
+        let Some(Plan::Steps(actions)) =
+            Plan::parse("Open Brave and create three new tabs").unwrap()
+        else {
+            panic!("expected browser operation")
+        };
+        assert!(
+            matches!(actions.as_slice(), [Direct::Action("browser_tabs", args)]
+            if args["browser"] == "brave" && args["count"] == 3)
+        );
         for text in [
             "Open Spotify and delete my files",
             "open Spotify and run calc.exe",
             "open Spotify and not Steam",
         ] {
-            assert!(Plan::parse(text).unwrap().is_none(), "{text}");
+            assert!(Plan::parse(text).is_err(), "{text}");
         }
     }
 

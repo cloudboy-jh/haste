@@ -23,29 +23,29 @@ impl Direct {
         grammar::plan(text)
     }
 
-    // Single-command callers can still target the isolated browser.
+    // An explicitly isolated request must never mutate the user's normal session.
     pub fn parse(text: &str) -> Option<Self> {
-        Self::isolated(text).or_else(|| {
-            let mut plan = Self::plan(text)?;
-            if plan.len() == 1 {
-                plan.pop()
-            } else {
-                None
-            }
-        })
+        match Self::isolated(grammar::request(text))? {
+            action @ (Self::Navigate(_) | Self::Localhost) => Some(action),
+            _ => None,
+        }
     }
 
     fn isolated(text: &str) -> Option<Self> {
-        let text = text.trim().trim_end_matches(['.', '!', '?']).trim_end();
+        let text = grammar::spoken(text);
         let lower = text.to_ascii_lowercase();
-        let request = lower.strip_prefix("please ").unwrap_or(&lower);
-        if matches!(
-            request,
-            "find my localhost tab"
-                | "find the localhost tab"
-                | "find localhost tab"
-                | "find my local host tab"
-        ) {
+        let request = lower.as_str();
+        if ["find ", "locate ", "look for "]
+            .iter()
+            .find_map(|verb| request.strip_prefix(verb))
+            .is_some_and(|target| {
+                let target = target
+                    .strip_prefix("my ")
+                    .or_else(|| target.strip_prefix("the "))
+                    .unwrap_or(target);
+                matches!(target, "localhost tab" | "local host tab")
+            })
+        {
             return Some(Self::Localhost);
         }
         let name = ["open ", "launch ", "start ", "go to ", "navigate to "]
@@ -160,6 +160,7 @@ impl Direct {
 
 pub(super) fn activity(name: &str, args: &Value) -> String {
     let label = match name {
+        "launch_app" if args["project"] == true => "Opening the project in VS Code…",
         "launch_app" => {
             if let Some(exe) = args["name"].as_str() {
                 return format!("Opening {}…", exe.trim_end_matches(".exe"));
@@ -177,6 +178,7 @@ pub(super) fn activity(name: &str, args: &Value) -> String {
             Some("reload") => "Reloading the page…",
             Some("navigate" | "back" | "forward") => "Navigating…",
             Some("reopen") => "Reopening a tab…",
+            Some("localhost") => "Finding the localhost tab…",
             _ => "Checking browser tabs…",
         },
         "clipboard_read" => "Reading the clipboard…",
@@ -235,6 +237,8 @@ mod tests {
             "open https://me@example.org",
             "open secrets.json",
             "open anything.exe",
+            "open three tabs in Brave",
+            "open Spotify",
         ] {
             assert!(Direct::parse(request).is_none(), "{request}");
         }

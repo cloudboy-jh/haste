@@ -8,8 +8,10 @@ function connect() {
     if (current || running) return;
     const port = chrome.runtime.connectNative("com.haste.tabs");
     current = port;
+    const connection = new AbortController();
     port.onDisconnect.addListener(() => {
         void chrome.runtime.lastError;
+        connection.abort();
         current = undefined;
         chrome.alarms.create("reconnect", { delayInMinutes: 0.5 });
     });
@@ -17,7 +19,7 @@ function connect() {
         if (running || port !== current) return;
         running = true;
         try {
-            const reply = await execute(chrome, request);
+            const reply = await execute(chrome, request, connection.signal);
             if (port === current) port.postMessage(reply);
         } finally {
             running = false;

@@ -14,7 +14,9 @@ pub(crate) use win::{display_for, move_window};
 
 #[cfg(not(windows))]
 pub(crate) fn move_window(_: u32, _: u64, _: Display) -> Result<String> {
-    Err(Error::new("unsupported: window placement requires Windows."))
+    Err(Error::new(
+        "unsupported: window placement requires Windows.",
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -185,6 +187,8 @@ mod tests {
         assert_eq!(resolve(&screens, "this screen", Some(0)).unwrap(), LEFT);
         assert_eq!(resolve(&screens, "other", Some(1)).unwrap(), LEFT);
         assert_eq!(resolve(&screens, "display #2", None).unwrap(), MAIN);
+        assert_eq!(resolve(&screens, "display two", Some(0)).unwrap(), MAIN);
+        assert_eq!(resolve(&screens, "here", Some(0)).unwrap(), LEFT);
     }
 
     #[test]
@@ -192,6 +196,7 @@ mod tests {
         let screens = [LEFT, MAIN, ABOVE];
         for (selector, current) in [
             ("this", None),
+            ("here", None),
             ("this", Some(3)),
             ("other", Some(0)),
             ("other", None),

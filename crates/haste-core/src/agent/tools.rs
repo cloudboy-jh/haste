@@ -73,7 +73,7 @@ impl ToolRegistry {
         };
         let browser = ToolSpec {
             name: "browser_tabs".into(),
-            description: "Manage tabs in an existing authorized browser window without foregrounding it. Supply count once. Index is one-based. Check completed before proceeding.".into(),
+            description: "Manage tabs in an existing authorized browser without foregrounding it. Index is one-based. Supply count once; close with direction last targets the rightmost count tabs. localhost only looks up existing tabs. Check completed before proceeding.".into(),
             parameters: json!({"type":"object","properties":{
                 "browser":{"enum":["brave","chrome"]},
                 "op":{"enum":["create","list","close","switch","navigate","reload","back","forward","reopen","localhost"]},
@@ -135,6 +135,11 @@ impl ToolRegistry {
             _ => {}
         }
         if name == "launch_app" {
+            if arguments.get("project").is_some() {
+                return Err(Error::new(
+                    "Open a configured project through Haste Direct.",
+                ));
+            }
             let exe = arguments["name"]
                 .as_str()
                 .ok_or_else(|| Error::new("Missing app name."))?;

@@ -15,10 +15,14 @@ mod preview;
 pub mod settings;
 mod startup;
 pub mod tray;
+mod voice_setup;
 
 use crate::cursor::CursorOverlayState;
 use crate::pill::{PillCallbacks, PillOverlayState};
-use crate::settings::{SettingsState, Tab, UiAction, UiActions, WINDOW_MIN_SIZE, WINDOW_SIZE};
+use crate::settings::{
+    BrowserAction, SettingsState, SpeechAction, Tab, UiAction, UiActions, WINDOW_MIN_SIZE,
+    WINDOW_SIZE,
+};
 use crate::tray::{TrayCallbacks, TrayController};
 use haste_core::agent::cdp::CdpHandle;
 use haste_core::agent::cua::CuaClient;
@@ -35,7 +39,7 @@ use haste_core::hotkey::Hotkeys;
 use haste_core::overlay::{Overlay, PillState, TaskView};
 use haste_core::session::{self, SessionCommand, SessionControls, SessionDeps};
 use haste_core::storage::{DevArtifacts, HistoryStore, ProviderKind, Settings};
-use haste_core::voice::{ensure_model_downloaded, model_status, LocalVoiceEngine};
+use haste_core::voice::LocalVoiceEngine;
 use rune::{App, AppHandle, AppSpec, OverlayHandle};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
@@ -138,6 +142,10 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
         SettingsState::new(initial_settings, Vec::new(), actions)
     })
     .color_scheme(rune::ColorScheme::Dark)
+    .on_close(|s, _| {
+        s.cancel_recording();
+        s.stop_preview();
+    })
     .keep_running()
     .release_gpu_when_closed();
     if !show_window_now {
@@ -146,6 +154,7 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
 
     let app_handle: AppHandle<SettingsState> = app.handle();
 
+    let commands = session_cmd_tx.clone();
     let pill_callbacks = PillCallbacks {
         preview,
         on_command: Arc::new(move |command| {
@@ -222,6 +231,7 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
         history: history_store,
         voice: Arc::new(voice),
         hotkeys: None,
+        commands,
         preview,
     };
 
@@ -239,8 +249,8 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
                         preview::watch(runtime.app.clone(), tx, rx);
                         startup
                     });
+                    runtime.speech(SpeechAction::Check, startup.clone());
                     runtime.refresh_models(startup);
-                    runtime.warm_speech();
                     match Hotkeys::listen() {
                         Ok((mut listener, rx)) => {
                             {
@@ -298,6 +308,7 @@ struct Desktop {
     history: Arc<HistoryStore>,
     voice: Arc<LocalVoiceEngine>,
     hotkeys: Option<Hotkeys>,
+    commands: mpsc::UnboundedSender<SessionCommand>,
     preview: bool,
 }
 
@@ -362,18 +373,6 @@ impl Desktop {
         });
     }
 
-    fn warm_speech(&self) {
-        if self.preview || !model_status().installed {
-            return;
-        }
-        let voice = self.voice.clone();
-        tokio::spawn(async move {
-            if let Err(e) = voice.warm_up().await {
-                eprintln!("Haste: speech warm-up failed: {e}");
-            }
-        });
-    }
-
     fn save(&mut self, next: Settings) -> std::result::Result<(), String> {
         let mut current = self.settings.write().unwrap();
         let rebind = !self.preview
@@ -412,8 +411,13 @@ impl Desktop {
         if rebind {
             self.app.update(|s, _| s.hotkey_error = None);
         }
-        if current.microphone != next.microphone {
+        if current.microphone != next.microphone || current.avoid_bluetooth != next.avoid_bluetooth
+        {
+            let _ = self.commands.send(SessionCommand::StopMicrophoneTest);
             self.voice.set_preferred_mic(next.microphone.clone());
+        }
+        if current.statistics != next.statistics {
+            haste_core::timing::enable(next.statistics);
         }
         if !self.preview
             && (current.provider != next.provider
@@ -432,14 +436,15 @@ impl Desktop {
             && (!next.browser_access || current.browser != next.browser)
         {
             let browser = current.browser.clone();
+            self.app.update(|s, _| s.browser_status = None);
             tokio::spawn(async move {
                 if let Err(e) = haste_core::agent::browser::disconnect(&browser).await {
                     eprintln!("Haste: browser disconnect failed: {e}");
                 }
             });
         }
-        if current.speech_device != next.speech_device {
-            self.warm_speech();
+        if !self.preview && current.speech_device != next.speech_device {
+            self.app.update(|s, _| s.speech(SpeechAction::Check));
         }
         self.gate.sync_from_settings(&next);
         *current = next;
@@ -495,18 +500,21 @@ impl Desktop {
             {
                 app.update(|s, _| {
                     s.download_progress = None;
+                    s.speech_checking = false;
+                    s.browser_busy = false;
                     s.notice = Some(
                         "Preview mode keeps downloads, accounts and external actions off.".into(),
                     );
                 });
             }
-            UiAction::ConnectBrowser(browser) => {
+            UiAction::Browser(browser, action) => {
                 let permitted = {
                     let cfg = settings.read().unwrap();
                     cfg.browser_access && cfg.browser == browser && !cfg.is_excluded(&browser)
                 };
                 if !permitted {
                     app.update(|s, _| {
+                        s.browser_busy = false;
                         s.notice = Some("Enable access for a non-excluded browser first.".into())
                     });
                     return;
@@ -514,39 +522,44 @@ impl Desktop {
                 let app = app.clone();
                 tokio::spawn(async move {
                     let _activity = activity;
-                    let result = haste_core::agent::browser::connect(&browser).await;
+                    let result = match action {
+                        BrowserAction::Check => haste_core::agent::browser::status(&browser).await,
+                        BrowserAction::Connect => {
+                            haste_core::agent::browser::connect(&browser).await
+                        }
+                        BrowserAction::Pair(id) => {
+                            let target = browser.clone();
+                            tokio::task::spawn_blocking(move || {
+                                haste_core::agent::extension::install(&id, &target)
+                            })
+                            .await
+                            .unwrap_or_else(|_| Err(haste_core::error::Error::new("Pairing interrupted")))
+                            .map(|()| "Paired. Reload Haste Tabs in this profile, then refresh the connection.".into())
+                        }
+                    };
                     app.update(move |s, _| {
+                        s.browser_busy = false;
                         if s.settings.browser_access && s.settings.browser == browser {
-                            s.notice = Some(result.unwrap_or_else(|e| e.message));
+                            s.browser_status =
+                                Some((browser, result.unwrap_or_else(|e| e.message)));
                         }
                     });
                 });
             }
-            UiAction::DownloadSpeechModel => {
-                let app_p = app.clone();
+            UiAction::Speech(action) => self.speech(action, activity),
+            UiAction::TestMicrophone(true) => self.test_microphone(activity),
+            UiAction::TestMicrophone(false) => {
+                let _ = self.commands.send(SessionCommand::StopMicrophoneTest);
+            }
+            UiAction::RefreshMicrophones => {
                 let app = app.clone();
-                let voice = self.voice.clone();
                 tokio::spawn(async move {
                     let _activity = activity;
-                    let res = ensure_model_downloaded(move |dl, total| {
-                        let frac = total.map(|t| (dl as f32 / t.max(1) as f32).clamp(0.0, 1.0));
-                        app_p.update(move |s, _| s.download_progress = Some(frac.unwrap_or(0.0)));
-                    })
-                    .await;
-                    let status = model_status();
-                    if res.is_ok() {
-                        if let Err(e) = voice.warm_up().await {
-                            eprintln!("Haste: speech warm-up failed: {e}");
-                        }
+                    if let Ok(mics) =
+                        tokio::task::spawn_blocking(haste_core::voice::list_microphones).await
+                    {
+                        app.update(move |s, _| s.microphones = mics);
                     }
-                    app.update(move |s, _| {
-                        s.download_progress = None;
-                        s.speech_model = status;
-                        s.notice = Some(match res {
-                            Ok(_) => "Parakeet Unified English downloaded and ready offline".into(),
-                            Err(e) => format!("Download failed: {}", e.message),
-                        });
-                    });
                 });
             }
             UiAction::SignInChatGpt => {

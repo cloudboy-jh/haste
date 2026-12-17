@@ -12,9 +12,130 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use transcribe_cpp::CancelToken;
 
+mod activity;
+pub(super) use activity::SpeechActivity;
+
 const CHUNK: usize = TARGET_SAMPLE_RATE as usize * 80 / 1000;
 const PACKETS: usize = 128;
 const PACKET_SAMPLES: usize = 2048;
+const POLL: Duration = Duration::from_millis(5);
+// A USB endpoint may need to wake up. Leave time within the overall capture
+// deadline for device resolution, stream teardown and a named startup error.
+const FIRST_PACKET: Duration = Duration::from_secs(4);
+const STALE: Duration = Duration::from_secs(2);
+const PREVIEW: Duration = Duration::from_secs(10);
+
+/// Run a level-only test on the caller's worker. The callback runs there,
+/// never on the audio thread. Dropping the stop sender also closes the mic.
+pub fn preview_microphone(
+    preferred: Option<String>,
+    avoid_bluetooth: bool,
+    level: impl FnMut(f32) + Send,
+    stop: std_mpsc::Receiver<()>,
+) -> Result<()> {
+    let deadline = Instant::now() + PREVIEW;
+    let stopped = || !matches!(stop.try_recv(), Err(std_mpsc::TryRecvError::Empty));
+    if stopped() {
+        return Ok(());
+    }
+    let mic = Microphone::resolve(preferred.as_deref(), avoid_bluetooth)?;
+    if stopped() || Instant::now() >= deadline {
+        return Ok(());
+    }
+    let (input, errors, mut audio) = Audio::new(mic.config.channels as usize, mic.format);
+    let _stream = mic.open(input, errors, &mut audio)?;
+    audio.last_packet = Instant::now();
+    audio.preview(level, &stop, deadline)
+}
+
+struct Microphone {
+    device: cpal::Device,
+    name: String,
+    config: cpal::StreamConfig,
+    format: SampleFormat,
+}
+
+impl Microphone {
+    fn resolve(preferred: Option<&str>, avoid_bluetooth: bool) -> Result<Self> {
+        let (device, name) = super::input::open_target(preferred, avoid_bluetooth)?;
+        // WASAPI shared mode with the endpoint mix format and default buffer.
+        // Don't open a playback stream, communications session or volume control.
+        let default = device
+            .default_input_config()
+            .map_err(|e| mic_error(&format!("could not query microphone “{name}”"), e))?;
+        let format = default.sample_format();
+        let config: cpal::StreamConfig = default.into();
+        if config.sample_rate == 0 || !(1..=PACKET_SAMPLES).contains(&(config.channels as usize)) {
+            return Err(Error::with_fix(
+                format!("invalid audio format for microphone “{name}”"),
+                "choose another microphone in Settings",
+            ));
+        }
+        Ok(Self {
+            device,
+            name,
+            config,
+            format,
+        })
+    }
+
+    fn open(
+        self,
+        mut input: Input,
+        mut errors: StreamErrors,
+        audio: &mut Audio,
+    ) -> Result<cpal::Stream> {
+        let on_error = move |e| errors.report(e);
+        macro_rules! stream {
+            ($sample:ty, $bits:expr) => {
+                self.device.build_input_stream(
+                    self.config,
+                    move |data: &[$sample], _| input.push(data, $bits),
+                    on_error,
+                    Some(START_TIMEOUT),
+                )
+            };
+        }
+        let stream = match self.format {
+            SampleFormat::F32 => stream!(f32, f32::to_bits),
+            SampleFormat::I16 => stream!(i16, |v| v as u32),
+            SampleFormat::U16 => stream!(u16, u32::from),
+            SampleFormat::I32 => stream!(i32, |v| v as u32),
+            SampleFormat::U8 => stream!(u8, u32::from),
+            other => {
+                return Err(Error::with_fix(
+                    format!(
+                        "unsupported microphone format on “{}”: {other:?}",
+                        self.name
+                    ),
+                    "select a microphone with a standard PCM format in Settings",
+                ))
+            }
+        }
+        .map_err(|e| mic_error(&format!("could not open microphone “{}”", self.name), e))?;
+        stream
+            .play()
+            .map_err(|e| mic_error(&format!("could not start microphone “{}”", self.name), e))?;
+        audio.name = self.name;
+        Ok(stream)
+    }
+}
+
+fn mic_error(action: &str, error: cpal::Error) -> Error {
+    let fix = match error.kind() {
+        ErrorKind::PermissionDenied => {
+            "allow microphone access for desktop apps in Windows Settings → Privacy & security → Microphone"
+        }
+        ErrorKind::DeviceBusy => {
+            "wait for exclusive microphone use to end or choose another microphone in Settings"
+        }
+        ErrorKind::DeviceChanged | ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => {
+            "reconnect the microphone or select another input in Settings, then try again"
+        }
+        _ => "check microphone permissions and test the selected input in Settings",
+    };
+    Error::with_fix(format!("{action}: {error}"), fix)
+}
 
 pub(super) type Samples = std_mpsc::SyncSender<Vec<f32>>;
 
@@ -76,59 +197,13 @@ impl Recorder {
         avoid_bluetooth: bool,
         samples: &Samples,
     ) -> Result<usize> {
-        let device = super::input::open_target(preferred, avoid_bluetooth)?;
-        // CPAL's WASAPI input path uses AUDCLNT_SHAREMODE_SHARED. Use the
-        // endpoint's mix format and default buffer, not a communications
-        // session, exclusive mode, playback stream or a system volume change.
-        let default = device
-            .default_input_config()
-            .map_err(|e| Error::new(format!("could not query microphone format: {e}")))?;
-        let format = default.sample_format();
-        let config: cpal::StreamConfig = default.into();
+        let mic = Microphone::resolve(preferred, avoid_bluetooth)?;
         self.record(
             samples,
-            config.sample_rate,
-            config.channels as usize,
-            format,
-            |mut input, mut errors| {
-                let on_error = move |e| errors.report(e);
-                let timeout = Some(START_TIMEOUT);
-                let stream = match format {
-                    SampleFormat::F32 => device.build_input_stream(
-                        config,
-                        move |data: &[f32], _| input.push(data, f32::to_bits),
-                        on_error,
-                        timeout,
-                    ),
-                    SampleFormat::I16 => device.build_input_stream(
-                        config,
-                        move |data: &[i16], _| input.push(data, |v| v as u32),
-                        on_error,
-                        timeout,
-                    ),
-                    SampleFormat::U16 => device.build_input_stream(
-                        config,
-                        move |data: &[u16], _| input.push(data, u32::from),
-                        on_error,
-                        timeout,
-                    ),
-                    other => {
-                        return Err(Error::new(format!(
-                            "unsupported microphone sample format: {other:?}"
-                        )))
-                    }
-                }
-                .map_err(|e| {
-                    Error::with_fix(
-                        format!("could not open microphone stream: {e}"),
-                        "check OS microphone permissions",
-                    )
-                })?;
-                stream
-                    .play()
-                    .map_err(|e| Error::new(format!("could not start microphone capture: {e}")))?;
-                Ok(stream)
-            },
+            mic.config.sample_rate,
+            mic.config.channels as usize,
+            mic.format,
+            |input, errors, audio| mic.open(input, errors, audio),
         )
     }
 
@@ -138,20 +213,23 @@ impl Recorder {
         rate: u32,
         channels: usize,
         format: SampleFormat,
-        open: impl FnOnce(Input, StreamErrors) -> Result<S>,
+        open: impl FnOnce(Input, StreamErrors, &mut Audio) -> Result<S>,
     ) -> Result<usize> {
         if self.cancel.is_cancelled() {
             return Ok(0);
         }
-        if rate == 0 || !(1..=PACKET_SAMPLES).contains(&channels) {
-            return Err(Error::new("invalid microphone format"));
-        }
-        let (input, errors, mut audio) = Audio::new(rate, channels, format, samples);
-        let stream = open(input, errors)?;
+        let (input, errors, mut audio) = Audio::new(channels, format);
+        let mut resampler = Resampler::new(rate, samples);
+        let level = |value| {
+            let _ = self.updates.send(VoiceUpdate::Level(value));
+        };
+        let stream = open(input, errors, &mut audio)?;
+        audio.last_packet = Instant::now();
         // Starting a stream doesn't mean the headset is delivering audio yet.
         // ActiveCapture cancels this wait on startup timeout or abandoned holds.
         while audio.queue.packets[0].len.load(Ordering::Acquire) == 0 {
             audio.check_errors()?;
+            audio.check_fresh()?;
             if self.cancel.is_cancelled() {
                 return Ok(0);
             }
@@ -162,8 +240,10 @@ impl Recorder {
             return Ok(0);
         }
         while !self.cancel.is_cancelled() {
-            match self.stop.recv_timeout(Duration::from_millis(5)) {
-                Err(std_mpsc::RecvTimeoutError::Timeout) => audio.drain(&self.updates)?,
+            match self.stop.recv_timeout(POLL) {
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                    audio.drain(Some(&mut resampler), level)?;
+                }
                 _ => break,
             }
         }
@@ -172,8 +252,8 @@ impl Recorder {
         if self.cancel.is_cancelled() {
             return Ok(0);
         }
-        audio.drain(&self.updates)?;
-        audio.resampler.finish()?;
+        audio.drain(Some(&mut resampler), level)?;
+        resampler.finish()?;
         let gaps = audio.queue.gaps.load(Ordering::Relaxed);
         let denied = audio.queue.realtime_denied.load(Ordering::Relaxed);
         if gaps != 0 || denied {
@@ -254,7 +334,7 @@ impl StreamErrors {
     }
 }
 
-struct Audio<'a> {
+struct Audio {
     queue: Arc<Queue>,
     cursor: usize,
     generation: usize,
@@ -264,16 +344,13 @@ struct Audio<'a> {
     mono: Vec<f32>,
     level: f32,
     last_level: Instant,
-    resampler: Resampler<'a>,
+    last_packet: Instant,
+    name: String,
+    received: bool,
 }
 
-impl<'a> Audio<'a> {
-    fn new(
-        rate: u32,
-        channels: usize,
-        format: SampleFormat,
-        samples: &'a Samples,
-    ) -> (Input, StreamErrors, Self) {
+impl Audio {
+    fn new(channels: usize, format: SampleFormat) -> (Input, StreamErrors, Self) {
         let queue = Arc::new(Queue {
             packets: (0..PACKETS)
                 .map(|_| Packet {
@@ -308,14 +385,51 @@ impl<'a> Audio<'a> {
             mono: Vec::with_capacity(frames),
             level: 0.0,
             last_level: Instant::now(),
-            resampler: Resampler::new(rate, samples),
+            last_packet: Instant::now(),
+            name: String::new(),
+            received: false,
         };
         (input, reporter, audio)
     }
 
+    fn preview(
+        &mut self,
+        mut level: impl FnMut(f32),
+        stop: &std_mpsc::Receiver<()>,
+        deadline: Instant,
+    ) -> Result<()> {
+        while matches!(
+            stop.recv_timeout(POLL),
+            Err(std_mpsc::RecvTimeoutError::Timeout)
+        ) && Instant::now() < deadline
+        {
+            self.drain(None, &mut level)?;
+        }
+        Ok(())
+    }
+
+    // A stalled driver may not post a CPAL error. Silence is still a stream
+    // of packets, so use arrival time, not RMS, to reject a truncated hold.
+    fn check_fresh(&self) -> Result<()> {
+        let elapsed = self.last_packet.elapsed();
+        if !self.received && elapsed >= FIRST_PACKET {
+            return Err(Error::with_fix(
+                format!("Microphone “{}” opened but sent no audio", self.name),
+                "check the device's privacy switch or select another input in Settings → Dictation",
+            ));
+        }
+        if self.received && elapsed >= STALE {
+            return Err(Error::with_fix(
+                format!("Microphone “{}” stopped delivering audio", self.name),
+                "reconnect it or select another input in Settings, then try again",
+            ));
+        }
+        Ok(())
+    }
+
     fn check_errors(&mut self) -> Result<()> {
         if let Ok(error) = self.fatal.try_recv() {
-            return Err(Error::new(format!("microphone stream failed: {error}")));
+            return Err(mic_error("microphone stream failed", error));
         }
         let dropped = self.queue.dropped.load(Ordering::Relaxed);
         if dropped != 0 {
@@ -327,7 +441,11 @@ impl<'a> Audio<'a> {
         Ok(())
     }
 
-    fn drain(&mut self, updates: &mpsc::UnboundedSender<VoiceUpdate>) -> Result<()> {
+    fn drain(
+        &mut self,
+        mut resampler: Option<&mut Resampler<'_>>,
+        mut on_level: impl FnMut(f32),
+    ) -> Result<()> {
         self.check_errors()?;
         for _ in 0..PACKETS {
             let slot = &self.queue.packets[self.cursor];
@@ -339,7 +457,9 @@ impl<'a> Audio<'a> {
             if generation != self.generation {
                 // WASAPI reports a discontinuity just before its next packet.
                 // Don't interpolate across a gap or reset older, queued packets.
-                self.resampler.end_segment()?;
+                if let Some(resampler) = &mut resampler {
+                    resampler.end_segment()?;
+                }
                 self.level = 0.0;
                 self.generation = generation;
             }
@@ -353,9 +473,11 @@ impl<'a> Audio<'a> {
                         .map(|sample| {
                             let word = sample.load(Ordering::Relaxed);
                             match self.format {
-                                SampleFormat::F32 => f32::from_bits(word),
+                                SampleFormat::F32 => f32::from_bits(word).clamp(-1.0, 1.0),
                                 SampleFormat::I16 => word as i16 as f32 / 32768.0,
                                 SampleFormat::U16 => (word as f32 - 32768.0) / 32768.0,
+                                SampleFormat::I32 => word as i32 as f32 / 2147483648.0,
+                                SampleFormat::U8 => (word as f32 - 128.0) / 128.0,
                                 _ => unreachable!(),
                             }
                         })
@@ -365,15 +487,26 @@ impl<'a> Audio<'a> {
             slot.len.store(0, Ordering::Release);
             self.cursor = (self.cursor + 1) % PACKETS;
 
-            let level = (compute_rms(&self.mono) * 6.5).clamp(0.0, 1.0);
-            self.level = self.level * 0.55 + level * 0.45;
-            if self.last_level.elapsed() >= Duration::from_millis(33) {
-                self.last_level = Instant::now();
-                let _ = updates.send(VoiceUpdate::Level(self.level));
+            self.last_packet = Instant::now();
+            self.received = true;
+            let rms = compute_rms(&self.mono);
+            if !rms.is_finite() {
+                return Err(Error::with_fix(
+                    "Microphone returned invalid audio samples",
+                    "reconnect it or select another input in Settings",
+                ));
             }
-            self.resampler.push(&self.mono)?;
+            let level = (rms * 6.5).clamp(0.0, 1.0);
+            self.level = self.level * 0.55 + level * 0.45;
+            if self.last_packet.duration_since(self.last_level) >= Duration::from_millis(33) {
+                self.last_level = self.last_packet;
+                on_level(self.level);
+            }
+            if let Some(resampler) = &mut resampler {
+                resampler.push(&self.mono)?;
+            }
         }
-        Ok(())
+        self.check_fresh()
     }
 }
 

@@ -9,6 +9,34 @@ pub(super) fn invalid_selection() -> Error {
     Error::new("The editor did not expose one exact selection. Place the caret in a plain text field and try again")
 }
 
+/// Chromium and other providers can expose LF in ValuePattern and CRLF in
+/// TextPattern (or vice versa). Map boundaries into the original value,
+/// without normalizing or rewriting any part outside the selection.
+pub(super) fn strip_range<'a>(value: &'a str, range: &str) -> Result<&'a str> {
+    if let Some(rest) = value.strip_prefix(range) {
+        if range.ends_with('\r') && rest.starts_with('\n') {
+            return Err(invalid_selection());
+        }
+        return Ok(rest);
+    }
+    let mut rest = value;
+    for part in range.split_inclusive('\n') {
+        if let Some(line) = part.strip_suffix('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            rest = rest
+                .strip_prefix(line)
+                .and_then(|s| s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')))
+                .ok_or_else(invalid_selection)?;
+        } else {
+            rest = rest.strip_prefix(part).ok_or_else(invalid_selection)?;
+            if part.ends_with('\r') && rest.starts_with('\n') {
+                return Err(invalid_selection());
+            }
+        }
+    }
+    Ok(rest)
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Snapshot {
     pub value: String,
@@ -51,13 +79,14 @@ impl Snapshot {
     /// TextPattern positions are opaque. Accept them only if the ranges form
     /// an exact partition of ValuePattern's independently obtained plain text.
     pub fn uia(value: String, before: &str, selected: &str, after: &str) -> Result<Self> {
-        let start = before.len();
-        let end = start + selected.len();
-        if value
-            .strip_prefix(before)
-            .and_then(|rest| rest.strip_prefix(selected))
-            != Some(after)
-        {
+        if value.contains(['\0', '\u{fffc}']) {
+            return Err(invalid_selection());
+        }
+        let rest = strip_range(&value, before)?;
+        let start = value.len() - rest.len();
+        let rest = strip_range(rest, selected)?;
+        let end = value.len() - rest.len();
+        if !strip_range(rest, after)?.is_empty() {
             return Err(invalid_selection());
         }
         Ok(Self {
@@ -128,6 +157,70 @@ mod tests {
             assert_eq!(&updated.value[updated.selection.end..], "ã");
             assert!(updated.selection.is_empty());
         }
+    }
+
+    #[test]
+    fn press_must_match_the_window_thread_and_focused_child() {
+        use crate::context::{Focus, Press, Surface};
+        let field = Snapshot::uia("abc".into(), "a", "b", "c").unwrap().capture(
+            7,
+            41,
+            9,
+            42,
+            vec![1],
+            false,
+        );
+        let press = Press {
+            window_id: 41,
+            pid: 7,
+            thread: 9,
+            surface: Surface::App,
+            focus: Focus::Caret(42),
+        };
+        assert!(field.matches_press(press));
+        for other in [
+            Press { pid: 8, ..press },
+            Press {
+                window_id: 99,
+                ..press
+            },
+            Press {
+                thread: 10,
+                ..press
+            },
+            Press {
+                focus: Focus::Control(43),
+                ..press
+            },
+            Press {
+                focus: Focus::Idle,
+                ..press
+            },
+        ] {
+            assert!(!field.matches_press(other));
+        }
+    }
+
+    #[test]
+    fn web_textarea_replaces_only_the_selected_unicode_and_line_breaks() {
+        for (value, exposed_break, expected) in [
+            ("a\r\n旧\r\n𐐀!", "\n", "a\r\nnew!"),
+            ("a\n旧\n𐐀!", "\r\n", "a\nnew!"),
+        ] {
+            let snap = Snapshot::uia(
+                value.into(),
+                &format!("a{exposed_break}"),
+                &format!("旧{exposed_break}𐐀"),
+                "!",
+            )
+            .unwrap();
+            let edited = snap.replace("new").unwrap();
+            assert_eq!(edited.value, expected);
+            assert_eq!(&edited.value[edited.selection.end..], "!");
+        }
+        assert!(Snapshot::uia("a\r\nb".into(), "a\r", "", "\nb").is_err());
+        assert!(Snapshot::uia("a\u{fffc}".into(), "a", "", "\u{fffc}").is_err());
+        assert!(Snapshot::uia("a\n\nb".into(), "a\r\n", "", "b").is_err());
     }
 
     #[test]

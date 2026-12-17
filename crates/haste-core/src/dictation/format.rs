@@ -14,10 +14,15 @@ pub(super) async fn prepare(raw: &str, edges: Edges, settings: &Settings) -> Str
         "polished" => true,
         _ => return raw.to_owned(),
     };
+    // Do not recase a shell executable, interpret arguments as punctuation
+    // or append a sentence terminator to a literal command.
+    if command_line(raw.trim()) {
+        return raw.to_owned();
+    }
     // Only speech goes to the optional local model. A missing or unavailable
     // model still leaves deterministic on-device cleanup and the user's terms.
     let model = settings.local_model.trim();
-    let refined = if polished && !model.is_empty() {
+    let refined = if polished && !model.is_empty() && raw.split_whitespace().nth(4).is_some() {
         crate::intelligence::polish(raw, model)
             .await
             .ok()
@@ -43,7 +48,79 @@ const SPOKEN: &[(&str, &str)] = &[
     ("exclamation point", "!"),
     ("colon", ":"),
     ("semicolon", ";"),
+    ("semi colon", ";"),
+    ("ellipsis", "..."),
+    ("open parenthesis", "("),
+    ("close parenthesis", ")"),
+    ("open paren", "("),
+    ("close paren", ")"),
+    ("open bracket", "["),
+    ("close bracket", "]"),
+    ("open brace", "{"),
+    ("close brace", "}"),
 ];
+
+// Whole phrases only. Personal aliases always win, and this table is never
+// applied to an Agent request or an approval.
+const DEVELOPER: &[(&str, &str)] = &[
+    ("v s code", "VS Code"),
+    ("vs code", "VS Code"),
+    ("visual studio code", "Visual Studio Code"),
+    ("git hub", "GitHub"),
+    ("github", "GitHub"),
+    ("git lab", "GitLab"),
+    ("gitlab", "GitLab"),
+    ("type script", "TypeScript"),
+    ("typescript", "TypeScript"),
+    ("java script", "JavaScript"),
+    ("javascript", "JavaScript"),
+    ("node js", "Node.js"),
+    ("node j s", "Node.js"),
+    ("c plus plus", "C++"),
+    ("c sharp", "C#"),
+    ("a p i", "API"),
+    ("api", "API"),
+    ("s q l", "SQL"),
+    ("sql", "SQL"),
+    ("j s o n", "JSON"),
+    ("json", "JSON"),
+    ("html", "HTML"),
+    ("css", "CSS"),
+    ("n p m", "npm"),
+];
+
+fn command_line(input: &str) -> bool {
+    let mut parts = input.split_whitespace();
+    let Some(program) = parts.next() else {
+        return false;
+    };
+    if program.starts_with(['$', '.', '/']) || program.contains('\\') {
+        return true;
+    }
+    let Some(arg) = parts.next() else {
+        return false;
+    };
+    if program.eq_ignore_ascii_case("git")
+        && ["hub", "lab"]
+            .iter()
+            .any(|s| arg.trim_end_matches(punctuation).eq_ignore_ascii_case(s))
+    {
+        return false;
+    }
+    arg.starts_with('-')
+        || [
+            "git", "cargo", "rustup", "npm", "npx", "pnpm", "yarn", "pip", "python", "dotnet",
+            "docker", "kubectl", "curl", "ssh", "cd", "ls",
+        ]
+        .iter()
+        .any(|p| program.eq_ignore_ascii_case(p))
+}
+
+fn literal(token: &str) -> bool {
+    token.contains(['/', '\\', '@', '_', '=', '`'])
+        || token.starts_with("--")
+        || token.trim_end_matches(punctuation).contains('.')
+}
 
 fn rule(entry: &str) -> Option<(&str, &str)> {
     let (from, to) = entry.split_once('=').unwrap_or((entry, entry));
@@ -118,14 +195,24 @@ fn rewrite(raw: &str, vocabulary: &[String], polished: bool, left: Option<char>)
             input = &input[first.len_utf8()..];
             continue;
         }
-        let custom = replacement(input, &rules);
+        // Keep aliases and spoken punctuation out of URLs, filenames, flags
+        // and identifiers. Only inspect a chunk once, at its first token.
+        let literal = (space || out.is_empty())
+            .then(|| &input[..input.find(char::is_whitespace).unwrap_or(input.len())])
+            .filter(|chunk| literal(chunk));
+        let custom = replacement(input, &rules)
+            .filter(|(len, _)| literal.is_none_or(|chunk| *len >= chunk.len()))
+            .or_else(|| literal.map(|chunk| (chunk.len(), chunk)))
+            .or_else(|| replacement(input, DEVELOPER));
         let token = if let Some((len, term)) = custom {
             input = &input[len..];
             term
         } else if let Some((len, mark)) = replacement(input, SPOKEN) {
             // ASR may supply a second punctuation mark after a spoken one.
             input = input[len..].trim_start_matches(punctuation);
-            if mark.starts_with(punctuation) && out.ends_with([',', '.']) {
+            if mark.starts_with(punctuation) && out.ends_with(mark) {
+                out.truncate(out.len() - mark.len());
+            } else if mark.starts_with(punctuation) && out.ends_with([',', '.']) {
                 out.pop();
             }
             mark
@@ -184,7 +271,11 @@ fn place(text: &mut String, (left, right): Edges, polished: bool) {
         if (text.ends_with('.') && !text.ends_with("..")) || text.ends_with(next) {
             text.pop();
         }
-    } else if polished && right.is_none() && text.ends_with(char::is_alphanumeric) {
+    } else if polished
+        && right.is_none()
+        && text.ends_with(char::is_alphanumeric)
+        && !text.split_whitespace().next_back().is_some_and(literal)
+    {
         text.push('.');
     }
     if let (Some(before), Some(first)) = (left, text.chars().next()) {

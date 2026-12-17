@@ -43,7 +43,21 @@ fn unverified() -> Error {
 }
 
 pub(super) fn discover(browser: Browser) -> Result<(Endpoint, Owner)> {
-    let (dir, exe, settings) = match browser {
+    let (dir, _, settings) = installation(browser);
+    let profile = folder(CSIDL_LOCAL_APPDATA)
+        .ok_or_else(unverified)?
+        .join(dir)
+        .join("User Data");
+    let endpoint = Endpoint::read(&profile).ok_or_else(|| Error::new(format!(
+        "No existing {} debugging session. Enable remote debugging in {settings}, then connect again, or use the Haste extension.", browser.name()
+    )))?;
+    let owner = Owner::listener(endpoint.port)?;
+    owner.verify_browser(browser)?;
+    Ok((endpoint, owner))
+}
+
+fn installation(browser: Browser) -> (&'static str, &'static str, &'static str) {
+    match browser {
         Browser::Brave => (
             r"BraveSoftware\Brave-Browser",
             "brave.exe",
@@ -54,31 +68,7 @@ pub(super) fn discover(browser: Browser) -> Result<(Endpoint, Owner)> {
             "chrome.exe",
             "chrome://inspect/#remote-debugging",
         ),
-    };
-    let profile = folder(CSIDL_LOCAL_APPDATA)
-        .ok_or_else(unverified)?
-        .join(dir)
-        .join("User Data");
-    let endpoint = Endpoint::read(&profile).ok_or_else(|| Error::new(format!(
-        "No existing {} debugging session. Enable remote debugging in {settings}, then connect again, or use the Haste extension.", browser.name()
-    )))?;
-    let owner = Owner::listener(endpoint.port)?;
-    let image = owner.image()?;
-    let installed = [
-        CSIDL_PROGRAM_FILES,
-        CSIDL_PROGRAM_FILESX86,
-        CSIDL_LOCAL_APPDATA,
-    ]
-    .into_iter()
-    .filter_map(folder)
-    .any(|root| {
-        let path = root.join(dir).join("Application").join(exe);
-        path.as_os_str().eq_ignore_ascii_case(image.as_os_str())
-    });
-    if !installed {
-        return Err(unverified());
     }
-    Ok((endpoint, owner))
 }
 
 fn logon(process: HANDLE) -> Result<(i32, u32)> {
@@ -115,7 +105,10 @@ pub(super) struct Owner {
 
 impl Owner {
     pub fn listener(port: u16) -> Result<Self> {
-        let pid = owner_pid(port, None)?;
+        Self::from_pid(owner_pid(port, None)?)
+    }
+
+    pub(super) fn from_pid(pid: u32) -> Result<Self> {
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if process.is_null() {
             return Err(unverified());
@@ -126,6 +119,32 @@ impl Owner {
             return Err(unverified());
         }
         Ok(Self { pid, process })
+    }
+
+    pub(super) fn verify_browser(&self, browser: Browser) -> Result<()> {
+        let (dir, exe, _) = installation(browser);
+        let image = self.image()?;
+        let installed = [
+            CSIDL_PROGRAM_FILES,
+            CSIDL_PROGRAM_FILESX86,
+            CSIDL_LOCAL_APPDATA,
+        ]
+        .into_iter()
+        .filter_map(folder)
+        .any(|root| {
+            let path = root.join(dir).join("Application").join(exe);
+            path.as_os_str().eq_ignore_ascii_case(image.as_os_str())
+        });
+        installed.then_some(()).ok_or_else(unverified)
+    }
+
+    pub(super) fn verify_haste(&self) -> Result<()> {
+        let exe = std::env::current_exe().map_err(|_| unverified())?;
+        self.image()?
+            .as_os_str()
+            .eq_ignore_ascii_case(exe.as_os_str())
+            .then_some(())
+            .ok_or_else(unverified)
     }
 
     fn image(&self) -> Result<PathBuf> {

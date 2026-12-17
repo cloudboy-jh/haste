@@ -223,6 +223,27 @@ fn an_active_mic_owns_the_pill_across_selection_task_end_and_new_approval() {
         decision.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
+
+    session.command(SteerTask(id));
+    for key in [Talk::Smart, Talk::Dictation] {
+        session.hotkey(HotkeyEvent::SoloDown(key), None);
+        session.hotkey(HotkeyEvent::Discard(key), None);
+        assert_eq!(
+            session.tasks.armed,
+            Some(Reply {
+                id,
+                answering: true
+            })
+        );
+        assert!(matches!(
+            decision.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    session.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    assert!(session.tasks.armed.is_none());
+    session.kill();
+    assert_eq!(decision.try_recv(), Ok(false));
 }
 
 #[tokio::test]

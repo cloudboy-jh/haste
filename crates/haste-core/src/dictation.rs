@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::native::{self, Field};
 use crate::storage::Settings;
 use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
 
 // Keep only speech, never field contents or a stale destination. Paste Last
 // is an explicit new edit and must capture and reserve its own destination.
@@ -17,17 +18,18 @@ static LAST: Recall = Recall(Mutex::new(None));
 struct Recall(Mutex<Option<Arc<str>>>);
 
 impl Recall {
-    fn remember(&self, raw: &str) -> Result<bool> {
+    fn remember(&self, raw: &str) -> Result<Arc<str>> {
         if raw.trim().is_empty() {
-            return Ok(false);
+            return Err(Error::new("No speech to insert"));
         }
         if !format::valid_text(raw) {
             return Err(Error::new(
                 "Dictation contains an invalid control character",
             ));
         }
-        *self.0.lock().unwrap() = Some(Arc::from(raw));
-        Ok(true)
+        let text = Arc::from(raw);
+        *self.0.lock().unwrap() = Some(Arc::clone(&text));
+        Ok(text)
     }
 
     fn last(&self) -> Result<Arc<str>> {
@@ -47,6 +49,28 @@ pub fn clear_last() {
     LAST.clear();
 }
 
+// Store only confirmed dictation, synchronously at final recognition. Neither
+// cancelled edits nor a late polish can overwrite a later clear or utterance.
+pub(crate) fn remember(raw: &str) -> Result<Arc<str>> {
+    LAST.remember(raw)
+}
+
+pub(crate) fn last() -> Result<Arc<str>> {
+    LAST.last()
+}
+
+pub(crate) fn retry(mut error: Error, settings: &Settings) -> Error {
+    let retry = format!(
+        "Check the text, then focus a writable field and press {} to paste the last dictation",
+        settings.paste_hotkey
+    );
+    error.fix = Some(match error.fix {
+        Some(fix) => format!("{fix}. {retry}"),
+        None => retry,
+    });
+    error
+}
+
 pub struct Target(Field);
 
 /// `None` means the foreground isn't editable. A protected or excluded target
@@ -60,63 +84,61 @@ impl Target {
         self.0.pid
     }
 
-    #[cfg(windows)]
-    pub(crate) fn window_id(&self) -> u64 {
-        self.0.window_id
+    pub(crate) fn matches_press(&self, press: crate::context::Press) -> bool {
+        self.0.matches_press(press)
     }
 
-    pub(crate) fn is_window_fallback(&self) -> bool {
-        self.0.is_window_fallback()
-    }
-    /// The session holds the PID reservation from press through this edit.
-    pub async fn insert(self, raw: &str, settings: &Settings) -> Result<String> {
-        // Remember before checking focus: losing focus is the main reason to
-        // retry. Never overwrite a newer utterance when polish completes.
-        if !LAST.remember(raw)? {
-            return Ok(String::new());
-        }
-        self.deliver(raw, settings).await.map_err(|mut err| {
-            let retry = format!(
-                "Check the text, then focus a writable field and press {} to paste the last dictation",
-                settings.paste_hotkey
-            );
-            err.fix = Some(match err.fix {
-                Some(fix) => format!("{fix}. {retry}"),
-                None => retry,
-            });
-            err
-        })
-    }
-
-    async fn deliver(self, raw: &str, settings: &Settings) -> Result<String> {
+    /// The session keeps the reservation until the worker confirms the edit.
+    pub(crate) async fn insert(
+        self,
+        raw: &str,
+        settings: &Settings,
+        cancel: CancellationToken,
+    ) -> Result<String> {
         // The live list can change while recording. Native also validates the
         // exact field, selection and protection status at the point of edit.
         let app = crate::context::process_name_for_pid(self.pid());
-        check_destination(app.as_deref(), settings)?;
-        let text = format::prepare(raw, self.0.adjacent(), settings).await;
-        if !text.is_empty() {
-            native::insert(&self.0, &text)?;
+        let app = check_destination(app.as_deref(), settings)?;
+        let text = if native::terminal(app) {
+            terminal_text(raw)?
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::new("Dictation cancelled")),
+                text = format::prepare(raw, self.0.adjacent(), settings) => text,
+            }
+        };
+        if text.is_empty() {
+            return Err(Error::new("No text left to insert after formatting"));
         }
-        Ok(text)
+        tokio::task::spawn_blocking(move || {
+            native::insert(&self.0, &text, &cancel)?;
+            Ok(text)
+        })
+        .await
+        .map_err(|_| Error::new("Dictation ended unexpectedly. Check the field before retrying"))?
     }
 }
 
-fn check_destination(app: Option<&str>, settings: &Settings) -> Result<()> {
+// Never turn speech into submission, completion or a different command.
+// A terminal still has to expose a writable field and exact selection.
+fn terminal_text(raw: &str) -> Result<String> {
+    if raw.chars().any(char::is_control) || raw.contains(['\u{2028}', '\u{2029}']) {
+        return Err(Error::new(
+            "Terminal dictation must be a single line without tabs",
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn check_destination<'a>(app: Option<&'a str>, settings: &Settings) -> Result<&'a str> {
     let Some(name) = app.filter(|name| !name.is_empty()) else {
         return Err(Error::new("Cannot verify the dictation destination"));
     };
     if settings.is_excluded(name) {
         return Err(Error::new("Dictation is disabled for this app"));
     }
-    Ok(())
-}
-
-pub async fn paste_last(settings: &Settings) -> Result<()> {
-    let raw = LAST.last()?;
-    let target = capture(settings)?
-        .ok_or_else(|| Error::new("Focus a writable field to paste the last dictation"))?;
-    let _reservation = crate::control::reserve(target.pid())?;
-    target.deliver(&raw, settings).await.map(|_| ())
+    Ok(name)
 }
 
 #[cfg(test)]
@@ -128,11 +150,19 @@ mod tests {
         let recall = Recall::default();
         recall.remember("previous").unwrap();
         recall.remember("new draft").unwrap();
-        assert!(!recall.remember("  ").unwrap());
+        assert!(recall.remember("  ").is_err());
         assert!(recall.remember("bad\0speech").is_err());
         assert_eq!(&*recall.last().unwrap(), "new draft");
         recall.clear();
         assert!(recall.last().is_err());
+    }
+
+    #[test]
+    fn terminal_commands_never_get_reformatted_or_submitted() {
+        assert_eq!(terminal_text("echo api comma").unwrap(), "echo api comma");
+        for raw in ["echo one\r", "echo one\ntwo", "git\t", "echo\u{2028}two"] {
+            assert!(terminal_text(raw).is_err());
+        }
     }
 
     #[test]

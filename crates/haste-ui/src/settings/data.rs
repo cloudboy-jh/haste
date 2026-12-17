@@ -109,6 +109,10 @@ fn diagnostics_json(
         "haste": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
+        "voice_engine": haste_core::voice::ENGINE_NAME,
+        "voice_version": haste_core::voice::ENGINE_VERSION,
+        "speech_model": haste_core::voice::MODEL_DISPLAY_NAME,
+        "timings": haste_core::timing::summary(),
         "speech_installed": speech_installed,
         "speech_device": cfg.speech_device,
         "avoid_bluetooth": cfg.avoid_bluetooth,
@@ -162,7 +166,7 @@ pub(super) fn diagnostics(p: Paint) -> El {
             [p.item(
                 &SLIDERS,
                 "System details",
-                "Version, platform, configuration and counts only.",
+                "Version, platform, configuration, counts and session timings. No task text.",
                 copy_button(p),
             )],
         ),
@@ -569,7 +573,8 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
                         p.value(&success_count(row.verified, row.attempts)),
                     )
                 });
-                page = page.child(p.section("Verified attempts by strategy", p.group("strategies", rows)));
+                page = page
+                    .child(p.section("Verified attempts by strategy", p.group("strategies", rows)));
             }
             page = page.child(stats_actions(s, p));
         }
