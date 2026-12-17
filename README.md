@@ -1,18 +1,29 @@
+![Haste wordmark and holographic hare](assets/haste-readme-banner.jpeg)
+
 # Haste
 
-Haste is a lightweight desktop companion for Windows and macOS, and a voice agent with a specialty: **Skydive for developers**. Your coding agents live in the terminal; Haste handles the GUI-only dev work outside it. Hold a global hotkey, say what you want done, and Haste's own small agent does it in the background — driving the browser through the Chrome DevTools Protocol and Compi through Compi's daemon, with Cua Driver background control as the fallback.
+**Skydive for developers.** Haste is a voice agent for Windows and macOS. Your coding agents live in the terminal; Haste handles the GUI work outside it.
 
-Voice runs **100% on-device** (`cpal` + `transcribe-cpp` Parakeet Unified English, no external dictation app required). While you speak and while Haste works, a bottom-center **holographic Rune pill** streams your words and live status, and a click-through **agent cursor** glides to where it acts with an iridescent trail — while you keep your mouse, keyboard, and focus. Sign in with your **ChatGPT plan** (official local open-source Responses API flow) or **OpenRouter** (OAuth PKCE or API key), stored in the OS keychain.
+Hold the global hotkey and say what you want done. Haste controls Chrome and Compi in the background, with Cua Driver as a fallback. You keep your mouse, keyboard, and focus.
+
+Speech recognition runs entirely on-device with Parakeet Unified English (`cpal` + `transcribe-cpp`). The Rune pill shows your words and live status, and a click-through cursor shows where Haste acts.
+
+Sign in with your ChatGPT plan (via the official Responses API) or OpenRouter (OAuth PKCE or API key). Credentials stay in your OS keychain.
 
 ## Quick start (Windows)
 
 ```sh
-cargo dev                                 # isolated preview build + watch + hot-restart
-cargo dev --settings                      # open the 4-tab Settings window right away
-cargo run -p haste-cli -- doctor          # check mics, Parakeet model, Cua MCP, Compi, hotkeys, auth
-cargo run -p haste-cli -- model download  # download Parakeet Unified English (~650 MB, offline)
-cargo run -p haste-cli -- auth chatgpt    # Continue with ChatGPT (or `auth openrouter`)
-cargo run -p haste-cli -- snap            # render headless GPU PNGs of every UI state
+cargo run -p haste-cli -- model download  # Parakeet Unified English (~650 MB; works offline after download)
+cargo run -p haste-cli -- auth chatgpt    # Or use auth openrouter
+cargo dev                                 # Launch an isolated preview with hot reload
 ```
 
-See [spec.md](spec.md) for the full design and [AGENTS.md](AGENTS.md) for workspace conventions.
+## Development
+
+| Command | What it does |
+| --- | --- |
+| `cargo dev --settings` | Open the four-tab Settings window at launch. |
+| `cargo run -p haste-cli -- doctor` | Check microphones, the model, Cua MCP, Compi, hotkeys, and auth. |
+| `cargo run -p haste-cli -- snap` | Render PNGs of every UI state without opening the app. |
+
+See [spec.md](spec.md) for the design and [AGENTS.md](AGENTS.md) for workspace conventions.
