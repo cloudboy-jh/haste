@@ -15,8 +15,8 @@ dependency.
 ## Commands
 
 ```sh
-cargo dev                      # fast isolated preview build + watch + hot-restart
-cargo dev --settings           # open directly to the 4-tab Settings window
+cargo dev                      # live agent, isolated credentials and data, watch + restart
+cargo dev --preview            # UI only, no mic, sign-in or global shortcuts
 cargo dev --stop               # stop any running dev instance for this checkout
 
 haste app [--settings]         # run desktop companion (tray + holo pill + cursor + Settings)

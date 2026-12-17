@@ -53,14 +53,8 @@ impl McpStdioClient {
             )
         })?;
 
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| no_stdio(program))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| no_stdio(program))?;
+        let stdin = child.stdin.take().ok_or_else(|| no_stdio(program))?;
+        let stdout = child.stdout.take().ok_or_else(|| no_stdio(program))?;
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         {
@@ -152,13 +146,13 @@ impl McpStdioClient {
         }
 
         match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
-            Ok(Ok(value)) => {
+            Ok(Ok(mut value)) => {
                 if let Some(err) = value.get("error") {
                     if !err.is_null() {
                         return Err(Error::new(format!("mcp `{method}` failed: {err}")));
                     }
                 }
-                Ok(value.get("result").cloned().unwrap_or(Value::Null))
+                Ok(value["result"].take())
             }
             Ok(Err(_)) => Err(Error::with_fix(
                 format!(
@@ -209,8 +203,20 @@ impl McpStdioClient {
 
     /// Call a tool; joins its text content. An `isError` reply becomes an Err.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<String> {
+        self.call_observed(name, arguments, |_| {}).await
+    }
+
+    pub(super) async fn call_observed(
+        &self,
+        name: &str,
+        arguments: Value,
+        observe: impl FnOnce(&Value),
+    ) -> Result<String> {
         let result = self
-            .request("tools/call", json!({ "name": name, "arguments": arguments }))
+            .request(
+                "tools/call",
+                json!({ "name": name, "arguments": arguments }),
+            )
             .await?;
         let is_error = result
             .get("isError")
@@ -231,17 +237,31 @@ impl McpStdioClient {
         } else {
             texts.join("\n")
         };
-        if is_error {
+        let state = &result["structuredContent"];
+        if is_error
+            || state["status"] == "refused"
+            || !state["refusal"].is_null()
+            || state["ok"] == false
+            || state["success"] == false
+            || state["steps"].as_array().is_some_and(|steps| {
+                steps.iter().any(|step| {
+                    step["ok"] == false || step["status"] == "error" || !step["error"].is_null()
+                })
+            })
+        {
             Err(Error::new(joined))
         } else {
+            observe(state);
+            if matches!(name, "list_windows" | "list_apps" | "parse_visual_regions")
+                && state.is_object()
+            {
+                return Ok(state.to_string());
+            }
             Ok(joined)
         }
     }
 }
 
 fn no_stdio(program: &Path) -> Error {
-    Error::new(format!(
-        "{} did not expose stdio pipes",
-        program.display()
-    ))
+    Error::new(format!("{} did not expose stdio pipes", program.display()))
 }

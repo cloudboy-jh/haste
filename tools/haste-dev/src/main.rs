@@ -1,44 +1,62 @@
-//! `cargo dev`: fast isolated development loop for Haste, modeled on Compi's
-//! `compi-dev`.
+//! `cargo dev`: isolated, hot-restarting Haste desktop companion.
 //!
 //! - Builds with `--profile preview` (`opt-level = 2` on deps, fast relink on
 //!   Haste's own crates).
 //! - Stages a runnable copy into `<target>/haste-dev/bin/` so a running
 //!   Windows `.exe` never blocks Cargo's linker.
-//! - Isolates settings, history, models and keychain under
-//!   `<target>/haste-dev/data/` (`HASTE_DATA_DIR` + `HASTE_INSTANCE`).
-//! - Watches `crates/`, `assets/` and `Cargo.toml`, rebuilds incrementally on
-//!   save, and swaps the live process on success (keeping the old one running
-//!   if a compile fails).
+//! - Isolates local data under `<target>/haste-dev/` and credentials under a
+//!   checkout-specific OS keychain service.
+//! - Keeps the current app running until the replacement builds and work drains.
 
 use clap::Parser;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const WATCHED_ROOTS: &[&str] = &["crates", "assets", "Cargo.toml"];
-const POLL_MS: u64 = 150;
-const QUIET_MS: u64 = 250;
+const WATCHED_ROOTS: &[&str] = &[
+    "crates",
+    "assets",
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo/config.toml",
+];
+const POLL: Duration = Duration::from_millis(100);
+const QUIET: Duration = Duration::from_millis(250);
+const HELP: &str = "The default companion uses live shortcuts, microphone, accounts and tools.
+Rebuilds wait for active work. Quit from the tray or use cargo dev --stop.
+
+Only with cargo dev --preview (press Enter after each command):
+  p  next pill state    c  cursor demo    s  Settings    o  onboarding
+  r  restart            q  quit           h  help";
 
 #[derive(Parser)]
-#[command(name = "haste-dev", about = "Watch, build (preview profile), and run an isolated Haste dev instance")]
+#[command(
+    name = "haste-dev",
+    about = "Watch, build and run the full Haste companion in an isolated dev instance",
+    after_help = HELP
+)]
 struct Args {
+    /// Show manual UI demos without accounts, shortcuts, recording or tools
+    #[arg(long, conflicts_with = "extra")]
+    preview: bool,
     /// Stop any running Haste dev instance for this checkout and exit
     #[arg(long)]
     stop: bool,
     /// Build and stage once without launching or watching (smoke check)
     #[arg(long)]
     build_only: bool,
-    /// Open the Settings window immediately on launch
-    #[arg(long)]
+    /// Open Settings on launch (use --settings=false to start in the tray)
+    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
+          default_value_t = true, default_missing_value = "true")]
     settings: bool,
-    /// Extra arguments forwarded to `haste`
-    #[arg(last = true)]
-    extra: Vec<String>,
+    /// Run an isolated Haste CLI command once instead of watching the desktop
+    #[arg(last = true, conflicts_with_all = ["stop", "build_only"])]
+    extra: Vec<OsString>,
 }
 
 struct Layout {
@@ -48,22 +66,35 @@ struct Layout {
     data_dir: PathBuf,
     instance: String,
     pid_file: PathBuf,
-    instance_file: PathBuf,
+    stop_file: PathBuf,
 }
 
 impl Layout {
-    fn discover() -> io::Result<Self> {
-        let workspace = std::env::current_dir()?;
-        let target = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| workspace.join("target"));
+    fn discover(preview: bool) -> io::Result<Self> {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("tools/haste-dev is in the workspace")
+            .to_path_buf();
+        let target = match std::env::var_os("CARGO_TARGET_DIR") {
+            Some(path) => std::env::current_dir()?.join(path),
+            None => workspace.join("target"),
+        };
         let root = target.join("haste-dev");
         let bin_dir = root.join("bin");
-        let data_dir = root.join("data");
+        let data_dir = root.join(if preview { "preview-data" } else { "data" });
+        // storage::data_dir expects a UTF-8 environment value. Never let an
+        // unrepresentable dev path make the child fall back to production.
+        if data_dir.to_str().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dev data path is not UTF-8",
+            ));
+        }
         let canonical = fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
         let instance = instance_name(&canonical);
         let pid_file = root.join("preview.pid");
-        let instance_file = root.join("instance");
+        let stop_file = root.join("stop");
         Ok(Self {
             workspace,
             target,
@@ -71,21 +102,59 @@ impl Layout {
             data_dir,
             instance,
             pid_file,
-            instance_file,
+            stop_file,
         })
     }
 
     fn ensure_dirs(&self) -> io::Result<()> {
         fs::create_dir_all(&self.bin_dir)?;
         fs::create_dir_all(&self.data_dir)?;
-        fs::write(&self.instance_file, format!("{}\n", self.instance))?;
         Ok(())
     }
 
+    // Never kill a PID from disk: after a crash the OS may have reassigned it.
+    // The lock's owner can stop exactly its own child, including during a rebuild.
+    fn claim(&self, stop: bool) -> io::Result<(fs::File, bool)> {
+        let owner = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.bin_dir.join("runner.lock"))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut requested = false;
+        loop {
+            match owner.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+                Err(fs::TryLockError::WouldBlock) if !stop => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "a dev instance is already running; use cargo dev --stop to quit it",
+                    ));
+                }
+                Err(fs::TryLockError::WouldBlock) if !requested => {
+                    fs::write(&self.stop_file, [])?;
+                    requested = true;
+                }
+                Err(fs::TryLockError::WouldBlock) if Instant::now() >= deadline => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "another dev runner did not stop",
+                    ));
+                }
+                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(POLL),
+            }
+        }
+        if self.stop_file.try_exists()? {
+            fs::remove_file(&self.stop_file)?;
+        }
+        let _ = fs::remove_file(&self.pid_file);
+        Ok((owner, requested))
+    }
+
     fn built_exe(&self) -> PathBuf {
-        self.target
-            .join("preview")
-            .join(exe_name("haste"))
+        self.target.join("preview").join(exe_name("haste"))
     }
 
     fn staged_exe(&self) -> PathBuf {
@@ -121,132 +190,201 @@ fn instance_name(path: &Path) -> String {
     format!("haste-dev-{:06x}", hash & 0xff_ffff)
 }
 
-fn main() {
-    let args = Args::parse();
-    if let Err(err) = run(args) {
-        eprintln!("haste-dev: {err}");
-        std::process::exit(1);
+fn main() -> ExitCode {
+    match run(Args::parse()) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("haste-dev: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
-fn run(args: Args) -> io::Result<()> {
-    let layout = Layout::discover()?;
+fn run(args: Args) -> io::Result<ExitCode> {
+    let layout = Layout::discover(args.preview)?;
     layout.ensure_dirs()?;
-
+    let (_owner, stopped) = layout.claim(args.stop)?;
     if args.stop {
-        if stop_recorded_pid(&layout.pid_file) {
-            println!("haste-dev [{}]: stopped running dev instance", layout.instance);
-        } else {
-            println!("haste-dev [{}]: no dev instance running", layout.instance);
-        }
-        return Ok(());
+        let message = if stopped { "stopped" } else { "not running" };
+        eprintln!("haste-dev [{}]: {message}", layout.instance);
+        return Ok(ExitCode::SUCCESS);
     }
 
-    // Stop any stray dev instance from this checkout first.
-    stop_recorded_pid(&layout.pid_file);
-
-    println!(
-        "haste-dev [{}]: data={} (isolated from installed Haste)",
-        layout.instance,
-        layout.data_dir.display()
-    );
-
-    if !build_preview(&layout) {
-        return Err(io::Error::other("initial preview build failed"));
-    }
-    stage_binary(&layout)?;
-
-    if args.build_only {
-        println!(
-            "haste-dev [{}]: staged {}",
+    let interactive = args.extra.is_empty() && !args.build_only;
+    if interactive {
+        eprintln!(
+            "haste-dev [{}]: watching crates/ and assets/, data: {}",
             layout.instance,
-            layout.staged_exe().display()
+            layout.data_dir.display()
         );
-        return Ok(());
+        if args.preview {
+            eprintln!("{HELP}");
+        } else {
+            eprintln!("haste-dev: live companion; quit from the tray or use cargo dev --stop");
+        }
     }
+    let commands = (interactive && args.preview).then(read_commands);
+    let mut pending = String::new();
+    // Snapshot before spawning Cargo, so edits made during *any* build count.
+    let mut snapshot = interactive.then(|| scan_tree(&layout.workspace));
+    let mut dirty_since = None;
+    let mut staged = false;
+    let mut replacing = false;
+    let mut runner = Runner {
+        layout: &layout,
+        args: &args,
+        build: Some(build_preview(&layout)?),
+        app: None,
+    };
 
-    let mut child = Some(spawn_preview(&layout, args.settings, &args.extra)?);
-    println!("haste-dev: watching crates/ & assets/ — [r] restart, [s] settings, [q] quit");
+    loop {
+        if layout.stop_file.try_exists()? {
+            return Ok(ExitCode::SUCCESS);
+        }
+        if let Some(status) = exited(&mut runner.app)? {
+            let _ = fs::remove_file(&layout.pid_file);
+            if !interactive {
+                return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
+            }
+            if replacing {
+                replacing = false;
+                if let Err(err) = runner.install() {
+                    eprintln!("haste-dev: install failed: {err}; keeping previous build");
+                }
+                runner.launch()?;
+            } else if args.preview {
+                eprintln!("haste-dev: preview exited ({status}); press r to reopen");
+            } else if status.success() {
+                return Ok(ExitCode::SUCCESS);
+            } else {
+                eprintln!("haste-dev: companion exited ({status}); watching for changes");
+            }
+        }
+        if let Some(rx) = &commands {
+            for cmd in rx.try_iter() {
+                match cmd.as_str() {
+                    "q" | "quit" | "exit" => return Ok(ExitCode::SUCCESS),
+                    "r" | "restart" if staged => runner.restart()?,
+                    "r" | "restart" if runner.build.is_none() => {
+                        runner.build = Some(build_preview(&layout)?);
+                    }
+                    "p" | "pill" => pending.push_str("p\n"),
+                    "c" | "cursor" => pending.push_str("c\n"),
+                    "s" | "settings" => pending.push_str("s\n"),
+                    "o" | "onboarding" => pending.push_str("o\n"),
+                    "r" | "restart" | "" => {}
+                    _ => eprintln!("{HELP}"),
+                }
+            }
+        }
 
-    let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+        if let Some(previous) = &mut snapshot {
+            let current = scan_tree(&layout.workspace);
+            if current != *previous {
+                *previous = current;
+                dirty_since = Some(Instant::now());
+            }
+        }
+        if let Some(status) = exited(&mut runner.build)? {
+            if !status.success() {
+                if !interactive {
+                    return Ok(ExitCode::FAILURE);
+                }
+                eprintln!("haste-dev: build failed; watching for changes");
+            } else if dirty_since.is_none() {
+                // Replace even a queued build atomically: a failed copy must
+                // not leave the runner about to launch a partial executable.
+                let incoming = layout.bin_dir.join("haste.incoming");
+                let stage = fs::copy(layout.built_exe(), &incoming)
+                    .and_then(|_| fs::rename(&incoming, layout.next_exe()));
+                match stage {
+                    Ok(()) if runner.app.is_some() && !args.preview => {
+                        if !replacing {
+                            match runner.request_reload() {
+                                Ok(()) => {
+                                    replacing = true;
+                                    eprintln!("haste-dev: build ready; restarting when idle");
+                                }
+                                Err(err) => eprintln!(
+                                    "haste-dev: reload failed: {err}; keeping current app"
+                                ),
+                            }
+                        }
+                    }
+                    Ok(()) => {
+                        runner.stop_app();
+                        runner.install()?;
+                        if args.build_only {
+                            eprintln!("haste-dev: staged {}", layout.staged_exe().display());
+                            return Ok(ExitCode::SUCCESS);
+                        }
+                        staged = true;
+                        runner.launch()?;
+                    }
+                    Err(e) if staged => {
+                        eprintln!("haste-dev: stage failed: {e}; keeping previous build");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if runner.build.is_none() && dirty_since.is_some_and(|t| t.elapsed() >= QUIET) {
+            dirty_since = None;
+            eprintln!("haste-dev: rebuilding...");
+            runner.build = Some(build_preview(&layout)?);
+        }
+        if staged && !pending.is_empty() {
+            if runner.app.is_none() {
+                runner.launch()?;
+            }
+            let pipe = runner.app.as_mut().unwrap().stdin.as_mut().unwrap();
+            if let Err(err) = pipe.write_all(pending.as_bytes()) {
+                eprintln!("haste-dev: command failed: {err}; press r to restart");
+            }
+            pending.clear();
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn read_commands() -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let stdin = io::stdin();
-        for line in stdin.lock().lines().map_while(Result::ok) {
-            if cmd_tx.send(line.trim().to_ascii_lowercase()).is_err() {
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            if tx.send(line.trim().to_ascii_lowercase()).is_err() {
                 break;
             }
         }
     });
-
-    let mut last_snapshot = scan_tree(&layout.workspace);
-    let mut dirty_since: Option<Instant> = None;
-
-    loop {
-        std::thread::sleep(Duration::from_millis(POLL_MS));
-
-        // Interactive terminal commands
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd.as_str() {
-                "q" | "quit" | "exit" => {
-                    stop_child(&mut child, &layout.pid_file);
-                    return Ok(());
-                }
-                "r" | "restart" => {
-                    println!("haste-dev: restarting preview…");
-                    stop_child(&mut child, &layout.pid_file);
-                    child = Some(spawn_preview(&layout, args.settings, &args.extra)?);
-                }
-                "s" | "settings" => {
-                    println!("haste-dev: reopening with Settings window…");
-                    stop_child(&mut child, &layout.pid_file);
-                    child = Some(spawn_preview(&layout, true, &args.extra)?);
-                }
-                "" => {
-                    if child.as_mut().and_then(|c| c.try_wait().ok().flatten()).is_some() {
-                        child = Some(spawn_preview(&layout, args.settings, &args.extra)?);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // Poll watched sources
-        let current = scan_tree(&layout.workspace);
-        if current != last_snapshot {
-            last_snapshot = current;
-            dirty_since = Some(Instant::now());
-        }
-
-        if let Some(since) = dirty_since {
-            if since.elapsed() >= Duration::from_millis(QUIET_MS) {
-                dirty_since = None;
-                let t0 = Instant::now();
-                println!("haste-dev: change detected, rebuilding preview…");
-                if build_preview(&layout) {
-                    stop_child(&mut child, &layout.pid_file);
-                    if let Err(e) = stage_binary(&layout) {
-                        eprintln!("haste-dev: stage failed: {e}");
-                        continue;
-                    }
-                    println!(
-                        "haste-dev: built in {:.1}s, relaunching…",
-                        t0.elapsed().as_secs_f32()
-                    );
-                    child = Some(spawn_preview(&layout, args.settings, &args.extra)?);
-                } else {
-                    eprintln!("haste-dev: build failed; keeping previous preview running");
-                }
-            }
-        }
-    }
+    rx
 }
 
-fn build_preview(layout: &Layout) -> bool {
-    let mut cmd = Command::new("cargo");
+fn exited(job: &mut Option<Child>) -> io::Result<Option<ExitStatus>> {
+    let Some(child) = job else { return Ok(None) };
+    let status = child.try_wait()?;
+    if status.is_some() {
+        *job = None;
+    }
+    Ok(status)
+}
+
+fn build_preview(layout: &Layout) -> io::Result<Child> {
+    let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cmd.current_dir(&layout.workspace)
-        .args(["build", "--profile", "preview", "-p", "haste-cli", "--bin", "haste"]);
+        .args([
+            "build",
+            "--profile",
+            "preview",
+            "-p",
+            "haste-cli",
+            "--bin",
+            "haste",
+        ])
+        .arg("--target-dir")
+        .arg(&layout.target)
+        .stdin(Stdio::null());
     prepend_vs_tools(&mut cmd);
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    cmd.spawn()
 }
 
 /// On Windows, VS BuildTools bundles CMake and Ninja outside the default shell
@@ -284,89 +422,111 @@ fn prepend_vs_tools(cmd: &mut Command) {
     }
 }
 
-fn stage_binary(layout: &Layout) -> io::Result<()> {
-    let src = layout.built_exe();
-    let next = layout.next_exe();
-    let dest = layout.staged_exe();
-    fs::copy(&src, &next)?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match fs::rename(&next, &dest) {
-            Ok(()) => return Ok(()),
-            Err(e) if Instant::now() < deadline => {
-                let _ = e;
-                std::thread::sleep(Duration::from_millis(80));
+struct Runner<'a> {
+    layout: &'a Layout,
+    args: &'a Args,
+    build: Option<Child>,
+    app: Option<Child>,
+}
+
+impl Runner<'_> {
+    fn install(&self) -> io::Result<()> {
+        let next = self.layout.next_exe();
+        let dest = self.layout.staged_exe();
+        // Windows may still hold the executable briefly after process exit.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match fs::rename(&next, &dest) {
+                Err(e)
+                    if cfg!(windows)
+                        && e.kind() == io::ErrorKind::PermissionDenied
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                result => return result,
             }
-            Err(e) => return Err(e),
         }
     }
-}
 
-fn spawn_preview(layout: &Layout, open_settings: bool, extra: &[String]) -> io::Result<Child> {
-    let mut cmd = Command::new(layout.staged_exe());
-    cmd.current_dir(&layout.workspace)
-        .env("HASTE_DATA_DIR", &layout.data_dir)
-        .env("HASTE_INSTANCE", &layout.instance)
-        .stdin(Stdio::null());
-    if extra.is_empty() {
-        cmd.arg("app");
-        if open_settings {
-            cmd.arg("--settings");
+    fn request_reload(&mut self) -> io::Result<()> {
+        let pipe = self.app.as_mut().unwrap().stdin.as_mut().unwrap();
+        match pipe.write_all(b"reload\n") {
+            // An app already exiting will be reaped by the watcher.
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            result => result,
         }
-    } else {
-        cmd.args(extra);
     }
-    let child = cmd.spawn()?;
-    let _ = fs::write(&layout.pid_file, format!("{}\n", child.id()));
-    Ok(child)
+
+    fn launch(&mut self) -> io::Result<()> {
+        let mut cmd = Command::new(self.layout.staged_exe());
+        cmd.current_dir(&self.layout.workspace)
+            .env("HASTE_DATA_DIR", &self.layout.data_dir)
+            .env("HASTE_INSTANCE", &self.layout.instance)
+            .env_remove("HASTE_PREVIEW")
+            .env_remove("HASTE_DEV_RUNNER")
+            .env_remove("OPENROUTER_API_KEY");
+        if self.args.extra.is_empty() {
+            cmd.env("HASTE_DEV_RUNNER", "1")
+                .stdin(Stdio::piped())
+                .arg("app");
+            if self.args.preview {
+                cmd.env("HASTE_PREVIEW", "1");
+            }
+            if self.args.settings {
+                cmd.arg("--settings");
+            }
+        } else {
+            cmd.args(&self.args.extra);
+        }
+        let child = cmd.spawn()?;
+        let pid = child.id();
+        self.app = Some(child);
+        if self.args.preview {
+            eprintln!("haste-dev: preview ready (h for help)");
+        } else if self.args.extra.is_empty() {
+            eprintln!("haste-dev: launched live companion");
+        }
+        fs::write(&self.layout.pid_file, format!("{pid}\n"))
+    }
+
+    fn restart(&mut self) -> io::Result<()> {
+        self.stop_app();
+        self.launch()
+    }
+
+    fn stop_app(&mut self) {
+        let Some(mut child) = self.app.take() else {
+            return;
+        };
+        let _ = fs::remove_file(&self.layout.pid_file);
+        // Closing the pipe requests a normal Rune shutdown, including tray cleanup.
+        if child.stdin.take().is_some() {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
-fn stop_child(child: &mut Option<Child>, pid_file: &Path) {
-    if let Some(mut c) = child.take() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    stop_recorded_pid(pid_file);
-}
-
-fn stop_recorded_pid(pid_file: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(pid_file) else {
-        return false;
-    };
-    let _ = fs::remove_file(pid_file);
-    let Ok(pid) = text.trim().parse::<u32>() else {
-        return false;
-    };
-    kill_pid(pid)
-}
-
-fn kill_pid(pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+impl Drop for Runner<'_> {
+    fn drop(&mut self) {
+        if let Some(build) = &mut self.build {
+            let _ = build.kill();
+            let _ = build.wait();
+        }
+        self.stop_app();
     }
 }
 
 /// Lightweight mtime + length tree signature (no notify crate needed).
-fn scan_tree(root: &Path) -> HashMap<PathBuf, (u64, u64)> {
+fn scan_tree(root: &Path) -> HashMap<PathBuf, (SystemTime, u64)> {
     let mut map = HashMap::new();
     for rel in WATCHED_ROOTS {
         let path = root.join(rel);
@@ -375,8 +535,8 @@ fn scan_tree(root: &Path) -> HashMap<PathBuf, (u64, u64)> {
     map
 }
 
-fn walk(path: &Path, out: &mut HashMap<PathBuf, (u64, u64)>) {
-    let Ok(meta) = fs::metadata(path) else {
+fn walk(path: &Path, out: &mut HashMap<PathBuf, (SystemTime, u64)>) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
     if meta.is_file() {
@@ -385,12 +545,7 @@ fn walk(path: &Path, out: &mut HashMap<PathBuf, (u64, u64)>) {
                 return;
             }
         }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
         out.insert(path.to_path_buf(), (mtime, meta.len()));
         return;
     }

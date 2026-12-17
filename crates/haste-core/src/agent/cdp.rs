@@ -1,145 +1,144 @@
 //! Direct browser control via the Chrome DevTools Protocol (CDP).
 //!
-//! Attaches to an already-open debugging port (default `127.0.0.1:9222`) when
-//! present; otherwise launches an isolated background Chrome/Edge profile on
-//! that port so Haste never steals focus or mutates the user's daily profile.
+//! Only navigation creates a background tab. Never attach to a pre-existing
+//! user tab. Other actions stay on the same Haste-owned target for this run.
 //!
 //! Captures console errors and failed network requests continuously into a
 //! shared `DevArtifacts` buffer so every task finishes with real dev logs.
 
+mod browser;
+mod page;
+#[cfg(test)]
+mod tests;
+
 use crate::agent::model::ToolSpec;
 use crate::agent::tools::LocalTool;
 use crate::error::{Error, Result};
-use crate::storage::{browser_profile_dir, now_unix_ms, screenshots_dir, DevArtifacts};
+use crate::storage::{now_unix_ms, screenshots_dir, DevArtifacts};
 use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, watch, MappedMutexGuard, Mutex as AsyncMutex};
 use tokio_tungstenite::tungstenite::Message;
 
 const CDP_TIMEOUT: Duration = Duration::from_secs(20);
 
-type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>;
+type Command = (String, oneshot::Sender<Value>);
 
 /// Live CDP session attached to one browser page target.
 pub struct CdpSession {
-    tx: mpsc::UnboundedSender<String>,
-    pending: PendingMap,
-    next_id: AtomicI64,
+    tx: mpsc::Sender<Command>,
+    target_id: String,
+    load: watch::Receiver<page::Load>,
+    inspection: Mutex<Option<page::Inspection>>,
     artifacts: Arc<Mutex<DevArtifacts>>,
 }
 
 impl CdpSession {
-    /// Connect to a page target at `127.0.0.1:<port>`, launching an isolated
-    /// background Chromium browser if nothing is listening there yet.
+    /// Create a new background target, launching an isolated browser if needed.
     pub async fn connect_or_launch(
         port: u16,
         artifacts: Arc<Mutex<DevArtifacts>>,
     ) -> Result<Arc<Self>> {
-        let ws_url = match discover_page_ws(port).await {
-            Ok(url) => url,
-            Err(_) => {
-                launch_isolated_browser(port)?;
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                loop {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    if let Ok(url) = discover_page_ws(port).await {
-                        break url;
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(Error::with_fix(
-                            format!("browser did not expose CDP on 127.0.0.1:{port}"),
-                            "launch Chrome or Edge with `--remote-debugging-port=9222` or check the browser path",
-                        ));
-                    }
-                }
-            }
-        };
+        let endpoint = browser::endpoint(port).await?;
+        let browser = Self::socket(endpoint, String::new(), artifacts.clone()).await?;
+        let created = browser
+            .send("Target.createTarget", json!({"url":"about:blank","background":true}))
+            .await?;
+        let id = created["targetId"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .ok_or_else(|| Error::new("CDP returned no valid background target ID"))?;
+        Self::attach(port, id, artifacts).await
+    }
 
-        let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
-            .await
-            .map_err(|e| Error::new(format!("CDP WebSocket connect failed: {e}")))?;
-        let (mut sink, mut stream) = ws.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-
-        tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                if sink.send(Message::Text(msg.into())).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        {
-            let pending = pending.clone();
-            let artifacts = artifacts.clone();
-            tokio::spawn(async move {
-                while let Some(Ok(frame)) = stream.next().await {
-                    let Message::Text(text) = frame else {
-                        continue;
-                    };
-                    let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                        continue;
-                    };
-                    if let Some(id) = val.get("id").and_then(|v| v.as_i64()) {
-                        let waiter = pending.lock().unwrap().remove(&id);
-                        if let Some(ch) = waiter {
-                            let _ = ch.send(val);
-                        }
-                    } else if let Some(method) = val.get("method").and_then(|v| v.as_str()) {
-                        record_cdp_event(method, val.get("params"), &artifacts);
-                    }
-                }
-                pending.lock().unwrap().clear();
-            });
+    async fn attach(port: u16, id: &str, artifacts: Arc<Mutex<DevArtifacts>>) -> Result<Arc<Self>> {
+        let url = format!("ws://127.0.0.1:{port}/devtools/page/{id}");
+        let session = Self::socket(url, id.to_owned(), artifacts).await?;
+        for method in ["Page.enable", "Runtime.enable", "Network.enable"] {
+            session.send(method, json!({})).await?;
         }
+        Ok(session)
+    }
 
+    async fn socket(
+        url: String,
+        target_id: String,
+        artifacts: Arc<Mutex<DevArtifacts>>,
+    ) -> Result<Arc<Self>> {
+        let (mut ws, _) = tokio::time::timeout(CDP_TIMEOUT, tokio_tungstenite::connect_async(url))
+            .await
+            .map_err(|_| Error::new("CDP WebSocket connect timed out"))?
+            .map_err(|e| Error::new(format!("CDP WebSocket connect failed: {e}")))?;
+        // One in-flight request. Closing the socket drops the outstanding
+        // reply and the receiver together; no orphaned pending requests.
+        let (tx, mut rx) = mpsc::channel::<Command>(1);
+        let (events, load) = watch::channel(page::Load::default());
         let session = Arc::new(Self {
             tx,
-            pending,
-            next_id: AtomicI64::new(1),
-            artifacts,
+            target_id: target_id.clone(),
+            load,
+            inspection: Mutex::new(None),
+            artifacts: artifacts.clone(),
         });
-
-        // Enable domains so console errors and failed network calls accumulate
-        // automatically throughout the run.
-        let _ = session.send("Page.enable", json!({})).await;
-        let _ = session.send("Runtime.enable", json!({})).await;
-        let _ = session.send("Network.enable", json!({})).await;
-        let _ = session.send("Accessibility.enable", json!({})).await;
-
+        tokio::spawn(async move {
+            let mut pending: Option<oneshot::Sender<Value>> = None;
+            loop {
+                tokio::select! {
+                    command = rx.recv(), if pending.is_none() => {
+                        let Some((body, reply)) = command else { break };
+                        if reply.is_closed() { continue }
+                        if !matches!(tokio::time::timeout(CDP_TIMEOUT, ws.send(Message::Text(body.into()))).await, Ok(Ok(()))) {
+                            break;
+                        }
+                        pending = Some(reply);
+                    }
+                    // Cancellation or timeout: never let a late reply stand
+                    // in for the next command, and never replay the action.
+                    _ = async { pending.as_mut().unwrap().closed().await }, if pending.is_some() => break,
+                    frame = ws.next() => {
+                        let text = match frame {
+                            Some(Ok(Message::Text(text))) => text,
+                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                            _ => continue,
+                        };
+                        let Ok(val) = serde_json::from_str::<Value>(&text) else { break };
+                        if val["id"] == 1 {
+                            if let Some(reply) = pending.take() {
+                                let _ = reply.send(val);
+                            }
+                        } else if let Some(method) = val["method"].as_str() {
+                            if matches!(method, "Inspector.detached" | "Inspector.targetCrashed") {
+                                break;
+                            }
+                            record_cdp_event(method, val.get("params"), &artifacts);
+                            page::track_load(&events, &target_id, method, &val["params"]);
+                        }
+                    }
+                }
+            }
+        });
         Ok(session)
     }
 
     pub async fn send(&self, method: &str, params: Value) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let body = json!({ "id": 1, "method": method, "params": params }).to_string();
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        let body = json!({ "id": id, "method": method, "params": params }).to_string();
-        if self.tx.send(body).is_err() {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(Error::new("CDP WebSocket closed"));
+        let request = async {
+            self.tx.send((body, tx)).await.map_err(|_| Error::new("CDP WebSocket closed"))?;
+            rx.await.map_err(|_| Error::new(format!("CDP closed during `{method}`")))
+        };
+        let mut reply = tokio::time::timeout(CDP_TIMEOUT, request)
+            .await
+            .map_err(|_| Error::new(format!("CDP `{method}` timed out")))??;
+        if let Some(err) = reply.get("error") {
+            return Err(Error::new(format!("CDP `{method}` error: {err}")));
         }
-        match tokio::time::timeout(CDP_TIMEOUT, rx).await {
-            Ok(Ok(reply)) => {
-                if let Some(err) = reply.get("error") {
-                    return Err(Error::new(format!("CDP `{method}` error: {err}")));
-                }
-                Ok(reply.get("result").cloned().unwrap_or(Value::Null))
-            }
-            Ok(Err(_)) => Err(Error::new(format!("CDP closed during `{method}`"))),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                Err(Error::new(format!("CDP `{method}` timed out")))
-            }
-        }
+        reply.get_mut("result").map(Value::take)
+            .ok_or_else(|| Error::new(format!("CDP `{method}` returned no result")))
     }
 
     pub fn artifacts_snapshot(&self) -> DevArtifacts {
@@ -226,91 +225,6 @@ fn record_cdp_event(method: &str, params: Option<&Value>, artifacts: &Arc<Mutex<
     }
 }
 
-async fn discover_page_ws(port: u16) -> Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|e| Error::new(format!("http client: {e}")))?;
-    let targets: Vec<Value> = client
-        .get(format!("http://127.0.0.1:{port}/json/list"))
-        .send()
-        .await
-        .map_err(|e| Error::new(format!("CDP list failed: {e}")))?
-        .json()
-        .await
-        .map_err(|e| Error::new(format!("CDP list decode failed: {e}")))?;
-
-    if let Some(ws) = targets.iter().find_map(|t| {
-        if t.get("type").and_then(|v| v.as_str()) == Some("page") {
-            t.get("webSocketDebuggerUrl")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        } else {
-            None
-        }
-    }) {
-        return Ok(ws);
-    }
-    Err(Error::new("no CDP page target open"))
-}
-
-fn find_browser_binary() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let candidates = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-    ];
-    #[cfg(target_os = "macos")]
-    let candidates = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    ];
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let candidates = [
-        "/usr/bin/google-chrome",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-    ];
-    candidates
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
-}
-
-fn launch_isolated_browser(port: u16) -> Result<()> {
-    let bin = find_browser_binary().ok_or_else(|| {
-        Error::with_fix(
-            "no Chrome or Edge installation found for CDP",
-            "install Google Chrome or Microsoft Edge",
-        )
-    })?;
-    let profile = browser_profile_dir();
-    let _ = std::fs::create_dir_all(&profile);
-    let mut cmd = std::process::Command::new(&bin);
-    cmd.args([
-        &format!("--remote-debugging-port={port}"),
-        &format!("--user-data-dir={}", profile.display()),
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--new-window",
-        "about:blank",
-    ])
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd.spawn()
-        .map_err(|e| Error::new(format!("could not launch {}: {e}", bin.display())))?;
-    Ok(())
-}
-
 /// Shared lazy CDP handle used by Haste's direct browser tools.
 pub struct CdpHandle {
     port: u16,
@@ -327,18 +241,35 @@ impl CdpHandle {
         })
     }
 
-    async fn ensure(&self) -> Result<Arc<CdpSession>> {
+    // Hold the guard through the entire operation (not just connection setup).
+    // Only the liveness probe can be retried, never the requested action.
+    async fn session(&self, navigate: bool) -> Result<MappedMutexGuard<'_, Arc<CdpSession>>> {
         let mut guard = self.session.lock().await;
         if let Some(s) = guard.as_ref() {
-            return Ok(s.clone());
+            if s.tx.is_closed() || s.send("Page.getFrameTree", json!({})).await.is_err() {
+                *guard = match CdpSession::attach(self.port, &s.target_id, self.artifacts.clone()).await {
+                    Ok(reconnected) => Some(reconnected),
+                    Err(_) if navigate => None,
+                    Err(e) => return Err(Error::new(format!("Haste tab disconnected: {e}"))),
+                };
+            }
         }
-        let s = CdpSession::connect_or_launch(self.port, self.artifacts.clone()).await?;
-        *guard = Some(s.clone());
-        Ok(s)
+        if guard.is_none() {
+            if !navigate {
+                return Err(Error::new("No Haste tab. Use cdp_navigate first."));
+            }
+            *guard = Some(CdpSession::connect_or_launch(self.port, self.artifacts.clone()).await?);
+        }
+        if !navigate {
+            guard.as_ref().unwrap().wait_for_load(None).await?;
+        }
+        Ok(tokio::sync::MutexGuard::map(guard, |s| s.as_mut().unwrap()))
     }
 
     pub fn tools(self: &Arc<Self>) -> Vec<Arc<dyn LocalTool>> {
         vec![
+            Arc::new(CdpTabsTool(self.clone())),
+            Arc::new(CdpInspectTool(self.clone())),
             Arc::new(CdpNavigateTool(self.clone())),
             Arc::new(CdpSnapshotTool(self.clone())),
             Arc::new(CdpClickTool(self.clone())),
@@ -350,12 +281,26 @@ impl CdpHandle {
     }
 }
 
+struct CdpTabsTool(Arc<CdpHandle>);
+impl LocalTool for CdpTabsTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "cdp_tabs".into(),
+            description: "List page titles and URLs on the configured debugging port without starting or changing the browser.".into(),
+            parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        }
+    }
+    fn call(&self, _args: Value) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move { browser::tabs(self.0.port).await })
+    }
+}
+
 struct CdpNavigateTool(Arc<CdpHandle>);
 impl LocalTool for CdpNavigateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "cdp_navigate".into(),
-            description: "Navigate the browser directly via CDP without touching OS focus.".into(),
+            description: "Open an HTTP(S) URL in Haste's background tab. Returns the loaded title and final URL.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": { "url": { "type": "string" } },
@@ -369,16 +314,16 @@ impl LocalTool for CdpNavigateTool {
                 .get("url")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| Error::new("missing `url`"))?;
-            let s = self.0.ensure().await?;
-            let res = s.send("Page.navigate", json!({ "url": url })).await?;
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            let url = page::http_url(url)?;
+            let s = self.0.session(true).await?;
+            let res = s.navigate(&url).await?;
             self.0
                 .artifacts
                 .lock()
                 .unwrap()
                 .repro_steps
                 .push(format!("Navigate to {url}"));
-            Ok(serde_json::to_string(&res).unwrap_or_else(|_| "navigated".into()))
+            Ok(res.to_string())
         })
     }
 }
@@ -388,38 +333,28 @@ impl LocalTool for CdpSnapshotTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "cdp_snapshot".into(),
-            description: "Read the current browser page URL, title, and compact interactive DOM/accessibility summary directly over CDP.".into(),
+            description: "Read the title, URL and interactive elements of Haste's background tab after cdp_navigate.".into(),
             parameters: json!({ "type": "object", "properties": {} }),
         }
     }
     fn call(&self, _args: Value) -> BoxFuture<'_, Result<String>> {
-        Box::pin(async move {
-            let s = self.0.ensure().await?;
-            let expr = r#"(() => {
-              const items = [];
-              const nodes = document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[contenteditable]');
-              let i = 0;
-              for (const el of nodes) {
-                if (i >= 120) break;
-                const r = el.getBoundingClientRect();
-                if (r.width === 0 && r.height === 0) continue;
-                const label = (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.name || '').trim().slice(0, 80);
-                items.push({ idx: i++, tag: el.tagName.toLowerCase(), id: el.id || undefined, label, x: Math.round(r.x + r.width/2), y: Math.round(r.y + r.height/2) });
-              }
-              return JSON.stringify({ url: location.href, title: document.title, interactive: items });
-            })()"#;
-            let res = s
-                .send(
-                    "Runtime.evaluate",
-                    json!({ "expression": expr, "returnByValue": true }),
-                )
-                .await?;
-            Ok(res
-                .pointer("/result/value")
-                .and_then(|v| v.as_str())
-                .unwrap_or("{}")
-                .to_string())
-        })
+        Box::pin(async move { self.0.session(false).await?.snapshot().await })
+    }
+}
+
+/// Internal preflight. The runner passes the original action arguments and
+/// binds the decision to the returned expected_target, not the CSS selector.
+struct CdpInspectTool(Arc<CdpHandle>);
+impl LocalTool for CdpInspectTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "cdp_inspect".into(),
+            description: "Inspect the actual target of a pending CDP action.".into(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+    fn call(&self, args: Value) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move { self.0.session(false).await?.inspect(&args).await })
     }
 }
 
@@ -441,38 +376,14 @@ impl LocalTool for CdpClickTool {
     }
     fn call(&self, args: Value) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            let s = self.0.ensure().await?;
-            if let Some(sel) = args.get("selector").and_then(|v| v.as_str()) {
-                let expr = format!(
-                    "(() => {{ const el = document.querySelector({}); if (!el) return 'not_found'; el.scrollIntoView({{block:'center'}}); el.click(); return 'clicked'; }})()",
-                    serde_json::to_string(sel).unwrap()
-                );
-                let res = s
-                    .send("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true }))
-                    .await?;
-                let status = res
-                    .pointer("/result/value")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                self.0
-                    .artifacts
-                    .lock()
-                    .unwrap()
-                    .repro_steps
-                    .push(format!("Click `{sel}` ({status})"));
-                return Ok(json!({ "status": status, "changed": status == "clicked" }).to_string());
-            }
-            let x = args.get("x").and_then(|v| v.as_f64()).ok_or_else(|| Error::new("provide `selector` or `x`/`y`"))?;
-            let y = args.get("y").and_then(|v| v.as_f64()).ok_or_else(|| Error::new("provide `selector` or `x`/`y`"))?;
-            s.send("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 })).await?;
-            s.send("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 })).await?;
-            self.0
-                .artifacts
-                .lock()
-                .unwrap()
-                .repro_steps
-                .push(format!("Click page ({x:.0}, {y:.0})"));
-            Ok(json!({ "status": "clicked", "changed": true }).to_string())
+            let s = self.0.session(false).await?;
+            let result = s.act(&args, false).await?;
+            let step = match args["selector"].as_str() {
+                Some(selector) => format!("Click `{selector}`"),
+                None => format!("Click page ({}, {})", args["x"], args["y"]),
+            };
+            self.0.artifacts.lock().unwrap().repro_steps.push(step);
+            Ok(result)
         })
     }
 }
@@ -482,7 +393,7 @@ impl LocalTool for CdpTypeTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "cdp_type".into(),
-            description: "Focus a CSS selector and insert text directly via CDP.".into(),
+            description: "Insert text in an editable CSS target, or the focused editable field in Haste's tab.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -494,22 +405,7 @@ impl LocalTool for CdpTypeTool {
         }
     }
     fn call(&self, args: Value) -> BoxFuture<'_, Result<String>> {
-        Box::pin(async move {
-            let text = args
-                .get("text")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| Error::new("missing `text`"))?;
-            let s = self.0.ensure().await?;
-            if let Some(sel) = args.get("selector").and_then(|v| v.as_str()) {
-                let expr = format!(
-                    "(() => {{ const el = document.querySelector({}); if (el) el.focus(); return !!el; }})()",
-                    serde_json::to_string(sel).unwrap()
-                );
-                let _ = s.send("Runtime.evaluate", json!({ "expression": expr })).await;
-            }
-            s.send("Input.insertText", json!({ "text": text })).await?;
-            Ok(json!({ "status": "typed", "changed": true }).to_string())
-        })
+        Box::pin(async move { self.0.session(false).await?.act(&args, true).await })
     }
 }
 
@@ -518,7 +414,7 @@ impl LocalTool for CdpEvalTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "cdp_eval".into(),
-            description: "Evaluate a JavaScript expression in the active CDP page and return its JSON value.".into(),
+            description: "Evaluate a JavaScript expression in Haste's background tab and return its JSON value.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": { "expression": { "type": "string" } },
@@ -532,14 +428,8 @@ impl LocalTool for CdpEvalTool {
                 .get("expression")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| Error::new("missing `expression`"))?;
-            let s = self.0.ensure().await?;
-            let res = s
-                .send(
-                    "Runtime.evaluate",
-                    json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }),
-                )
-                .await?;
-            Ok(serde_json::to_string(&res).unwrap_or_default())
+            let s = self.0.session(false).await?;
+            Ok(s.evaluate(expr, None).await?.to_string())
         })
     }
 }
@@ -555,7 +445,7 @@ impl LocalTool for CdpScreenshotTool {
     }
     fn call(&self, _args: Value) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            let s = self.0.ensure().await?;
+            let s = self.0.session(false).await?;
             let res = s
                 .send("Page.captureScreenshot", json!({ "format": "png" }))
                 .await?;

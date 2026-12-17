@@ -16,6 +16,7 @@ pub enum PillState {
     Thinking,
     ToolRunning {
         tool: String,
+        activity: String,
     },
     NeedsApproval {
         action: String,
@@ -44,7 +45,11 @@ impl PillState {
         match self {
             PillState::Idle => "idle".to_string(),
             PillState::Listening { locked, partial } => {
-                let tag = if *locked { "listening (locked)" } else { "listening" };
+                let tag = if *locked {
+                    "listening (locked)"
+                } else {
+                    "listening"
+                };
                 if partial.trim().is_empty() {
                     tag.to_string()
                 } else {
@@ -52,7 +57,7 @@ impl PillState {
                 }
             }
             PillState::Thinking => "thinking…".to_string(),
-            PillState::ToolRunning { tool } => format!("running {tool}"),
+            PillState::ToolRunning { activity, .. } => activity.clone(),
             PillState::NeedsApproval { action } => format!("needs approval: {action}"),
             PillState::Done { summary, .. } => format!("done: {summary}"),
             PillState::Cancelled => "cancelled".to_string(),
@@ -63,13 +68,28 @@ impl PillState {
     }
 }
 
+/// A snapshot of one live task. Use the ID from the displayed snapshot
+/// when sending controls: a new approval invalidates older controls.
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskView {
+    pub id: u64,
+    pub title: String,
+    pub activity: String,
+    pub approval: Option<String>,
+    pub paused: bool,
+    pub selected: bool,
+}
+
 pub trait Overlay: Send + Sync {
     fn set(&self, state: PillState);
+    fn tasks(&self, _tasks: Vec<TaskView>) {}
     /// Fast path for ~30 Hz microphone RMS level (`0.0..=1.0`) driving the
     /// holographic shimmer speed and ambient glow while listening.
     fn set_level(&self, _level: f32) {}
     /// The agent cursor glides along an eased arc to target pixel coordinates.
     fn cursor_to(&self, x: i64, y: i64);
+    /// A click was delivered successfully. Movement alone never implies a click.
+    fn cursor_click(&self, _x: i64, _y: i64) {}
 }
 
 /// CLI / headless overlay: one line per state change on stdout.
@@ -90,6 +110,15 @@ impl Overlay for ConsoleOverlay {
             println!("{line}");
         } else {
             println!("[pill] {}", state.line());
+        }
+    }
+
+    fn tasks(&self, tasks: Vec<TaskView>) {
+        if self.json {
+            println!(
+                "{}",
+                serde_json::json!({ "event": "tasks", "tasks": tasks })
+            );
         }
     }
 

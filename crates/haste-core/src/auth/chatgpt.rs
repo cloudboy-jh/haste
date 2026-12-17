@@ -14,7 +14,6 @@ use crate::error::{Error, Result};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
@@ -26,9 +25,14 @@ pub const RESOURCE: &str = "https://api.openai.com/v1";
 pub const MANAGE_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 pub const CALLBACK_PATH: &str = "/auth/callback";
 pub const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
-const SCOPES: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+const SCOPES: &str =
+    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
 const AGENT_NAME_HINT: &str = "Haste";
+
+// The model client, startup refresh and Settings own separate HTTP clients
+// but share one keychain service. A refresh must never undo a sign-out.
+static REFRESH_LOCK: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatGptSession {
@@ -80,7 +84,6 @@ impl ChatGptSession {
 #[derive(Clone)]
 pub struct ChatGptAuth {
     http: reqwest::Client,
-    refresh_lock: Arc<Mutex<()>>,
 }
 
 impl ChatGptAuth {
@@ -90,10 +93,7 @@ impl ChatGptAuth {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| Error::new(format!("http client: {e}")))?;
-        Ok(Self {
-            http,
-            refresh_lock: Arc::new(Mutex::new(())),
-        })
+        Ok(Self { http })
     }
 
     /// Run the browser **Continue with ChatGPT** loopback PKCE flow.
@@ -227,7 +227,7 @@ impl ChatGptAuth {
     /// Return a valid access token, refreshing under a lock if it is close to
     /// expiry so rotating refresh tokens cannot race.
     pub async fn valid_access_token(&self) -> Result<String> {
-        let _guard = self.refresh_lock.lock().await;
+        let _guard = REFRESH_LOCK.lock().await;
         let mut session = ChatGptSession::load()?.ok_or_else(|| {
             Error::with_fix(
                 "not signed in with ChatGPT",
@@ -285,11 +285,12 @@ impl ChatGptAuth {
     /// Revoke the refresh token and clear tokens while preserving `host_id`
     /// and `client_id` so re-auth stays clean.
     pub async fn sign_out(&self) -> Result<()> {
-        let _guard = self.refresh_lock.lock().await;
+        let _guard = REFRESH_LOCK.lock().await;
         if let Some(mut session) = ChatGptSession::load()? {
-            if let (Some(client_id), Some(refresh)) =
-                (session.client_id.as_deref(), session.refresh_token.as_deref())
-            {
+            if let (Some(client_id), Some(refresh)) = (
+                session.client_id.as_deref(),
+                session.refresh_token.as_deref(),
+            ) {
                 let _ = self
                     .http
                     .post(REVOKE_URL)
@@ -377,8 +378,7 @@ fn decode_jwt_claims(jwt: &str) -> Result<Value> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload_b64)
         .map_err(|e| Error::new(format!("bad ID token encoding: {e}")))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|e| Error::new(format!("bad ID token JSON: {e}")))
+    serde_json::from_slice(&bytes).map_err(|e| Error::new(format!("bad ID token JSON: {e}")))
 }
 
 fn now_secs() -> u64 {

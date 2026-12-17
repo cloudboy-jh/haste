@@ -1,8 +1,7 @@
-//! Model access. v0 speaks the OpenAI-compatible chat-completions streaming
-//! protocol against OpenRouter. The ChatGPT sign-in path (slice 3) will plug
-//! in behind the same `ModelClient` trait.
+//! Shared streaming model events and OpenRouter chat completions.
 
 use crate::error::{Error, Result};
+use crate::events::Usage;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{Stream, StreamExt};
 use serde::Serialize;
@@ -95,10 +94,17 @@ pub struct ToolSpec {
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     Text(String),
-    ToolCallStart { index: usize, id: String, name: String },
-    ToolCallArgs { index: usize, delta: String },
+    ToolCallStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolCallArgs {
+        index: usize,
+        delta: String,
+    },
     Finish(String),
-    Usage { output_tokens: u64 },
+    Usage(Usage),
 }
 
 pub type ChatStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
@@ -199,10 +205,7 @@ impl ModelClient for OpenRouterClient {
             if !status.is_success() {
                 let text = response.text().await.unwrap_or_default();
                 return Err(Error::with_fix(
-                    format!(
-                        "model returned {status}: {}",
-                        truncate(&text, 400)
-                    ),
+                    format!("model returned {status}: {}", truncate(&text, 400)),
                     "check OPENROUTER_API_KEY and the model id (`--model`)",
                 ));
             }
@@ -214,31 +217,34 @@ impl ModelClient for OpenRouterClient {
                 VecDeque::<Result<StreamEvent>>::new(),
                 false,
             );
-            let stream = futures_util::stream::unfold(state, |(mut bytes, mut buffer, mut pending, mut done)| async move {
-                loop {
-                    if let Some(ev) = pending.pop_front() {
-                        return Some((ev, (bytes, buffer, pending, done)));
-                    }
-                    if done {
-                        return None;
-                    }
-                    match bytes.next().await {
-                        Some(Ok(chunk)) => {
-                            parse_sse_bytes(&mut buffer, &mut pending, &mut done, &chunk);
+            let stream = futures_util::stream::unfold(
+                state,
+                |(mut bytes, mut buffer, mut pending, mut done)| async move {
+                    loop {
+                        if let Some(ev) = pending.pop_front() {
+                            return Some((ev, (bytes, buffer, pending, done)));
                         }
-                        Some(Err(e)) => {
-                            return Some((
-                                Err(Error::with_fix(
-                                    format!("model stream failed: {e}"),
-                                    "check the network connection",
-                                )),
-                                (bytes, buffer, pending, true),
-                            ));
+                        if done {
+                            return None;
                         }
-                        None => done = true,
+                        match bytes.next().await {
+                            Some(Ok(chunk)) => {
+                                parse_sse_bytes(&mut buffer, &mut pending, &mut done, &chunk);
+                            }
+                            Some(Err(e)) => {
+                                return Some((
+                                    Err(Error::with_fix(
+                                        format!("model stream failed: {e}"),
+                                        "check the network connection",
+                                    )),
+                                    (bytes, buffer, pending, true),
+                                ));
+                            }
+                            None => done = true,
+                        }
                     }
-                }
-            });
+                },
+            );
             Ok(Box::pin(stream) as ChatStream)
         })
     }
@@ -280,6 +286,9 @@ pub(crate) fn parse_sse_bytes(
         }
         match serde_json::from_str::<serde_json::Value>(data) {
             Ok(value) => {
+                if let Some(usage) = value.get("usage").and_then(Usage::from_provider) {
+                    pending.push_back(Ok(StreamEvent::Usage(usage)));
+                }
                 if let Some(err) = value.get("error") {
                     if !err.is_null() {
                         pending.push_back(Err(Error::new(format!("model error: {err}"))));
@@ -288,9 +297,7 @@ pub(crate) fn parse_sse_bytes(
                 }
                 parse_chunk(&value, pending);
             }
-            Err(e) => pending.push_back(Err(Error::new(format!(
-                "unparseable stream chunk: {e}"
-            )))),
+            Err(e) => pending.push_back(Err(Error::new(format!("unparseable stream chunk: {e}")))),
         }
     }
 }
@@ -306,7 +313,8 @@ fn parse_chunk(value: &serde_json::Value, pending: &mut VecDeque<Result<StreamEv
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(|c| c.as_array()) {
                     for call in calls {
-                        let index = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                        let index =
+                            call.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
                         let id = call.get("id").and_then(|i| i.as_str());
                         let name = call
                             .get("function")
@@ -339,22 +347,18 @@ fn parse_chunk(value: &serde_json::Value, pending: &mut VecDeque<Result<StreamEv
             }
         }
     }
-    if let Some(out) = value
-        .get("usage")
-        .and_then(|u| u.get("completion_tokens"))
-        .and_then(|t| t.as_u64())
-    {
-        pending.push_back(Ok(StreamEvent::Usage {
-            output_tokens: out,
-        }));
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn drain(buffer: &mut String, pending: &mut VecDeque<Result<StreamEvent>>, done: &mut bool, raw: &str) {
+    fn drain(
+        buffer: &mut String,
+        pending: &mut VecDeque<Result<StreamEvent>>,
+        done: &mut bool,
+        raw: &str,
+    ) {
         parse_sse_bytes(buffer, pending, done, raw.as_bytes());
     }
 
@@ -428,11 +432,31 @@ mod tests {
             &mut buffer,
             &mut pending,
             &mut done,
-            "data: {\"choices\":[],\"usage\":{\"completion_tokens\":7,\"total_tokens\":9}}\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":7,\"total_tokens\":9,\"cost\":0.002}}\n",
         );
         assert!(matches!(
             pending.pop_front().unwrap().unwrap(),
-            StreamEvent::Usage { output_tokens: 7 }
+            StreamEvent::Usage(Usage { input_tokens: Some(2), output_tokens: Some(7), cost: Some(cost) }) if cost == 0.002
         ));
+    }
+
+    #[test]
+    fn preserves_usage_before_stream_error() {
+        let mut pending = VecDeque::new();
+        drain(
+            &mut String::new(),
+            &mut pending,
+            &mut false,
+            "data: {\"error\":{\"message\":\"interrupted\"},\"usage\":{\"completion_tokens\":5}}\n",
+        );
+        assert!(matches!(
+            pending.pop_front().unwrap().unwrap(),
+            StreamEvent::Usage(Usage {
+                input_tokens: None,
+                output_tokens: Some(5),
+                cost: None
+            })
+        ));
+        assert!(pending.pop_front().unwrap().is_err());
     }
 }

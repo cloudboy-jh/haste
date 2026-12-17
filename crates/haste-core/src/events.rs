@@ -1,0 +1,352 @@
+//! Local usage and routing evidence. Unlike task history, events never carry
+//! transcripts, window titles, tool arguments, results or provider error text.
+
+mod store;
+mod usage;
+
+pub use crate::control::attempt;
+pub use usage::{ModelCall, Usage};
+
+use crate::agent::gate;
+use crate::error::{Error, Result};
+use crate::storage::{data_dir, Settings};
+use serde::{Deserialize, Serialize, Serializer};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use store::Store;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Report {
+    pub attempts: Vec<Attempt>,
+    pub model_calls: u32,
+    /// Subset of model_calls executed entirely on this device.
+    pub local_calls: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Attempt {
+    #[serde(serialize_with = "write_action")]
+    pub action: String,
+    #[serde(serialize_with = "write_strategy")]
+    pub strategy: String,
+    pub requested: u32,
+    pub completed: u32,
+    pub ms: u64,
+    #[serde(serialize_with = "write_code")]
+    pub code: String,
+}
+
+// Tool names originate in part from the model and external drivers. Even an
+// identifier-looking string could contain user data. Only persist known labels.
+fn known_action(value: &str) -> bool {
+    matches!(
+        value,
+        "browser_tabs"
+            | "native_action"
+            | "clipboard_write"
+            | "clipboard_read"
+            | "launch_app"
+            | "compi_send_message"
+            | "cdp_navigate"
+            | "cdp_eval"
+            | "kill_app"
+            | "browser_dialog"
+            | "browser_set_input_files"
+            | "browser_download"
+            | "hotkey"
+            | "press_key"
+            | "type_text"
+            | "set_value"
+            | "cdp_type"
+            | "browser_type"
+            | "invoke_menu"
+            | "browser_click"
+            | "browser_pointer"
+            | "click"
+            | "double_click"
+            | "right_click"
+            | "cdp_click"
+            | "browser_select"
+            | "drag"
+            | "scroll"
+            | "batch"
+            | "run_steps"
+    ) || gate::READ_ONLY_TOOLS.contains(&value)
+        || gate::VISUAL_TOOLS.contains(&value)
+}
+
+fn known_strategy(value: &str) -> bool {
+    matches!(
+        value,
+        "cdp"
+            | "extension"
+            | "uia"
+            | "win32"
+            | "cua"
+            | "screenshot"
+            | "clipboard"
+            | "launcher"
+            | "policy"
+            | "compi"
+            | "routing"
+    )
+}
+
+fn write_action<S: Serializer>(value: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(if known_action(value) { value } else { "other" })
+}
+
+fn write_strategy<S: Serializer>(value: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(if known_strategy(value) {
+        value
+    } else {
+        "other"
+    })
+}
+
+fn write_code<S: Serializer>(value: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(match value {
+        "ok" | "unavailable" | "partial" | "timeout" | "failed" | "error" | "unverified"
+        | "uncertain" | "ambiguous" | "blocked" | "denied" | "cancelled" | "unsupported"
+        | "invalid" | "not_found" | "disconnected" | "stale" | "no_effect" => value,
+        _ => "error",
+    })
+}
+
+/// Only an executable basename, never a path or the foreground window title.
+fn application(app: &str, settings: &Settings) -> Option<String> {
+    let app = app.trim();
+    let stem = gate::executable(app);
+    if stem.is_empty()
+        || stem.len() > 64
+        || app.contains("://")
+        || settings.is_excluded(stem)
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_+.".contains(&b))
+    {
+        return None;
+    }
+    let exe = app
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"));
+    if !exe
+        && !settings.is_allowlisted(stem)
+        && !["notepad", "brave", "chrome"]
+            .iter()
+            .any(|n| stem.eq_ignore_ascii_case(n))
+    {
+        return None;
+    }
+    let mut name = stem.to_ascii_lowercase();
+    if exe {
+        name.push_str(".exe");
+    }
+    Some(name)
+}
+
+#[derive(Debug, Default)]
+pub struct Profile {
+    pub words: u64,
+    pub dictations: u64,
+    pub tasks: u64,
+    pub successes: u64,
+    pub actions: u64,
+    pub local_tasks: u64,
+    pub model_calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost: Option<f64>,
+    pub apps: Vec<(String, u64, u64)>,
+    pub strategies: Vec<StrategyStats>,
+}
+
+#[derive(Debug, Default)]
+pub struct StrategyStats {
+    pub strategy: String,
+    pub attempts: u64,
+    pub verified: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry<'a> {
+    at_ms: u64,
+    event: Event<'a>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Event<'a> {
+    Dictation {
+        words: u64,
+        ms: u64,
+    },
+    Task {
+        app: Option<String>,
+        ok: bool,
+        learn: bool,
+        report: Cow<'a, Report>,
+    },
+}
+
+pub fn dictation(words: usize, ms: u64) {
+    let settings = Settings::load();
+    let _ = Store::new(data_dir()).append(
+        &settings,
+        Event::Dictation {
+            words: words as u64,
+            ms,
+        },
+    );
+}
+
+pub fn record(app: &str, ok: bool, report: &Report, settings: &Settings) -> Result<()> {
+    Store::new(data_dir()).append(
+        settings,
+        Event::Task {
+            app: application(app, settings),
+            ok,
+            learn: settings.learning,
+            report: Cow::Borrowed(report),
+        },
+    )
+}
+
+pub fn clear() -> Result<()> {
+    Store::new(data_dir()).clear()
+}
+
+pub fn export() -> Result<String> {
+    let entries = Store::new(data_dir()).load(&Settings::load())?;
+    serde_json::to_string_pretty(&entries)
+        .map_err(|e| Error::new(format!("could not export statistics: {e}")))
+}
+
+pub fn profile(settings: &Settings) -> Result<Profile> {
+    Ok(aggregate(&Store::new(data_dir()).load(settings)?))
+}
+
+fn aggregate(entries: &[Entry<'_>]) -> Profile {
+    let mut stats = Profile::default();
+    let mut apps = HashMap::<&str, (u64, u64)>::new();
+    let mut strategies = HashMap::<&str, StrategyStats>::new();
+    let mut cost = Some(0.0);
+    for entry in entries {
+        match &entry.event {
+            Event::Dictation { words, .. } => {
+                stats.words = stats.words.saturating_add(*words);
+                stats.dictations += 1;
+            }
+            Event::Task {
+                app, ok, report, ..
+            } => {
+                stats.tasks += 1;
+                stats.successes += u64::from(*ok);
+                if let Some(app) = app {
+                    let counts = apps.entry(gate::executable(app)).or_default();
+                    counts.0 += 1;
+                    counts.1 += u64::from(*ok);
+                }
+                for attempt in &report.attempts {
+                    stats.actions += u64::from(attempt.completed.min(attempt.requested));
+                    let row = strategies.entry(&attempt.strategy).or_default();
+                    row.attempts += 1;
+                    row.elapsed_ms = row.elapsed_ms.saturating_add(attempt.ms);
+                    row.verified += u64::from(
+                        attempt.requested > 0
+                            && attempt.completed == attempt.requested
+                            && attempt.code == "ok",
+                    );
+                }
+                stats.input_tokens = stats.input_tokens.saturating_add(report.input_tokens);
+                stats.output_tokens = stats.output_tokens.saturating_add(report.output_tokens);
+                if report.model_calls == report.local_calls {
+                    stats.local_tasks += 1;
+                }
+                if report.model_calls > 0 {
+                    stats.model_calls += u64::from(report.model_calls);
+                    cost = cost
+                        .zip(report.cost)
+                        .map(|(sum, n)| sum + n)
+                        .filter(|n| n.is_finite() && *n >= 0.0);
+                }
+            }
+        }
+    }
+    if stats.model_calls > 0 {
+        stats.cost = cost;
+    }
+    stats.apps = apps
+        .into_iter()
+        .map(|(app, (tasks, successes))| (app.to_owned(), tasks, successes))
+        .collect();
+    stats
+        .apps
+        .sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    stats.strategies = strategies
+        .into_iter()
+        .map(|(name, row)| StrategyStats {
+            strategy: name.into(),
+            ..row
+        })
+        .collect();
+    stats.strategies.sort_unstable_by(|a, b| {
+        b.attempts
+            .cmp(&a.attempts)
+            .then(a.strategy.cmp(&b.strategy))
+    });
+    stats
+}
+
+pub fn preferred(app: &str, action: &str) -> Option<String> {
+    let settings = Settings::load();
+    if !settings.learning || !settings.statistics || !known_action(action) {
+        return None;
+    }
+    let app = application(app, &settings)?;
+    let entries = Store::new(data_dir()).load(&settings).ok()?;
+    preference(&entries, gate::executable(&app), action).map(str::to_owned)
+}
+
+// A newer unsuccessful attempt invalidates that strategy's previous success.
+// Never learn from a partial action, a policy check or an unverified task.
+fn preference<'a>(entries: &'a [Entry<'_>], app: &str, action: &str) -> Option<&'a str> {
+    let mut seen = HashSet::new();
+    for entry in entries.iter().rev() {
+        let Event::Task {
+            app: Some(name),
+            ok,
+            learn: true,
+            report,
+        } = &entry.event
+        else {
+            continue;
+        };
+        if gate::executable(name) != app {
+            continue;
+        }
+        for attempt in report.attempts.iter().rev() {
+            let strategy = attempt.strategy.as_str();
+            if attempt.action == action
+                && known_strategy(strategy)
+                && !matches!(strategy, "policy" | "routing")
+                && seen.insert(strategy)
+                && *ok
+                && attempt.code == "ok"
+                && attempt.requested > 0
+                && attempt.completed == attempt.requested
+            {
+                return Some(strategy);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

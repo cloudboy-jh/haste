@@ -1,0 +1,82 @@
+//! Background control and dictation. Only inert identity data crosses COM apartments.
+use crate::error::Result;
+use crate::storage::Settings;
+
+#[cfg(any(windows, test))]
+mod request;
+#[cfg(any(windows, test))]
+mod text;
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+pub use win::{execute, focused_with, insert, verify_window, window_for};
+
+/// A capture is not a license to type into whatever has focus later. The field,
+/// document and selection must all still match when insertion starts.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Field {
+    pub pid: u32,
+    pub window_id: u64,
+    thread: u32,
+    focus_handle: u64,
+    runtime_id: Vec<i32>,
+    digest: [u8; 32],
+    selection: std::ops::Range<usize>,
+    adjacent: (Option<char>, Option<char>),
+    window_fallback: bool,
+}
+
+impl Field {
+    pub fn adjacent(&self) -> (Option<char>, Option<char>) {
+        self.adjacent
+    }
+
+    pub(crate) fn is_window_fallback(&self) -> bool {
+        self.window_fallback
+    }
+}
+
+impl std::fmt::Debug for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Field")
+            .field("pid", &self.pid)
+            .field("window_id", &self.window_id)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn focused() -> Result<Option<Field>> {
+    focused_with(&Settings::load())
+}
+
+#[cfg(not(windows))]
+mod unsupported {
+    use super::*;
+    use crate::error::Error;
+
+    fn windows_only() -> Error {
+        Error::new("Native control and focused-field dictation require Windows UI Automation")
+    }
+
+    pub fn verify_window(_: u32, _: u64) -> Result<()> {
+        Err(windows_only())
+    }
+
+    pub fn window_for(_: u32) -> Result<u64> {
+        Err(windows_only())
+    }
+
+    pub async fn execute(_: &serde_json::Value) -> Result<String> {
+        Err(windows_only())
+    }
+
+    pub fn focused_with(_: &Settings) -> Result<Option<Field>> {
+        Err(windows_only())
+    }
+
+    pub fn insert(_: &Field, _: &str) -> Result<()> {
+        Err(windows_only())
+    }
+}
+#[cfg(not(windows))]
+pub use unsupported::*;

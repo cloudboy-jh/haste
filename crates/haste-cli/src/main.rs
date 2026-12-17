@@ -38,6 +38,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Register the native messaging host for the specified browser extension.
+    ExtensionInstall {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        browser: String,
+    },
     /// Launch the Rune desktop companion (tray, holographic pill, agent cursor, Settings)
     App {
         /// Open the Settings window immediately on launch
@@ -99,8 +106,21 @@ enum ModelCmd {
 }
 
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s.to_string_lossy().starts_with("chrome-extension://"))
+    {
+        if let Err(err) = haste_core::agent::extension::host() {
+            eprintln!("{}", err.message);
+            std::process::exit(1);
+        }
+        return;
+    }
     let cli = Cli::parse();
     let result = match cli.cmd {
+        Cmd::ExtensionInstall { id, browser } => {
+            haste_core::agent::extension::install(&id, &browser)
+        }
         // `App` owns the main thread for Rune/winit's native event loop.
         Cmd::App { settings } => haste_ui::run_desktop_app(settings),
         Cmd::Snap { out } => cmd_snap(cli.json, out),
@@ -120,7 +140,10 @@ fn main() {
                     Cmd::Auth { action } => cmd_auth(cli.json, action).await,
                     Cmd::Model { action } => cmd_model(cli.json, action).await,
                     Cmd::Doctor => doctor::run(cli.json).await,
-                    Cmd::App { .. } | Cmd::Snap { .. } | Cmd::Context => unreachable!(),
+                    Cmd::ExtensionInstall { .. }
+                    | Cmd::App { .. }
+                    | Cmd::Snap { .. }
+                    | Cmd::Context => unreachable!(),
                 }
             })
         }
@@ -141,7 +164,11 @@ fn cmd_snap(json_out: bool, out: PathBuf) -> Result<()> {
         let paths: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
         println!("{}", json!({ "ok": true, "files": paths }));
     } else {
-        println!("rendered {} snapshot(s) into {}:", files.len(), out.display());
+        println!(
+            "rendered {} snapshot(s) into {}:",
+            files.len(),
+            out.display()
+        );
         for p in &files {
             println!("  {}", p.display());
         }
@@ -221,15 +248,19 @@ async fn cmd_auth(json_out: bool, action: AuthCmd) -> Result<()> {
                 }
                 println!(
                     "OpenRouter: {}",
-                    if or { "key in OS keychain" } else { "not configured" }
+                    if or {
+                        "key in OS keychain"
+                    } else {
+                        "not configured"
+                    }
                 );
             }
         }
         AuthCmd::Signout => {
-            if let Ok(auth) = ChatGptAuth::new() {
-                let _ = auth.sign_out().await;
-            }
-            let _ = keychain::clear_openrouter_key();
+            let chatgpt = ChatGptAuth::new()?.sign_out().await;
+            let openrouter = keychain::clear_openrouter_key();
+            chatgpt?;
+            openrouter?;
             if json_out {
                 println!("{}", json!({ "ok": true }));
             } else {
@@ -275,7 +306,11 @@ async fn cmd_model(json_out: bool, action: ModelCmd) -> Result<()> {
                 println!(
                     "{}: {} ({})",
                     st.name,
-                    if st.installed { "installed" } else { "not downloaded" },
+                    if st.installed {
+                        "installed"
+                    } else {
+                        "not downloaded"
+                    },
                     st.path
                 );
             }
@@ -301,7 +336,9 @@ async fn cmd_run(
     }
 
     let model_client = build_model_client(&settings, model_override)?;
-    let model_id = model_client.model_id().to_string();
+    let model_id = model_client
+        .as_ref()
+        .map_or("local commands", |m| m.model_id());
 
     let artifacts = Arc::new(Mutex::new(DevArtifacts::default()));
     let mut registry = match CuaClient::connect().await {
@@ -322,7 +359,7 @@ async fn cmd_run(
     let voice = Arc::new(LocalVoiceEngine::new(settings.microphone.clone()));
     let history = Arc::new(HistoryStore::default_store());
 
-    let (hotkeys, rx) = Hotkeys::spawn(&talk, &kill)?;
+    let (hotkeys, rx) = Hotkeys::spawn_configured(&talk, &kill, &settings)?;
     if json_out {
         println!(
             "{}",
@@ -348,7 +385,7 @@ async fn cmd_run(
     let deps = SessionDeps {
         voice,
         overlay,
-        model: Arc::new(RwLock::new(Some(model_client))),
+        model: Arc::new(RwLock::new(model_client)),
         tools,
         gate,
         settings: Arc::new(RwLock::new(settings)),
@@ -363,7 +400,7 @@ async fn cmd_run(
 fn build_model_client(
     settings: &Settings,
     override_id: Option<String>,
-) -> Result<Arc<dyn ModelClient>> {
+) -> Result<Option<Arc<dyn ModelClient>>> {
     if settings.provider != Some(ProviderKind::OpenRouter) {
         if let Ok(Some(sess)) = ChatGptSession::load() {
             if sess.is_signed_in() {
@@ -371,16 +408,13 @@ fn build_model_client(
                 let slug = override_id
                     .or_else(|| settings.chatgpt_model.clone())
                     .unwrap_or_else(|| "gpt-6.1-sol".to_string());
-                return Ok(Arc::new(ChatGptResponsesClient::new(auth, slug)?));
+                return Ok(Some(Arc::new(ChatGptResponsesClient::new(auth, slug)?)));
             }
         }
     }
-    let key = keychain::load_openrouter_key()?.ok_or_else(|| {
-        Error::with_fix(
-            "no model provider is signed in",
-            "run `haste auth chatgpt`, `haste auth openrouter`, or set OPENROUTER_API_KEY",
-        )
-    })?;
+    let Some(key) = keychain::load_openrouter_key()? else {
+        return Ok(None);
+    };
     let model_id = override_id
         .or_else(|| std::env::var("HASTE_MODEL").ok())
         .unwrap_or_else(|| {
@@ -390,11 +424,11 @@ fn build_model_client(
                 settings.openrouter_model.clone()
             }
         });
-    Ok(Arc::new(OpenRouterClient::new(
+    Ok(Some(Arc::new(OpenRouterClient::new(
         key,
         model_id,
         settings.limits.max_output_tokens,
-    )?))
+    )?)))
 }
 
 fn cmd_context(json_out: bool) -> Result<()> {

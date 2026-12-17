@@ -74,31 +74,31 @@ pub enum ProviderKind {
     OpenRouter,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalPolicy {
-    /// Free on clicks/typing inside allowlisted dev surfaces; ask on
-    /// hard-to-undo actions or apps outside the allowlist.
-    Standard,
-    /// Ask before every input action (strictest).
-    AlwaysAsk,
+    #[default]
+    #[serde(alias = "standard")]
+    Autonomous,
+    Balanced,
+    #[serde(alias = "always_ask")]
+    Strict,
 }
 
-impl Default for ApprovalPolicy {
-    fn default() -> Self {
-        Self::Standard
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PillConfig {
     /// Custom offset from bottom-center when the user drags the pill.
     pub custom_x: Option<f32>,
     pub custom_y: Option<f32>,
+    /// Physical desktop origin of the display the offset belongs to.
+    pub custom_display: Option<(i32, i32)>,
     /// When pinned, the pill stays visible while idle and accepts
     /// non-activating clicks.
     pub pinned: bool,
+    pub holographic: bool,
+    pub show_cursor: bool,
+    pub reduce_motion: bool,
 }
 
 impl Default for PillConfig {
@@ -106,7 +106,11 @@ impl Default for PillConfig {
         Self {
             custom_x: None,
             custom_y: None,
+            custom_display: None,
             pinned: false,
+            holographic: true,
+            show_cursor: true,
+            reduce_motion: false,
         }
     }
 }
@@ -162,8 +166,11 @@ pub fn default_excluded_apps() -> Vec<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default)]
+    pub version: u32,
     pub talk_hotkey: String,
     pub kill_hotkey: String,
+    pub tap_to_talk: bool,
     pub launch_at_startup: bool,
     pub pill: PillConfig,
     pub microphone: Option<String>,
@@ -178,13 +185,34 @@ pub struct Settings {
     pub first_run_complete: bool,
     pub chatgpt_plan_notice_shown: bool,
     pub cdp_port: u16,
+    pub agent_hotkey: String,
+    pub dictation_hotkey: String,
+    pub paste_hotkey: String,
+    pub avoid_bluetooth: bool,
+    pub speech_device: String,
+    pub dictation_mode: String,
+    pub vocabulary: Vec<String>,
+    pub statistics: bool,
+    pub learning: bool,
+    pub retention_days: u32,
+    pub local_model: String,
+    pub browser: String,
+    pub browser_access: bool,
+    pub max_tasks: u32,
+    pub input_price: f64,
+    pub output_price: f64,
+    pub sound: crate::sound::SoundSettings,
+    pub project_roots: Vec<String>,
+    pub repo_aliases: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            talk_hotkey: "ctrl+alt+space".to_string(),
+            version: 1,
+            talk_hotkey: "leftalt".to_string(),
             kill_hotkey: "ctrl+alt+k".to_string(),
+            tap_to_talk: false,
             launch_at_startup: false,
             pill: PillConfig::default(),
             microphone: None,
@@ -193,12 +221,31 @@ impl Default for Settings {
             chatgpt_model: None,
             openrouter_model: crate::agent::model::DEFAULT_OPENROUTER_MODEL.to_string(),
             limits: LimitsConfig::default(),
-            approval_policy: ApprovalPolicy::Standard,
+            approval_policy: ApprovalPolicy::default(),
             app_allowlist: default_dev_surfaces(),
             excluded_apps: default_excluded_apps(),
             first_run_complete: false,
             chatgpt_plan_notice_shown: false,
             cdp_port: 9222,
+            agent_hotkey: "rightctrl".into(),
+            dictation_hotkey: "ctrl+alt+shift+d".into(),
+            paste_hotkey: "ctrl+alt+shift+v".into(),
+            avoid_bluetooth: true,
+            speech_device: "auto".into(),
+            dictation_mode: "smart".into(),
+            vocabulary: vec![],
+            statistics: true,
+            learning: true,
+            retention_days: 30,
+            local_model: String::new(),
+            browser: "brave".into(),
+            browser_access: false,
+            max_tasks: 4,
+            input_price: 0.0,
+            output_price: 0.0,
+            sound: Default::default(),
+            project_roots: Vec::new(),
+            repo_aliases: Default::default(),
         }
     }
 }
@@ -216,7 +263,16 @@ impl Settings {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut settings: Self = serde_json::from_str(&raw).unwrap_or_default();
+        // Only migrate the former default once. Users can still record that
+        // chord explicitly after upgrading.
+        if settings.version == 0 {
+            if settings.talk_hotkey == "ctrl+alt+space" {
+                settings.talk_hotkey = "leftalt".into();
+            }
+            settings.version = 1;
+        }
+        settings
     }
 
     pub fn save(&self) -> Result<()> {
@@ -234,32 +290,26 @@ impl Settings {
         }
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| Error::new(format!("could not encode settings: {e}")))?;
-        std::fs::write(path, body).map_err(|e| {
-            Error::with_fix(
-                format!("could not write {}: {e}", path.display()),
-                "check write permissions on the Haste data directory",
-            )
-        })
+        // A concurrent capture must never see a truncated configuration and
+        // inadvertently fall back to the default exclusions or microphone.
+        let pending = path.with_extension(format!("{}.tmp", HistoryEntry::new_id()));
+        std::fs::write(&pending, body)
+            .and_then(|_| std::fs::rename(&pending, path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&pending);
+                Error::with_fix(
+                    format!("could not write {}: {e}", path.display()),
+                    "check write permissions on the Haste data directory",
+                )
+            })
     }
 
     pub fn is_excluded(&self, process_name: &str) -> bool {
-        let needle = process_name.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            return false;
-        }
-        self.excluded_apps
-            .iter()
-            .any(|p| p.trim().to_ascii_lowercase() == needle)
+        crate::agent::gate::listed(&self.excluded_apps, process_name)
     }
 
     pub fn is_allowlisted(&self, process_name: &str) -> bool {
-        let needle = process_name.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            return false;
-        }
-        self.app_allowlist
-            .iter()
-            .any(|p| p.trim().to_ascii_lowercase() == needle)
+        crate::agent::gate::listed(&self.app_allowlist, process_name)
     }
 }
 
@@ -272,6 +322,7 @@ pub struct DevArtifacts {
     pub network_logs: Vec<String>,
     pub screenshots: Vec<PathBuf>,
     pub repro_steps: Vec<String>,
+    pub report: crate::events::Report,
 }
 
 impl DevArtifacts {
@@ -280,6 +331,8 @@ impl DevArtifacts {
             && self.network_logs.is_empty()
             && self.screenshots.is_empty()
             && self.repro_steps.is_empty()
+            && self.report.attempts.is_empty()
+            && self.report.model_calls == 0
     }
 
     /// Render a compact Markdown bundle suitable for clipboard paste or a
@@ -289,6 +342,25 @@ impl DevArtifacts {
         out.push_str(&format!("**Haste task:** {transcript}\n"));
         if !summary.trim().is_empty() {
             out.push_str(&format!("**Result:** {}\n", summary.trim()));
+        }
+        let report = &self.report;
+        if !report.attempts.is_empty() || report.model_calls > 0 {
+            use std::fmt::Write;
+            let _ = writeln!(
+                out,
+                "\n### Execution\n{} model calls · {} input / {} output tokens",
+                report.model_calls, report.input_tokens, report.output_tokens
+            );
+            if let Some(cost) = report.cost {
+                let _ = writeln!(out, "Estimated cost: ${cost:.6}");
+            }
+            for a in &report.attempts {
+                let _ = writeln!(
+                    out,
+                    "- {} via {}: {}/{} · {} ms · {}",
+                    a.action, a.strategy, a.completed, a.requested, a.ms, a.code
+                );
+            }
         }
         if !self.repro_steps.is_empty() {
             out.push_str("\n### Steps\n");
@@ -332,6 +404,9 @@ pub struct HistoryEntry {
     pub status: String,
     pub summary: String,
     pub duration_ms: u64,
+    /// From the send gesture (including tap grace and STT) to first tool dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_action_ms: Option<u64>,
     #[serde(default)]
     pub steps: Vec<String>,
     #[serde(default)]
@@ -341,7 +416,13 @@ pub struct HistoryEntry {
 impl HistoryEntry {
     pub fn new_id() -> String {
         let ms = now_unix_ms();
-        format!("run-{ms}")
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        format!(
+            "run-{ms}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
     }
 }
 
@@ -358,6 +439,8 @@ pub struct HistoryStore {
     path: PathBuf,
 }
 
+static HISTORY_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl HistoryStore {
     pub fn default_store() -> Self {
         Self {
@@ -370,6 +453,7 @@ impl HistoryStore {
     }
 
     pub fn append(&self, entry: &HistoryEntry) -> Result<()> {
+        let _writer = HISTORY_WRITE.lock().unwrap();
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| Error::new(format!("could not create {}: {e}", parent.display())))?;
@@ -402,6 +486,7 @@ impl HistoryStore {
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
+        let _writer = HISTORY_WRITE.lock().unwrap();
         let mut entries = self.list();
         entries.retain(|e| e.id != id);
         entries.reverse();
@@ -409,6 +494,7 @@ impl HistoryStore {
     }
 
     pub fn clear(&self) -> Result<()> {
+        let _writer = HISTORY_WRITE.lock().unwrap();
         self.write_all(&[])
     }
 
@@ -440,14 +526,40 @@ mod tests {
         let mut s = Settings::default();
         s.pill.pinned = true;
         s.pill.custom_x = Some(120.0);
+        s.pill.custom_display = Some((-3440, 0));
+        s.pill.reduce_motion = true;
+        s.talk_hotkey = "ctrl+alt+space".into();
+        s.tap_to_talk = true;
         s.save_to(&path).unwrap();
 
         let loaded = Settings::load_from(&path);
-        assert!(loaded.pill.pinned);
-        assert_eq!(loaded.pill.custom_x, Some(120.0));
+        assert_eq!(loaded.pill, s.pill);
+        assert_eq!(loaded.talk_hotkey, "ctrl+alt+space");
+        assert!(loaded.tap_to_talk);
         assert!(loaded.is_allowlisted("Chrome.exe"));
         assert!(loaded.is_excluded("1Password.exe"));
         assert!(!loaded.is_excluded("chrome.exe"));
+        std::fs::write(
+            &path,
+            r#"{"talk_hotkey":"ctrl+alt+space","pill":{"cursor_hare":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(Settings::load_from(&path).talk_hotkey, "leftalt");
+        std::fs::write(&path, r#"{"talk_hotkey":"f9"}"#).unwrap();
+        assert_eq!(Settings::load_from(&path).talk_hotkey, "f9");
+        std::fs::write(&path, r#"{"approval_policy":"always_ask"}"#).unwrap();
+        assert_eq!(
+            Settings::load_from(&path).approval_policy,
+            ApprovalPolicy::Strict
+        );
+        std::fs::write(
+            &path,
+            r#"{"approval_policy":"standard","talk_hotkey":"f9"}"#,
+        )
+        .unwrap();
+        let migrated = Settings::load_from(&path);
+        assert_eq!(migrated.approval_policy, ApprovalPolicy::Autonomous);
+        assert_eq!(migrated.talk_hotkey, "f9");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -464,6 +576,7 @@ mod tests {
             status: "done".into(),
             summary: "Found 2 errors".into(),
             duration_ms: 4200,
+            first_action_ms: Some(320),
             steps: vec!["cdp_logs".into()],
             artifacts: DevArtifacts {
                 console_errors: vec!["TypeError: undefined".into()],

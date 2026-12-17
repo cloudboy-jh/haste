@@ -1,7 +1,6 @@
 //! The agent run loop: one task, from transcript to dev artifacts.
 //!
-//! - tools execute as soon as they finish streaming (a new tool-call index or
-//!   the end of the stream marks the previous call complete);
+//! - deterministic commands skip the model but share dispatch and approval;
 //! - every call passes the safety gate before it runs;
 //! - steering cancels the in-flight model call, takes a fresh observation and
 //!   replans; the kill hotkey cancels outright;
@@ -10,14 +9,21 @@
 //! - a done check re-observes the target before "done" is accepted;
 //! - cleanup always runs, releasing whatever Cua Driver held.
 
-use crate::agent::gate::{Decision, SafetyGate};
+mod desktop;
+mod dispatch;
+mod evidence;
+
+use crate::agent::direct::{Direct, Plan};
+use crate::agent::gate::{Decision, SafetyGate, TaskPermissions};
 use crate::agent::model::{ChatMessage, ModelClient, StreamEvent, ToolCall};
 use crate::agent::prompt::DEV_TASK_PROMPT;
 use crate::agent::tools::ToolRegistry;
 use crate::auth::chatgpt::MANAGE_USAGE_URL;
 use crate::context::WindowContext;
 use crate::overlay::{Overlay, PillState};
-use crate::storage::DevArtifacts;
+use crate::storage::{DevArtifacts, Settings};
+use dispatch::Failure;
+use evidence::Evidence;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -62,14 +68,17 @@ pub enum RunEvent {
         action: String,
         respond: oneshot::Sender<bool>,
     },
-    Finished(RunOutcome),
+    Finished {
+        outcome: RunOutcome,
+        steps: Vec<String>,
+        first_action: Option<Instant>,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub enum RunOutcome {
     Done {
         summary: String,
-        steps: Vec<String>,
         artifacts: DevArtifacts,
     },
     Cancelled,
@@ -106,7 +115,7 @@ impl RunOutcome {
         }
     }
 
-    fn pill(&self) -> PillState {
+    pub(crate) fn pill(&self) -> PillState {
         match self {
             RunOutcome::Done {
                 summary, artifacts, ..
@@ -137,7 +146,16 @@ pub struct RunChannels {
 }
 
 pub struct AgentRun {
-    model: Arc<dyn ModelClient>,
+    model: Option<Arc<dyn ModelClient>>,
+    direct: Option<Plan>,
+    plan_error: Option<String>,
+    pub(super) settings: Settings,
+    app: String,
+    pause: Option<tokio::sync::watch::Receiver<bool>>,
+    isolated: bool,
+    permissions: TaskPermissions,
+    steps: Vec<String>,
+    first_action: Option<Instant>,
     tools: Arc<ToolRegistry>,
     gate: Arc<dyn SafetyGate>,
     overlay: Arc<dyn Overlay>,
@@ -150,7 +168,7 @@ pub struct AgentRun {
     cancel: CancellationToken,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Target {
     pid: i64,
     window_id: i64,
@@ -167,7 +185,7 @@ struct ToolCallAcc {
 impl AgentRun {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        model: Arc<dyn ModelClient>,
+        model: Option<Arc<dyn ModelClient>>,
         tools: Arc<ToolRegistry>,
         gate: Arc<dyn SafetyGate>,
         overlay: Arc<dyn Overlay>,
@@ -176,8 +194,43 @@ impl AgentRun {
         context: WindowContext,
         channels: RunChannels,
     ) -> Self {
+        let isolated = transcript.strip_prefix("isolated browser: ");
+        let mut plan_error = None;
+        let direct = if let Some(text) = isolated {
+            Direct::parse(text).map(|action| Plan::Steps(vec![action]))
+        } else {
+            match crate::skills::expand(&transcript) {
+                Ok(Some(commands)) => {
+                    let plan = commands
+                        .iter()
+                        .map(|s| Direct::plan(s))
+                        .collect::<Option<Vec<_>>>();
+                    if plan.as_ref().is_none_or(Vec::is_empty) {
+                        plan_error = Some("The workflow contains an unsupported action.".into());
+                    }
+                    plan.map(|parts| Plan::Steps(parts.into_iter().flatten().collect()))
+                }
+                Ok(None) => Plan::parse(&transcript).unwrap_or_else(|error| {
+                    plan_error = Some(error.message);
+                    None
+                }),
+                Err(e) => {
+                    plan_error = Some(e.message);
+                    None
+                }
+            }
+        };
         Self {
             model,
+            direct,
+            plan_error,
+            settings: Settings::load(),
+            app: context.process_name.clone(),
+            pause: None,
+            isolated: isolated.is_some(),
+            permissions: TaskPermissions::default(),
+            steps: Vec::new(),
+            first_action: None,
             tools,
             gate,
             overlay,
@@ -191,39 +244,152 @@ impl AgentRun {
         }
     }
 
+    pub fn with_pause(mut self, pause: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.pause = Some(pause);
+        self
+    }
+
+    async fn wait_running(&mut self) {
+        if let Some(rx) = &mut self.pause {
+            if rx.wait_for(|paused| !*paused).await.is_err() {
+                self.cancel.cancel();
+            }
+        }
+    }
+
     pub fn with_artifacts(mut self, artifacts: Arc<Mutex<DevArtifacts>>) -> Self {
         self.artifacts = artifacts;
         self
     }
+
+    pub(crate) fn model_id(&self) -> &str {
+        if self.direct.is_some() || self.plan_error.is_some() {
+            "Local command"
+        } else {
+            self.model
+                .as_ref()
+                .map_or("Not connected", |m| m.model_id())
+        }
+    }
+
     /// Run one task to an outcome, always cleaning up first.
     pub async fn run(mut self) -> RunOutcome {
-        let outcome = self.run_loop().await;
-        self.tools.cleanup().await;
+        let cancel = self.cancel.clone();
+        let limit = self.config.max_wall;
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => RunOutcome::Cancelled,
+            _ = tokio::time::sleep(limit) => RunOutcome::Limit {
+                reason: format!("Time limit reached ({} s)", limit.as_secs()),
+                manage_usage_url: None,
+            },
+            outcome = self.run_loop() => outcome,
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.tools.cleanup()).await;
+        let ok = matches!(outcome, RunOutcome::Done { .. });
+        if !cfg!(test) {
+            let settings = Settings::load();
+            if settings.statistics || settings.learning {
+                let report = &self.artifacts.lock().unwrap().report;
+                if let Err(e) = crate::events::record(&self.app, ok, report, &settings) {
+                    eprintln!("Haste: could not save task statistics: {e}");
+                }
+            }
+        }
         self.overlay.set(outcome.pill());
-        let _ = self.events.send(RunEvent::Finished(outcome.clone()));
+        let _ = self.events.send(RunEvent::Finished {
+            outcome: outcome.clone(),
+            steps: self.steps,
+            first_action: self.first_action,
+        });
         outcome
     }
 
+    fn done(&self, summary: String) -> RunOutcome {
+        RunOutcome::Done {
+            summary,
+            artifacts: self.artifacts.lock().unwrap().clone(),
+        }
+    }
+
     async fn run_loop(&mut self) -> RunOutcome {
+        if let Some(message) = self.plan_error.take() {
+            return RunOutcome::Error { message };
+        }
+        self.wait_running().await;
+        if self.direct.is_none() && !self.settings.local_model.trim().is_empty() && !self.isolated {
+            self.direct =
+                crate::intelligence::route(&self.transcript, &self.settings, &self.artifacts)
+                    .await
+                    .map(Plan::Steps);
+        }
+        if let Some(plan) = self.direct.take() {
+            let commands = match plan {
+                Plan::Steps(commands) => commands,
+                Plan::Apps(names) => return self.open_apps(names).await,
+                Plan::Repositories {
+                    names,
+                    browser,
+                    monitor,
+                } => {
+                    return self.open_projects(names, browser, monitor).await;
+                }
+            };
+            let mut summaries = Vec::with_capacity(commands.len());
+            for command in &commands {
+                let (name, args) = command.call();
+                match self.dispatch(name, args, true).await {
+                    Ok(result) => match command.summary(&result) {
+                        Ok(summary) => summaries.push(summary),
+                        Err(e) => return RunOutcome::Stuck { note: e.message },
+                    },
+                    Err(Failure::Stop(outcome)) => return outcome,
+                    Err(Failure::Recover(note)) => return RunOutcome::Stuck { note },
+                    Err(Failure::Steer(text)) => {
+                        self.transcript = text;
+                        break;
+                    }
+                }
+            }
+            if summaries.len() == commands.len() {
+                if commands.len() > 1
+                    && self.settings.learning
+                    && Settings::load().learning
+                    && !cfg!(test)
+                {
+                    let parts = super::direct::split_commands(&self.transcript);
+                    if parts.len() == commands.len() {
+                        if let Err(e) = crate::skills::observe(&parts) {
+                            eprintln!("Haste: workflow observation failed: {e}");
+                        }
+                    }
+                }
+                return self.done(summaries.join(" "));
+            }
+        }
+        let Some(model) = self.model.clone() else {
+            return RunOutcome::Stuck {
+                note: "Connect a provider in Settings → Models for this task.".into(),
+            };
+        };
         let mut messages = vec![
             ChatMessage::system(DEV_TASK_PROMPT),
             ChatMessage::user(initial_user_message(&self.transcript, &self.context)),
         ];
-        let tools = self.tools.specs();
-        let started = Instant::now();
+        let mut tools = self.tools.specs();
+        tools.retain(|tool| self.isolated || !tool.name.starts_with("cdp_"));
+        let mut fallback = false;
         let mut turns: u32 = 0;
         let mut output_tokens: u64 = 0;
         let mut last_fp: Option<String> = None;
         let mut repeat_count: u32 = 0;
         let mut stuck_nudges: u32 = 0;
         let mut done_checks: u32 = 0;
-        let mut changed_nudged = false;
-        let mut last_change: Option<bool> = None;
+        let mut proof = Evidence::None;
         let mut target: Option<Target> = None;
-        let mut any_tool = false;
-        let mut steps: Vec<String> = Vec::new();
 
         'turns: loop {
+            self.wait_running().await;
             if self.cancel.is_cancelled() {
                 return RunOutcome::Cancelled;
             }
@@ -233,27 +399,39 @@ impl AgentRun {
                     manage_usage_url: None,
                 };
             }
-            if started.elapsed() >= self.config.max_wall {
-                return RunOutcome::Limit {
-                    reason: format!("time limit reached ({} s)", self.config.max_wall.as_secs()),
-                    manage_usage_url: None,
-                };
-            }
             turns += 1;
             self.overlay.set(PillState::Thinking);
             // Wait for the model stream; steering or kill can preempt it.
-            let stream = loop {
-                tokio::select! {
-                    _ = self.cancel.cancelled() => return RunOutcome::Cancelled,
-                    msg = self.steer.recv() => match msg {
-                        None | Some(SteerMsg::Cancel) => return RunOutcome::Cancelled,
-                        Some(SteerMsg::Steer(text)) => {
-                            self.apply_steer(&mut messages, target, text).await;
-                            continue 'turns;
-                        }
-                    },
-                    result = self.model.chat_stream(messages.clone(), tools.clone()) => break result,
-                }
+            let mut call = self.artifacts.lock().unwrap().report.start_call();
+            let offered = tools
+                .iter()
+                .filter(|tool| {
+                    fallback
+                        || !self.tools.cua().is_some_and(|c| c.has_tool(&tool.name))
+                        || matches!(
+                            tool.name.as_str(),
+                            "list_apps"
+                                | "list_windows"
+                                | "get_browser_state"
+                                | "get_window_state"
+                                | "browser_click"
+                                | "browser_type"
+                                | "browser_select"
+                        )
+                })
+                .cloned()
+                .collect();
+            let stream = tokio::select! {
+                _ = self.cancel.cancelled() => return RunOutcome::Cancelled,
+                msg = self.steer.recv() => match msg {
+                    None | Some(SteerMsg::Cancel) => return RunOutcome::Cancelled,
+                    Some(SteerMsg::Steer(text)) => {
+                        proof = Evidence::None;
+                        self.apply_steer(&mut messages, target, text).await;
+                        continue 'turns;
+                    }
+                },
+                result = model.chat_stream(messages.clone(), offered) => result,
             };
             let mut stream = match stream {
                 Ok(stream) => stream,
@@ -289,12 +467,17 @@ impl AgentRun {
                             acc_for(&mut accs, index).args.push_str(&delta);
                         }
                         Some(Ok(StreamEvent::Finish(_))) => {}
-                        Some(Ok(StreamEvent::Usage { output_tokens: n })) => output_tokens += n,
+                        Some(Ok(StreamEvent::Usage(usage))) => {
+                            let mut artifacts = self.artifacts.lock().unwrap();
+                            call.update(&mut artifacts.report, usage, &self.settings);
+                            output_tokens = artifacts.report.output_tokens;
+                        }
                     },
                 }
             }
             // Dropping the stream here cancels the in-flight model call.
             if let Some(text) = steer_pending {
+                proof = Evidence::None;
                 self.apply_steer(&mut messages, target, text).await;
                 continue 'turns;
             }
@@ -341,53 +524,55 @@ impl AgentRun {
 
             if tool_calls.is_empty() {
                 let claim = assistant_text.unwrap_or_default();
-
-                if claim.starts_with("NOT DONE") {
-                    messages.push(ChatMessage::user(
-                        "You replied NOT DONE without taking an action. Continue with tools, or state the exact blocker.",
-                    ));
-                    continue;
+                if let Some(reason) = claim.strip_prefix("NOT DONE") {
+                    let note = reason.trim_start_matches(':').trim();
+                    return RunOutcome::Stuck {
+                        note: if note.is_empty() {
+                            "The task could not be completed.".into()
+                        } else {
+                            note.into()
+                        },
+                    };
                 }
-
-                if last_change == Some(false) && !changed_nudged {
-                    changed_nudged = true;
-                    messages.push(ChatMessage::user(
-                        "Your last action changed nothing on screen. Re-observe the target and either act differently or explain why the task is complete.",
-                    ));
-                    continue;
-                }
-
-                if self.config.done_checks > 0
-                    && done_checks < self.config.done_checks
-                    && any_tool
-                    && target.is_some()
-                {
-                    done_checks += 1;
-                    let observation = self.observe(target.unwrap()).await;
-                    messages.push(ChatMessage::user(format!(
-                        "[done check {done_checks}/{}] Fresh observation of the current target:\n{observation}\n\nIf the original request is complete, reply exactly `DONE: <one-line result with artifacts>`. Otherwise reply `NOT DONE: <what is missing>` and take the next action with tools.",
-                        self.config.done_checks
-                    )));
-                    continue;
-                }
-
-                let summary = claim
+                let Some(summary) = claim
                     .strip_prefix("DONE:")
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_else(|| claim.trim().to_string());
-                let artifacts = self.artifacts.lock().unwrap().clone();
-                return RunOutcome::Done {
-                    summary,
-                    steps,
-                    artifacts,
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return RunOutcome::Stuck {
+                        note: if claim.is_empty() {
+                            "No result was returned.".into()
+                        } else {
+                            claim
+                        },
+                    };
                 };
+                if proof == Evidence::Observed
+                    || (proof == Evidence::None && is_question(&self.transcript))
+                {
+                    return self.done(summary.to_owned());
+                }
+                if done_checks >= self.config.done_checks
+                    || matches!(proof, Evidence::Failed | Evidence::None)
+                {
+                    return RunOutcome::Stuck {
+                        note: "I couldn't verify that the action succeeded.".into(),
+                    };
+                }
+                done_checks += 1;
+                messages.push(ChatMessage::user(
+                    "Verify the effect on the same target with a fresh read. Do not repeat the action. If you cannot verify it, return NOT DONE: and the blocker."
+                ));
+                continue;
             }
 
-            for tool_call in tool_calls {
+            let mut calls = tool_calls.into_iter();
+            while let Some(tool_call) = calls.next() {
                 let name = tool_call.function.name.clone();
                 let args: Value = match serde_json::from_str(&tool_call.function.arguments) {
                     Ok(value @ Value::Object(_)) => value,
                     _ => {
+                        proof = Evidence::Failed;
                         messages.push(ChatMessage::tool(
                             tool_call.id.clone(),
                             format!("error: `{name}` arguments were not a JSON object"),
@@ -396,78 +581,73 @@ impl AgentRun {
                     }
                 };
 
-                match self.gate.decide(&name, &args) {
-                    Decision::Allow => {}
-                    Decision::Deny(reason) => {
-                        messages.push(ChatMessage::tool(
-                            tool_call.id.clone(),
-                            format!("denied: {reason}"),
-                        ));
-                        continue;
-                    }
-                    Decision::Ask(action) => {
-                        self.overlay
-                            .set(PillState::NeedsApproval { action: action.clone() });
-                        let (respond_tx, respond_rx) = oneshot::channel();
-                        if self
-                            .events
-                            .send(RunEvent::NeedsApproval {
-                                action,
-                                respond: respond_tx,
-                            })
-                            .is_err()
-                        {
-                            return RunOutcome::Cancelled;
-                        }
-                        let approved = tokio::select! {
-                            _ = self.cancel.cancelled() => return RunOutcome::Cancelled,
-                            decision = respond_rx => decision.unwrap_or(false),
-                        };
-                        if !approved {
-                            messages.push(ChatMessage::tool(
-                                tool_call.id.clone(),
-                                "the user denied this action; do not retry it without a new instruction",
-                            ));
-                            continue;
-                        }
-                    }
-                }
-
-                self.overlay.set(PillState::ToolRunning { tool: name.clone() });
-                if let Some((x, y)) = cursor_position(&args) {
-                    self.overlay.cursor_to(x, y);
-                }
-
-                let result = match self.tools.run(&name, args.clone()).await {
-                    Ok(text) => text,
-                    Err(e) => format!("error: {}", e.message),
-                };
-                any_tool = true;
-                steps.push(name.clone());
-                if let Some(changed) = detect_change(&result) {
-                    last_change = Some(changed);
-                }
-                if let Some(t) = target_from_args(&args) {
-                    target = Some(t);
-                }
-
                 let fp = fingerprint(&name, &args);
+                let next_target = target_from_args(&args);
+                let result = match self.dispatch(&name, args.clone(), false).await {
+                    Ok(result) => {
+                        proof.record(&name, &args, &result);
+                        if let Some(t) = next_target {
+                            target = Some(t);
+                        }
+                        result
+                    }
+                    Err(Failure::Stop(outcome)) => return outcome,
+                    Err(Failure::Steer(text)) => {
+                        for skipped in std::iter::once(tool_call).chain(calls) {
+                            messages.push(ChatMessage::tool(
+                                skipped.id,
+                                "Not executed: user changed the instruction.",
+                            ));
+                        }
+                        proof = Evidence::None;
+                        self.apply_steer(&mut messages, target, text).await;
+                        continue 'turns;
+                    }
+                    Err(Failure::Recover(reason)) => {
+                        if matches!(
+                            crate::control::code(&reason),
+                            "partial" | "uncertain" | "unverified" | "timeout"
+                        ) {
+                            return RunOutcome::Stuck { note: reason };
+                        }
+                        fallback = true;
+                        proof = Evidence::Failed;
+                        let lower = reason.to_ascii_lowercase();
+                        let mut error = format!(
+                            "Action failed: {reason}. Verify any partial effect before continuing."
+                        );
+                        if let Some(t) = next_target
+                            .filter(|_| lower.contains("stale") || lower.contains("invalidated"))
+                        {
+                            error.push_str("\nFresh observation: ");
+                            error.push_str(&self.observe(t).await);
+                        }
+                        messages.push(ChatMessage::tool(tool_call.id, truncate_for_model(&error)));
+                        for skipped in calls {
+                            messages.push(ChatMessage::tool(
+                                skipped.id,
+                                "Skipped because the preceding step failed.",
+                            ));
+                        }
+                        if last_fp.as_deref() == Some(fp.as_str()) {
+                            return RunOutcome::Stuck {note: "That action failed twice. Check the target or choose another route.".into()};
+                        }
+                        last_fp = Some(fp);
+                        continue 'turns;
+                    }
+                };
                 if last_fp.as_deref() == Some(fp.as_str()) {
                     repeat_count += 1;
                     if repeat_count >= 2 {
                         stuck_nudges += 1;
                         if stuck_nudges > self.config.max_stuck_nudges {
                             return RunOutcome::Stuck {
-                                note: format!(
-                                    "`{name}` repeated {} times with no progress",
-                                    repeat_count + 1
-                                ),
+                                note: "I couldn't make progress on this step.".into(),
                             };
                         }
-                        messages.push(ChatMessage::user(format!(
-                            "You are repeating `{name}` with identical arguments and no progress. Take a different approach or explain the blocker."
-                        )));
+                        messages.push(ChatMessage::tool(tool_call.id,format!("{}\nThis action has repeated. Change approach or explain the blocker.",truncate_for_model(&result))));
                         repeat_count = 0;
+                        continue;
                     }
                 } else {
                     last_fp = Some(fp);
@@ -484,7 +664,12 @@ impl AgentRun {
 
     /// Steering cancels the in-flight call, takes a fresh observation of the
     /// tracked target, and replans with the new instruction.
-    async fn apply_steer(&mut self, messages: &mut Vec<ChatMessage>, target: Option<Target>, text: String) {
+    async fn apply_steer(
+        &mut self,
+        messages: &mut Vec<ChatMessage>,
+        target: Option<Target>,
+        text: String,
+    ) {
         messages.push(ChatMessage::user(format!("[steering] {text}")));
         if let Some(target) = target {
             let observation = self.observe(target).await;
@@ -499,6 +684,9 @@ impl AgentRun {
             return "(no observation tool available)".to_string();
         }
         let args = json!({ "pid": target.pid, "window_id": target.window_id });
+        if self.gate.decide("get_window_state", &args) != Decision::Allow {
+            return "(observation not permitted)".into();
+        }
         match self.tools.run("get_window_state", args).await {
             Ok(text) => truncate_for_model(&text),
             Err(e) => format!("(observation failed: {})", e.message),
@@ -521,6 +709,15 @@ fn error_to_outcome(err: crate::error::Error) -> RunOutcome {
     RunOutcome::Error {
         message: err.message,
     }
+}
+
+fn is_question(input: &str) -> bool {
+    let lower = input.trim_start().to_ascii_lowercase();
+    [
+        "what ", "why ", "when ", "where ", "who ", "how ", "explain ",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
 }
 
 fn initial_user_message(transcript: &str, context: &WindowContext) -> String {
@@ -548,15 +745,24 @@ fn acc_for(list: &mut Vec<ToolCallAcc>, index: usize) -> &mut ToolCallAcc {
 }
 
 fn target_from_args(args: &Value) -> Option<Target> {
+    let args = args.get("target").unwrap_or(args);
     let pid = args.get("pid").and_then(|v| v.as_i64())?;
     let window_id = args.get("window_id").and_then(|v| v.as_i64())?;
     Some(Target { pid, window_id })
 }
 
-fn cursor_position(args: &Value) -> Option<(i64, i64)> {
-    let x = args.get("x").and_then(|v| v.as_i64())?;
-    let y = args.get("y").and_then(|v| v.as_i64())?;
-    Some((x, y))
+fn cursor_position(
+    name: &str,
+    args: &Value,
+    cua: Option<&super::cua::CuaClient>,
+) -> Option<(i64, i64)> {
+    // move_cursor already takes screen pixels. Browser tools use CSS pixels,
+    // which are not a physical location on the desktop.
+    match name {
+        "move_cursor" => Some((args.get("x")?.as_i64()?, args.get("y")?.as_i64()?)),
+        "click" | "right_click" | "double_click" | "scroll" => cua?.screen_point(args),
+        _ => None,
+    }
 }
 
 fn fingerprint(name: &str, args: &Value) -> String {
@@ -614,6 +820,103 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires two displays and a disposable HastePlacementProbe window on display 2"]
+    async fn move_from_desktop_checks_placement_and_preserves_focus() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let probe = || {
+            crate::workspace::windows()
+                .into_iter()
+                .find(|w| {
+                    w.process_name
+                        .eq_ignore_ascii_case("HastePlacementProbe.exe")
+                })
+                .unwrap()
+        };
+        let before = probe();
+        assert_eq!(before.display, 1);
+        let foreground = unsafe { GetForegroundWindow() };
+        let (_tx, steer) = mpsc::unbounded_channel();
+        let (events, _rx) = mpsc::unbounded_channel();
+        let artifacts = Arc::new(Mutex::new(DevArtifacts::default()));
+        let result = AgentRun::new(
+            None,
+            Arc::new(ToolRegistry::empty()),
+            Arc::new(crate::agent::gate::DefaultGate::from_settings(
+                &Settings::default(),
+            )),
+            Arc::new(SilentOverlay),
+            RunConfig::default(),
+            "Bring HastePlacementProbe to this monitor".into(),
+            WindowContext {
+                pointer_display: Some(0),
+                ..WindowContext::unknown()
+            },
+            RunChannels {
+                steer,
+                events,
+                cancel: Default::default(),
+            },
+        )
+        .with_artifacts(artifacts.clone())
+        .run()
+        .await;
+        let artifacts = artifacts.lock().unwrap();
+        let receipt = artifacts.to_markdown("move", &result.summary_text());
+        println!("{receipt}");
+        assert!(matches!(result, RunOutcome::Done { .. }));
+        assert_eq!(artifacts.report.model_calls, 0);
+        assert!(receipt.contains("native_action via win32: 1/1"));
+        let after = probe();
+        assert_eq!(
+            (after.window_id, after.display, after.minimized),
+            (before.window_id, 0, false)
+        );
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    }
+
+    #[tokio::test]
+    async fn blocked_counted_commands_leave_copyable_evidence_without_model_or_dispatch() {
+        let (_tx, steer) = mpsc::unbounded_channel();
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let mut settings = Settings::default();
+        settings.excluded_apps.push("brave".into());
+        let artifacts = Arc::new(Mutex::new(DevArtifacts::default()));
+        let result = AgentRun::new(
+            None,
+            Arc::new(ToolRegistry::empty()),
+            Arc::new(crate::agent::gate::DefaultGate::from_settings(&settings)),
+            Arc::new(SilentOverlay),
+            RunConfig::default(),
+            "Start three new tabs in Brave Browser".into(),
+            WindowContext::unknown(),
+            RunChannels {
+                steer,
+                events,
+                cancel: Default::default(),
+            },
+        )
+        .with_artifacts(artifacts.clone())
+        .run()
+        .await;
+        assert!(matches!(result, RunOutcome::Stuck { .. }));
+        assert!(matches!(
+            rx.recv().await,
+            Some(RunEvent::Finished {
+                first_action: None,
+                ..
+            })
+        ));
+        let artifacts = artifacts.lock().unwrap();
+        assert_eq!(artifacts.report.model_calls, 0);
+        let text = artifacts.to_markdown("three tabs", &result.summary_text());
+        assert!(
+            text.contains("browser_tabs via policy: 0/3") && text.contains("blocked"),
+            "{text}"
+        );
+    }
+
     struct ScriptedModel {
         replies: Mutex<VecDeque<Vec<StreamEvent>>>,
         default: Vec<StreamEvent>,
@@ -628,8 +931,10 @@ mod tests {
             &self,
             _messages: Vec<ChatMessage>,
             _tools: Vec<ToolSpec>,
-        ) -> futures_util::future::BoxFuture<'_, crate::error::Result<crate::agent::model::ChatStream>>
-        {
+        ) -> futures_util::future::BoxFuture<
+            '_,
+            crate::error::Result<crate::agent::model::ChatStream>,
+        > {
             Box::pin(async move {
                 let events = self
                     .replies
@@ -700,11 +1005,15 @@ mod tests {
         ]
     }
 
-    async fn drive(model: Arc<dyn ModelClient>, tools: Arc<ToolRegistry>, config: RunConfig) -> RunOutcome {
+    async fn drive(
+        model: Arc<dyn ModelClient>,
+        tools: Arc<ToolRegistry>,
+        config: RunConfig,
+    ) -> RunOutcome {
         let (steer_tx, steer_rx) = mpsc::unbounded_channel();
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let run = AgentRun::new(
-            model,
+            Some(model),
             tools,
             Arc::new(AllowAll),
             Arc::new(SilentOverlay),
@@ -722,7 +1031,7 @@ mod tests {
 
         let mut finished = false;
         while let Ok(ev) = events_rx.try_recv() {
-            if matches!(ev, RunEvent::Finished(_)) {
+            if matches!(ev, RunEvent::Finished { .. }) {
                 finished = true;
             }
         }
@@ -788,7 +1097,7 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         let run = AgentRun::new(
-            Arc::new(model),
+            Some(Arc::new(model)),
             Arc::new(ToolRegistry::empty()),
             Arc::new(AllowAll),
             Arc::new(SilentOverlay),
@@ -804,6 +1113,117 @@ mod tests {
         let outcome = run.run().await;
         drop(steer_tx);
         assert!(matches!(outcome, RunOutcome::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn approval_dispatches_once_and_denial_cancel_or_steering_never_dispatch() {
+        struct Confirm;
+        impl SafetyGate for Confirm {
+            fn decide(&self, _: &str, _: &Value) -> Decision {
+                Decision::Ask("Publish changes?".into())
+            }
+        }
+        for response in ["approve", "deny", "cancel", "steer"] {
+            let model = ScriptedModel {
+                replies: Mutex::new(VecDeque::from([tool_call_events()])),
+                default: vec![StreamEvent::Text("DONE: published".into())],
+            };
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut registry = ToolRegistry::empty();
+            registry.add_local(Arc::new(EchoTool {
+                calls: calls.clone(),
+            }));
+            let (steer_tx, steer) = mpsc::unbounded_channel();
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+            let run = AgentRun::new(
+                Some(Arc::new(model)),
+                Arc::new(registry),
+                Arc::new(Confirm),
+                Arc::new(SilentOverlay),
+                RunConfig::default(),
+                "publish changes".into(),
+                WindowContext::unknown(),
+                RunChannels {
+                    steer,
+                    events,
+                    cancel: cancel.clone(),
+                },
+            );
+            let task = tokio::spawn(run.run());
+            let Some(RunEvent::NeedsApproval { respond, .. }) = rx.recv().await else {
+                panic!()
+            };
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            match response {
+                "cancel" => cancel.cancel(),
+                "steer" => steer_tx
+                    .send(SteerMsg::Steer("just look instead".into()))
+                    .unwrap(),
+                _ => respond.send(response == "approve").unwrap(),
+            }
+            let result = task.await.unwrap();
+            let Some(RunEvent::Finished {
+                first_action,
+                steps,
+                ..
+            }) = rx.recv().await
+            else {
+                panic!()
+            };
+            assert_eq!(
+                matches!(result, RunOutcome::Done { .. }),
+                response == "approve"
+            );
+            assert_eq!(first_action.is_some(), response == "approve");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                usize::from(response == "approve")
+            );
+            if response == "deny" {
+                assert_eq!(steps, ["Denied: echo"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocker_or_chitchat_cannot_become_success() {
+        for reply in [
+            "NOT DONE: Sign in to continue",
+            "I'm listening. What would you like me to do?",
+            "DONE: Opened it",
+        ] {
+            let model = ScriptedModel {
+                replies: Mutex::new(VecDeque::from([vec![StreamEvent::Text(reply.into())]])),
+                default: vec![StreamEvent::Text("DONE: fallback".into())],
+            };
+            let outcome = drive(
+                Arc::new(model),
+                Arc::new(ToolRegistry::empty()),
+                RunConfig::default(),
+            )
+            .await;
+            assert!(matches!(outcome, RunOutcome::Stuck { .. }));
+            if reply.starts_with("NOT DONE") {
+                assert_eq!(outcome.summary_text(), "Sign in to continue");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_needs_evidence_on_the_same_surface() {
+        let mut proof = Evidence::None;
+        let target = json!({"pid":123,"window_id":4});
+        proof.record("click", &target, "ok");
+        proof.record("get_window_state", &json!({"pid":123,"window_id":7}), "ok");
+        assert_ne!(proof, Evidence::Observed);
+        proof.record("get_window_state", &target, "checked");
+        assert_eq!(proof, Evidence::Observed);
+        proof.record("cdp_click", &json!({}), "ok");
+        proof.record("list_windows", &json!({}), "ok");
+        assert_ne!(proof, Evidence::Observed);
+        proof.record("cdp_snapshot", &json!({}), "checkout");
+        assert_eq!(proof, Evidence::Observed);
     }
 
     #[test]
@@ -829,8 +1249,10 @@ mod tests {
 
     #[test]
     fn cursor_and_target_parse_from_args() {
-        assert_eq!(cursor_position(&json!({"x": 5, "y": 6})), Some((5, 6)));
-        assert_eq!(cursor_position(&json!({"element_token": "s1:2"})), None);
+        let point = json!({"x": -50, "y": 6});
+        assert_eq!(cursor_position("move_cursor", &point, None), Some((-50, 6)));
+        assert_eq!(cursor_position("cdp_click", &point, None), None);
+        assert_eq!(cursor_position("click", &point, None), None);
         assert!(target_from_args(&json!({"pid": 1, "window_id": 2})).is_some());
         assert!(target_from_args(&json!({"pid": 1})).is_none());
     }

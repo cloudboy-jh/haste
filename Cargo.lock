@@ -1539,8 +1539,10 @@ dependencies = [
  "clap",
  "haste-core",
  "haste-ui",
+ "ico",
  "serde_json",
  "tokio",
+ "winresource",
 ]
 
 [[package]]
@@ -1562,6 +1564,8 @@ dependencies = [
  "tokio-util",
  "transcribe-cpp",
  "url",
+ "windows",
+ "windows-core",
  "windows-sys 0.101.0",
 ]
 
@@ -1577,7 +1581,6 @@ name = "haste-ui"
 version = "0.1.0"
 dependencies = [
  "haste-core",
- "png",
  "rune",
  "rune-kit",
  "rune-theme-opencode",
@@ -1585,6 +1588,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "wgpu",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1746,6 +1750,16 @@ dependencies = [
  "tokio",
  "tower-service",
  "tracing",
+]
+
+[[package]]
+name = "ico"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d75e94d66081e4d8dcd098bd8dc5254800fea14a26389b298410158d834de167"
+dependencies = [
+ "byteorder",
+ "png",
 ]
 
 [[package]]
@@ -5662,6 +5676,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "version_check",
 ]
 
 [[package]]

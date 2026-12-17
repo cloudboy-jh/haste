@@ -1,166 +1,178 @@
-// Haste agent cursor + fading iridescent ribbon trail + click ripple (WGSL).
-//
-// Drawn in a 100% click-through overlay so Haste's visual pointer glides smoothly
-// to each tool action without ever touching the user's real OS cursor or focus.
-
+// Local points, straight sRGB materials, premultiplied output.
 struct CursorUniforms {
-    // (viewport_w, viewport_h, phase_rad, opacity)
-    info: vec4<f32>,
-    arc0: vec4<f32>,
-    // (to_x, to_y, progress 0..1, ripple 0..1) in logical px
-    arc1: vec4<f32>,
+    info: vec4f, // viewport, phase in radians, opacity
+    tip: vec4f,  // position and reflection about the hotspot
+    flow: vec4f, // travel direction, pull, arrival time
+    click: f32,
+    scale: f32,
+    holographic: f32,
+    segments: u32,
+    trail: array<vec4f, 17>, // xy, arc length from head, remaining life
 };
 
 @group(0) @binding(0) var<uniform> u: CursorUniforms;
 
 struct VsOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
+    @builtin(position) pos: vec4f,
+    @location(0) local: vec3f,
+    @location(1) @interpolate(flat) layer: u32,
 };
 
 @vertex
-fn cursor_vertex(@builtin(vertex_index) idx: u32) -> VsOut {
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 3.0, -1.0),
-        vec2<f32>(-1.0,  3.0),
-    );
-    let p = positions[idx];
+fn cursor_vertex(@builtin(vertex_index) idx: u32, @builtin(instance_index) layer: u32) -> VsOut {
     var out: VsOut;
-    out.pos = vec4<f32>(p, 0.0, 1.0);
-    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    out.layer = layer;
+    let side = f32(idx % 2u) * 2.0 - 1.0;
+    var xy: vec2f;
+    if (layer == 0u) {
+        let i = idx / 2u;
+        let station = u.trail[i];
+        let tangent = u.trail[max(i, 1u) - 1u].xy - u.trail[min(i + 1u, u.segments)].xy;
+        let normal = vec2f(-tangent.y, tangent.x) / max(length(tangent), 0.001);
+        let extent = u.trail[u.segments].z;
+        let along = 1.0 - station.z / extent;
+        let across = side * (1.4 + 3.4 * along);
+        out.local = vec3f(across, along, station.w * smoothstep(0.0, 15.0, extent));
+        xy = station.xy + normal * across;
+    } else {
+        let corner = vec2f(side, f32(idx / 2u) * 2.0 - 1.0);
+        var p = vec2f(9.0, 12.0) + corner * vec2f(16.0, 19.0);
+        if (u.click > 0.0) { p = corner * 32.0; }
+        out.local = vec3f(p, 0.0);
+        xy = u.tip.xy + p * u.tip.zw;
+    }
+    out.pos = vec4f(xy / u.info.xy * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0);
     return out;
 }
 
-fn holo_palette(t_in: f32) -> vec3<f32> {
-    let t = fract(t_in);
-    let c_cyan   = vec3<f32>(0.133, 0.827, 0.933);
-    let c_mint   = vec3<f32>(0.369, 0.918, 0.831);
-    let c_violet = vec3<f32>(0.655, 0.545, 0.980);
-    let c_pink   = vec3<f32>(0.957, 0.447, 0.714);
-    let c_gold   = vec3<f32>(0.992, 0.902, 0.541);
-    let s = t * 5.0;
-    if (s < 1.0) { return mix(c_cyan, c_mint, smoothstep(0.0, 1.0, s)); }
-    if (s < 2.0) { return mix(c_mint, c_violet, smoothstep(0.0, 1.0, s - 1.0)); }
-    if (s < 3.0) { return mix(c_violet, c_pink, smoothstep(0.0, 1.0, s - 2.0)); }
-    if (s < 4.0) { return mix(c_pink, c_gold, smoothstep(0.0, 1.0, s - 3.0)); }
-    return mix(c_gold, c_cyan, smoothstep(0.0, 1.0, s - 4.0));
+const INK = vec3f(0.042, 0.038, 0.069);
+const PEARL = vec3f(0.974, 0.969, 1.0);
+
+fn metal(turn: f32, depth: f32, energy: f32) -> vec3f {
+    if (u.holographic < 0.5) { return vec3f(0.741, 0.669, 0.991); }
+    return foil(turn, depth, u.info.z, energy);
 }
 
-fn quad_bezier(p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>, t: f32) -> vec2<f32> {
-    let inv = 1.0 - t;
-    return inv * inv * p0 + 2.0 * inv * t * p1 + t * t * p2;
+fn over(back: vec4f, color: vec3f, alpha: f32) -> vec4f {
+    return back * (1.0 - alpha) + vec4f(color * alpha, alpha);
 }
 
-fn dist_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
-    let pa = p - a;
-    let ba = b - a;
-    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-4), 0.0, 1.0);
-    return length(pa - ba * h);
+fn coverage(d: f32, aa: f32) -> f32 {
+    return 1.0 - smoothstep(-aa, aa, d);
 }
 
-// True 4-vertex polygon SDF (concave notched arrowhead, tip at (0, 0)),
-// with zero interior seam between sub-triangles.
-fn sd_pointer(p: vec2<f32>) -> f32 {
-    var v = array<vec2<f32>, 4>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(17.5, 13.5),
-        vec2<f32>(8.2, 15.2),
-        vec2<f32>(2.2, 21.5),
-    );
-    var d = dot(p - v[0], p - v[0]);
-    var s = 1.0;
-    for (var i = 0; i < 4; i = i + 1) {
-        let j = (i + 3) % 4;
-        let e = v[j] - v[i];
-        let w = p - v[i];
-        let b = w - e * clamp(dot(w, e) / dot(e, e), 0.0, 1.0);
-        d = min(d, dot(b, b));
-        let c0 = p.y >= v[i].y;
-        let c1 = p.y < v[j].y;
-        let c2 = e.x * w.y > e.y * w.x;
-        if ((c0 && c1 && c2) || (!c0 && !c1 && !c2)) {
-            s = -s;
+// A swept arrow with eased shoulders, an angled heel and an exact (0,0) tip.
+const ARROW = array<vec2f, 16>(
+    vec2f(7.8, 5.95), vec2f(18.45, 13.0), vec2f(18.73, 13.85),
+    vec2f(18.10, 14.50), vec2f(12.5, 15.1), vec2f(11.78, 15.75),
+    vec2f(15.20, 22.35), vec2f(14.92, 23.31), vec2f(11.34, 25.02),
+    vec2f(10.37, 24.68), vec2f(7.12, 18.0), vec2f(6.25, 17.77),
+    vec2f(2.35, 21.72), vec2f(1.41, 21.90), vec2f(0.91, 21.14), vec2f(0.0),
+);
+
+// Signed distance and true perimeter coordinate, including both concave cuts.
+fn contour(p: vec2f) -> vec2f {
+    var a = vec2f(0.0);
+    var closest = 1e6;
+    var inside = false;
+    var perimeter = 0.0;
+    var along = 0.0;
+    for (var i = 0u; i < 16u; i++) {
+        let b = ARROW[i];
+        let edge = b - a;
+        let delta = p - a;
+        let len2 = dot(edge, edge);
+        let len = sqrt(len2);
+        let t = clamp(dot(delta, edge) / len2, 0.0, 1.0);
+        let q = delta - t * edge;
+        let d2 = dot(q, q);
+        if (d2 < closest) {
+            closest = d2;
+            along = perimeter + t * len;
         }
+        if ((a.y > p.y) != (b.y > p.y)) {
+            if ((edge.x * delta.y > edge.y * delta.x) == (edge.y > 0.0)) {
+                inside = !inside;
+            }
+        }
+        perimeter += len;
+        a = b;
     }
-    return s * sqrt(d);
+    return vec2f(select(1.0, -1.0, inside) * sqrt(closest), along / perimeter);
+}
+
+fn ribbon(local: vec3f, aa: f32) -> vec4f {
+    let t = local.y;
+    let width = (1.45 + 0.95 * u.flow.z) * t * (1.35 - 0.35 * t);
+    let d = abs(local.x);
+    let body = coverage(d - width, aa);
+    let ridge = coverage(abs(local.x - width * 0.38) - 0.34 * t, aa);
+    let depth = clamp(0.5 + local.x / (2.0 * width + 0.2), 0.0, 1.0);
+    let tint = metal(0.4 * (1.0 - t) + 0.13 * depth, depth, u.flow.z);
+    let color = mix(tint, PEARL, 0.64 * ridge * u.holographic);
+    let alpha = (0.57 * body + 0.29 * ridge + 0.12 * exp2(-d)) * t * local.z;
+    return vec4f(color, 1.0) * alpha;
 }
 
 @fragment
-fn cursor_fragment(in: VsOut) -> @location(0) vec4<f32> {
-    let vp = u.info.xy;
-    let phase = u.info.z;
-    let opacity = clamp(u.info.w, 0.0, 1.0);
-    if (opacity <= 0.001) {
-        return vec4<f32>(0.0);
-    }
+fn cursor_fragment(in: VsOut) -> @location(0) vec4f {
+    let aa = 0.62 / u.scale;
+    if (in.layer == 0u) { return ribbon(in.local, aa) * u.info.w; }
 
-    let pt = in.uv * vp;
-    let p0 = u.arc0.xy;
-    let p1 = u.arc0.zw;
-    let p2 = u.arc1.xy;
-    let prog = clamp(u.arc1.z, 0.0, 1.0);
-    let ripple = clamp(u.arc1.w, 0.0, 1.0);
-
-    var rgb = vec3<f32>(0.0);
-    var a = 0.0;
-
-    // 1. Continuous fading iridescent ribbon trail sampled along the Bezier arc.
-    let head_t = prog;
-    let tail_t = max(0.0, head_t - 0.72);
-    var prev_pt = quad_bezier(p0, p1, p2, tail_t);
-    var min_d = 1e6;
-    var best_frac = 0.0;
-    for (var i = 1; i <= 40; i = i + 1) {
-        let frac = f32(i) / 40.0;
-        let t = mix(tail_t, head_t, frac);
-        let cur_pt = quad_bezier(p0, p1, p2, t);
-        let d_seg = dist_segment(pt, prev_pt, cur_pt);
-        if (d_seg < min_d) {
-            min_d = d_seg;
-            best_frac = frac;
+    let p = in.local.xy;
+    var pixel = vec4f(0.0);
+    var lens = 0.0;
+    var caustic = 0.0;
+    if (u.click > 0.0) {
+        // Refract the pointer's own finish, never sample the user's desktop.
+        // The two sides of the wavefront split into cool and warm reflections.
+        let radius = length(p);
+        let wave = radius - (1.5 + 23.0 * u.click * (2.0 - u.click));
+        let life = smoothstep(0.0, 0.14, u.click) * (1.0 - u.click);
+        let slope = wave * exp2(-0.26 * wave * wave);
+        lens = slope * life;
+        caustic = exp2(-1.6 * wave * wave) * life;
+        if (abs(wave) < 4.0) {
+            let angle = atan2(p.y, p.x + 0.0001) * 0.159155;
+            let tint = metal(angle + 0.12 * lens, 0.4, 1.0);
+            let split = mix(vec3f(0.55, 0.80, 1.0), vec3f(1.0, 0.65, 0.91), smoothstep(-0.7, 0.7, wave));
+            let edge = mix(tint, split, 0.55 * u.holographic);
+            pixel = over(pixel, INK, coverage(abs(wave) - 1.65, aa) * life * 0.38);
+            pixel = over(pixel, edge, coverage(abs(wave) - 1.12, aa) * life * 0.74);
+            pixel = over(pixel, PEARL, caustic * 0.78);
         }
-        prev_pt = cur_pt;
     }
-    let width = mix(0.9, 4.0, best_frac);
-    let core = (1.0 - smoothstep(width * 0.45, width + 1.5, min_d)) * best_frac * best_frac * 0.90;
-    let glow = exp(-min_d / (6.5 + best_frac * 6.0)) * best_frac * 0.28;
-    let trail_col = holo_palette(best_frac * 0.9 + phase * 0.22);
-    let trail_a = clamp(core + glow, 0.0, 0.92);
-    rgb = trail_col * trail_a;
-    a = trail_a;
+    if (any(abs(p - vec2f(9.0, 12.0)) > vec2f(16.0, 19.0))) { return pixel * u.info.w; }
 
-    // 2. Click ripple ring at the target when arriving.
-    if (ripple > 0.01) {
-        let r_dist = length(pt - p2);
-        let ring_r = 6.0 + ripple * 24.0;
-        let ring_w = 1.8 * (1.0 - ripple * 0.5);
-        let ring_mask = 1.0 - smoothstep(0.0, 1.6, abs(r_dist - ring_r) - ring_w * 0.5);
-        let ring_a = ring_mask * (1.0 - ripple) * 0.85;
-        let ring_col = holo_palette(phase * 0.4 + 0.1);
-        rgb = rgb * (1.0 - ring_a) + ring_col * ring_a;
-        a = ring_a + a * (1.0 - ring_a);
-    }
+    let shape = contour(p);
+    let d = shape.x;
+    if (d > 6.0) { return pixel * u.info.w; }
 
-    // 3. Obsidian agent pointer with holographic iridescent rim at current head.
-    let head = quad_bezier(p0, p1, p2, head_t);
-    let dp = sd_pointer(pt - head);
+    // Carry only the remaining energy of the glide across the rim. A short
+    // redirect or a stationary confirmation must not light up the whole tip.
+    let facing = dot((p - vec2f(7.4, 12.2)) * u.tip.zw, u.flow.xy) / 11.0;
+    let rear = smoothstep(-0.55, 0.95, -facing) * u.flow.z;
+    let sweep = facing + 1.5 - 3.0 * u.flow.w;
+    let glint = exp2(-6.0 * sweep * sweep) * u.flow.w * u.flow.z;
+    let energy = min(1.0, u.flow.z + glint + caustic);
+    let width = 1.63 + 0.92 * rear + 0.37 * glint + 0.26 * lens;
+    let depth = clamp((0.58 - d) / width, 0.0, 1.0);
+    let turn = shape.y + 0.12 * rear - 0.057 * glint + 0.12 * lens;
+    let tint = metal(turn, depth, energy);
+    let pearl = (0.47 * glint + 0.32 * rear + 0.53 * caustic) * u.holographic;
+    let rim = mix(tint, PEARL, min(1.0, pearl));
 
-    let shadow_a = smoothstep(8.0, 0.0, dp - 1.0) * 0.45 * step(0.0, dp);
-    let body_mask = 1.0 - smoothstep(-0.6, 0.6, dp);
-    let rim_mask = 1.0 - smoothstep(0.0, 0.9, abs(dp + 0.35) - 1.15);
-
-    let ptr_col = holo_palette(atan2((pt - head).y, (pt - head).x) / 6.2831853 + phase * 0.3);
-    let obsidian = vec3<f32>(0.043, 0.047, 0.068);
-
-    rgb = rgb * (1.0 - shadow_a);
-    a = shadow_a + a * (1.0 - shadow_a);
-
-    rgb = rgb * (1.0 - body_mask) + obsidian * body_mask;
-    a = body_mask + a * (1.0 - body_mask);
-
-    rgb = rgb * (1.0 - rim_mask) + ptr_col * rim_mask;
-    a = rim_mask + a * (1.0 - rim_mask);
-
-    return vec4<f32>(rgb * opacity, a * opacity);
+    // A dark outer keyline separates the foil from light windows. Inside it,
+    // two obsidian planes meet at a narrow polished ridge along the shaft.
+    let falloff = exp2(-max(0.0, d) * 0.91);
+    pixel = over(pixel, INK, 0.52 * falloff);
+    pixel = over(pixel, rim, (0.17 + 0.26 * rear) * falloff * u.holographic);
+    pixel = over(pixel, INK, coverage(d - 1.43, aa));
+    let keel = p.x - 0.51 * p.y + 0.85 * lens;
+    let facet = 0.067 * smoothstep(-0.45, 0.45, keel) + 0.11 * exp2(-1.6 * abs(keel));
+    let polish = 0.20 * exp2(-abs(d + width)) + 0.38 * caustic;
+    let face = INK + vec3f(0.71, 0.72, 0.95) * facet + rim * polish;
+    pixel = over(pixel, face, coverage(d, aa));
+    pixel = over(pixel, rim, coverage(abs(d - 0.58 + 0.5 * width) - 0.5 * width, aa));
+    return pixel * u.info.w;
 }

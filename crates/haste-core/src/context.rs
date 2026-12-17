@@ -1,6 +1,4 @@
-//! Ambient context: title, PID and process of the foreground window, read at
-//! hotkey press without changing focus. Windows first; macOS lands with the
-//! second-platform slice.
+//! Ambient context, captured without activating or modifying a window.
 
 use crate::error::{Error, Result};
 use serde::Serialize;
@@ -9,6 +7,13 @@ use serde::Serialize;
 pub struct WindowContext {
     pub title: String,
     pub pid: u32,
+    /// A local identity for revalidation, never a history or model identifier.
+    #[serde(skip)]
+    pub window_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<usize>,
+    #[serde(skip)]
+    pub pointer_display: Option<usize>,
     pub process_name: String,
     pub captured_at_unix_ms: u64,
 }
@@ -18,6 +23,9 @@ impl WindowContext {
         Self {
             title: "(unknown window)".to_string(),
             pid: 0,
+            window_id: 0,
+            display: None,
+            pointer_display: None,
             process_name: String::new(),
             captured_at_unix_ms: now_unix_ms(),
         }
@@ -35,32 +43,24 @@ impl WindowContext {
         } else {
             &self.process_name
         };
-        format!("{title} — {process} (pid {})", self.pid)
+        match self.display {
+            Some(index) => format!(
+                "{title} — {process} (pid {}, display {})",
+                self.pid,
+                index + 1
+            ),
+            None => format!("{title} — {process} (pid {})", self.pid),
+        }
     }
 }
 
-/// Best-effort capture for the press path: never fails the press, and redacts
-/// windows belonging to excluded apps (e.g. password managers).
+/// Best-effort capture for callers that do not require a verified voice route.
 pub fn capture_best_effort() -> WindowContext {
     capture().unwrap_or_else(|_| WindowContext::unknown())
 }
 
 pub fn capture_filtered(excluded: &[String]) -> WindowContext {
-    let ctx = capture_best_effort();
-    let proc_lower = ctx.process_name.trim().to_ascii_lowercase();
-    if !proc_lower.is_empty()
-        && excluded
-            .iter()
-            .any(|e| e.trim().to_ascii_lowercase() == proc_lower)
-    {
-        return WindowContext {
-            title: "(excluded app — not captured)".to_string(),
-            pid: 0,
-            process_name: String::new(),
-            captured_at_unix_ms: now_unix_ms(),
-        };
-    }
-    ctx
+    capture_allowed(excluded).unwrap_or_else(|_| WindowContext::unknown())
 }
 
 /// Resolve the executable file name for a running PID (used by both context
@@ -112,43 +112,224 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(target_os = "windows")]
 pub fn capture() -> Result<WindowContext> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
-    };
+    capture_allowed(&[])
+}
 
-    const MAX_CHARS: usize = 512;
+fn capture_allowed(excluded: &[String]) -> Result<WindowContext> {
+    let press = voice_press()?;
+    let authorized = authorize(press, excluded)?;
+    if press.is_none() || voice_press()? != press {
+        return Ok(WindowContext::unknown());
+    }
+    Ok(authorized.context())
+}
 
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return Err(Error::new("no foreground window"));
+pub(crate) const HANDOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Surface {
+    App,
+    Desktop,
+    Taskbar,
+}
+
+#[cfg(any(windows, test))]
+impl Surface {
+    pub(crate) fn from_class(class: &str) -> Option<Self> {
+        match class {
+            "Progman" | "WorkerW" => Some(Self::Desktop),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => Some(Self::Taskbar),
+            _ => None,
         }
+    }
 
-        let mut title_buf = [0u16; MAX_CHARS];
-        let title_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), MAX_CHARS as i32);
-        let title_len = title_len.max(0) as usize;
-        let title = String::from_utf16_lossy(&title_buf[..title_len]);
-
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-
-        let process_name = process_name_for_pid(pid).unwrap_or_default();
-
-        Ok(WindowContext {
-            title,
-            pid,
-            process_name,
-            captured_at_unix_ms: now_unix_ms(),
-        })
+    // A rename Edit, Search or embedded XAML host must not become a command.
+    pub(crate) fn idle_child(self, class: &str) -> bool {
+        match self {
+            Self::Desktop => matches!(class, "SHELLDLL_DefView" | "SysListView32"),
+            Self::Taskbar => matches!(
+                class,
+                "MSTaskSwWClass" | "MSTaskListWClass" | "TrayNotifyWnd" | "ToolbarWindow32"
+            ),
+            Self::App => false,
+        }
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn capture() -> Result<WindowContext> {
-    Err(Error::with_fix(
-        "window context capture is not implemented on this platform yet",
-        "macOS context capture lands with the second-platform slice",
-    ))
+/// A missing keyboard focus is different from a control whose provider hasn't
+/// answered yet. Only the former can safely skip Smart's editable-field probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Focus {
+    Idle,
+    Control(u64),
+    Caret(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Press {
+    pub window_id: u64,
+    pub pid: u32,
+    pub thread: u32,
+    pub surface: Surface,
+    pub focus: Focus,
+}
+
+#[cfg(windows)]
+pub(crate) use crate::workspace::voice_press;
+
+#[cfg(not(windows))]
+pub(crate) fn voice_press() -> Result<Option<Press>> {
+    Err(Error::new("Window focus detection requires Windows."))
+}
+
+pub(crate) struct Authorized(Option<(Press, String)>);
+
+impl Authorized {
+    pub(crate) fn context(self) -> WindowContext {
+        self.0
+            .map_or_else(WindowContext::unknown, |(press, name)| press.context(name))
+    }
+}
+
+/// Privacy is mandatory even when there is no window to describe. The window
+/// need not stay in front for a global command; a field is checked separately.
+#[cfg(windows)]
+pub(crate) fn authorize(press: Option<Press>, excluded: &[String]) -> Result<Authorized> {
+    authorize_on(
+        crate::workspace::interactive(),
+        press,
+        excluded,
+        process_name_for_pid,
+    )
+}
+
+#[cfg(not(windows))]
+pub(crate) fn authorize(_: Option<Press>, _: &[String]) -> Result<Authorized> {
+    Err(Error::new("Window focus detection requires Windows."))
+}
+
+#[cfg(any(windows, test))]
+fn authorize_on(
+    interactive: bool,
+    press: Option<Press>,
+    excluded: &[String],
+    process: impl FnOnce(u32) -> Option<String>,
+) -> Result<Authorized> {
+    if !interactive {
+        return Err(Error::new("Unlock Windows before speaking."));
+    }
+    let Some(press) = press else {
+        return Ok(Authorized(None));
+    };
+    let name = process(press.pid).ok_or_else(|| Error::new("Cannot verify the active app."))?;
+    crate::agent::gate::check_app(&name, excluded).map_err(Error::new)?;
+    if press.surface != Surface::App && !name.eq_ignore_ascii_case("explorer.exe") {
+        return Err(Error::new("Cannot verify the Windows shell."));
+    }
+    Ok(Authorized(Some((press, name))))
+}
+
+impl Press {
+    #[cfg(windows)]
+    fn context(self, process_name: String) -> WindowContext {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+        let hwnd = self.window_id as _;
+        let title = match self.surface {
+            Surface::Desktop => "Windows desktop".into(),
+            Surface::Taskbar => "Windows taskbar".into(),
+            Surface::App => {
+                let mut buf = [0u16; 512];
+                let count = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+                String::from_utf16_lossy(&buf[..count.max(0) as usize])
+            }
+        };
+        let display = crate::workspace::display_for(hwnd, self.surface == Surface::Desktop);
+        WindowContext {
+            title,
+            pid: self.pid,
+            window_id: self.window_id,
+            display,
+            pointer_display: None,
+            process_name,
+            captured_at_unix_ms: now_unix_ms(),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn context(self, _: String) -> WindowContext {
+        WindowContext::unknown()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_window_still_requires_the_unlocked_input_desktop() {
+        let process = |_| -> Option<String> { panic!("there is no foreground process") };
+        assert!(authorize_on(false, None, &[], process).is_err());
+        let ctx = authorize_on(true, None, &[], process).unwrap().context();
+        assert_eq!((ctx.pid, ctx.window_id, ctx.display), (0, 0, None));
+        assert!(ctx.process_name.is_empty());
+    }
+
+    #[test]
+    fn no_keyboard_focus_does_not_bypass_process_privacy() {
+        let press = Press {
+            window_id: 3,
+            pid: 7,
+            thread: 5,
+            surface: Surface::App,
+            focus: Focus::Idle,
+        };
+        let excluded = ["Private".into()];
+        for name in [None, Some("CredentialUIBroker.exe"), Some("private.exe")] {
+            let app = |_| name.map(str::to_owned);
+            assert!(authorize_on(true, Some(press), &excluded, app).is_err());
+        }
+        let shell = Press {
+            surface: Surface::Taskbar,
+            ..press
+        };
+        assert!(authorize_on(true, Some(shell), &[], |_| Some("other.exe".into())).is_err());
+    }
+
+    #[test]
+    fn task_context_identifies_the_display_but_does_not_leak_handles() {
+        let ctx = WindowContext {
+            window_id: 918273,
+            display: Some(1),
+            title: "Windows desktop".into(),
+            process_name: "explorer.exe".into(),
+            ..WindowContext::unknown()
+        };
+        assert!(ctx.summary().contains("display 2"));
+        assert!(!ctx.summary().contains("918273"));
+        let json = serde_json::to_value(&ctx).unwrap();
+        assert!(json.get("window_id").is_none());
+        assert_eq!(json["display"], 1);
+    }
+
+    #[test]
+    fn explorer_editing_and_search_are_not_idle_shell_surfaces() {
+        assert_eq!(Surface::from_class("WorkerW"), Some(Surface::Desktop));
+        assert_eq!(
+            Surface::from_class("Shell_SecondaryTrayWnd"),
+            Some(Surface::Taskbar)
+        );
+        assert_eq!(Surface::from_class("CabinetWClass"), None);
+        assert!(Surface::Desktop.idle_child("SysListView32"));
+        for class in [
+            "Edit",
+            "SearchBox",
+            "Windows.UI.Core.CoreWindow",
+            "RichEditD2DPT",
+            "",
+        ] {
+            assert!(!Surface::Desktop.idle_child(class));
+            assert!(!Surface::Taskbar.idle_child(class));
+        }
+    }
 }

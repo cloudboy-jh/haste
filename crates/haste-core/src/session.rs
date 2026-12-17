@@ -1,16 +1,19 @@
 //! The session: hotkey press → embedded Parakeet STT → live pill shimmer +
 //! streaming words → transcript routing, plus steering / approvals / kill and
-//! automatic History + clipboard artifact export.
+//! automatic History, including interrupted tasks.
+
+mod mic;
+mod tasks;
 
 use crate::agent::gate::SafetyGate;
 use crate::agent::model::ModelClient;
-use crate::agent::run::{AgentRun, RunChannels, RunConfig, RunEvent, RunOutcome, SteerMsg};
+use crate::agent::run::{AgentRun, RunChannels, RunEvent, RunOutcome, SteerMsg};
 use crate::agent::tools::ToolRegistry;
-use crate::clipboard;
 use crate::context::{self, WindowContext};
-use crate::error::Result;
-use crate::hotkey::HotkeyEvent;
+use crate::error::{Error, Result};
+use crate::hotkey::{HotkeyEvent, Talk};
 use crate::overlay::{Overlay, PillState};
+use crate::sound::Cue;
 use crate::storage::{now_unix_ms, DevArtifacts, HistoryEntry, HistoryStore, Settings};
 use crate::voice::{StopOutcome, VoiceEngine, VoiceUpdate};
 use std::sync::{Arc, Mutex, RwLock};
@@ -20,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Grace after key-up before a tap is sent; a second press inside it locks
 /// recording on (double-tap).
-pub const GRACE_MS: u64 = 320;
+pub const GRACE_MS: u64 = crate::hotkey::DOUBLE_TAP_MS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -35,6 +38,8 @@ pub enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ev {
     Down,
+    SoloDown,
+    Discard,
     Up,
     Kill,
     Timer,
@@ -52,6 +57,7 @@ pub enum Act {
     Start,
     Stop(StopKind),
     LockNow,
+    DiscardRecording,
     CancelAll,
 }
 
@@ -60,17 +66,32 @@ pub enum Act {
 #[derive(Debug)]
 pub enum SessionCommand {
     Cancel,
+    /// Preview only. A live decision must identify the displayed approval.
     Approve(bool),
+    Select(u64),
+    Pause(u64, bool),
+    StopTask(u64),
+    Decide(u64, bool),
+    SteerTask(u64),
     SimulateUtterance(String),
 }
 
-/// Pure press machine. `task_running` and `approval_pending` describe the
-/// world at the moment of the event: the same hotkey answers an approval,
-/// steers a running task, or starts a new one.
+pub struct SessionControls {
+    pub commands: mpsc::UnboundedReceiver<SessionCommand>,
+    /// A live dev runner restarts when the last active operation drops its
+    /// sender. Production and headless sessions have no restart barrier.
+    pub dev_activity: Option<mpsc::WeakSender<()>>,
+}
+
+/// Pure press machine. A steering or answering gesture is explicitly armed
+/// for one task. Unrelated work cannot change the meaning of an active press.
 #[derive(Debug)]
 pub struct Machine {
     pub mode: Mode,
     pub deadline: Option<Instant>,
+    tap_to_talk: bool,
+    deferred_solo: bool,
+    pressed_at: Option<Instant>,
 }
 
 impl Default for Machine {
@@ -84,6 +105,9 @@ impl Machine {
         Self {
             mode: Mode::Idle,
             deadline: None,
+            tap_to_talk: false,
+            deferred_solo: false,
+            pressed_at: None,
         }
     }
 
@@ -98,15 +122,33 @@ impl Machine {
         use Ev::*;
         use Mode::*;
         let mut acts = Vec::new();
+        // A modifier can become a chord at any time. Only commit a second
+        // press (lock or submit) on clean release. In those modes the normal
+        // Up following Down is a no-op.
+        let ev = if ev == Up && std::mem::take(&mut self.deferred_solo) {
+            Down
+        } else {
+            ev
+        };
         match (self.mode, ev) {
             (_, Kill) => {
+                self.deferred_solo = false;
                 self.deadline = None;
-                if self.mode != Idle {
+                if self.mode != Idle || task_running || approval_pending {
                     acts.push(CancelAll);
                 }
                 self.mode = Idle;
             }
-            (Idle, Down) => {
+            (_, Discard) => {
+                let deferred = std::mem::take(&mut self.deferred_solo);
+                if !deferred || self.mode == TapPending {
+                    self.deadline = None;
+                    self.mode = Idle;
+                    acts.push(DiscardRecording);
+                }
+            }
+            (Idle, Down | SoloDown) => {
+                self.pressed_at = Some(now);
                 self.mode = if approval_pending {
                     Answering
                 } else if task_running {
@@ -116,8 +158,31 @@ impl Machine {
                 };
                 acts.push(Start);
             }
+            (_, SoloDown) => {
+                self.deadline = None;
+                self.deferred_solo = true;
+            }
             (Idle, Up) | (Idle, Timer) => {}
+            (Listening | Steering | Answering, Up) if self.tap_to_talk => {}
+            (Listening | Steering | Answering, Down) if self.tap_to_talk => {
+                let kind = match self.mode {
+                    Steering => StopKind::Steer,
+                    Answering => StopKind::Answer,
+                    _ => StopKind::Initial,
+                };
+                self.mode = Idle;
+                acts.push(Stop(kind));
+            }
             (Listening, Down) => {}
+            (Listening, Up)
+                if self.pressed_at.is_some_and(|pressed| {
+                    now.duration_since(pressed) >= Duration::from_millis(GRACE_MS)
+                }) =>
+            {
+                // A real hold cannot be the first half of a double-tap.
+                self.mode = Idle;
+                acts.push(Stop(StopKind::Initial));
+            }
             (Listening, Up) => {
                 self.mode = TapPending;
                 self.deadline = Some(now + Duration::from_millis(GRACE_MS));
@@ -132,11 +197,7 @@ impl Machine {
             (TapPending, Timer) => {
                 self.deadline = None;
                 self.mode = Idle;
-                acts.push(Stop(if task_running {
-                    StopKind::Steer
-                } else {
-                    StopKind::Initial
-                }));
+                acts.push(Stop(StopKind::Initial));
             }
             (Locked, Down) => {
                 self.mode = Idle;
@@ -205,16 +266,17 @@ pub fn parse_decision(text: &str) -> Option<bool> {
         "no", "nope", "nah", "don't", "do not", "deny", "reject", "stop", "cancel", "wait",
     ];
     let normalized = normalize(text);
-    if YES.contains(&normalized.as_str()) {
+    if YES.contains(&normalized.as_str())
+        || normalized
+            .strip_suffix(" please")
+            .is_some_and(|answer| YES.contains(&answer))
+    {
         return Some(true);
     }
     if NO.contains(&normalized.as_str()) {
         return Some(false);
     }
     let first = normalized.split_whitespace().next()?;
-    if YES.contains(&first) {
-        return Some(true);
-    }
     if NO.contains(&first) {
         return Some(false);
     }
@@ -232,76 +294,61 @@ pub struct SessionDeps {
     pub history: Arc<HistoryStore>,
 }
 
-struct TaskMeta {
-    transcript: String,
-    target_window: String,
-    model_id: String,
-    started_at: Instant,
-}
-
-struct Task {
-    steer: mpsc::UnboundedSender<SteerMsg>,
-    cancel: CancellationToken,
-    meta: TaskMeta,
-    _join: tokio::task::JoinHandle<()>,
-}
-
+/// One actor owns all control decisions, including UI projection. Audio,
+/// focused-field detection and independent runs return through separate
+/// channels; none of them can consume another task's approval or transcript.
 struct Session {
     deps: SessionDeps,
-    machine: Machine,
-    recording: bool,
-    locked: bool,
-    partial: String,
-    press_context: Option<WindowContext>,
-    task: Option<Task>,
-    pending_approval: Option<oneshot::Sender<bool>>,
-    pending_events_rx: Option<mpsc::UnboundedReceiver<RunEvent>>,
-    voice_updates_tx: mpsc::UnboundedSender<VoiceUpdate>,
+    mic: mic::Mic,
+    tasks: tasks::Tasks,
+    updates: mpsc::UnboundedSender<tasks::Update>,
+    notice: Option<Instant>,
 }
 
 /// Run the session until the hotkey channel closes or Ctrl+C.
 pub async fn run(
     deps: SessionDeps,
     mut hotkeys: mpsc::UnboundedReceiver<HotkeyEvent>,
-    mut commands: Option<mpsc::UnboundedReceiver<SessionCommand>>,
+    controls: Option<SessionControls>,
 ) -> Result<()> {
-    let (voice_tx, mut voice_rx) = mpsc::unbounded_channel::<VoiceUpdate>();
+    let (mut commands, dev_activity) = match controls {
+        Some(controls) => (Some(controls.commands), controls.dev_activity),
+        None => (None, None),
+    };
+    let acquire = |activity: &mut Option<mpsc::Sender<()>>| {
+        let Some(dev) = &dev_activity else {
+            return true;
+        };
+        if activity.is_none() {
+            *activity = dev.upgrade();
+        }
+        activity.is_some()
+    };
+    let mut activity = None;
+    let (updates, mut activity_rx) = mpsc::unbounded_channel();
     let mut session = Session {
         deps,
-        machine: Machine::new(),
-        recording: false,
-        locked: false,
-        partial: String::new(),
-        press_context: None,
-        task: None,
-        pending_approval: None,
-        pending_events_rx: None,
-        voice_updates_tx: voice_tx,
+        mic: mic::Mic::default(),
+        tasks: tasks::Tasks::default(),
+        updates,
+        notice: None,
     };
-    let (tx, mut task_events_rx) = mpsc::unbounded_channel::<RunEvent>();
-    let _keepalive = tx;
 
+    // Build the local catalog once without holding up hotkey registration or audio.
+    tokio::task::spawn_blocking(crate::agent::launch::count);
     loop {
-        let deadline = session.machine.deadline;
-        let sleep_until = tokio::time::sleep_until(tokio::time::Instant::from_std(
-            deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600)),
-        ));
-
+        let listening = session.mic.listening();
+        let deadline = session.mic.deadline().or(session.notice);
         tokio::select! {
+            // Queued releases, kill and a second tap precede the tap timer.
+            biased;
             ev = hotkeys.recv() => match ev {
-                Some(ev) => session.on_hotkey(ev).await,
+                Some(ev) => {
+                    if !acquire(&mut activity) { break; }
+                    session.hotkey(ev, activity.clone());
+                }
                 None => break,
             },
-            upd = voice_rx.recv() => {
-                if let Some(upd) = upd {
-                    session.on_voice_update(upd);
-                }
-            }
-            ev = task_events_rx.recv() => {
-                if let Some(ev) = ev {
-                    session.on_run_event(ev);
-                }
-            }
             cmd = async {
                 match commands.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -309,20 +356,64 @@ pub async fn run(
                 }
             } => {
                 if let Some(cmd) = cmd {
-                    session.on_command(cmd).await;
+                    if !acquire(&mut activity) { break; }
+                    session.command(cmd);
+                } else {
+                    commands = None;
                 }
             }
-            _ = sleep_until, if deadline.is_some() => {
-                session.on_event(Ev::Timer).await;
+            _ = async {
+                if let Some(deadline) = deadline {
+                    tokio::time::sleep_until(deadline.into()).await;
+                } else {
+                    std::future::pending().await
+                }
+            } => {
+                if session.mic.deadline().is_some() {
+                    session.timer();
+                } else {
+                    session.notice = None;
+                    session.project(None);
+                }
             }
-            _ = tokio::signal::ctrl_c() => {
-                session.shutdown().await;
-                break;
+            event = session.mic.next() => {
+                if matches!(event, mic::Input::Delivered(Ok(()))) {
+                    session.cue(Cue::Inserted);
+                }
+                session.input(event);
             }
+            (run, event) = session.tasks.next() => {
+                if !session.mic.owns_pill() {
+                    let cue = match &event {
+                        RunEvent::NeedsApproval { .. } => Cue::Approval,
+                        RunEvent::Finished { outcome: RunOutcome::Done { .. }, .. } => Cue::Complete,
+                        RunEvent::Finished { outcome: RunOutcome::Cancelled, .. } => Cue::Cancelled,
+                        RunEvent::Finished { .. } => Cue::Error,
+                    };
+                    session.cue(cue);
+                }
+                let terminal = session.tasks.event(run, event, &session.deps.history);
+                session.refresh(terminal);
+            }
+            Some(update) = activity_rx.recv() => {
+                let foreground = !session.mic.owns_pill() && session.notice.is_none();
+                if session.tasks.update(update, session.deps.overlay.as_ref(), foreground) {
+                    session.refresh(None);
+                }
+            }
+            _ = tokio::signal::ctrl_c() => break,
         }
-
-        if let Some(rx) = session.pending_events_rx.take() {
-            task_events_rx = rx;
+        match (listening, session.mic.listening()) {
+            (false, true) => session.cue(Cue::Listen),
+            (true, false) if session.mic.owns_pill() => session.cue(Cue::Release),
+            (true, false) if session.notice.is_none() => session.cue(Cue::Cancelled),
+            _ => {}
+        }
+        // Keep the same lease through mic startup, tap grace, final
+        // transcription, approval, tool cleanup and the history write. The
+        // pill may already show Idle while cancellation is still draining.
+        if !session.mic.busy() && session.tasks.is_empty() {
+            activity = None;
         }
     }
 
@@ -331,279 +422,101 @@ pub async fn run(
 }
 
 impl Session {
-    async fn on_command(&mut self, cmd: SessionCommand) {
-        match cmd {
-            SessionCommand::Cancel => self.on_event(Ev::Kill).await,
-            SessionCommand::Approve(yes) => {
-                if let Some(respond) = self.pending_approval.take() {
-                    let _ = respond.send(yes);
-                }
-            }
+    fn cue(&self, cue: Cue) {
+        if !cfg!(test) {
+            crate::sound::play(cue, &self.deps.settings.read().unwrap());
+        }
+    }
+
+    fn command(&mut self, command: SessionCommand) {
+        match command {
+            SessionCommand::Cancel => self.kill(),
             SessionCommand::SimulateUtterance(text) => {
-                let ctx = self.capture_context();
-                self.spawn_task(text, Some(ctx));
-            }
-        }
-    }
-
-    fn on_voice_update(&mut self, upd: VoiceUpdate) {
-        if !self.recording {
-            return;
-        }
-        match upd {
-            VoiceUpdate::Level(level) => {
-                self.deps.overlay.set_level(level);
-            }
-            VoiceUpdate::Partial(text) => {
-                self.partial = text.clone();
-                self.deps.overlay.set(PillState::Listening {
-                    locked: self.locked,
-                    partial: text,
-                });
-            }
-        }
-    }
-
-    async fn on_hotkey(&mut self, ev: HotkeyEvent) {
-        match ev {
-            HotkeyEvent::Down => self.on_event(Ev::Down).await,
-            HotkeyEvent::Up => self.on_event(Ev::Up).await,
-            HotkeyEvent::Kill => self.on_event(Ev::Kill).await,
-        }
-    }
-
-    async fn on_event(&mut self, ev: Ev) {
-        let acts = self.machine.on(
-            ev,
-            Instant::now(),
-            self.task.is_some(),
-            self.pending_approval.is_some(),
-        );
-        for act in acts {
-            self.exec(act).await;
-        }
-    }
-
-    fn capture_context(&self) -> WindowContext {
-        let excluded = self.deps.settings.read().unwrap().excluded_apps.clone();
-        context::capture_filtered(&excluded)
-    }
-
-    async fn exec(&mut self, act: Act) {
-        match act {
-            Act::Start => {
-                if self.recording {
+                if text.trim().is_empty() {
                     return;
                 }
-                self.locked = false;
-                self.partial.clear();
-                match self.deps.voice.start(self.voice_updates_tx.clone()).await {
-                    Ok(()) => {
-                        self.recording = true;
-                        if self.machine.mode == Mode::Listening {
-                            self.press_context = Some(self.capture_context());
-                        }
-                        self.deps.overlay.set(PillState::Listening {
-                            locked: false,
-                            partial: String::new(),
-                        });
-                    }
-                    Err(e) => {
-                        self.deps.overlay.set(PillState::Error {
-                            message: e.message,
-                        });
-                    }
-                }
-            }
-            Act::LockNow => {
-                self.locked = true;
-                self.deps.overlay.set(PillState::Listening {
-                    locked: true,
-                    partial: self.partial.clone(),
-                });
-            }
-            Act::CancelAll => {
-                if self.recording {
-                    let _ = self.deps.voice.cancel().await;
-                    self.recording = false;
-                }
-                self.locked = false;
-                self.partial.clear();
-                if let Some(respond) = self.pending_approval.take() {
-                    let _ = respond.send(false);
-                }
-                if let Some(task) = &self.task {
-                    task.cancel.cancel();
-                }
-                self.press_context = None;
-                self.deps.overlay.set(PillState::Idle);
-            }
-            Act::Stop(kind) => {
-                if !self.recording {
-                    return;
-                }
-                self.recording = false;
-                self.locked = false;
-                self.deps.overlay.set_level(0.0);
-                match self.deps.voice.stop().await {
-                    Err(e) => {
-                        self.deps.overlay.set(PillState::Error {
-                            message: e.message,
-                        });
-                    }
-                    Ok(StopOutcome::NoSpeech) => {
-                        self.deps.overlay.set(PillState::Idle);
-                    }
-                    Ok(StopOutcome::Transcript(text)) => {
-                        self.route_transcript(kind, text).await;
-                    }
-                }
-            }
-        }
-    }
-
-    async fn route_transcript(&mut self, kind: StopKind, text: String) {
-        match kind {
-            StopKind::Initial => {
-                let ctx = self.press_context.take();
-                self.spawn_task(text, ctx);
-            }
-            StopKind::Steer => {
-                if is_cancel_phrase(&text) {
-                    if let Some(task) = &self.task {
-                        task.cancel.cancel();
-                    }
-                    return;
-                }
-                match &self.task {
-                    Some(task) => {
-                        let _ = task.steer.send(SteerMsg::Steer(text));
-                    }
-                    None => self.spawn_task(text, None),
-                }
-            }
-            StopKind::Answer => {
-                if let Some(respond) = self.pending_approval.take() {
-                    match parse_decision(&text) {
-                        Some(approved) => {
-                            let _ = respond.send(approved);
-                        }
-                        None => {
-                            self.pending_approval = Some(respond);
-                            if let Some(task) = &self.task {
-                                let _ = task.steer.send(SteerMsg::Steer(text));
-                            }
-                        }
-                    }
-                } else if let Some(task) = &self.task {
-                    let _ = task.steer.send(SteerMsg::Steer(text));
+                if let Some(reply) = self.tasks.take_reply() {
+                    self.direct(reply, text);
                 } else {
-                    self.spawn_task(text, None);
+                    let context = context::capture_filtered(
+                        &self.deps.settings.read().unwrap().excluded_apps,
+                    );
+                    self.start(text, context, Instant::now());
                 }
+            }
+            command => {
+                self.notice = None;
+                self.tasks.command(command);
+                self.refresh(None);
             }
         }
     }
 
-    fn spawn_task(&mut self, transcript: String, ctx: Option<WindowContext>) {
-        let Some(model) = self.deps.model.read().unwrap().clone() else {
-            self.deps.overlay.set(PillState::Error {
-                message: "No model signed in — open Settings → Model".to_string(),
-            });
+    fn start(&mut self, text: String, context: WindowContext, sent_at: Instant) {
+        match self
+            .tasks
+            .start(&self.deps, self.updates.clone(), text, context, sent_at)
+        {
+            Ok(()) => {
+                self.cue(Cue::Accepted);
+                self.refresh(None);
+            }
+            Err(error) => self.error(error),
+        }
+    }
+
+    fn direct(&mut self, reply: tasks::Reply, text: String) {
+        match self.tasks.direct(reply, text) {
+            Ok(()) => self.refresh(None),
+            Err(error) => self.error(error),
+        }
+    }
+
+    fn refresh(&self, terminal: Option<PillState>) {
+        self.deps.overlay.tasks(self.tasks.views());
+        self.project(terminal);
+    }
+
+    fn project(&self, terminal: Option<PillState>) {
+        if self.mic.owns_pill() || self.notice.is_some() {
             return;
-        };
-        let ctx = ctx.unwrap_or_else(|| self.capture_context());
-        let run_config: RunConfig = self.deps.settings.read().unwrap().limits.to_run_config();
-        // Reset shared artifact buffer for the new task.
-        *self.deps.artifacts.lock().unwrap() = DevArtifacts::default();
-
-        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
-        let cancel = CancellationToken::new();
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
-
-        let meta = TaskMeta {
-            transcript: transcript.clone(),
-            target_window: ctx.summary(),
-            model_id: model.model_id().to_string(),
-            started_at: Instant::now(),
-        };
-
-        let run = AgentRun::new(
-            model,
-            self.deps.tools.clone(),
-            self.deps.gate.clone(),
-            self.deps.overlay.clone(),
-            run_config,
-            transcript,
-            ctx,
-            RunChannels {
-                steer: steer_rx,
-                events: events_tx,
-                cancel: cancel.clone(),
-            },
-        )
-        .with_artifacts(self.deps.artifacts.clone());
-
-        self.task = Some(Task {
-            steer: steer_tx,
-            cancel,
-            meta,
-            _join: tokio::spawn(async move {
-                let _ = run.run().await;
-            }),
-        });
-        self.pending_events_rx = Some(events_rx);
+        }
+        let selected = self.tasks.pill(&self.deps.settings.read().unwrap());
+        self.deps
+            .overlay
+            .set(selected.or(terminal).unwrap_or(PillState::Idle));
     }
 
-    fn on_run_event(&mut self, ev: RunEvent) {
-        match ev {
-            RunEvent::NeedsApproval { action, respond } => {
-                self.pending_approval = Some(respond);
-                self.deps.overlay.set(PillState::NeedsApproval { action });
+    fn error(&mut self, error: Error) {
+        if !self.mic.owns_pill() {
+            self.cue(Cue::Error);
+            self.notice = Some(Instant::now() + Duration::from_secs(3));
+            let mut message = error.message;
+            if let Some(fix) = error.fix {
+                message.push('\n');
+                message.push_str(&fix);
             }
-            RunEvent::Finished(outcome) => {
-                if let Some(task) = self.task.take() {
-                    let (steps, artifacts) = match &outcome {
-                        RunOutcome::Done {
-                            steps, artifacts, ..
-                        } => (steps.clone(), artifacts.clone()),
-                        _ => (Vec::new(), self.deps.artifacts.lock().unwrap().clone()),
-                    };
-                    let summary = outcome.summary_text();
-                    // Copy dev artifacts (or summary) to clipboard automatically on completion.
-                    if matches!(outcome, RunOutcome::Done { .. }) {
-                        let md = if artifacts.is_empty() {
-                            summary.clone()
-                        } else {
-                            artifacts.to_markdown(&task.meta.transcript, &summary)
-                        };
-                        let _ = clipboard::copy_text(&md);
-                    }
-                    let entry = HistoryEntry {
-                        id: HistoryEntry::new_id(),
-                        timestamp_unix_ms: now_unix_ms(),
-                        transcript: task.meta.transcript,
-                        target_window: task.meta.target_window,
-                        model: task.meta.model_id,
-                        status: outcome.status_label().to_string(),
-                        summary,
-                        duration_ms: task.meta.started_at.elapsed().as_millis() as u64,
-                        steps,
-                        artifacts,
-                    };
-                    let _ = self.deps.history.append(&entry);
-                }
-                self.pending_approval = None;
-            }
+            self.deps.overlay.set(PillState::Error { message });
         }
+    }
+
+    fn kill(&mut self) {
+        self.tasks.cancel_all();
+        self.mic.cancel(&self.deps);
+        self.notice = None;
+        self.refresh(None);
     }
 
     async fn shutdown(&mut self) {
-        if self.recording {
-            let _ = self.deps.voice.cancel().await;
-            self.recording = false;
-        }
-        if let Some(task) = &self.task {
-            task.cancel.cancel();
+        self.kill();
+        while self.mic.busy() || !self.tasks.is_empty() {
+            tokio::select! {
+                event = self.mic.next() => self.input(event),
+                (run, event) = self.tasks.next() => {
+                    let terminal = self.tasks.event(run, event, &self.deps.history);
+                    self.refresh(terminal);
+                }
+            }
         }
     }
 }
@@ -632,6 +545,19 @@ mod tests {
     }
 
     #[test]
+    fn long_hold_sends_on_release_without_capturing_a_second_tap_window() {
+        let mut machine = Machine::new();
+        let press = Instant::now();
+        machine.on(Ev::SoloDown, press, false, false);
+        assert_eq!(
+            machine.on(Ev::Up, press + Duration::from_secs(1), false, false),
+            [Act::Stop(StopKind::Initial)]
+        );
+        assert_eq!(machine.mode, Mode::Idle);
+        assert!(machine.deadline.is_none());
+    }
+
+    #[test]
     fn double_tap_locks_and_next_press_sends() {
         let mut m = Machine::new();
         run_evs(&mut m, &[(Ev::Down, false, false), (Ev::Up, false, false)]);
@@ -642,6 +568,89 @@ mod tests {
         let acts = run_evs(&mut m, &[(Ev::Down, false, false)]);
         assert_eq!(acts, vec![Act::Stop(StopKind::Initial)]);
         assert_eq!(m.mode, Mode::Idle);
+    }
+
+    #[test]
+    fn alt_chord_discards_audio_without_cancelling_the_task_or_answering() {
+        for (task, approval) in [(false, false), (true, false), (true, true)] {
+            let mut m = Machine::new();
+            let acts = run_evs(
+                &mut m,
+                &[
+                    (Ev::SoloDown, task, approval),
+                    (Ev::Discard, task, approval),
+                ],
+            );
+            assert_eq!(acts, [Act::Start, Act::DiscardRecording]);
+            assert_eq!(m.mode, Mode::Idle);
+            assert!(m.deadline.is_none());
+        }
+    }
+
+    #[test]
+    fn chord_inside_double_tap_window_never_locks_or_sends() {
+        let mut m = Machine::new();
+        run_evs(
+            &mut m,
+            &[(Ev::SoloDown, false, false), (Ev::Up, false, false)],
+        );
+        assert!(m.on(Ev::SoloDown, Instant::now(), false, false).is_empty());
+        assert!(m.deadline.is_none());
+        assert_eq!(
+            m.on(Ev::Discard, Instant::now(), false, false),
+            [Act::DiscardRecording]
+        );
+        assert_eq!(m.mode, Mode::Idle);
+    }
+
+    #[test]
+    fn chord_leaves_hands_free_recording_until_next_clean_alt_release() {
+        for tap_to_talk in [false, true] {
+            let mut m = Machine {
+                tap_to_talk,
+                ..Machine::new()
+            };
+            let press = [(Ev::SoloDown, false, false), (Ev::Up, false, false)];
+            assert_eq!(run_evs(&mut m, &press), [Act::Start]);
+            if !tap_to_talk {
+                assert_eq!(run_evs(&mut m, &press), [Act::LockNow]);
+            }
+            let before = m.mode;
+            assert!(run_evs(
+                &mut m,
+                &[(Ev::SoloDown, false, false), (Ev::Discard, false, false)]
+            )
+            .is_empty());
+            assert_eq!(m.mode, before);
+            assert!(m.on(Ev::SoloDown, Instant::now(), false, false).is_empty());
+            assert_eq!(
+                m.on(Ev::Up, Instant::now(), false, false),
+                [Act::Stop(StopKind::Initial)]
+            );
+        }
+    }
+
+    #[test]
+    fn tap_ignores_release_and_stops_on_next_press_with_original_route() {
+        for (task, approval, kind) in [
+            (false, false, StopKind::Initial),
+            (true, false, StopKind::Steer),
+            (true, true, StopKind::Answer),
+        ] {
+            let mut m = Machine {
+                tap_to_talk: true,
+                ..Machine::new()
+            };
+            let acts = run_evs(
+                &mut m,
+                &[(Ev::Down, task, approval), (Ev::Up, task, approval)],
+            );
+            assert_eq!(acts, vec![Act::Start]);
+            assert!(m.deadline.is_none());
+            let acts = run_evs(&mut m, &[(Ev::Down, false, false), (Ev::Up, false, false)]);
+            assert_eq!(acts, vec![Act::Stop(kind)]);
+            assert_eq!(m.mode, Mode::Idle);
+        }
     }
 
     #[test]
@@ -675,11 +684,17 @@ mod tests {
 
         let mut m = Machine::new();
         assert!(run_evs(&mut m, &[(Ev::Kill, false, false)]).is_empty());
+        assert_eq!(
+            run_evs(&mut m, &[(Ev::Kill, true, false)]),
+            vec![Act::CancelAll]
+        );
     }
 
     #[test]
     fn decision_phrases() {
         assert_eq!(parse_decision("Yes."), Some(true));
+        assert_eq!(parse_decision("yes, please"), Some(true));
+        assert_eq!(parse_decision("yes but don't publish"), None);
         assert_eq!(parse_decision("no, wait"), Some(false));
         assert_eq!(parse_decision("go ahead"), Some(true));
         assert_eq!(parse_decision("not yet, scroll down first"), None);

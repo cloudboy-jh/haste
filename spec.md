@@ -42,7 +42,7 @@ Coding agents already handle code, the terminal and APIs. What they can't touch 
 ### Scope
 
 - **In scope (dev surfaces):** the browser, including devtools and dev dashboards; Compi; the editor; terminals; the file explorer.
-- **Out of scope:** calendar, email, booking, shopping, and PM tools like Jira. Haste gets no prompting or tuning for these. It can still operate other apps, but it isn't designed for them, and acting outside the app allowlist needs an approval first (see Approvals and control).
+- **Out of scope:** calendar, email, booking, shopping, and PM tools like Jira. Haste gets no prompting or tuning for these. It can still operate other apps under the chosen approval policy.
 
 ## Why separate from Compi
 
@@ -57,26 +57,26 @@ The goal is very low friction: install once, sign in once, then hold and talk.
 
 1. **Install.** One install command (PowerShell on Windows, shell script on macOS) sets up Haste plus Cua Driver if missing, adds Haste to startup, and puts the tray icon in place.
 2. **First run.** Plain privacy notice (screenshots and element lists go to your chosen model; audio stays on-device), then choose how to reach a model: **Continue with ChatGPT** or **Sign in with OpenRouter** (PKCE or paste key). Secrets live in the OS keychain. Downloads the local Parakeet Unified English speech model automatically. There is no Haste account.
-3. **Use it.** Hold the hotkey and speak. Words stream onto the holographic pill as you talk; let go to send. The pill switches to live step status and the agent cursor glides to where it acts.
+3. **Use it.** Hold Left Alt on Windows and speak. Words stream onto the holographic pill as you talk; let go to send. The pill switches to live step status and the agent cursor glides to where it acts.
 4. **Long instructions.** Double-tap the hotkey to lock recording on. Press it once more to stop and send.
 5. **Steer.** Talk again while it runs to change direction.
 6. **Approvals.** When the agent needs approval, the pill expands into a warm-gold card showing the pending action. Hold the hotkey and say "yes" or "no" (or click if pinned).
-7. **Stop.** A kill hotkey stops it immediately.
+7. **Stop.** Ctrl+Alt+K cancels dictation or the active task.
 
 ## Core loop (v1)
 
-1. You are in any app.
+1. You are on the desktop or in any app.
 2. You press and hold Haste's global hotkey.
 3. Haste:
-   - Captures **ambient context** immediately on press: active window title, PID and app/process name (without stealing OS focus).
-   - Springs in the compact, non-activating **Rune floating pill** at bottom-center with the moving holographic shimmer.
+   - Uses window context when available and permitted. A global command does not require a focused app.
+   - Shows the non-activating pill on the monitor under the pointer, unless you have saved a position.
    - Starts local mic capture (`cpal`) and streaming transcription (`transcribe-cpp`, Parakeet Unified English), feeding live RMS amplitude into the holo shader and streaming partial words into the pill.
 4. You let go (or, after a double-tap lock, press again).
-5. Haste finalizes the local transcript. It never pastes into the focused app; silence/empty speech is a clean no-op that collapses the pill.
-6. Haste sends `{ transcript, active_window_context }` to its agent loop with the dev-task system prompt.
+5. In Smart mode, Haste inserts dictated words only into a verified editable field. Silence closes the pill without taking action.
+6. Haste handles simple launch, navigation, and localhost tab lookup commands directly. Other tasks use the model with the transcript and available context.
 7. The agent calls the model and runs actions until verified complete, preferring direct control (browser via CDP, Compi via Compi's daemon) and falling back to Cua Driver background tools.
-   - When the task ends, dev artifacts (console errors, network logs, screenshots, repro steps) are saved to History and copied to the clipboard or sent to a Compi session.
-   - The pill shows live status (thinking, tool running, needs approval, done/error/limit) and collapses after ~3–4 s unless pinned.
+   - When the task ends, History keeps the attempted steps, timing, and available artifacts, even on cancellation. Copy or send results to Compi from History.
+   - Simple actions and dictation confirm briefly. While tasks run, the pill stays visible with a task count and a downward list. Dictation can run alongside them.
    - The agent cursor glides to each action's position.
 
 ## Loop details
@@ -131,8 +131,8 @@ flowchart LR
 | Layer | Implementation |
 | --- | --- |
 | **Platforms** | Windows first, macOS in Slice 7. |
-| **UI, tray and overlay** | **Rune** ([anomalyco/rune](https://github.com/anomalyco/rune)), pinned to rev `21b8b993` (same proven pin as `anomalyco/hex`): tray icon, non-activating bottom-center floating pill with a custom `wgpu` holographic shimmer shader, click-through gliding agent cursor overlay, and a dedicated 4-tab Settings window. |
-| **Local dev loop** | `cargo dev` (`crates/haste-dev`) with `[profile.preview]` (`opt-level = 2` on dependencies, `line-tables-only` debug), isolated `target/haste-dev/{bin,data}` checkout instance (`HASTE_DATA_DIR`), file watching, and hot-restart without locking `target/` on Windows. |
+| **UI, tray and overlay** | **Rune** ([anomalyco/rune](https://github.com/anomalyco/rune)), pinned to rev `21b8b993`: tray icon, non-activating holographic pill, click-through gliding pointer and five-tab Settings. |
+| **Local dev loop** | `cargo dev` runs the live agent with isolated settings and credentials. The dev window opens on the leftmost display. Rebuilds defer restart until idle. `cargo dev --preview` runs only the UI. |
 | **Global hotkey** | Native hotkey (`RegisterHotKey` on Windows; Carbon/CGEventTap on macOS). Hold-to-talk, double-tap to lock, mid-task steering, spoken approval answers, and a separate kill chord. |
 | **Voice input** | Embedded `cpal` mic capture + `transcribe-cpp` (Parakeet Unified English default, auto-downloaded on first run). Streams partial words as you speak and feeds live mic amplitude into the pill's holo shader. No Hex dependency. |
 | **Context capture** | Foreground window title, PID, and process name on press (Win32 `GetForegroundWindow` + `QueryFullProcessImageNameW`; macOS `NSWorkspace`). |
@@ -160,46 +160,45 @@ There is no Haste account. Secrets are stored in the OS keychain (never plain fi
 
 ### Visual identity & palette
 
-Derived directly from `assets/app-icon/icon-256.png` and `assets/tray/hare-active.svg`:
+The original holographic hare in `assets/app-icon/` is Haste's application artwork.
 
-- **Canvas / Surface:** deep ink-black obsidian (`#090A0E` ground, `#11131A` elevated cards, `#1A1D27` subtle borders).
-- **Typography & chrome:** cool pearl-silver primary text (`#EEF2F8`), slate secondary text (`#8B93A7`), thin top inner specular highlight for glossy liquid-metal depth.
-- **Flat accent:** `#22D3EE` (cyan — matches `hare-active.svg`) for static interactive chrome: active tray icon, toggles, links, selected nav item, focus rings.
-- **Moving holographic shimmer (`wgpu` shader):** flowing oil-slick iridescent gradient cycling cyan (`#22D3EE`) → mint (`#5EEAD4`) → violet (`#A78BFA`) → pink (`#F472B6`) → warm pearl-gold (`#FDE68A`). Reserved strictly for **alive/active states** (pill rim + ambient glow while listening/working, agent cursor rim + trail, active voice-test preview in Settings) so the app stays calm while coding.
+- **Settings:** graphite window, integrated navigation, Inter typography and restrained purple selections. No foil effects on controls or panels.
+- **Overlays:** obsidian pill, pearl text and sculpted pointer. Moving silver, lavender, violet, pink and cool blue foil reflections wrap both perimeters. Reduce motion keeps a static rim and removes glides and trails.
 - **Semantic states:** approvals shift the pill rim to **warm gold/amber** (`#F59E0B` / `#FDE68A`) so pauses stand out in peripheral vision; errors/limits use muted coral (`#F87171`).
 
 ### 1. Floating status pill (centerpiece)
 
-- **Default position:** bottom-center, just above the taskbar/dock (clears browser tabs, titlebars, and macOS notch).
+- **Default position:** bottom-center above the taskbar on the monitor under the pointer when the pill appears. It stays put during a task.
 - **Drag & pin:**
   - Drag anywhere on the pill to reposition it; remembers the last spot (resettable in Settings).
   - Normally **disappears completely when idle** (0 opacity / unmounted).
-  - **Pin toggle** (subtle pin button on hover or via tray menu): keeps the pill docked and clickable without ever stealing OS window focus (`WS_EX_NOACTIVATE` on Windows, non-activating panel on macOS), allowing one-click **Stop**, **Manage usage**, **Copy artifacts**, or opening **History / Settings**.
+  - **Always show pill** in Appearance or the tray keeps a compact pill visible when idle. The pill accepts clicks without taking window focus; its transparent margins pass clicks through.
 - **States (same capsule morphing via Rune springs):**
   - **Listening (hold):** compact obsidian capsule (`~38px` tall), springs up from bottom-center. Left: tiny hare mark. Center: starts compact (`Listening…`) and smoothly widens up to `~440px` as **live streaming words** appear while you speak (single tail-anchored line with soft left fade, **no timer**). Right: subtle locked dot only when double-tapped. Moving holo rim + faint outer halo speed up and brighten directly with live mic RMS amplitude.
   - **Thinking / working:** holo shifts from voice-reactive to a steady directional sweep; center text swaps to one crisp live step line (e.g., `Reading console errors in Chrome`).
-  - **Needs approval:** pill springs taller into a compact 2-line card; rim shifts to warm gold/amber. Shows the pending action in plain English + hint `Hold hotkey: "yes" or "no"` (plus Approve/Deny buttons when pinned).
-  - **Done / error / stuck / limit:** rim settles to static pearl-cyan (done) or coral (error/stuck/limit), shows 1-line summary (e.g., `Copied 3 console errors + screenshot`), holds ~3.5 s, then collapses away unless pinned. On a ChatGPT plan limit (`429`), includes a **Manage usage** link.
+  - **Needs approval:** pill springs taller into a compact 2-line card; rim shifts to warm gold/amber. Shows the pending action, a voice hint and Approve/Deny buttons.
+  - **Done / error / stuck / limit:** the rim settles to pearl-violet or coral. Open **Details** to read and copy a failure without a timeout. A ChatGPT plan limit offers **Manage usage**.
 
 ### 2. Agent cursor & trail
 
 - **Always 100% click-through** and non-activating.
-- Small dark-obsidian pointer silhouette with a crisp holographic iridescent edge.
+- A sculpted arrow with a holographic edge, distinct from the user's pointer. The hare is never the cursor.
 - Glides along a 100–150 ms eased arc to each tool action's target position, leaving a short fading iridescent ribbon trail and a subtle click ripple. Clicks never wait on the animation.
 
 ### 3. System tray icon & menu
 
-- Assets in `assets/tray/`: `hare-light.ico` / `hare-dark.ico` (Windows), `hareTemplate.png` (macOS) when idle; `#22D3EE` cyan `hare-active` while listening or working.
-- Left-click (or menu): quick menu with current status (`Idle`, `Working…`, or `Using ChatGPT plan`), **Open Settings**, **History**, **Pin Pill** toggle, **Test Voice**, and **Quit Haste**.
+- Use the original hare artwork in the Windows title bar, taskbar, executable and tray. Show state in the tooltip and menu.
+- Quick menu: current status, **Open Settings**, **History & Artifacts**, **Always show pill**, and **Quit Haste**.
 
-### 4. Dedicated Settings window (Hex-style Rune layout)
+### 4. Dedicated Settings window
 
-Clean, spacious two-column Rune window modeled on Hex's settings UX (~200px left sidebar, rounded content pane on the right, grouped cards with muted right-aligned helper hints, `Quit Haste` + `Version` pinned at the sidebar bottom):
+Two-column window with the hare and Haste wordmark above navigation, grouped settings rows, and Quit and Version in the footer.
 
-1. **General** — Hotkeys (hold-to-talk + kill chord), Launch at startup, Pill behavior (pin toggle, reset position), Microphone picker + live voice-level holo preview, Speech model picker (Parakeet Unified English default, download progress/status), and Cua Driver / OS permissions health.
-2. **Model** — **Continue with ChatGPT** button (or signed-in card showing **Using ChatGPT plan** + **Manage usage** + Sign out), **Sign in with OpenRouter** (PKCE) + manual API key input, dynamic model selector, and per-task limits (max turns, wall seconds).
-3. **Safety** — Approval policy (free on clicks/navigation/typing vs. ask on send/delete/submit/purchase), **App allowlist** (dev surfaces pre-loaded, grouped app cards with add/remove), and **Excluded apps** (password managers etc., never captured or acted on).
-4. **History** — Master-detail split (just like Hex): searchable list of past voice tasks on the left (timestamp, transcript snippet, status badge); full run detail on the right (transcript, target window, steps taken, and **dev artifacts** — console errors, network logs, screenshots, repro steps — with one-click **Copy** and **Send to Compi**).
+1. **General** — status, talk shortcut, Hold or Tap activation, microphone, local speech model and launch at login.
+2. **Appearance** — pin or reset the pill, toggle the pointer, holographic edges and reduced motion.
+3. **Models** — ChatGPT sign-in, usage and sign-out, OpenRouter sign-in or API key, model selection and per-task limits.
+4. **Safety** — emergency stop shortcut, approval policy, allowed and excluded apps.
+5. **History** — searchable task list, transcript, target, steps, artifacts, Copy and Send to Compi.
 
 ### 5. First-run onboarding
 
@@ -210,7 +209,8 @@ Shown inside the main Rune window on first launch (no separate wizard bloat):
 
 ## Approvals and control
 
-- **Default:** acts freely on clicks, scrolls, navigation, and typing inside **allowlisted apps** (dev surfaces). Asks before hard-to-undo actions (sending messages, deleting, submitting forms, purchases) or before acting in any app outside the allowlist.
+- **Autonomous (default):** routine actions on identified targets run without interruption. Sensitive actions such as sending, deleting, submitting or purchasing require confirmation.
+- **Balanced:** also ask before controlling an unfamiliar app for the current task. **Strict:** confirm each input.
 - **Voice answers:** hold the hotkey while an approval card is showing and say `"yes"` or `"no"`. Precedence on the shared hotkey: **approval answer > mid-task steering > new task**.
 - **Excluded apps:** windows of excluded apps (e.g., 1Password, Bitwarden, KeePass) are never captured and never targeted.
 - **Kill switch:** dedicated kill chord stops dictation and the running agent immediately and calls cleanup.
@@ -230,22 +230,23 @@ Shown inside the main Rune window on first launch (no separate wizard bloat):
 - Generalist personal-assistant workflows (calendar, email, booking, shopping, Jira).
 - Spoken TTS replies or continuous always-on-mic listening.
 
-## Build milestones
+## Build milestones & next steps
 
-1. **Spec + `cargo dev`** — synced `spec.md`, `[profile.preview]`, `.cargo/config.toml`, `crates/haste-dev` isolated watch/hot-restart runner.
-2. **Rune shell, Holo Pill, Agent Cursor & Tray** — custom `wgpu` moving holo shader, draggable/pinnable non-activating pill, click-through gliding cursor, tray icon & menu, verified with headless PNG renders.
-3. **Embedded Voice (`cpal` + `transcribe-cpp`)** — native mic capture, RMS amplitude feed, auto-downloaded Parakeet Unified English with live streaming words, replacing Hex.
-4. **Auth, 4-tab Settings & Safety** — OS keychain, Continue with ChatGPT (127.0.0.1 PKCE + Responses API), OpenRouter PKCE + paste, 4-tab Rune settings window, first-run flow, real allowlist + excluded-apps target resolution.
-5. **Dev Surfaces & Artifacts** — CDP browser client (console/network capture), Compi daemon integration, clipboard export, persisted History.
-6. **Second platform (macOS) & Packaging** — macOS port + first-run permissions, signed installers, GitHub Actions `v*` releases.
+- [x] **Spec + `cargo dev`** — `spec.md`, `[profile.preview]`, `.cargo/config.toml`, `tools/haste-dev` isolated watch/hot-restart runner.
+- [x] **Rune shell, Holo Pill, Agent Cursor & Tray** — `wgpu` moving holo rim on the pill & gliding pointer, cursor-monitor bottom-center anchoring, downward task/details drawer, native app/tray icons, verified with headless GPU PNG renders.
+- [x] **Embedded Voice & Smart Dictation** — `cpal` + `transcribe-cpp` Parakeet Unified English, single-key `Left Alt` hold-to-talk, Bluetooth-avoidance mic hygiene, and UIA `ValuePattern`/`TextPattern` dictation (including GPUI/Compi composers).
+- [x] **Auth, Settings, Profile & Safety** — OS keychain, ChatGPT Responses API PKCE, OpenRouter PKCE/key paste, flush dark Rune Settings (General, Dictation, Sound, Intelligence, Automation, Skills, Appearance, Privacy & Safety, History, Profile with nested My System), allowlist & excluded-app safety gate.
+- [x] **Direct Control Layer (Windows)** — zero-LLM fast path for Win32/Store app launch & non-activating window surfacing, multi-monitor window placement, Brave/Chrome `DevToolsActivePort` auto-connect, Windows UIA, Compi daemon IPC, and Cua Driver MCP fallback with copyable execution receipts.
+- [ ] **Browser extension rollout** — publish/sideload and verify the companion extension (`extension/`) for full multi-window tab control (switch/close/reopen/explicit window targeting).
+- [ ] **Workflow promotion & multi-step recovery** — promote frequent local patterns to skills and harden Cua/UIA fallback recovery on multi-step LLM tasks.
+- [ ] **Second platform (macOS) & Packaging** — macOS Accessibility/Screen Recording port, signed installers, and GitHub Actions `v*` releases.
 
-## Decisions (December 15, 2026)
+## Decisions
 
 - Name: **Haste** (`publish = false`, binary `haste`).
-- Standalone embedded STT (`cpal` + `transcribe-cpp`, Parakeet Unified English — same brain as Hex; Hex is not required).
-- Visual identity: holographic obsidian palette pulled from `assets/app-icon/icon-256.png` (`#090A0E`, pearl-chrome, `#22D3EE` cyan flat accent, moving `wgpu` holo shimmer).
-- Floating pill: bottom-center, draggable, pinnable for non-activating clicks, live streaming words + moving holo shimmer, no timer.
-- Dedicated 4-tab Settings window in Rune modeled on Hex (`General`, `Model`, `Safety`, `History`).
+- Standalone embedded STT (`cpal` + `transcribe-cpp`, Parakeet Unified English — offline, no Hex dependency).
+- Visual identity: flush neutral dark settings, violet accent, moving holofoil edges on the active pill and pointer.
+- Floating pill: starts bottom-center on the cursor's monitor, follows cursor monitor on each Left Alt press, session-draggable, optional "Always show pill" in Settings.
 - Model access: **Continue with ChatGPT** (public Responses API + `127.0.0.1` PKCE) and **Sign in with OpenRouter** (PKCE on `localhost` + paste), stored in OS keychain.
-- Fast Compi-style `cargo dev` workflow (`crates/haste-dev` + `[profile.preview]`).
-- Separate process from Compi; controls Compi through Compi's daemon.
+- Fast Compi-style `cargo dev` workflow (`tools/haste-dev` + `[profile.preview]`).
+- Separate process from Compi; controls Compi through Compi's daemon and dictates into its composer via UIA.

@@ -1,18 +1,19 @@
 //! Haste Rune desktop UI:
 //! - Bottom-center moving-holographic `wgpu` pill overlay (draggable & pinnable)
 //! - Click-through gliding agent cursor overlay with iridescent ribbon trail
-//! - System tray (`hare-active` cyan / monochrome pearl hare)
-//! - Dedicated 4-tab Hex-style Settings window (`General`, `Model`, `Safety`, `History`)
-//!   plus inline First-Run onboarding
+//! - Native tray and Hex-style Settings window with inline first-run setup
 //! - Headless GPU PNG renderer (`headless::render_all_snapshots`)
 
 pub mod cursor;
+mod dev_display;
 pub mod headless;
 pub mod holo_painter;
 pub mod icons;
 pub mod palette;
 pub mod pill;
+mod preview;
 pub mod settings;
+mod startup;
 pub mod tray;
 
 use crate::cursor::CursorOverlayState;
@@ -30,9 +31,9 @@ use haste_core::auth::openrouter;
 use haste_core::auth::responses::ChatGptResponsesClient;
 use haste_core::compi;
 use haste_core::error::Result;
-use haste_core::hotkey::{parse_chord, Hotkeys};
-use haste_core::overlay::{Overlay, PillState};
-use haste_core::session::{self, SessionCommand, SessionDeps};
+use haste_core::hotkey::Hotkeys;
+use haste_core::overlay::{Overlay, PillState, TaskView};
+use haste_core::session::{self, SessionCommand, SessionControls, SessionDeps};
 use haste_core::storage::{DevArtifacts, HistoryStore, ProviderKind, Settings};
 use haste_core::voice::{ensure_model_downloaded, model_status, LocalVoiceEngine};
 use rune::{App, AppHandle, AppSpec, OverlayHandle};
@@ -49,15 +50,11 @@ pub struct RuneOverlay {
 
 impl Overlay for RuneOverlay {
     fn set(&self, state: PillState) {
-        let active = matches!(
-            state,
-            PillState::Listening { .. } | PillState::Thinking | PillState::ToolRunning { .. }
-        );
         let status = match &state {
             PillState::Idle => "Idle".to_string(),
             PillState::Listening { .. } => "Listening…".to_string(),
             PillState::Thinking => "Thinking…".to_string(),
-            PillState::ToolRunning { tool } => format!("Working ({tool})"),
+            PillState::ToolRunning { activity, .. } => activity.clone(),
             PillState::NeedsApproval { .. } => "Approval needed".to_string(),
             PillState::Done { .. } => "Done".to_string(),
             PillState::Cancelled => "Cancelled".to_string(),
@@ -65,17 +62,18 @@ impl Overlay for RuneOverlay {
             PillState::Limit { .. } => "Limit reached".to_string(),
             PillState::Error { .. } => "Error".to_string(),
         };
-        self.tray.set_active(active, &status);
+        self.tray.set_status(&status);
 
-        let show = !matches!(state, PillState::Idle);
-        let pill = self.pill.clone();
         self.pill.update(move |st, _| {
             st.set_pill_state(state);
-            if show || st.pinned {
-                pill.show();
-            } else {
-                pill.hide();
-            }
+            st.sync_visibility();
+        });
+    }
+
+    fn tasks(&self, tasks: Vec<TaskView>) {
+        self.pill.update(move |st, _| {
+            st.set_tasks(tasks);
+            st.sync_visibility();
         });
     }
 
@@ -86,51 +84,60 @@ impl Overlay for RuneOverlay {
     }
 
     fn cursor_to(&self, x: i64, y: i64) {
-        let cursor = self.cursor.clone();
-        self.cursor.update(move |st, _| {
-            st.glide_to(x as f32, y as f32);
-            cursor.show();
-        });
+        cursor::move_to(&self.cursor, x as f32, y as f32);
+    }
+
+    fn cursor_click(&self, x: i64, y: i64) {
+        cursor::click_at(&self.cursor, x as f32, y as f32);
     }
 }
 
 /// Launch the full Rune desktop companion (tray + holo pill + agent cursor +
 /// Settings window + background hotkey/voice/agent session).
 pub fn run_desktop_app(open_settings: bool) -> Result<()> {
-    let initial_settings = Settings::load();
+    let preview = std::env::var_os("HASTE_PREVIEW").is_some();
+    let live_runner = (!preview && std::env::var_os("HASTE_DEV_RUNNER").is_some())
+        .then(|| mpsc::channel::<()>(1));
+    let dev_activity = live_runner.as_ref().map(|(tx, _)| tx.downgrade());
+    let mut initial_settings = Settings::load();
+    if preview {
+        initial_settings.first_run_complete = true;
+    }
     let show_window_now = open_settings || !initial_settings.first_run_complete;
     let initial_pinned = initial_settings.pill.pinned;
     let history_store = Arc::new(HistoryStore::default_store());
-    let initial_history = history_store.list();
 
-    let (ui_action_tx, mut ui_action_rx) = mpsc::unbounded_channel::<UiAction>();
-    let (session_cmd_tx, session_cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
+    let (ui_action_tx, mut ui_action_rx) = mpsc::unbounded_channel();
+    let (session_cmd_tx, mut session_cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
 
     let actions = UiActions {
         dispatch: Arc::new({
-            let tx = ui_action_tx.clone();
+            let dev_activity = dev_activity.clone();
             move |act| {
-                let _ = tx.send(act);
+                let activity = if let Some(dev) = &dev_activity {
+                    let Some(lease) = dev.upgrade() else { return };
+                    Some(lease)
+                } else {
+                    None
+                };
+                let _ = ui_action_tx.send((act, activity));
             }
         }),
     };
-
-    let settings_for_init = initial_settings.clone();
-    let actions_for_init = actions.clone();
-    let history_for_init = initial_history.clone();
+    let dispatch = actions.dispatch.clone();
 
     let mut spec = AppSpec::<SettingsState>::without_init("Haste", WINDOW_SIZE, settings::view);
     spec.min_size = Some(WINDOW_MIN_SIZE);
     spec.fonts = rune_theme_opencode::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
 
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
+    let config = initial_settings.clone();
     let mut app = App::new_with(spec, move || {
-        SettingsState::new(
-            settings_for_init.clone(),
-            history_for_init.clone(),
-            actions_for_init.clone(),
-        )
+        SettingsState::new(initial_settings, Vec::new(), actions)
     })
+    .color_scheme(rune::ColorScheme::Dark)
     .keep_running()
     .release_gpu_when_closed();
     if !show_window_now {
@@ -140,32 +147,34 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
     let app_handle: AppHandle<SettingsState> = app.handle();
 
     let pill_callbacks = PillCallbacks {
-        on_cancel: Arc::new({
-            let tx = session_cmd_tx.clone();
-            move || {
-                let _ = tx.send(SessionCommand::Cancel);
-            }
-        }),
-        on_approve: Arc::new({
-            let tx = session_cmd_tx.clone();
-            move |yes| {
-                let _ = tx.send(SessionCommand::Approve(yes));
-            }
+        preview,
+        on_command: Arc::new(move |command| {
+            let _ = session_cmd_tx.send(command);
         }),
         on_open_settings: Arc::new({
             let h = app_handle.clone();
             move || h.open()
         }),
         on_pin_changed: Arc::new({
-            let tx = ui_action_tx.clone();
+            let send = dispatch.clone();
             move |pinned| {
-                let _ = tx.send(UiAction::TogglePin(pinned));
+                send(UiAction::TogglePin(pinned));
+            }
+        }),
+        on_position: Arc::new({
+            let send = dispatch.clone();
+            move |x, y, display| {
+                send(UiAction::Position(x, y, display));
             }
         }),
     };
 
-    let pill_handle = pill::install(&mut app, initial_pinned, pill_callbacks);
+    // A tray-only launch warms the pill for the first hotkey. With Settings
+    // open let Rune paint that window first and bring up the GPU in parallel.
+    let pill_handle = pill::install(&mut app, pill_callbacks, !cfg!(windows) || !show_window_now);
     let cursor_handle = cursor::install(&mut app);
+    pill::configure(&pill_handle, None, &config.pill);
+    cursor::configure(&cursor_handle, &config.pill);
 
     let tray = Arc::new(TrayController::install(
         initial_pinned,
@@ -173,44 +182,18 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
             on_open_settings: Arc::new({
                 let h = app_handle.clone();
                 move || {
-                    h.update(|s, _| s.tab = Tab::General);
+                    h.update(|s, _| s.navigate(Tab::General));
                     h.open();
                 }
             }),
             on_open_history: Arc::new({
                 let h = app_handle.clone();
                 move || {
-                    h.update(|s, _| s.tab = Tab::History);
+                    h.update(|s, _| s.navigate(Tab::History));
                     h.open();
                 }
             }),
-            on_toggle_pin: Arc::new({
-                let p = pill_handle.clone();
-                let tx = ui_action_tx.clone();
-                let cur = Arc::new(Mutex::new(initial_pinned));
-                move || {
-                    let mut g = cur.lock().unwrap();
-                    *g = !*g;
-                    let next = *g;
-                    let p2 = p.clone();
-                    p.update(move |st, _| {
-                        st.pinned = next;
-                        if next {
-                            p2.show();
-                        } else if matches!(st.state, PillState::Idle) {
-                            p2.hide();
-                        }
-                    });
-                    let _ = tx.send(UiAction::TogglePin(next));
-                    next
-                }
-            }),
-            on_demo_cycle: Arc::new({
-                let tx = ui_action_tx.clone();
-                move || {
-                    let _ = tx.send(UiAction::PreviewPillDemo);
-                }
-            }),
+            on_toggle_pin: Arc::new(move |pinned| dispatch(UiAction::TogglePin(pinned))),
             on_quit: Arc::new({
                 let h = app_handle.clone();
                 move || h.quit()
@@ -224,19 +207,23 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
         tray: tray.clone(),
     });
 
-    // Background tokio runtime: hotkeys + embedded voice + agent session + async UI actions.
-    let bg_settings = Arc::new(RwLock::new(initial_settings.clone()));
-    let bg_gate = Arc::new(DefaultGate::from_settings(&initial_settings));
-    let bg_artifacts = Arc::new(Mutex::new(DevArtifacts::default()));
-    let bg_model: Arc<RwLock<Option<Arc<dyn ModelClient>>>> =
-        Arc::new(RwLock::new(resolve_initial_model(&initial_settings)));
-
-    let app_for_bg = app_handle.clone();
-    let pill_for_bg = pill_handle.clone();
-    let cursor_for_bg = cursor_handle.clone();
-    let tray_for_bg = tray.clone();
-    let history_for_bg = history_store.clone();
-    let overlay_for_bg = overlay.clone();
+    if preview {
+        preview::start(app_handle.clone(), overlay.clone(), cursor_handle.clone());
+    }
+    let voice = LocalVoiceEngine::new(config.microphone.clone());
+    let mut runtime = Desktop {
+        gate: Arc::new(DefaultGate::from_settings(&config)),
+        model: Arc::default(),
+        settings: Arc::new(RwLock::new(config)),
+        app: app_handle,
+        pill: pill_handle,
+        cursor: cursor_handle,
+        tray,
+        history: history_store,
+        voice: Arc::new(voice),
+        hotkeys: None,
+        preview,
+    };
 
     std::thread::Builder::new()
         .name("haste-runtime".into())
@@ -246,390 +233,505 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
                 .build()
                 .expect("tokio runtime");
             rt.block_on(async move {
-                // Assemble direct control (CDP + Compi) + Cua fallback tools.
-                let mut registry = match CuaClient::connect().await {
-                    Ok(cua) => {
-                        let count = cua.tools().len();
-                        app_for_bg.update(move |s, _| {
-                            s.cua_status = format!("Connected · {count} background tools");
-                        });
-                        ToolRegistry::from_cua(cua)
-                    }
-                    Err(e) => {
-                        let msg = e.message;
-                        app_for_bg.update(move |s, _| {
-                            s.cua_status = format!("Unavailable ({msg})");
-                        });
-                        ToolRegistry::empty()
-                    }
-                };
-                let cdp_port = bg_settings.read().unwrap().cdp_port;
-                let cdp = CdpHandle::new(cdp_port, bg_artifacts.clone());
-                for tool in cdp.tools() {
-                    registry.add_local(tool);
-                }
-                for tool in compi::compi_tools() {
-                    registry.add_local(tool);
-                }
-                let tools = Arc::new(registry);
-
-                // Probe Compi daemon status for Settings → General.
-                {
-                    let app_h = app_for_bg.clone();
-                    tokio::spawn(async move {
-                        let status = match compi::CompiClient::connect().await {
-                            Ok(mut c) => match c.list_threads().await {
-                                Ok(t) => format!("Connected · {} thread(s)", t.len()),
-                                Err(_) => "Connected (protocol v50)".to_string(),
-                            },
-                            Err(_) => "Not running (launch Compi to send artifacts)".to_string(),
-                        };
-                        app_h.update(move |s, _| s.compi_status = status);
+                if !preview {
+                    let startup = live_runner.map(|(tx, rx)| {
+                        let startup = tx.clone();
+                        preview::watch(runtime.app.clone(), tx, rx);
+                        startup
                     });
-                }
-
-                // Voice engine (embedded Parakeet via cpal + transcribe-cpp).
-                let preferred_mic = bg_settings.read().unwrap().microphone.clone();
-                let voice = Arc::new(LocalVoiceEngine::new(preferred_mic));
-
-                // Spawn async UI action handler.
-                let settings_act = bg_settings.clone();
-                let gate_act = bg_gate.clone();
-                let model_act = bg_model.clone();
-                let app_act = app_for_bg.clone();
-                let pill_act = pill_for_bg.clone();
-                let cursor_act = cursor_for_bg.clone();
-                let tray_act = tray_for_bg.clone();
-                let hist_act = history_for_bg.clone();
-                let overlay_act = overlay_for_bg.clone();
-                tokio::spawn(async move {
-                    while let Some(action) = ui_action_rx.recv().await {
-                        handle_ui_action(
-                            action,
-                            &settings_act,
-                            &gate_act,
-                            &model_act,
-                            &app_act,
-                            &pill_act,
-                            &cursor_act,
-                            &tray_act,
-                            &hist_act,
-                            &overlay_act,
-                        )
-                        .await;
-                    }
-                });
-
-                // Register global talk + kill hotkeys and run session loop.
-                let (talk_str, kill_str) = {
-                    let s = bg_settings.read().unwrap();
-                    (s.talk_hotkey.clone(), s.kill_hotkey.clone())
-                };
-                match (parse_chord(&talk_str), parse_chord(&kill_str)) {
-                    (Ok(talk), Ok(kill)) => match Hotkeys::spawn(&talk, &kill) {
-                        Ok((_hotkeys_guard, rx)) => {
-                            let deps = SessionDeps {
-                                voice,
-                                overlay: overlay_for_bg,
-                                model: bg_model,
-                                tools,
-                                gate: bg_gate,
-                                settings: bg_settings,
-                                artifacts: bg_artifacts,
-                                history: history_for_bg,
+                    runtime.refresh_models(startup);
+                    runtime.warm_speech();
+                    match Hotkeys::listen() {
+                        Ok((mut listener, rx)) => {
+                            {
+                                let cfg = runtime.settings.read().unwrap();
+                                if let Err(e) = listener.rebind_configured(&cfg) {
+                                    runtime
+                                        .app
+                                        .update(move |s, _| s.hotkey_error = Some(e.message));
+                                }
+                            }
+                            runtime.hotkeys = Some(listener);
+                            let deps = runtime.session_deps(overlay).await;
+                            let controls = SessionControls {
+                                commands: session_cmd_rx,
+                                dev_activity,
                             };
-                            let _ = session::run(deps, rx, Some(session_cmd_rx)).await;
+                            tokio::spawn(session::run(deps, rx, Some(controls)));
                         }
-                        Err(e) => {
-                            let msg = e.message;
-                            app_for_bg.update(move |s, _| {
-                                s.notice = Some(format!("Hotkey error: {msg}"));
+                        Err(e) => runtime
+                            .app
+                            .update(move |s, _| s.hotkey_error = Some(e.message)),
+                    }
+                } else {
+                    tokio::spawn(async move {
+                        while let Some(command) = session_cmd_rx.recv().await {
+                            overlay.set(match command {
+                                SessionCommand::Approve(true) => PillState::Done {
+                                    summary: "Approved in preview".into(),
+                                    artifacts: DevArtifacts::default(),
+                                },
+                                _ => PillState::Cancelled,
                             });
                         }
-                    },
-                    _ => {
-                        app_for_bg.update(|s, _| {
-                            s.notice = Some("Invalid hotkey chord in settings".into());
-                        });
-                    }
+                    });
+                }
+                while let Some((action, activity)) = ui_action_rx.recv().await {
+                    runtime.handle(action, activity).await;
                 }
             });
         })
         .expect("spawn runtime thread");
 
-    app.run();
+    dev_display::run(app);
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_ui_action(
-    action: UiAction,
-    settings: &Arc<RwLock<Settings>>,
-    gate: &Arc<DefaultGate>,
-    model: &Arc<RwLock<Option<Arc<dyn ModelClient>>>>,
-    app: &AppHandle<SettingsState>,
-    pill: &OverlayHandle<PillOverlayState>,
-    cursor: &OverlayHandle<CursorOverlayState>,
-    tray: &Arc<TrayController>,
-    history: &Arc<HistoryStore>,
-    overlay: &Arc<dyn Overlay>,
-) {
-    match action {
-        UiAction::SaveSettings(next) => {
-            let _ = next.save();
-            gate.sync_from_settings(&next);
-            *settings.write().unwrap() = next.clone();
-            *model.write().unwrap() = resolve_initial_model(&next);
-        }
-        UiAction::TogglePin(pinned) => {
-            {
-                let mut s = settings.write().unwrap();
-                s.pill.pinned = pinned;
-                let _ = s.save();
+struct Desktop {
+    settings: Arc<RwLock<Settings>>,
+    gate: Arc<DefaultGate>,
+    model: Arc<RwLock<Option<Arc<dyn ModelClient>>>>,
+    app: AppHandle<SettingsState>,
+    pill: OverlayHandle<PillOverlayState>,
+    cursor: OverlayHandle<CursorOverlayState>,
+    tray: Arc<TrayController>,
+    history: Arc<HistoryStore>,
+    voice: Arc<LocalVoiceEngine>,
+    hotkeys: Option<Hotkeys>,
+    preview: bool,
+}
+
+impl Desktop {
+    async fn session_deps(&self, overlay: Arc<dyn Overlay>) -> SessionDeps {
+        let mut registry = match CuaClient::connect().await {
+            Ok(cua) => ToolRegistry::from_cua(cua),
+            Err(e) => {
+                eprintln!("Haste: desktop control unavailable: {}", e.message);
+                ToolRegistry::empty()
             }
-            tray.set_pinned(pinned);
-            let p2 = pill.clone();
-            pill.update(move |st, _| {
-                st.pinned = pinned;
-                if pinned {
-                    p2.show();
-                } else if matches!(st.state, PillState::Idle) {
-                    p2.hide();
+        };
+        let artifacts = Arc::new(Mutex::new(DevArtifacts::default()));
+        let cdp = CdpHandle::new(self.settings.read().unwrap().cdp_port, artifacts.clone());
+        for tool in cdp.tools().into_iter().chain(compi::compi_tools()) {
+            registry.add_local(tool);
+        }
+        SessionDeps {
+            voice: self.voice.clone(),
+            overlay,
+            model: self.model.clone(),
+            tools: Arc::new(registry),
+            gate: self.gate.clone(),
+            settings: self.settings.clone(),
+            artifacts,
+            history: self.history.clone(),
+        }
+    }
+
+    fn refresh_models(&self, activity: Option<mpsc::Sender<()>>) {
+        // Read credentials once on the runtime thread, before accepting commands.
+        // Settings and the first session must agree on which accounts are available.
+        let chatgpt = signed_in_session();
+        let signed_in = chatgpt.is_some();
+        let key = keychain::load_openrouter_key().ok().flatten();
+        let openrouter_configured = key.is_some();
+        if signed_in || openrouter_configured {
+            self.app.update(move |s, _| {
+                s.chatgpt = chatgpt;
+                s.openrouter_configured = openrouter_configured;
+            });
+        }
+        *self.model.write().unwrap() =
+            model_client(&self.settings.read().unwrap(), signed_in, || key);
+        if !signed_in {
+            return;
+        }
+        let app = self.app.clone();
+        tokio::spawn(async move {
+            let _activity = activity;
+            let Ok(auth) = ChatGptAuth::new() else { return };
+            if let Ok(models) = ChatGptResponsesClient::list_models(&auth).await {
+                app.update(move |s, _| {
+                    if s.chatgpt.is_some() {
+                        s.chatgpt_models = models
+                            .into_iter()
+                            .map(|m| (m.slug, m.display_name))
+                            .collect();
+                    }
+                });
+            }
+        });
+    }
+
+    fn warm_speech(&self) {
+        if self.preview || !model_status().installed {
+            return;
+        }
+        let voice = self.voice.clone();
+        tokio::spawn(async move {
+            if let Err(e) = voice.warm_up().await {
+                eprintln!("Haste: speech warm-up failed: {e}");
+            }
+        });
+    }
+
+    fn save(&mut self, next: Settings) -> std::result::Result<(), String> {
+        let mut current = self.settings.write().unwrap();
+        let rebind = !self.preview
+            && (current.talk_hotkey != next.talk_hotkey
+                || current.kill_hotkey != next.kill_hotkey
+                || current.dictation_hotkey != next.dictation_hotkey
+                || current.agent_hotkey != next.agent_hotkey
+                || current.paste_hotkey != next.paste_hotkey);
+        let login = !self.preview
+            && std::env::var_os("HASTE_INSTANCE").is_none()
+            && current.launch_at_startup != next.launch_at_startup;
+        if rebind {
+            self.hotkeys
+                .as_mut()
+                .ok_or("Global shortcuts are unavailable")?
+                .rebind_configured(&next)
+                .map_err(|e| e.message)?;
+        }
+        let result = (|| {
+            if login {
+                startup::set_enabled(next.launch_at_startup)?;
+            }
+            next.save().map_err(|e| e.message)
+        })();
+        if let Err(e) = result {
+            if login {
+                let _ = startup::set_enabled(current.launch_at_startup);
+            }
+            if rebind {
+                if let Some(h) = &mut self.hotkeys {
+                    let _ = h.rebind_configured(&current);
+                }
+            }
+            return Err(e);
+        }
+        if rebind {
+            self.app.update(|s, _| s.hotkey_error = None);
+        }
+        if current.microphone != next.microphone {
+            self.voice.set_preferred_mic(next.microphone.clone());
+        }
+        if !self.preview
+            && (current.provider != next.provider
+                || current.chatgpt_model != next.chatgpt_model
+                || current.openrouter_model != next.openrouter_model)
+        {
+            *self.model.write().unwrap() = resolve_initial_model(&next);
+        }
+        if current.pill != next.pill {
+            self.tray.set_pinned(next.pill.pinned);
+            pill::configure(&self.pill, Some(&current.pill), &next.pill);
+            cursor::configure(&self.cursor, &next.pill);
+        }
+        if !self.preview
+            && current.browser_access
+            && (!next.browser_access || current.browser != next.browser)
+        {
+            let browser = current.browser.clone();
+            tokio::spawn(async move {
+                if let Err(e) = haste_core::agent::browser::disconnect(&browser).await {
+                    eprintln!("Haste: browser disconnect failed: {e}");
                 }
             });
-            app.update(move |s, _| s.settings.pill.pinned = pinned);
         }
-        UiAction::ResetPillPosition => {
-            {
-                let mut s = settings.write().unwrap();
-                s.pill.custom_x = None;
-                s.pill.custom_y = None;
-                let _ = s.save();
+        if current.speech_device != next.speech_device {
+            self.warm_speech();
+        }
+        self.gate.sync_from_settings(&next);
+        *current = next;
+        Ok(())
+    }
+
+    async fn handle(&mut self, action: UiAction, activity: Option<mpsc::Sender<()>>) {
+        let settings = &self.settings;
+        let app = &self.app;
+        let model = &self.model;
+        let history = &self.history;
+        match action {
+            UiAction::SaveSettings(next) => {
+                if let Err(msg) = self.save(next) {
+                    let old = self.settings.read().unwrap().clone();
+                    self.app.update(move |s, _| {
+                        s.restore_shortcuts(&old);
+                        s.settings = old;
+                        s.notice = Some(msg);
+                    });
+                }
             }
-            pill.update(|st, _| st.drag_offset = (0.0, 0.0));
-        }
-        UiAction::DownloadSpeechModel => {
-            let app_p = app.clone();
-            let res = ensure_model_downloaded(move |dl, total| {
-                let frac = total.map(|t| (dl as f32 / t.max(1) as f32).clamp(0.0, 1.0));
-                app_p.update(move |s, _| s.download_progress = frac);
-            })
-            .await;
-            let status = model_status();
-            app.update(move |s, _| {
-                s.download_progress = None;
-                s.speech_model = status;
-                s.notice = Some(match res {
-                    Ok(_) => "Parakeet Unified English downloaded and ready offline".into(),
-                    Err(e) => format!("Download failed: {}", e.message),
-                });
-            });
-        }
-        UiAction::SignInChatGpt => {
-            let Ok(auth) = ChatGptAuth::new() else {
-                return;
-            };
-            match auth.sign_in().await {
-                Ok(session) => {
-                    let models = ChatGptResponsesClient::list_models(&auth)
-                        .await
-                        .unwrap_or_default();
-                    let first_slug = models.first().map(|m| m.slug.clone());
-                    let model_pairs: Vec<(String, String)> = models
-                        .into_iter()
-                        .map(|m| (m.slug, m.display_name))
-                        .collect();
-                    let mut next = settings.read().unwrap().clone();
-                    next.provider = Some(ProviderKind::ChatGpt);
-                    if next.chatgpt_model.is_none() {
-                        next.chatgpt_model = first_slug;
+            UiAction::TogglePin(pinned) => app.update(move |s, _| {
+                s.settings.pill.pinned = pinned;
+                s.save();
+            }),
+            UiAction::Position(x, y, display) => app.update(move |s, _| {
+                s.settings.pill.custom_x = Some(x);
+                s.settings.pill.custom_y = Some(y);
+                s.settings.pill.custom_display = display;
+                s.save();
+            }),
+            UiAction::RefreshHistory => {
+                let fresh = history.list();
+                app.update(move |s, _| {
+                    if s.selected_history_id.is_none() {
+                        s.selected_history_id = fresh.first().map(|e| e.id.clone());
                     }
-                    let first_notice = !next.chatgpt_plan_notice_shown;
-                    next.chatgpt_plan_notice_shown = true;
+                    s.history = fresh;
+                });
+            }
+            UiAction::AddProjectRoot(path) => {
+                settings::add_project_root(path, app.clone(), activity)
+            }
+            UiAction::RefreshSystem(id) => settings::refresh_system(
+                id,
+                settings.read().unwrap().clone(),
+                app.clone(),
+                activity,
+            ),
+            _ if self.preview
+                && !matches!(action, UiAction::DeleteHistory(_) | UiAction::ClearHistory) =>
+            {
+                app.update(|s, _| {
+                    s.download_progress = None;
+                    s.notice = Some(
+                        "Preview mode keeps downloads, accounts and external actions off.".into(),
+                    );
+                });
+            }
+            UiAction::ConnectBrowser(browser) => {
+                let permitted = {
+                    let cfg = settings.read().unwrap();
+                    cfg.browser_access && cfg.browser == browser && !cfg.is_excluded(&browser)
+                };
+                if !permitted {
+                    app.update(|s, _| {
+                        s.notice = Some("Enable access for a non-excluded browser first.".into())
+                    });
+                    return;
+                }
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let _activity = activity;
+                    let result = haste_core::agent::browser::connect(&browser).await;
+                    app.update(move |s, _| {
+                        if s.settings.browser_access && s.settings.browser == browser {
+                            s.notice = Some(result.unwrap_or_else(|e| e.message));
+                        }
+                    });
+                });
+            }
+            UiAction::DownloadSpeechModel => {
+                let app_p = app.clone();
+                let app = app.clone();
+                let voice = self.voice.clone();
+                tokio::spawn(async move {
+                    let _activity = activity;
+                    let res = ensure_model_downloaded(move |dl, total| {
+                        let frac = total.map(|t| (dl as f32 / t.max(1) as f32).clamp(0.0, 1.0));
+                        app_p.update(move |s, _| s.download_progress = Some(frac.unwrap_or(0.0)));
+                    })
+                    .await;
+                    let status = model_status();
+                    if res.is_ok() {
+                        if let Err(e) = voice.warm_up().await {
+                            eprintln!("Haste: speech warm-up failed: {e}");
+                        }
+                    }
+                    app.update(move |s, _| {
+                        s.download_progress = None;
+                        s.speech_model = status;
+                        s.notice = Some(match res {
+                            Ok(_) => "Parakeet Unified English downloaded and ready offline".into(),
+                            Err(e) => format!("Download failed: {}", e.message),
+                        });
+                    });
+                });
+            }
+            UiAction::SignInChatGpt => {
+                let auth = match ChatGptAuth::new() {
+                    Ok(auth) => auth,
+                    Err(e) => {
+                        app.update(move |s, _| s.notice = Some(e.message));
+                        return;
+                    }
+                };
+                match auth.sign_in().await {
+                    Ok(session) => {
+                        let models = ChatGptResponsesClient::list_models(&auth)
+                            .await
+                            .unwrap_or_default();
+                        let first_slug = models.first().map(|m| m.slug.clone());
+                        let model_pairs: Vec<(String, String)> = models
+                            .into_iter()
+                            .map(|m| (m.slug, m.display_name))
+                            .collect();
+                        let mut next = settings.read().unwrap().clone();
+                        next.provider = Some(ProviderKind::ChatGpt);
+                        if next.chatgpt_model.is_none() {
+                            next.chatgpt_model = first_slug;
+                        }
+                        let first_notice = !next.chatgpt_plan_notice_shown;
+                        next.chatgpt_plan_notice_shown = true;
+                        let _ = next.save();
+                        *settings.write().unwrap() = next.clone();
+                        *model.write().unwrap() = resolve_initial_model(&next);
+                        app.update(move |s, _| {
+                            s.chatgpt = Some(session);
+                            s.chatgpt_models = model_pairs;
+                            s.settings = next;
+                            s.notice = Some(if first_notice {
+                                "Signed in — Haste is now using your ChatGPT plan allowance.".into()
+                            } else {
+                                "Signed in with ChatGPT.".into()
+                            });
+                        });
+                    }
+                    Err(e) => {
+                        let msg = e.message;
+                        app.update(move |s, _| s.notice = Some(msg));
+                    }
+                }
+            }
+            UiAction::SignOutChatGpt => {
+                let result = match ChatGptAuth::new() {
+                    Ok(auth) => auth.sign_out().await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = result {
+                    app.update(move |s, _| s.notice = Some(e.message));
+                    return;
+                }
+                let next = settings.read().unwrap().clone();
+                *model.write().unwrap() = resolve_initial_model(&next);
+                app.update(|s, _| {
+                    s.chatgpt = None;
+                    s.chatgpt_models.clear();
+                    s.notice = Some("Signed out of ChatGPT".into());
+                });
+            }
+            UiAction::SignInOpenRouterPkce => match openrouter::sign_in_pkce().await {
+                Ok(_) => {
+                    let mut next = settings.read().unwrap().clone();
+                    next.provider = Some(ProviderKind::OpenRouter);
                     let _ = next.save();
                     *settings.write().unwrap() = next.clone();
                     *model.write().unwrap() = resolve_initial_model(&next);
                     app.update(move |s, _| {
-                        s.chatgpt = Some(session);
-                        s.chatgpt_models = model_pairs;
+                        s.openrouter_configured = true;
                         s.settings = next;
-                        s.notice = Some(if first_notice {
-                            "Signed in — Haste is now using your ChatGPT plan allowance.".into()
-                        } else {
-                            "Signed in with ChatGPT.".into()
-                        });
+                        s.notice = Some("OpenRouter key stored in OS keychain".into());
                     });
                 }
                 Err(e) => {
                     let msg = e.message;
                     app.update(move |s, _| s.notice = Some(msg));
                 }
-            }
-        }
-        UiAction::SignOutChatGpt => {
-            if let Ok(auth) = ChatGptAuth::new() {
-                let _ = auth.sign_out().await;
-            }
-            let next = settings.read().unwrap().clone();
-            *model.write().unwrap() = resolve_initial_model(&next);
-            app.update(|s, _| {
-                s.chatgpt = None;
-                s.chatgpt_models.clear();
-                s.notice = Some("Signed out of ChatGPT".into());
-            });
-        }
-        UiAction::SignInOpenRouterPkce => match openrouter::sign_in_pkce().await {
-            Ok(_) => {
-                let mut next = settings.read().unwrap().clone();
-                next.provider = Some(ProviderKind::OpenRouter);
-                let _ = next.save();
-                *settings.write().unwrap() = next.clone();
-                *model.write().unwrap() = resolve_initial_model(&next);
-                app.update(move |s, _| {
-                    s.openrouter_configured = true;
-                    s.settings = next;
-                    s.notice = Some("OpenRouter key stored in OS keychain".into());
-                });
-            }
-            Err(e) => {
-                let msg = e.message;
-                app.update(move |s, _| s.notice = Some(msg));
-            }
-        },
-        UiAction::SaveOpenRouterKey(key) => match openrouter::save_pasted_key(&key) {
-            Ok(()) => {
-                let mut next = settings.read().unwrap().clone();
-                next.provider = Some(ProviderKind::OpenRouter);
-                let _ = next.save();
-                *settings.write().unwrap() = next.clone();
-                *model.write().unwrap() = resolve_initial_model(&next);
-                app.update(move |s, _| {
-                    s.openrouter_configured = true;
-                    s.settings = next;
-                    s.notice = Some("Saved OpenRouter key in OS keychain".into());
-                });
-            }
-            Err(e) => {
-                let msg = e.message;
-                app.update(move |s, _| s.notice = Some(msg));
-            }
-        },
-        UiAction::ClearOpenRouterKey => {
-            let _ = keychain::clear_openrouter_key();
-            let next = settings.read().unwrap().clone();
-            *model.write().unwrap() = resolve_initial_model(&next);
-            app.update(|s, _| {
-                s.openrouter_configured = false;
-                s.notice = Some("Removed OpenRouter key from keychain".into());
-            });
-        }
-        UiAction::SelectChatGptModel(slug) => {
-            let mut next = settings.read().unwrap().clone();
-            next.provider = Some(ProviderKind::ChatGpt);
-            next.chatgpt_model = Some(slug);
-            let _ = next.save();
-            *settings.write().unwrap() = next.clone();
-            *model.write().unwrap() = resolve_initial_model(&next);
-        }
-        UiAction::SendArtifactToCompi(md) => {
-            match compi::send_to_latest_session(&md, &[], "queue").await {
-                Ok(title) => {
+            },
+            UiAction::SaveOpenRouterKey(key) => match openrouter::save_pasted_key(&key) {
+                Ok(()) => {
+                    let mut next = settings.read().unwrap().clone();
+                    next.provider = Some(ProviderKind::OpenRouter);
+                    let _ = next.save();
+                    *settings.write().unwrap() = next.clone();
+                    *model.write().unwrap() = resolve_initial_model(&next);
                     app.update(move |s, _| {
-                        s.notice = Some(format!("Sent artifacts to Compi ({title})"));
+                        s.openrouter_configured = true;
+                        s.settings = next;
+                        s.notice = Some("Saved OpenRouter key in OS keychain".into());
                     });
                 }
                 Err(e) => {
                     let msg = e.message;
                     app.update(move |s, _| s.notice = Some(msg));
                 }
-            }
-        }
-        UiAction::DeleteHistory(id) => {
-            let _ = history.delete(&id);
-            let fresh = history.list();
-            app.update(move |s, _| {
-                s.history = fresh;
-                s.selected_history_id = s.history.first().map(|e| e.id.clone());
-            });
-        }
-        UiAction::ClearHistory => {
-            let _ = history.clear();
-            app.update(|s, _| {
-                s.history.clear();
-                s.selected_history_id = None;
-            });
-        }
-        UiAction::CompleteFirstRun => {
-            let mut next = settings.read().unwrap().clone();
-            next.first_run_complete = true;
-            let _ = next.save();
-            *settings.write().unwrap() = next;
-        }
-        UiAction::PreviewPillDemo => {
-            let ov = overlay.clone();
-            let cur = cursor.clone();
-            tokio::spawn(async move {
-                ov.set(PillState::Listening {
-                    locked: false,
-                    partial: "Reproduce the checkout bug in Chrome…".into(),
-                });
-                for step in 0..16 {
-                    let lvl = 0.25 + 0.65 * ((step as f32 * 0.6).sin().abs());
-                    ov.set_level(lvl);
-                    tokio::time::sleep(std::time::Duration::from_millis(85)).await;
+            },
+            UiAction::ClearOpenRouterKey => {
+                if let Err(e) = keychain::clear_openrouter_key() {
+                    app.update(move |s, _| s.notice = Some(e.message));
+                    return;
                 }
-                ov.set_level(0.0);
-                ov.set(PillState::ToolRunning {
-                    tool: "cdp_logs".into(),
+                let next = settings.read().unwrap().clone();
+                *model.write().unwrap() = resolve_initial_model(&next);
+                app.update(|s, _| {
+                    s.openrouter_configured = false;
+                    s.notice = Some("Removed OpenRouter key from keychain".into());
                 });
-                let cur_copy = cur.clone();
-                cur.update(move |st, _| {
-                    st.glide_to(520.0, 260.0);
-                    cur_copy.show();
-                });
-                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
-                ov.set(PillState::NeedsApproval {
-                    action: "Submit OAuth App form in Chrome".into(),
-                });
-                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-                ov.set(PillState::Done {
-                    summary: "Copied 2 console errors + screenshot".into(),
-                    artifacts: DevArtifacts {
-                        console_errors: vec!["TypeError: undefined".into()],
-                        ..Default::default()
-                    },
-                });
-            });
-        }
-    }
-}
-
-fn resolve_initial_model(settings: &Settings) -> Option<Arc<dyn ModelClient>> {
-    // Prefer ChatGPT plan when configured & signed in.
-    if settings.provider != Some(ProviderKind::OpenRouter) {
-        if let Ok(Some(sess)) = ChatGptSession::load() {
-            if sess.is_signed_in() {
-                if let Ok(auth) = ChatGptAuth::new() {
-                    let slug = settings
-                        .chatgpt_model
-                        .clone()
-                        .unwrap_or_else(|| "gpt-6.1-sol".to_string());
-                    if let Ok(client) = ChatGptResponsesClient::new(auth, slug) {
-                        return Some(Arc::new(client));
+            }
+            UiAction::SendArtifactToCompi(md) => {
+                match compi::send_to_latest_session(&md, &[], "queue").await {
+                    Ok(title) => {
+                        app.update(move |s, _| {
+                            s.notice = Some(format!("Sent artifacts to Compi ({title})"));
+                        });
+                    }
+                    Err(e) => {
+                        let msg = e.message;
+                        app.update(move |s, _| s.notice = Some(msg));
                     }
                 }
             }
+            UiAction::DeleteHistory(id) => {
+                let _ = history.delete(&id);
+                let fresh = history.list();
+                app.update(move |s, _| {
+                    s.history = fresh;
+                    s.selected_history_id = s.history.first().map(|e| e.id.clone());
+                });
+            }
+            UiAction::ClearHistory => {
+                haste_core::dictation::clear_last();
+                if let Err(e) = history.clear() {
+                    app.update(move |s, _| s.notice = Some(e.message));
+                    return;
+                }
+                app.update(|s, _| {
+                    s.history.clear();
+                    s.selected_history_id = None;
+                });
+            }
         }
     }
-    if let Ok(Some(key)) = keychain::load_openrouter_key() {
-        if let Ok(client) = OpenRouterClient::new(
-            key,
-            settings.openrouter_model.clone(),
-            settings.limits.max_output_tokens,
-        ) {
-            return Some(Arc::new(client));
+}
+
+fn signed_in_session() -> Option<ChatGptSession> {
+    ChatGptSession::load()
+        .ok()
+        .flatten()
+        .filter(ChatGptSession::is_signed_in)
+}
+
+fn resolve_initial_model(settings: &Settings) -> Option<Arc<dyn ModelClient>> {
+    let signed_in =
+        settings.provider != Some(ProviderKind::OpenRouter) && signed_in_session().is_some();
+    model_client(settings, signed_in, || {
+        keychain::load_openrouter_key().ok().flatten()
+    })
+}
+
+fn model_client(
+    settings: &Settings,
+    signed_in: bool,
+    openrouter_key: impl FnOnce() -> Option<String>,
+) -> Option<Arc<dyn ModelClient>> {
+    if signed_in && settings.provider != Some(ProviderKind::OpenRouter) {
+        if let Ok(auth) = ChatGptAuth::new() {
+            let slug = settings
+                .chatgpt_model
+                .clone()
+                .unwrap_or_else(|| "gpt-6.1-sol".to_string());
+            if let Ok(client) = ChatGptResponsesClient::new(auth, slug) {
+                return Some(Arc::new(client));
+            }
         }
+    }
+    if let Ok(client) = OpenRouterClient::new(
+        openrouter_key()?,
+        settings.openrouter_model.clone(),
+        settings.limits.max_output_tokens,
+    ) {
+        return Some(Arc::new(client));
     }
     None
 }
-

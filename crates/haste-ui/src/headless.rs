@@ -1,5 +1,5 @@
 //! Headless GPU PNG renderer for Haste's UI surfaces (pill states, gliding
-//! agent cursor, all 4 Settings tabs, and First-Run onboarding).
+//! agent cursor, Settings pages, and first-run onboarding).
 //!
 //! Uses Rune's real `Gpu` + `Offscreen` + `Renderer` plus Haste's real WGSL
 //! `HoloPainter` and `CursorPainter` so snapshots match desktop output pixel
@@ -7,11 +7,11 @@
 
 use crate::cursor::{CursorPainter, CursorUniforms};
 use crate::holo_painter::HoloPainter;
-use crate::pill::{pill_view, PillCallbacks, PillOverlayState, HOLO_EFFECT_MARK, PILL_SURFACE};
+use crate::pill::{pill_view, PillCallbacks, PillOverlayState, HOLO_EFFECT_MARK};
 use crate::settings::{view as settings_view, SettingsState, Tab, UiActions, WINDOW_SIZE};
 use haste_core::auth::chatgpt::{ChatGptSession, MANAGE_USAGE_URL, PLAN_SCOPE};
 use haste_core::error::{Error, Result};
-use haste_core::overlay::PillState;
+use haste_core::overlay::{PillState, TaskView};
 use haste_core::storage::{DevArtifacts, HistoryEntry, Settings};
 use rune::render::{write_png, Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
 use rune::text::TextSystem;
@@ -33,21 +33,16 @@ fn render_pill_png(
     mut state: PillOverlayState,
 ) -> Result<()> {
     state.settle_geometry();
-    let (w, h) = (PILL_SURFACE.0 as u32, PILL_SURFACE.1 as u32);
+    let size = state.surface_size();
+    let (w, h) = (size.0 as u32, size.1 as u32);
     let target = Offscreen::with_format(&gpu.device, w, h, format());
 
-    let mut rt = Runtime::with_text(
-        state,
-        pill_view,
-        PILL_SURFACE,
-        Env::default(),
-        new_text_system(),
-    );
+    let mut rt = Runtime::with_text(state, pill_view, size, Env::default(), new_text_system());
     rt.set_srgb_blend(true);
     rt.settle_all();
     rt.frame(0.0);
 
-    let uniforms = rt.state.uniforms(PILL_SURFACE, 1.0);
+    let uniforms = rt.state.uniforms(size, 1.0);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     renderer.prepare(
         &gpu.device,
@@ -69,22 +64,16 @@ fn render_pill_png(
     target.copy(&mut encoder);
     gpu.queue.submit([encoder.finish()]);
     let pixels = target.read(&gpu.device);
-    write_png(path, w, h, &pixels)
-        .map_err(|e| Error::new(format!("write {}: {e}", path.display())))
+    write_png(path, w, h, &pixels).map_err(|e| Error::new(format!("write {}: {e}", path.display())))
 }
 
-fn render_cursor_png(gpu: &Gpu, path: &Path) -> Result<()> {
+fn render_cursor_png(gpu: &Gpu, painter: &CursorPainter, path: &Path, elapsed: f32) -> Result<()> {
     let (w, h) = (640u32, 320u32);
     let target = Offscreen::with_format(&gpu.device, w, h, format());
-    let painter = CursorPainter::new(&gpu.device, format());
-    let uniforms = CursorUniforms {
-        meta: [w as f32, h as f32, 1.8, 1.0],
-        arc0: [90.0, 235.0, 320.0, 70.0],
-        arc1: [520.0, 145.0, 0.92, 0.35],
-    };
+    let scale = 2.0;
+    let uniforms = CursorUniforms::snapshot((w as f32 / scale, h as f32 / scale), scale, elapsed);
 
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    // Draw onto dark desktop canvas for visibility.
     painter.draw(&gpu.queue, &mut encoder, &target.view, &uniforms);
     target.copy(&mut encoder);
     gpu.queue.submit([encoder.finish()]);
@@ -98,8 +87,7 @@ fn render_cursor_png(gpu: &Gpu, path: &Path) -> Result<()> {
         px[2] = (px[2] as f32 + 23.0 * inv).min(255.0) as u8;
         px[3] = 255;
     }
-    write_png(path, w, h, &pixels)
-        .map_err(|e| Error::new(format!("write {}: {e}", path.display())))
+    write_png(path, w, h, &pixels).map_err(|e| Error::new(format!("write {}: {e}", path.display())))
 }
 
 fn render_settings_png(
@@ -134,8 +122,7 @@ fn render_settings_png(
     target.copy(&mut encoder);
     gpu.queue.submit([encoder.finish()]);
     let pixels = target.read(&gpu.device);
-    write_png(path, w, h, &pixels)
-        .map_err(|e| Error::new(format!("write {}: {e}", path.display())))
+    write_png(path, w, h, &pixels).map_err(|e| Error::new(format!("write {}: {e}", path.display())))
 }
 
 fn sample_history() -> Vec<HistoryEntry> {
@@ -149,6 +136,7 @@ fn sample_history() -> Vec<HistoryEntry> {
             status: "done".into(),
             summary: "Captured 2 console errors and a 500 POST /api/checkout".into(),
             duration_ms: 6800,
+            first_action_ms: Some(580),
             steps: vec![
                 "cdp_navigate".into(),
                 "cdp_click".into(),
@@ -166,6 +154,7 @@ fn sample_history() -> Vec<HistoryEntry> {
                     "Navigate to http://localhost:3000/checkout".into(),
                     "Click button[data-testid='pay-test']".into(),
                 ],
+                report: Default::default(),
             },
         },
         HistoryEntry {
@@ -177,6 +166,7 @@ fn sample_history() -> Vec<HistoryEntry> {
             status: "done".into(),
             summary: "Filled callback URL and paused for submit approval".into(),
             duration_ms: 11200,
+            first_action_ms: Some(610),
             steps: vec!["cdp_snapshot".into(), "cdp_type".into()],
             artifacts: DevArtifacts::default(),
         },
@@ -186,10 +176,42 @@ fn sample_history() -> Vec<HistoryEntry> {
 fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
     let mut settings = Settings::default();
     settings.first_run_complete = !first_run;
-    let mut st = SettingsState::new(settings, sample_history(), UiActions::default());
+    let mut st = SettingsState::new(
+        settings,
+        sample_history(),
+        UiActions {
+            dispatch: std::sync::Arc::new(|_| unreachable!("snapshots are read-only")),
+        },
+    );
     st.tab = tab;
-    st.cua_status = "cua-driver 0.70.0 · 48 background tools ready".into();
-    st.compi_status = "Connected (protocol v50)".into();
+    if tab == Tab::Profile {
+        st.snapshot_profile(
+            vec![
+                (
+                    "Display 1".into(),
+                    "3440 × 1440 at 100% · origin -3440, 0 · 2 windows".into(),
+                ),
+                (
+                    "Display 2 (primary)".into(),
+                    "3840 × 2160 at 150% · origin 0, 0 · 4 windows".into(),
+                ),
+            ],
+            haste_core::events::Profile {
+                tasks: st.history.len() as u64,
+                successes: st
+                    .history
+                    .iter()
+                    .filter(|entry| entry.status == "done")
+                    .count() as u64,
+                actions: st
+                    .history
+                    .iter()
+                    .map(|entry| entry.steps.len() as u64)
+                    .sum(),
+                ..Default::default()
+            },
+        );
+    }
     if !first_run {
         st.chatgpt = Some(ChatGptSession {
             host_id: "urn:uuid:demo".into(),
@@ -221,6 +243,27 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
 
     // 1. Pill states
     let pill_cases: Vec<(&str, PillState, bool, f32, f32)> = vec![
+        ("pill-idle.png", PillState::Idle, true, 0.0, 0.0),
+        ("pill-thinking.png", PillState::Thinking, false, 0.0, 1.4),
+        ("pill-cancelled.png", PillState::Cancelled, false, 0.0, 0.0),
+        (
+            "pill-stuck.png",
+            PillState::Stuck {
+                note: "Sign in to continue".into(),
+            },
+            false,
+            0.0,
+            0.0,
+        ),
+        (
+            "pill-error.png",
+            PillState::Error {
+                message: "Could not reach the browser".into(),
+            },
+            false,
+            0.0,
+            0.0,
+        ),
         (
             "pill-listening.png",
             PillState::Listening {
@@ -245,6 +288,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
             "pill-working.png",
             PillState::ToolRunning {
                 tool: "cdp_logs".into(),
+                activity: "Checking console and network logs…".into(),
             },
             true,
             0.0,
@@ -253,7 +297,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         (
             "pill-approval.png",
             PillState::NeedsApproval {
-                action: "cdp_click button[data-action='submit'] — Create OAuth App".into(),
+                action: "Create the OAuth app on GitHub?".into(),
             },
             true,
             0.0,
@@ -285,7 +329,13 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
     ];
 
     for (file, pill_state, pinned, level, phase) in pill_cases {
-        let mut st = PillOverlayState::new(pinned, PillCallbacks::default());
+        let mut st = PillOverlayState::new(
+            pinned,
+            PillCallbacks {
+                preview: true,
+                ..Default::default()
+            },
+        );
         st.set_pill_state(pill_state);
         st.voice_level = level;
         st.phase = phase;
@@ -294,14 +344,81 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         written.push(path);
     }
 
-    // 2. Agent cursor + iridescent trail
-    let cursor_path = out_dir.join("cursor-glide.png");
-    render_cursor_png(&gpu, &cursor_path)?;
-    written.push(cursor_path);
+    for (file, expanded, speaking) in [
+        ("pill-tasks.png", true, false),
+        ("pill-dictating-tasks.png", false, true),
+        ("pill-dictating-expanded.png", true, true),
+    ] {
+        let mut st = PillOverlayState::new(false, PillCallbacks::default());
+        st.set_tasks(vec![
+            TaskView {
+                id: 1,
+                title: "Check the checkout page".into(),
+                activity: "Reading console errors".into(),
+                approval: None,
+                paused: false,
+                selected: true,
+            },
+            TaskView {
+                id: 2,
+                title: "Register the GitHub app".into(),
+                activity: "Waiting for approval".into(),
+                approval: Some(
+                    "Create the GitHub OAuth app with the callback http://localhost:3000?".into(),
+                ),
+                paused: false,
+                selected: false,
+            },
+            TaskView {
+                id: 3,
+                title: "Review the last deployment".into(),
+                activity: "Checking build logs".into(),
+                approval: None,
+                paused: true,
+                selected: false,
+            },
+        ]);
+        if speaking {
+            st.set_pill_state(PillState::Listening {
+                locked: false,
+                partial: "The fix is ready to review. Please check the payment flow on mobile."
+                    .into(),
+            });
+            st.voice_level = 0.76;
+        } else {
+            st.set_pill_state(PillState::ToolRunning {
+                tool: "cdp_logs".into(),
+                activity: "Reading console errors".into(),
+            });
+        }
+        st.expand(expanded);
+        st.phase = 1.8;
+        let path = out_dir.join(file);
+        render_pill_png(&gpu, &mut renderer, &holo, &path, st)?;
+        written.push(path);
+    }
+
+    // 2. A single pointer in flight, clicking, and at rest.
+    let cursor = CursorPainter::new(&gpu.device, format());
+    for (name, elapsed) in [
+        ("cursor-glide.png", 0.074),
+        ("cursor-click.png", 0.160),
+        ("cursor-pointer.png", 0.415),
+    ] {
+        let path = out_dir.join(name);
+        render_cursor_png(&gpu, &cursor, &path, elapsed)?;
+        written.push(path);
+    }
 
     // 3. Settings tabs + First-Run onboarding
     let window_cases = [
         ("settings-general.png", Tab::General, false),
+        ("settings-dictation.png", Tab::Dictation, false),
+        ("settings-sound.png", Tab::Sound, false),
+        ("settings-automation.png", Tab::Automation, false),
+        ("settings-skills.png", Tab::Skills, false),
+        ("settings-profile.png", Tab::Profile, false),
+        ("settings-appearance.png", Tab::Appearance, false),
         ("settings-model.png", Tab::Model, false),
         ("settings-safety.png", Tab::Safety, false),
         ("settings-history.png", Tab::History, false),
@@ -309,7 +426,12 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
     ];
     for (file, tab, first_run) in window_cases {
         let path = out_dir.join(file);
-        render_settings_png(&gpu, &mut renderer, &path, demo_settings_state(tab, first_run))?;
+        render_settings_png(
+            &gpu,
+            &mut renderer,
+            &path,
+            demo_settings_state(tab, first_run),
+        )?;
         written.push(path);
     }
 

@@ -1,0 +1,118 @@
+//! Private runner pipe for live restarts and optional manual UI previews.
+
+use crate::cursor::{self, CursorOverlayState};
+use crate::settings::SettingsState;
+use haste_core::auth::chatgpt::MANAGE_USAGE_URL;
+use haste_core::overlay::{Overlay, PillState};
+use haste_core::storage::DevArtifacts;
+use rune::{AppHandle, OverlayHandle};
+use std::io::{self, BufRead};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+/// The runner owns one sender. Each live operation holds another until its
+/// side effects are complete. Closing the last sender commits a reload, so
+/// a new operation can never start between the idle check and Rune quitting.
+pub(crate) fn watch(
+    app: AppHandle<SettingsState>,
+    activity: mpsc::Sender<()>,
+    mut drained: mpsc::Receiver<()>,
+) {
+    let on_idle = app.clone();
+    tokio::spawn(async move {
+        drained.recv().await;
+        on_idle.quit();
+    });
+    std::thread::Builder::new()
+        .name("haste-dev".into())
+        .spawn(move || {
+            let mut owner = Some(activity);
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                if line.trim() == "reload" {
+                    owner.take();
+                }
+            }
+            // Explicit --stop or runner termination, not an automatic reload.
+            app.quit();
+        })
+        .expect("spawn dev runner controls");
+}
+
+// Construct only the selected example. Idle ends the cycle so the first press
+// always gives visible feedback, even with an unpinned pill.
+const PILLS: &[fn() -> PillState] = &[
+    || PillState::Listening {
+        locked: false,
+        partial: "Check the checkout page".into(),
+    },
+    || PillState::Listening {
+        locked: true,
+        partial: "Check the checkout page for console errors".into(),
+    },
+    || PillState::Thinking,
+    || PillState::ToolRunning {
+        tool: "cdp_logs".into(),
+        activity: "Checking console and network logs…".into(),
+    },
+    || PillState::NeedsApproval {
+        action: "Submit the test order?".into(),
+    },
+    || PillState::Done {
+        summary: "Found a checkout error".into(),
+        artifacts: DevArtifacts {
+            console_errors: vec!["POST /api/checkout returned 500".into()],
+            ..Default::default()
+        },
+    },
+    || PillState::Cancelled,
+    || PillState::Stuck {
+        note: "Sign in to the test store to continue".into(),
+    },
+    || PillState::Limit {
+        reason: "ChatGPT usage limit reached".into(),
+        manage_usage_url: Some(MANAGE_USAGE_URL.into()),
+    },
+    || PillState::Error {
+        message: "Lost connection to Chrome".into(),
+    },
+    || PillState::Idle,
+];
+
+pub(crate) fn start(
+    app: AppHandle<SettingsState>,
+    overlay: Arc<dyn Overlay>,
+    cursor: OverlayHandle<CursorOverlayState>,
+) {
+    std::thread::Builder::new()
+        .name("haste-preview".into())
+        .spawn(move || {
+            let mut next = 0;
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                match line.trim() {
+                    "p" => {
+                        let state = PILLS[next]();
+                        next = (next + 1) % PILLS.len();
+                        let level = match state {
+                            PillState::Listening { locked: false, .. } => 0.78,
+                            PillState::Listening { locked: true, .. } => 0.46,
+                            _ => 0.0,
+                        };
+                        eprintln!("haste-dev: pill: {}", state.line());
+                        overlay.set(state);
+                        overlay.set_level(level);
+                    }
+                    "c" => cursor::preview(&cursor),
+                    command @ ("s" | "o") => {
+                        let settings = command == "s";
+                        app.update(move |s, _| s.settings.first_run_complete = settings);
+                        app.open();
+                    }
+                    "q" => break,
+                    _ => {}
+                }
+            }
+            // The runner owns the pipe. EOF also covers a terminated runner.
+            app.quit();
+        })
+        .expect("spawn preview controls");
+}

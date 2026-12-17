@@ -10,24 +10,33 @@ pub struct HoloUniforms {
     pub size: [f32; 4],
     /// `[center_x, center_y, corner_radius, scale]`.
     pub geom: [f32; 4],
-    /// `[phase_rad, voice_level, mode, opacity]`.
+    /// `[phase_rad, voice_level, holographic, emphasis]`.
     pub anim: [f32; 4],
+    /// Continuous weights for working, approval, pearl and error. The
+    /// remaining weight is listening, including while changing modes.
+    pub weights: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<HoloUniforms>() == 48);
+const _: () = assert!(std::mem::size_of::<HoloUniforms>() == 64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoloMode {
-    Listening = 0,
-    Working = 1,
-    Approval = 2,
-    Done = 3,
-    Error = 4,
+    Listening,
+    Working,
+    Approval,
+    Done,
+    Error,
 }
 
 impl HoloMode {
-    pub fn as_f32(self) -> f32 {
-        (self as u8) as f32
+    pub(crate) const fn weights(self) -> [f32; 4] {
+        match self {
+            Self::Listening => [0.0; 4],
+            Self::Working => [1.0, 0.0, 0.0, 0.0],
+            Self::Approval => [0.0, 1.0, 0.0, 0.0],
+            Self::Done => [0.0, 0.0, 1.0, 0.0],
+            Self::Error => [0.0, 0.0, 0.0, 1.0],
+        }
     }
 }
 
@@ -42,7 +51,9 @@ impl HoloPainter {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("haste-holo-pill"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("holo.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("foil.wgsl"), "\n", include_str!("holo.wgsl")).into(),
+            ),
         });
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -56,7 +67,7 @@ impl HoloPainter {
             label: Some("haste-holo-layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -90,7 +101,10 @@ impl HoloPainter {
                 compilation_options: Default::default(),
                 buffers: &[],
             },
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
             depth_stencil: None,
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
@@ -130,7 +144,7 @@ impl HoloPainter {
     pub fn draw_in_pass(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        pass.draw(0..4, 0..1);
     }
 
     pub fn draw(

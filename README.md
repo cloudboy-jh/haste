@@ -2,28 +2,39 @@
 
 # Haste
 
-**Skydive for developers.** Haste is a voice agent for Windows and macOS. Your coding agents live in the terminal; Haste handles the GUI work outside it.
+**Skydive for developers.** A lightweight voice companion for Windows (macOS planned) that handles GUI work and fast dictation without stealing your mouse, keyboard, or focus.
 
-Hold the global hotkey and say what you want done. Haste controls Chrome and Compi in the background, with Cua Driver as a fallback. You keep your mouse, keyboard, and focus.
-
-Speech recognition runs entirely on-device with Parakeet Unified English (`cpal` + `transcribe-cpp`). The Rune pill shows your words and live status, and a click-through cursor shows where Haste acts.
-
-Sign in with your ChatGPT plan (via the official Responses API) or OpenRouter (OAuth PKCE or API key). Credentials stay in your OS keychain.
+- **100% on-device speech:** Embedded Parakeet Unified English (`cpal` + `transcribe-cpp`) with live streaming text and Bluetooth-avoiding mic selection.
+- **Zero-LLM fast path:** App launching & surfacing (Win32 + Store), multi-monitor window moves (`Move Spotify to display two`, `Bring Spotify here`), and Brave/Chrome tab control run locally in milliseconds with 0 model calls.
+- **Smart dictation:** Hold **Left Alt** inside an editable field (including Compi's composer) to dictate straight into it; speak anywhere else to run a command.
+- **Background agent fallback:** Multi-step tasks use your ChatGPT plan (Responses API) or OpenRouter (stored in OS keychain) over CDP, Compi's daemon, Windows UI Automation, and Cua Driver MCP.
+- **Holographic Rune UI:** Bottom-center pill anchored to your cursor's monitor, gliding agent cursor, downward task/details drawer, and a local Profile tab with execution stats and diagnostics.
 
 ## Quick start (Windows)
 
 ```sh
-cargo run -p haste-cli -- model download  # Parakeet Unified English (~650 MB; works offline after download)
-cargo run -p haste-cli -- auth chatgpt    # Or use auth openrouter
-cargo dev                                 # Launch an isolated preview with hot reload
+cargo run -p haste-cli -- model download  # Parakeet Unified English (~650 MB, offline)
+cargo run -p haste-cli -- auth chatgpt    # Continue with ChatGPT (or `auth openrouter`)
+cargo dev                                 # Isolated live companion with hot reload
 ```
+
+Hold **Left Alt** to talk and release to send (double-tap for hands-free; **Ctrl+Alt+K** cancels).
 
 ## Development
 
-| Command | What it does |
+| Command | Purpose |
 | --- | --- |
-| `cargo dev --settings` | Open the four-tab Settings window at launch. |
-| `cargo run -p haste-cli -- doctor` | Check microphones, the model, Cua MCP, Compi, hotkeys, and auth. |
-| `cargo run -p haste-cli -- snap` | Render PNGs of every UI state without opening the app. |
+| `cargo dev` | Live companion on your leftmost display, isolated dev data, auto-rebuild. |
+| `cargo dev --settings` | Launch with the Settings window open. |
+| `cargo dev --preview` | UI-only preview (`p` pill, `c` cursor, `o` onboarding, `s` settings, `r` restart, `q` quit). |
+| `cargo run -p haste-cli -- doctor` | Check mics, Parakeet model, Cua MCP, Compi, hotkeys, and auth. |
+| `cargo run -p haste-cli -- snap` | Render headless GPU PNGs of every UI state. |
 
-See [spec.md](spec.md) for the design and [AGENTS.md](AGENTS.md) for workspace conventions.
+## Next steps
+
+- **Browser extension pairing:** Package and test the Brave/Chrome companion extension (`extension/`) alongside CDP auto-connect for multi-window tab operations.
+- **Workflow skills & learning:** Promote repeated local commands into one-phrase skills from Profile/Skills and surface strategy win-rates automatically.
+- **Multi-step agent reliability:** Expand structured UIA + Cua recovery for complex cross-app tasks outside the direct fast path.
+- **macOS port & packaging:** Native macOS Accessibility/Screen Recording onboarding, signed installers, and `v*` release builds.
+
+See [spec.md](spec.md), [docs/control-layer-plan.md](docs/control-layer-plan.md), and [AGENTS.md](AGENTS.md).

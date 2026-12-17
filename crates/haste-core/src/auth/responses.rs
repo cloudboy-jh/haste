@@ -10,6 +10,7 @@
 use crate::agent::model::{ChatMessage, ChatStream, ModelClient, StreamEvent, ToolSpec};
 use crate::auth::chatgpt::{ChatGptAuth, MANAGE_USAGE_URL};
 use crate::error::{Error, Result};
+use crate::events::Usage;
 use futures_util::future::BoxFuture;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -295,6 +296,17 @@ pub(crate) fn parse_responses_sse(
             continue;
         };
         let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if matches!(
+            kind,
+            "response.completed" | "response.failed" | "response.incomplete" | "error"
+        ) {
+            if let Some(usage) = val
+                .pointer("/response/usage")
+                .and_then(Usage::from_provider)
+            {
+                pending.push_back(Ok(StreamEvent::Usage(usage)));
+            }
+        }
         match kind {
             "response.output_text.delta" => {
                 if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
@@ -336,11 +348,7 @@ pub(crate) fn parse_responses_sse(
             }
             "response.function_call_arguments.delta" => {
                 let item_id = val.get("item_id").and_then(|v| v.as_str()).unwrap_or("");
-                let idx = state
-                    .item_id_to_index
-                    .get(item_id)
-                    .copied()
-                    .unwrap_or(0);
+                let idx = state.item_id_to_index.get(item_id).copied().unwrap_or(0);
                 if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
                     if !delta.is_empty() {
                         pending.push_back(Ok(StreamEvent::ToolCallArgs {
@@ -351,13 +359,11 @@ pub(crate) fn parse_responses_sse(
                 }
             }
             "response.completed" => {
-                if let Some(out) = val
-                    .pointer("/response/usage/output_tokens")
-                    .and_then(|v| v.as_u64())
-                {
-                    pending.push_back(Ok(StreamEvent::Usage { output_tokens: out }));
-                }
                 pending.push_back(Ok(StreamEvent::Finish("completed".to_string())));
+                *done = true;
+            }
+            "response.incomplete" => {
+                pending.push_back(Err(Error::new("ChatGPT response was incomplete")));
                 *done = true;
             }
             "response.failed" | "error" => {
@@ -400,7 +406,10 @@ fn map_siwc_error(status: reqwest::StatusCode, body: &str) -> Error {
         );
     }
     Error::with_fix(
-        format!("ChatGPT API returned {status}: {}", &body[..body.len().min(300)]),
+        format!(
+            "ChatGPT API returned {status}: {}",
+            &body[..body.len().min(300)]
+        ),
         format!("check sign-in status or Manage usage at {MANAGE_USAGE_URL}"),
     )
 }
@@ -434,14 +443,54 @@ mod tests {
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi \"}\n",
             "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"cdp_logs\"}}\n",
             "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{}\"}\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":12}}}\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":31,\"output_tokens\":12}}}\n",
         );
-        parse_responses_sse(&mut buf, &mut pending, &mut state, &mut done, sse.as_bytes());
+        parse_responses_sse(
+            &mut buf,
+            &mut pending,
+            &mut state,
+            &mut done,
+            sse.as_bytes(),
+        );
         assert!(done);
         let events: Vec<_> = pending.into_iter().map(|r| r.unwrap()).collect();
         assert!(matches!(&events[0], StreamEvent::Text(t) if t == "Hi "));
-        assert!(matches!(&events[1], StreamEvent::ToolCallStart { index: 0, id, name } if id == "call_1" && name == "cdp_logs"));
-        assert!(matches!(&events[2], StreamEvent::ToolCallArgs { index: 0, delta } if delta == "{}"));
-        assert!(matches!(&events[3], StreamEvent::Usage { output_tokens: 12 }));
+        assert!(
+            matches!(&events[1], StreamEvent::ToolCallStart { index: 0, id, name } if id == "call_1" && name == "cdp_logs")
+        );
+        assert!(
+            matches!(&events[2], StreamEvent::ToolCallArgs { index: 0, delta } if delta == "{}")
+        );
+        assert!(matches!(
+            &events[3],
+            StreamEvent::Usage(Usage {
+                input_tokens: Some(31),
+                output_tokens: Some(12),
+                cost: None
+            })
+        ));
+    }
+
+    #[test]
+    fn incomplete_response_reports_billed_usage_before_error() {
+        let mut pending = VecDeque::new();
+        let mut done = false;
+        parse_responses_sse(
+            &mut String::new(),
+            &mut pending,
+            &mut ResponsesParseState::default(),
+            &mut done,
+            b"data: {\"type\":\"response.incomplete\",\"response\":{\"usage\":{\"output_tokens\":5}}}\n",
+        );
+        assert!(done);
+        assert!(matches!(
+            pending.pop_front().unwrap().unwrap(),
+            StreamEvent::Usage(Usage {
+                input_tokens: None,
+                output_tokens: Some(5),
+                cost: None
+            })
+        ));
+        assert!(pending.pop_front().unwrap().is_err());
     }
 }

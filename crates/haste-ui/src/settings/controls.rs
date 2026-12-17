@@ -1,0 +1,483 @@
+use super::*;
+use haste_core::hotkey::{parse_chord, set_recording_shortcut};
+use rune::{Color, PhysicalInput, PhysicalKeyCode, ScrollSpec, ShortcutError};
+use rune_kit::{
+    headless::shortcut::{decorate_control, ShortcutStep},
+    Button, ButtonVariant, Select, Switch,
+};
+use std::sync::OnceLock;
+
+macro_rules! glyph {
+    ($name:ident, $path:literal) => {
+        pub(super) static $name: Icon = Icon {
+            name: stringify!($name), view: 24.0,
+            body: concat!("<path fill='none' stroke='currentColor' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round' d='", $path, "'/>")
+        };
+    };
+}
+
+glyph!(
+    SLIDERS,
+    "M3 5h11m4 0h3M15 2v6M3 12h4m4 0h10M8 9v6M3 19h10m4 0h4M14 16v6"
+);
+glyph!(
+    APPEARANCE,
+    "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18Zm0 0v18m3-16v14m3-12v10"
+);
+glyph!(HISTORY, "M3 4v6h6M4 9a9 9 0 1 1 2 10M12 7v6l4 2");
+glyph!(KEYS, "M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2ZM6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M8 15h8");
+glyph!(HAND, "M7 12V6a1.6 1.6 0 0 1 3.2 0v5-7a1.6 1.6 0 0 1 3.2 0v7-6a1.6 1.6 0 0 1 3.2 0v7-4a1.6 1.6 0 0 1 3.2 0v7a7 7 0 0 1-12 5l-5-6a1.8 1.8 0 0 1 2.5-2.5L7 13Z");
+glyph!(
+    MIC,
+    "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0ZM5 10v2a7 7 0 0 0 14 0v-2M12 19v3"
+);
+glyph!(SPEECH, "M3 10v4m4-8v12m5-16v20m5-16v12m4-8v4");
+glyph!(POWER, "M12 2v10M7 5a9 9 0 1 0 10 0");
+glyph!(PIN, "M8 3h9l-1 7 3 4v1H5v-1l4-4ZM12 15v7");
+glyph!(CURSOR, "M4 3l16 10-7 1-3 7Z");
+glyph!(STOP, "M4 9l5-5h6l5 5v6l-5 5H9l-5-5ZM10 10h4v4h-4Z");
+glyph!(
+    SPEAKER,
+    "M3 9h4l5-4v14l-5-4H3ZM16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12"
+);
+glyph!(
+    ROUTE,
+    "M4 4h6v6H4zM14 14h6v6h-6zM10 7h5q2 0 2 2v5M7 10v5q0 2 2 2h5"
+);
+glyph!(
+    BOOK,
+    "M6 3h13v18H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm-2 16a2 2 0 0 1 2-2h13M9 8h6m-6 4h4"
+);
+glyph!(CHART, "M4 4v16h17M9 15v-4m5 4V5m5 10V8");
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Binding {
+    Talk,
+    Agent,
+    Dictate,
+    Paste,
+    Stop,
+}
+
+impl Binding {
+    pub const ALL: [Self; 5] = [
+        Self::Talk,
+        Self::Agent,
+        Self::Dictate,
+        Self::Paste,
+        Self::Stop,
+    ];
+
+    fn value(self, cfg: &Settings) -> &str {
+        match self {
+            Self::Talk => &cfg.talk_hotkey,
+            Self::Agent => &cfg.agent_hotkey,
+            Self::Dictate => &cfg.dictation_hotkey,
+            Self::Paste => &cfg.paste_hotkey,
+            Self::Stop => &cfg.kill_hotkey,
+        }
+    }
+
+    pub fn recorders(cfg: &Settings) -> [ShortcutRecorderState; Self::ALL.len()] {
+        Self::ALL.map(|b| ShortcutRecorderState::new(b.value(cfg).parse().ok()))
+    }
+
+    fn voice(self) -> bool {
+        matches!(self, Self::Talk | Self::Agent | Self::Dictate)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Paint {
+    pub k: &'static Kit,
+    pub hair: f32,
+}
+
+impl Paint {
+    pub fn new(scale: f32) -> Self {
+        static KITS: [OnceLock<Kit>; 2] = [const { OnceLock::new() }; 2];
+        let k = KITS[rune::theme::blends_srgb() as usize].get_or_init(|| {
+            let mut k = rune_theme_opencode::kit(true).clone();
+            k.c.bg_deep = Color::srgb(0x111115);
+            k.c.bg_base = Color::srgb(0x18181d);
+            k.c.layer_01 = Color::srgb(0x202026);
+            k.c.layer_02 = Color::srgb(0x292930);
+            k.c.layer_03 = Color::srgb(0x36363f);
+            k.c.bg_button_neutral = k.c.layer_03;
+            k.c.border_muted = Color::srgb(0x313139);
+            k.c.border_base = Color::srgb(0x42414c);
+            k.c.text_base = Color::srgb(0xefeff3);
+            k.c.text_muted = Color::srgb(0xb1b0bc);
+            k.c.text_faint = Color::srgb(0x9594a4);
+            k.c.icon_muted = k.c.text_faint;
+            k.c.icon_base = Color::srgb(0xc3c2d0);
+            k.c.bg_accent = Color::srgb(0x8461dc);
+            k.c.text_accent = Color::srgb(0xc8b5ff);
+            k.c.icon_accent = k.c.text_accent;
+            k.c.border_focus = k.c.text_accent;
+            k.ty.ui = TextStyle::new(13.5, 470.0).lh(19.0);
+            k.ty.ui_medium = TextStyle::new(13.5, 545.0).lh(19.0);
+            k.ty.mono = k.ty.text_xsmall;
+            k
+        });
+        Self {
+            k,
+            hair: 1.0 / scale,
+        }
+    }
+
+    pub fn page(self, key: &str) -> El {
+        col()
+            .key(key)
+            .grow(1.0)
+            .min_h(0.0)
+            .px(32.0)
+            .pb(32.0)
+            .gap(26.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+    }
+
+    pub fn section(self, label: &str, content: El) -> El {
+        col()
+            .gap(10.0)
+            .child(
+                text(label)
+                    .font(TextStyle::new(14.0, 620.0).lh(20.0))
+                    .color(self.k.c.text_base)
+                    .role("heading"),
+            )
+            .child(content)
+    }
+
+    pub fn surface(self, key: &str) -> El {
+        col().key(key).fill(self.k.c.layer_01).radius(12.0)
+    }
+
+    pub fn group(self, key: &str, rows: impl IntoIterator<Item = El>) -> El {
+        let mut group = self.surface(key);
+        for (i, item) in rows.into_iter().enumerate() {
+            if i != 0 {
+                group = group.child(
+                    el().h(self.hair)
+                        .ml(44.0)
+                        .mr(16.0)
+                        .fill(self.k.c.border_muted)
+                        .a11y_hidden(),
+                );
+            }
+            group = group.child(item);
+        }
+        group
+    }
+
+    pub fn caption(self, copy: &str) -> El {
+        text(copy)
+            .font(TextStyle::new(12.5, 410.0).lh(18.0))
+            .color(self.k.c.text_muted)
+            .wrap()
+    }
+
+    pub fn value(self, copy: &str) -> El {
+        text(copy)
+            .font(self.k.ty.ui_medium)
+            .color(self.k.c.text_base)
+            .max_w(300.0)
+            .truncate()
+    }
+
+    pub fn item(self, glyph: &'static Icon, label: &str, detail: &str, control: El) -> El {
+        self.row(
+            icon(glyph, 16.0).color(self.k.c.icon_base).a11y_hidden(),
+            label,
+            detail,
+            control,
+        )
+    }
+
+    pub fn row(self, lead: El, label: &str, detail: &str, control: El) -> El {
+        let mut copy = col().min_w(0.0).grow(1.0).gap(2.0).child(
+            text(label)
+                .font(TextStyle::new(14.0, 500.0).lh(20.0))
+                .color(self.k.c.text_base)
+                .wrap(),
+        );
+        if !detail.is_empty() {
+            copy = copy.child(self.caption(detail));
+        }
+        row()
+            .min_h(if detail.is_empty() { 54.0 } else { 68.0 })
+            .px(16.0)
+            .py(8.0)
+            .gap(12.0)
+            .center_y()
+            .child(lead)
+            .child(copy)
+            .child(control)
+    }
+
+    pub fn switch(
+        self,
+        glyph: &'static Icon,
+        label: &'static str,
+        detail: &str,
+        on: bool,
+        flip: impl Fn(&mut Settings) + 'static,
+    ) -> El {
+        let control = Switch::new(on).build(self.k).focusable(false).a11y_hidden();
+        self.item(glyph, label, detail, control)
+            .key(label)
+            .role("switch")
+            .label(label)
+            .checked(on)
+            .focusable(true)
+            .focus_ring(1.5, -1.0, self.k.c.border_focus)
+            .radius(self.k.radius.md)
+            .hover(self.k.c.hover)
+            .press(self.k.c.pressed)
+            .on_press(move |s: &mut SettingsState, _: &mut Tx| {
+                flip(&mut s.settings);
+                s.save();
+            })
+    }
+
+    pub fn button(self, label: &str, press: impl Fn(&mut SettingsState) + 'static) -> El {
+        Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .on_press(press)
+            .build(self.k)
+    }
+
+    pub fn select(
+        self,
+        s: &SettingsState,
+        layer: &mut Vec<El>,
+        label: &'static str,
+        menu: Select,
+        current: &str,
+        apply: fn(&mut Settings, &str),
+    ) -> El {
+        menu.label(label)
+            .current(Some(current))
+            .placeholder(current)
+            .open(s.menu == Some(label))
+            .on_toggle(move |s: &mut SettingsState| {
+                s.menu = (s.menu != Some(label)).then_some(label)
+            })
+            .on_close(|s: &mut SettingsState| s.menu = None)
+            .on_choose(move |s: &mut SettingsState, v: &str, _: &mut Tx| {
+                s.menu = None;
+                apply(&mut s.settings, v);
+                s.save();
+            })
+            .build(self.k, layer)
+            .max_w(320.0)
+    }
+
+    pub fn notice(self, note: &str) -> El {
+        row()
+            .key("notice")
+            .px(16.0)
+            .py(8.0)
+            .center_y()
+            .gap(10.0)
+            .role("status")
+            .fill(self.k.c.layer_01)
+            .child(self.caption(note).min_w(0.0).grow(1.0))
+            .child(self.button("Dismiss", |s| s.notice = None))
+    }
+
+    pub fn field(
+        self,
+        label: &'static str,
+        edit: &TextEdit,
+        access: fn(&mut SettingsState) -> &mut TextEdit,
+    ) -> El {
+        let k = self.k;
+        rune_kit::TextInput::new(edit)
+            .label(label)
+            .placeholder(label)
+            .on_edit(access)
+            .build(k)
+            .key(label)
+    }
+
+    pub fn shortcut(self, s: &SettingsState, binding: Binding) -> El {
+        let rec = &s.shortcuts[binding as usize];
+        let (glyph, title, hint) = match binding {
+            Binding::Talk => (
+                &KEYS,
+                "Shortcut",
+                "Dictate into a text field or give a command elsewhere.",
+            ),
+            Binding::Agent => (&ROUTE, "Agent command", "Give a command even when typing."),
+            Binding::Dictate => (&MIC, "Dictate only", "Speak into the current text field."),
+            Binding::Paste => (
+                &BOOK,
+                "Paste last dictation",
+                "Insert the last dictation into a text field again.",
+            ),
+            Binding::Stop => (&STOP, "Emergency stop", "Cancel recording and stop work."),
+        };
+        let k = self.k;
+        let mut tray = row()
+            .gap(4.0)
+            .padding(3.0)
+            .radius(8.0)
+            .fill(k.c.bg_deep)
+            .focus_ring(1.5, 1.0, k.c.border_focus)
+            .hover(k.c.hover)
+            .press(k.c.pressed);
+        let solo = match binding.value(&s.settings) {
+            "leftalt" => Some("Left Alt"),
+            "rightctrl" => Some("Right Ctrl"),
+            _ => None,
+        };
+        let keys = if let Some(key) = solo.filter(|_| !rec.is_recording()) {
+            vec![key.to_owned()]
+        } else {
+            rec.keycaps()
+        };
+        if keys.is_empty() {
+            tray = tray.child(
+                text(if rec.is_recording() {
+                    "Press shortcut…"
+                } else {
+                    "Record shortcut"
+                })
+                .px(6.0)
+                .font(k.ty.ui)
+                .color(k.c.text_accent),
+            );
+        }
+        for key in keys {
+            tray = tray.child(
+                el().radius(5.0)
+                    .fill(k.c.layer_03)
+                    .min_w(26.0)
+                    .h(25.0)
+                    .px(8.0)
+                    .center()
+                    .border(self.hair, k.c.border_base)
+                    .child(
+                        text(key)
+                            .font(TextStyle::new(12.5, 560.0))
+                            .color(k.c.text_base),
+                    ),
+            );
+        }
+        let recorder = decorate_control(
+            tray,
+            title,
+            rec,
+            Some(title.into()),
+            (solo.unwrap_or("Record shortcut"), "Press shortcut"),
+            "Press a shortcut. Escape cancels.",
+            false,
+        )
+        .on_press(move |s: &mut SettingsState| {
+            s.cancel_recording();
+            s.shortcuts[binding as usize].begin();
+            set_recording_shortcut(true);
+        })
+        .on_physical_input(move |s: &mut SettingsState, input, _| s.record_key(binding, input));
+        let error = rec.error().map(ToString::to_string);
+        self.item(glyph, title, error.as_deref().unwrap_or(hint), recorder)
+    }
+}
+
+impl SettingsState {
+    pub(super) fn cancel_recording(&mut self) {
+        if self.shortcuts.iter().any(|rec| rec.is_recording()) {
+            for rec in &mut self.shortcuts {
+                rec.cancel();
+            }
+            self.solo_pending = None;
+            set_recording_shortcut(false);
+        }
+    }
+
+    fn record_key(&mut self, binding: Binding, event: &PhysicalInput) -> bool {
+        let index = binding as usize;
+        let recording = self.shortcuts[index].is_recording();
+        // A modifier may start a chord. Only bind it after a clean release.
+        if recording && binding.voice() {
+            if let PhysicalInput::Key {
+                key,
+                mods,
+                pressed,
+                repeat: false,
+                ..
+            } = event
+            {
+                let solo = match key {
+                    PhysicalKeyCode::AltLeft if !mods.ctrl && !mods.cmd => Some("leftalt"),
+                    PhysicalKeyCode::ControlRight if !mods.alt => Some("rightctrl"),
+                    _ => None,
+                }
+                .filter(|_| !mods.shift && !mods.logo);
+                if !pressed {
+                    if let Some(key) = self
+                        .solo_pending
+                        .take()
+                        .filter(|pending| Some(*pending) == solo)
+                    {
+                        let result = self.bind(binding, key);
+                        self.shortcuts[index].finish_change(None, result);
+                        if !self.shortcuts[index].is_recording() {
+                            set_recording_shortcut(false);
+                        }
+                        return true;
+                    }
+                } else {
+                    self.solo_pending = solo;
+                }
+            }
+        }
+        let step = self.shortcuts[index].step_physical(event, false, true);
+        match step {
+            ShortcutStep::Pass => return false,
+            ShortcutStep::Consumed => {}
+            ShortcutStep::Propose(next) => {
+                let result = next
+                    .as_ref()
+                    .ok_or_else(|| ShortcutError::InvalidAccelerator("Shortcut required".into()))
+                    .and_then(|key| self.bind(binding, &key.to_string()));
+                self.shortcuts[index].finish_change(next, result);
+            }
+        }
+        if recording && !self.shortcuts[index].is_recording() {
+            self.solo_pending = None;
+            set_recording_shortcut(false);
+        }
+        true
+    }
+
+    fn bind(&mut self, binding: Binding, key: &str) -> Result<(), ShortcutError> {
+        let chord = parse_chord(key).map_err(|e| ShortcutError::InvalidAccelerator(e.message))?;
+        if Binding::ALL.into_iter().any(|other| {
+            other != binding
+                && parse_chord(other.value(&self.settings)).is_ok_and(|existing| {
+                    existing.vk == chord.vk
+                        && existing.ctrl == chord.ctrl
+                        && existing.alt == chord.alt
+                        && existing.shift == chord.shift
+                        && existing.win == chord.win
+                })
+        }) {
+            return Err(ShortcutError::Conflict);
+        }
+        let cfg = &mut self.settings;
+        let slot = match binding {
+            Binding::Talk => &mut cfg.talk_hotkey,
+            Binding::Agent => &mut cfg.agent_hotkey,
+            Binding::Dictate => &mut cfg.dictation_hotkey,
+            Binding::Paste => &mut cfg.paste_hotkey,
+            Binding::Stop => &mut cfg.kill_hotkey,
+        };
+        *slot = chord.label();
+        self.save();
+        Ok(())
+    }
+}

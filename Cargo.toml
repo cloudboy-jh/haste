@@ -47,7 +47,6 @@ url = "2.5"
 keyring = "4.2"
 arboard = { version = "3.7", default-features = false }
 cpal = "0.18"
-png = "0.18"
 transcribe-cpp = "=0.6.0"
 rune = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6", default-features = false, features = ["accessibility", "png", "svg"] }
 rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6", default-features = false }
