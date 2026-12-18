@@ -1,9 +1,9 @@
-//! The tray keeps the same app icon; the tooltip and menu report activity.
+//! macOS uses the template hare in the menu bar; other platforms keep the app
+//! icon. The tooltip and menu report activity.
 
-use crate::icons::tray_icon;
-use rune::{Tray, TrayEvent, TrayItem, TraySpec};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+#[derive(Clone)]
 pub struct TrayCallbacks {
     pub on_open_settings: Arc<dyn Fn() + Send + Sync>,
     pub on_open_history: Arc<dyn Fn() + Send + Sync>,
@@ -11,22 +11,55 @@ pub struct TrayCallbacks {
     pub on_quit: Arc<dyn Fn() + Send + Sync>,
 }
 
+#[cfg(target_os = "macos")]
+pub struct TrayController {
+    tray: crate::macos_tray::MacTray,
+}
+
+#[cfg(target_os = "macos")]
+impl TrayController {
+    pub fn install(initial_pinned: bool, callbacks: TrayCallbacks) -> Self {
+        Self {
+            tray: crate::macos_tray::MacTray::install(initial_pinned, callbacks),
+        }
+    }
+
+    pub fn set_status(&self, status_text: &str) {
+        self.tray.set_status(status_text);
+    }
+
+    pub fn set_pinned(&self, pinned: bool) {
+        self.tray.set_pinned(pinned);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+use crate::icons::tray_icon;
+#[cfg(not(target_os = "macos"))]
+use rune::{Tray, TrayEvent, TrayItem, TraySpec};
+#[cfg(not(target_os = "macos"))]
+use std::sync::Mutex;
+
+#[cfg(not(target_os = "macos"))]
 pub struct TrayController {
     state: Option<Mutex<TrayState>>,
 }
 
+#[cfg(not(target_os = "macos"))]
 struct TrayState {
     tray: Tray,
     pinned: bool,
     status: String,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl TrayState {
     fn refresh_menu(&self) {
         self.tray.set_menu(build_menu(&self.status, self.pinned));
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 impl TrayController {
     pub fn install(initial_pinned: bool, callbacks: TrayCallbacks) -> Self {
         let spec = TraySpec::new("dev.haste.app", "Haste", tray_icon())
@@ -64,10 +97,6 @@ impl TrayController {
         if state.status != status_text {
             status_text.clone_into(&mut state.status);
             state.tray.set_tooltip(format!("Haste: {status_text}"));
-            #[cfg(target_os = "macos")]
-            state
-                .tray
-                .set_accessibility_label(format!("Haste: {status_text}"));
             state.refresh_menu();
         }
     }
@@ -82,6 +111,7 @@ impl TrayController {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn build_menu(status: &str, pinned: bool) -> Vec<TrayItem> {
     // The action belongs to the checkbox the user saw, even if settings change
     // while the native menu is open. The app publishes the result via set_pinned.

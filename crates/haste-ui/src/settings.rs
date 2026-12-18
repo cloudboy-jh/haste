@@ -139,7 +139,12 @@ pub struct SettingsState {
     pub notice: Option<String>,
     pub preview: bool,
     pub hotkey_error: Option<String>,
+    pub permission_rev: u64,
     app_icon: Pixels,
+    #[cfg(target_os = "macos")]
+    permission_drag: Option<haste_core::macos::PermissionDragTarget>,
+    #[cfg(target_os = "macos")]
+    permission_icon: Option<Pixels>,
     actions: UiActions,
     shortcuts: [ShortcutRecorderState; Binding::ALL.len()],
     solo_pending: Option<&'static str>,
@@ -164,6 +169,17 @@ pub struct SettingsState {
 impl SettingsState {
     pub fn new(settings: Settings, history: Vec<HistoryEntry>, actions: UiActions) -> Self {
         let preview = std::env::var_os("HASTE_PREVIEW").is_some();
+        #[cfg(target_os = "macos")]
+        let permission_drag = haste_core::macos::permission_drag_target();
+        #[cfg(target_os = "macos")]
+        let permission_icon = permission_drag
+            .as_ref()
+            .and_then(|target| haste_core::macos::permission_icon_png(&target.path))
+            .and_then(|png| rune::image::png_rgba8(&png).ok())
+            .map(|image| {
+                use rune::Pixels;
+                Pixels::from_rgba(image.width(), image.height(), image.into_raw())
+            });
         Self {
             tab: Tab::General,
             shortcuts: Binding::recorders(&settings),
@@ -202,10 +218,15 @@ impl SettingsState {
             download_progress: None,
             preview,
             hotkey_error: None,
+            permission_rev: 0,
             notice: None,
             menu: None,
             clear_pending: false,
             app_icon: app_icon_pixels(),
+            #[cfg(target_os = "macos")]
+            permission_drag,
+            #[cfg(target_os = "macos")]
+            permission_icon,
         }
     }
 

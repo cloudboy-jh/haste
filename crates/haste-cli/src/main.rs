@@ -110,6 +110,19 @@ enum ModelCmd {
 }
 
 fn main() {
+    // A macOS .app bundle launches with no arguments; default to the desktop
+    // companion there. The CLI still requires an explicit subcommand elsewhere.
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().len() == 1 {
+        if let Err(err) = haste_ui::run_desktop_app(false) {
+            eprintln!("error: {}", err.message);
+            if let Some(fix) = err.fix {
+                eprintln!("fix:   {fix}");
+            }
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s.to_string_lossy().starts_with("chrome-extension://"))

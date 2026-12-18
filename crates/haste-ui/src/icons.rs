@@ -1,6 +1,8 @@
 //! The application artwork and the two separate pill glyphs.
 
-use rune::{Pixels, TrayIcon};
+use rune::Pixels;
+#[cfg(not(target_os = "macos"))]
+use rune::TrayIcon;
 use std::sync::LazyLock;
 
 fn pixels(png: &[u8], tint: Option<[u8; 3]>) -> Pixels {
@@ -44,8 +46,10 @@ pub fn hare_pearl_pixels() -> Pixels {
     PEARL.clone()
 }
 
-/// Cropped and sharpened reductions of icon-1024.png. Rune selects the
-/// representation matching the shell's small-icon metrics at the current DPI.
+/// Windows keeps the cropped full-color shell frames, where Rune picks the
+/// size matching its small-icon metrics at the current DPI. macOS uses the
+/// native menu-bar tray in `macos_tray`.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn tray_icon() -> TrayIcon {
     const FRAMES: &[&[u8]] = &[
         include_bytes!("../../../assets/app-icon/shell-16.png"),

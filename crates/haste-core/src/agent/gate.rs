@@ -545,12 +545,17 @@ pub(crate) fn check_app(name: &str, excluded: &[String]) -> Result<(), &'static 
             "smartscreen",
             "securityhealthhost",
             "sechealthui",
+            "securityagent",
+            "coreautha",
+            "coreauthui",
+            "tccd",
+            "usernotificationcenter",
         ]
         .iter()
         .any(|p| app.eq_ignore_ascii_case(p))
         || listed(excluded, app)
     {
-        return Err("This app is excluded or protected by Windows");
+        return Err("This app is excluded or protected");
     }
     Ok(())
 }
@@ -563,10 +568,38 @@ pub(crate) fn executable(path: &str) -> &str {
         .next()
         .unwrap_or_default()
         .trim_end_matches([' ', '.']);
+    let file = file.strip_suffix(".app").unwrap_or(file);
+    if let Some(canonical) = canonical_name(file) {
+        return canonical;
+    }
     match file.rsplit_once('.') {
         Some((stem, suffix)) if suffix.eq_ignore_ascii_case("exe") => stem,
         _ => file,
     }
+}
+
+fn canonical_name(file: &str) -> Option<&'static str> {
+    let lower = file.to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "brave browser" | "brave" => "brave",
+        "google chrome" | "chrome" => "chrome",
+        "microsoft edge" | "msedge" => "msedge",
+        "mozilla firefox" | "firefox" => "firefox",
+        "visual studio code" | "code" | "code - insiders" => "code",
+        "cursor" => "cursor",
+        "zed" => "zed",
+        "compi" => "compi",
+        "terminal" => "terminal",
+        "iterm2" | "iterm" => "iterm2",
+        "ghostty" => "ghostty",
+        "kitty" => "kitty",
+        "alacritty" => "alacritty",
+        "wezterm" => "wezterm",
+        "warp" => "warp",
+        "finder" => "finder",
+        "safari" => "safari",
+        _ => return None,
+    })
 }
 
 pub(crate) fn listed(list: &[String], app: &str) -> bool {

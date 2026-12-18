@@ -65,7 +65,11 @@ fn pointer_position() -> Option<(i32, i32)> {
         // SAFETY: GetCursorPos writes one POINT and never moves the pointer.
         (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        haste_core::macos::pointer_position()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     None
 }
 

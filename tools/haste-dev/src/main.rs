@@ -4,9 +4,14 @@
 //!   Haste's own crates).
 //! - Stages a runnable copy into `<target>/haste-dev/bin/` so a running
 //!   Windows `.exe` never blocks Cargo's linker.
-//! - Isolates local data under `<target>/haste-dev/` and credentials under a
-//!   checkout-specific OS keychain service.
+//! - Isolates local data under `<target>/haste-dev/` and dev credentials under
+//!   a private file there (not Keychain, whose grants break on rebuilds).
+//! - On macOS, launches through a stable ad-hoc `Haste Dev.app` bundle so TCC
+//!   attributes Accessibility to Haste Dev and the grant survives rebuilds.
 //! - Keeps the current app running until the replacement builds and work drains.
+
+#[cfg(target_os = "macos")]
+mod macos_dev_app;
 
 use clap::Parser;
 use std::collections::HashMap;
@@ -62,6 +67,7 @@ struct Args {
 struct Layout {
     workspace: PathBuf,
     target: PathBuf,
+    root: PathBuf,
     bin_dir: PathBuf,
     data_dir: PathBuf,
     instance: String,
@@ -98,6 +104,7 @@ impl Layout {
         Ok(Self {
             workspace,
             target,
+            root,
             bin_dir,
             data_dir,
             instance,
@@ -241,23 +248,23 @@ fn run(args: Args) -> io::Result<ExitCode> {
         if layout.stop_file.try_exists()? {
             return Ok(ExitCode::SUCCESS);
         }
-        if let Some(status) = exited(&mut runner.app)? {
+        if let Some(code) = runner.app_exit_code()? {
             let _ = fs::remove_file(&layout.pid_file);
             if !interactive {
-                return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
+                return Ok(ExitCode::from(code.clamp(0, 255) as u8));
             }
             if replacing {
                 replacing = false;
                 if let Err(err) = runner.install() {
                     eprintln!("haste-dev: install failed: {err}; keeping previous build");
                 }
-                runner.launch()?;
+                runner.launch_background()?;
             } else if args.preview {
-                eprintln!("haste-dev: preview exited ({status}); press r to reopen");
-            } else if status.success() {
+                eprintln!("haste-dev: preview exited (code {code}); press r to reopen");
+            } else if code == 0 {
                 return Ok(ExitCode::SUCCESS);
             } else {
-                eprintln!("haste-dev: companion exited ({status}); watching for changes");
+                eprintln!("haste-dev: companion exited (code {code}); watching for changes");
             }
         }
         if let Some(rx) = &commands {
@@ -337,8 +344,7 @@ fn run(args: Args) -> io::Result<ExitCode> {
             if runner.app.is_none() {
                 runner.launch()?;
             }
-            let pipe = runner.app.as_mut().unwrap().stdin.as_mut().unwrap();
-            if let Err(err) = pipe.write_all(pending.as_bytes()) {
+            if let Err(err) = runner.write_app(pending.as_bytes()) {
                 eprintln!("haste-dev: command failed: {err}; press r to restart");
             }
             pending.clear();
@@ -422,11 +428,17 @@ fn prepend_vs_tools(cmd: &mut Command) {
     }
 }
 
+enum AppProcess {
+    Child(Child),
+    #[cfg(target_os = "macos")]
+    Bundle(macos_dev_app::BundleApp),
+}
+
 struct Runner<'a> {
     layout: &'a Layout,
     args: &'a Args,
     build: Option<Child>,
-    app: Option<Child>,
+    app: Option<AppProcess>,
 }
 
 impl Runner<'_> {
@@ -450,15 +462,69 @@ impl Runner<'_> {
     }
 
     fn request_reload(&mut self) -> io::Result<()> {
-        let pipe = self.app.as_mut().unwrap().stdin.as_mut().unwrap();
-        match pipe.write_all(b"reload\n") {
+        match self.write_app(b"reload\n") {
             // An app already exiting will be reaped by the watcher.
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
             result => result,
         }
     }
 
+    fn write_app(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self.app.as_mut() {
+            Some(AppProcess::Child(child)) => {
+                let pipe = child.stdin.as_mut().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "app stdin closed")
+                })?;
+                pipe.write_all(bytes)
+            }
+            #[cfg(target_os = "macos")]
+            Some(AppProcess::Bundle(app)) => app.write(bytes),
+            None => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "app is not running",
+            )),
+        }
+    }
+
+    fn app_exit_code(&mut self) -> io::Result<Option<i32>> {
+        let Some(app) = self.app.as_mut() else {
+            return Ok(None);
+        };
+        let code = match app {
+            AppProcess::Child(child) => child
+                .try_wait()?
+                .map(|status| status.code().unwrap_or(1)),
+            #[cfg(target_os = "macos")]
+            AppProcess::Bundle(bundle) => bundle.poll()?,
+        };
+        if code.is_some() {
+            self.app = None;
+        }
+        Ok(code)
+    }
+
     fn launch(&mut self) -> io::Result<()> {
+        self.launch_with(false)
+    }
+
+    fn launch_background(&mut self) -> io::Result<()> {
+        self.launch_with(true)
+    }
+
+    fn launch_with(&mut self, background: bool) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if self.args.extra.is_empty() {
+            let app = macos_dev_app::launch(self.layout, self.args, background)?;
+            let pid = app.pid();
+            self.app = Some(AppProcess::Bundle(app));
+            if self.args.preview {
+                eprintln!("haste-dev: preview ready (h for help)");
+            } else {
+                eprintln!("haste-dev: launched live companion");
+            }
+            fs::write(&self.layout.pid_file, format!("{pid}\n"))?;
+            return Ok(());
+        }
         let mut cmd = Command::new(self.layout.staged_exe());
         cmd.current_dir(&self.layout.workspace)
             .env("HASTE_DATA_DIR", &self.layout.data_dir)
@@ -481,7 +547,7 @@ impl Runner<'_> {
         }
         let child = cmd.spawn()?;
         let pid = child.id();
-        self.app = Some(child);
+        self.app = Some(AppProcess::Child(child));
         if self.args.preview {
             eprintln!("haste-dev: preview ready (h for help)");
         } else if self.args.extra.is_empty() {
@@ -496,22 +562,28 @@ impl Runner<'_> {
     }
 
     fn stop_app(&mut self) {
-        let Some(mut child) = self.app.take() else {
+        let Some(app) = self.app.take() else {
             return;
         };
         let _ = fs::remove_file(&self.layout.pid_file);
-        // Closing the pipe requests a normal Rune shutdown, including tray cleanup.
-        if child.stdin.take().is_some() {
-            let deadline = Instant::now() + Duration::from_secs(1);
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return;
+        match app {
+            AppProcess::Child(mut child) => {
+                // Closing the pipe requests a normal Rune shutdown, including tray cleanup.
+                if child.stdin.take().is_some() {
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    while Instant::now() < deadline {
+                        if let Ok(Some(_)) = child.try_wait() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                let _ = child.kill();
+                let _ = child.wait();
             }
+            #[cfg(target_os = "macos")]
+            AppProcess::Bundle(mut bundle) => bundle.stop(),
         }
-        let _ = child.kill();
-        let _ = child.wait();
     }
 }
 

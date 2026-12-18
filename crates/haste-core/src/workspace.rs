@@ -7,15 +7,19 @@ use crate::error::{Error, Result};
 mod shell;
 #[cfg(windows)]
 mod win;
+#[cfg(target_os = "macos")]
+mod mac;
 #[cfg(windows)]
 pub(crate) use shell::{interactive, voice_press};
 #[cfg(windows)]
 pub(crate) use win::{display_for, move_window};
+#[cfg(target_os = "macos")]
+pub(crate) use mac::{display_for, interactive, move_window, pointer_display, voice_press};
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn move_window(_: u32, _: u64, _: Display) -> Result<String> {
     Err(Error::new(
-        "unsupported: window placement requires Windows.",
+        "unsupported: window placement requires this platform.",
     ))
 }
 
@@ -41,14 +45,18 @@ pub struct Window {
 pub fn displays() -> Vec<Display> {
     #[cfg(windows)]
     return win::displays();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return mac::displays();
+    #[cfg(not(any(windows, target_os = "macos")))]
     Vec::new()
 }
 
 pub fn windows() -> Vec<Window> {
     #[cfg(windows)]
     return win::windows();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return mac::windows();
+    #[cfg(not(any(windows, target_os = "macos")))]
     Vec::new()
 }
 

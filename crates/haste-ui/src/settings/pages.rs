@@ -1,7 +1,7 @@
 use super::*;
 use haste_core::auth::{chatgpt::MANAGE_USAGE_URL, open_browser};
 use haste_core::storage::{ApprovalPolicy, ListeningStyle, ProviderKind};
-use rune::{Color, ScrollSpec};
+use rune::{Color, Cursor, ScrollSpec};
 use rune_kit::{Button, ButtonVariant, SegmentedControl, Select, SelectOption};
 
 pub(super) fn general(s: &SettingsState, p: Paint) -> El {
@@ -104,11 +104,21 @@ pub(super) fn general(s: &SettingsState, p: Paint) -> El {
             )],
         )
     };
-    p.page("general")
+    let page = p
+        .page("general")
         .child(status)
         .child(p.section("Shortcuts", activation))
         .child(p.section("Startup", desktop))
-        .child(data::diagnostics(p))
+        .child(data::diagnostics(p));
+    #[cfg(target_os = "macos")]
+    let page = {
+        if !haste_core::macos::accessibility_trusted() {
+            page.child(p.section("macOS permissions", mac_permissions(s, p)))
+        } else {
+            page
+        }
+    };
+    page
 }
 
 pub(super) fn dictation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
@@ -1040,14 +1050,123 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
         .child(detail)
 }
 
+#[cfg(target_os = "macos")]
+fn mac_permissions(s: &SettingsState, p: Paint) -> El {
+    let k = p.k;
+    let _ = s.permission_rev;
+    let mut list = col().gap(8.0);
+    if let Some(target) = &s.permission_drag {
+        let name = target.name.clone();
+        let path = target.path.clone();
+        let hase = target.name.starts_with("Haste");
+        let icon = if hase || !target.is_bundle {
+            s.app_icon.clone()
+        } else {
+            s.permission_icon
+                .clone()
+                .unwrap_or_else(|| s.app_icon.clone())
+        };
+        let drag_tile = el()
+            .size(56.0, 56.0)
+            .radius(12.0)
+            .pixels(&icon)
+            .cursor(Cursor::Grab)
+            .focusable(true)
+            .role("button")
+            .label(format!("Drag {name} into System Settings"))
+            .drag_out(move |_: &SettingsState| {
+                Some(rune::DragItem::new().file(path.clone()))
+            })
+            .on_press(|_: &mut SettingsState| {
+                haste_core::macos::request_permission("accessibility");
+            });
+        list = list.child(
+            row()
+                .gap(12.0)
+                .center_y()
+                .px(14.0)
+                .py(12.0)
+                .radius(12.0)
+                .fill(k.c.layer_02)
+                .child(drag_tile)
+                .child(
+                    col()
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .gap(3.0)
+                        .child(
+                            text(format!("Drag {name} into System Settings"))
+                                .font(TextStyle::new(14.0, 500.0))
+                                .color(k.c.text_base)
+                                .wrap(),
+                        )
+                        .child(
+                            text(target.note.as_str())
+                                .font(k.ty.ui)
+                                .color(k.c.text_muted)
+                                .wrap(),
+                        ),
+                ),
+        );
+    }
+    let accessibility = haste_core::macos::accessibility_trusted();
+    list = list.child(
+        text(if accessibility {
+            "Accessibility is granted. Screen Recording is optional: it adds window titles and agent screenshots."
+        } else {
+            "Grant Accessibility only; Haste watches and edits focused fields through it. Screen Recording is optional for window titles and agent screenshots."
+        })
+        .font(k.ty.ui)
+        .color(k.c.text_muted)
+        .wrap(),
+    );
+    for (name, granted, setting) in haste_core::macos::permissions() {
+        let anchor = match name {
+            "Accessibility" => "accessibility",
+            _ => "screen",
+        };
+        let optional = name == "Screen Recording";
+        let dot = el()
+            .w(8.0)
+            .h(8.0)
+            .radius(4.0)
+            .fill(if granted {
+                Color::srgb(0x75cc98)
+            } else if optional {
+                k.c.text_muted
+            } else {
+                k.c.danger.fg
+            });
+        let detail = if granted {
+            format!("Granted · {setting}")
+        } else if optional {
+            format!("Optional · {setting}")
+        } else {
+            format!("Required · {setting}")
+        };
+        list = list.child(p.row(
+            dot,
+            name,
+            &detail,
+            p.button("Open Settings", move |_: &mut SettingsState| {
+                haste_core::macos::request_permission(anchor);
+            }),
+        ));
+    }
+    list
+}
+
 pub(super) fn onboarding(s: &SettingsState, p: Paint) -> El {
     let k = p.k;
-    let mut content = col().w(580.0).gap(20.0).py(24.0)
+    let content = col().w(580.0).gap(20.0).py(24.0)
         .child(row().gap(14.0).center_y().child(el().w(56.0).h(56.0).pixels(&s.app_icon).radius(12.0))
             .child(text("Welcome to Haste").font(TextStyle::new(22.0, 560.0)).color(k.c.text_base)))
         .child(text("Speech stays on this device. Direct commands and dictation work without an account. For other tasks, your provider may receive instructions, screenshots and app accessibility data.").font(k.ty.ui).color(k.c.text_muted).wrap())
         .child(p.section("Optional model provider", accounts(s, p)))
         .child(p.section("Haste Voice", speech(s, p)));
+    #[cfg(target_os = "macos")]
+    let content = content.child(p.section("macOS permissions", mac_permissions(s, p)));
+    let mut content = content;
     if let Some(note) = &s.notice {
         content = content.child(p.notice(note));
     }

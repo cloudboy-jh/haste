@@ -13,6 +13,8 @@ pub mod error;
 pub mod events;
 pub mod hotkey;
 pub mod intelligence;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod native;
 pub mod overlay;
 pub mod projects;

@@ -5,7 +5,9 @@
 //!   and persistent `ext_agent_host_id`.
 //! - Persists the issued `client_id` (`oaiapp_...`) before code exchange.
 //! - Serializes rotating 30-day refresh tokens under a lock.
-//! - All tokens live in the OS keychain, never in plain files.
+//! - Installed-app tokens live in the OS keychain; isolated macOS dev builds
+//!   keep them in a private file under the dev data directory so rebuilds do
+//!   not re-prompt for Keychain access.
 
 use crate::auth::{
     keychain, open_browser, pkce_s256, random_b64url, random_uuid_v4, wait_loopback_callback,

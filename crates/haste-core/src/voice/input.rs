@@ -106,6 +106,14 @@ fn transport(id: &DeviceId, desc: &DeviceDescription) -> Transport {
         Transport::Unknown => (),
         known => return known,
     }
+    #[cfg(target_os = "macos")]
+    {
+        // CoreAudio does not expose transport to CPAL. Names are the available
+        // evidence; a non-Bluetooth name is treated as wired so built-in
+        // microphones remain selectable with Bluetooth avoidance on.
+        return Transport::Wired;
+    }
+    #[cfg(not(target_os = "macos"))]
     match interface {
         InterfaceType::BuiltIn
         | InterfaceType::Usb
@@ -130,11 +138,22 @@ impl<T> Input<T> {
     fn wired_microphone(&self) -> bool {
         // Stereo Mix, line-in and digital passthrough can live on the very
         // same hardware as a microphone. Don't automatically pick those.
-        self.transport == Transport::Wired
-            && matches!(
-                self.kind,
-                DeviceType::Microphone | DeviceType::Headset | DeviceType::Handset
-            )
+        if self.transport != Transport::Wired {
+            return false;
+        }
+        if matches!(
+            self.kind,
+            DeviceType::Microphone | DeviceType::Headset | DeviceType::Handset
+        ) {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let name = self.name.to_ascii_lowercase();
+            name.contains("microphone") || name.contains("built-in") || name.contains("built in")
+        }
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 }
 
@@ -208,7 +227,7 @@ fn select<T>(
     if matches.next().is_some() {
         return Err(Error::with_fix(
             "Multiple microphones match the selection",
-            "rename the inputs in Windows or choose a unique microphone in Settings",
+            "rename the inputs in the system settings or choose a unique microphone in Settings",
         ));
     }
     let unique = |candidate: &Input<T>| {

@@ -1,6 +1,12 @@
 //! OS keychain wrapper (Windows Credential Manager / macOS Keychain) via
 //! `keyring`. Scoped by `storage::keychain_service()` so `cargo dev` never
 //! collides with an installed Haste.
+//!
+//! On macOS, isolated dev runs (`HASTE_INSTANCE`) store credentials in a 0600
+//! file under the dev data directory instead of Keychain. Keychain items are
+//! bound to the requesting binary's code signature, and `cargo dev` rebuilds
+//! change that signature, which would re-prompt for the login password on
+//! every restart.
 
 use crate::error::{Error, Result};
 use crate::storage::keychain_service;
@@ -8,11 +14,21 @@ use crate::storage::keychain_service;
 const ACCOUNT_CHATGPT: &str = "chatgpt_session";
 const ACCOUNT_OPENROUTER: &str = "openrouter_api_key";
 
-fn entry(account: &str) -> Result<keyring::Entry> {
-    let service = keychain_service();
+fn guard_preview() -> Result<()> {
     if std::env::var_os("HASTE_PREVIEW").is_some() {
         return Err(Error::new("Credential access is disabled in preview mode"));
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn mac_dev_store() -> bool {
+    std::env::var_os("HASTE_INSTANCE").is_some()
+}
+
+fn entry(account: &str) -> Result<keyring::Entry> {
+    let service = keychain_service();
+    guard_preview()?;
     if std::env::var_os("HASTE_INSTANCE").is_some() && service == "haste" {
         return Err(Error::new("Invalid isolated keychain instance"));
     }
@@ -24,15 +40,25 @@ fn entry(account: &str) -> Result<keyring::Entry> {
 }
 
 pub fn set_secret(account: &str, value: &str) -> Result<()> {
+    guard_preview()?;
+    #[cfg(target_os = "macos")]
+    if mac_dev_store() {
+        return dev_store::set(account, value);
+    }
     entry(account)?.set_password(value).map_err(|e| {
         Error::with_fix(
             format!("could not store `{account}` in the OS keychain: {e}"),
-            "check Windows Credential Manager / macOS Keychain access",
+            "check Credential Manager / macOS Keychain access",
         )
     })
 }
 
 pub fn get_secret(account: &str) -> Result<Option<String>> {
+    guard_preview()?;
+    #[cfg(target_os = "macos")]
+    if mac_dev_store() {
+        return dev_store::get(account);
+    }
     match entry(account)?.get_password() {
         Ok(val) => Ok(Some(val)),
         Err(keyring::Error::NoEntry) => Ok(None),
@@ -43,11 +69,131 @@ pub fn get_secret(account: &str) -> Result<Option<String>> {
 }
 
 pub fn delete_secret(account: &str) -> Result<()> {
+    guard_preview()?;
+    #[cfg(target_os = "macos")]
+    if mac_dev_store() {
+        return dev_store::delete(account);
+    }
     match entry(account)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(Error::new(format!(
             "could not delete `{account}` from the OS keychain: {e}"
         ))),
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod dev_store {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    fn directory() -> Result<PathBuf> {
+        let dir = crate::storage::data_dir().join("dev-secrets");
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(&dir).map_err(|e| {
+            Error::new(format!("could not create the dev credential store: {e}"))
+        })?;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        Ok(dir)
+    }
+
+    fn file_in(dir: &Path, account: &str) -> Result<PathBuf> {
+        if account.is_empty()
+            || !account
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(Error::new("Invalid credential account name"));
+        }
+        Ok(dir.join(format!("{account}.secret")))
+    }
+
+    fn get_in(dir: &Path, account: &str) -> Result<Option<String>> {
+        match std::fs::read_to_string(file_in(dir, account)?) {
+            Ok(value) => Ok(Some(value)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::new(format!(
+                "could not read `{account}` from the dev credential store: {e}"
+            ))),
+        }
+    }
+
+    fn set_in(dir: &Path, account: &str, value: &str) -> Result<()> {
+        let path = file_in(dir, account)?;
+        let nonce = getrandom::u64().map_err(|_| Error::new("could not stage dev credentials"))?;
+        let pending = dir.join(format!("{account}.{nonce}.tmp"));
+        let result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&pending)?;
+            file.write_all(value.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&pending, &path)
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&pending);
+            return Err(Error::new(format!(
+                "could not store `{account}` in the dev credential store: {e}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn delete_in(dir: &Path, account: &str) -> Result<()> {
+        match std::fs::remove_file(file_in(dir, account)?) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::new(format!(
+                "could not delete `{account}` from the dev credential store: {e}"
+            ))),
+        }
+    }
+
+    pub(super) fn get(account: &str) -> Result<Option<String>> {
+        get_in(&directory()?, account)
+    }
+
+    pub(super) fn set(account: &str, value: &str) -> Result<()> {
+        set_in(&directory()?, account, value)
+    }
+
+    pub(super) fn delete(account: &str) -> Result<()> {
+        delete_in(&directory()?, account)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn dev_files_round_trip_with_private_permissions() {
+            let dir = std::env::temp_dir().join(format!(
+                "haste-dev-secrets-{}",
+                getrandom::u64().unwrap()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            assert_eq!(get_in(&dir, ACCOUNT_OPENROUTER).unwrap(), None);
+            set_in(&dir, ACCOUNT_OPENROUTER, "sk-or-secret").unwrap();
+            let path = file_in(&dir, ACCOUNT_OPENROUTER).unwrap();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+            assert_eq!(
+                get_in(&dir, ACCOUNT_OPENROUTER).unwrap().as_deref(),
+                Some("sk-or-secret")
+            );
+            delete_in(&dir, ACCOUNT_OPENROUTER).unwrap();
+            delete_in(&dir, ACCOUNT_OPENROUTER).unwrap();
+            assert_eq!(get_in(&dir, ACCOUNT_OPENROUTER).unwrap(), None);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(set_in(&dir, "../escape", "x").is_err());
+        }
     }
 }
 

@@ -122,10 +122,13 @@ impl Microphone {
 }
 
 fn mic_error(action: &str, error: cpal::Error) -> Error {
+    #[cfg(target_os = "macos")]
+    let permission = "allow microphone access in System Settings → Privacy & Security → Microphone";
+    #[cfg(not(target_os = "macos"))]
+    let permission =
+        "allow microphone access for desktop apps in Windows Settings → Privacy & security → Microphone";
     let fix = match error.kind() {
-        ErrorKind::PermissionDenied => {
-            "allow microphone access for desktop apps in Windows Settings → Privacy & security → Microphone"
-        }
+        ErrorKind::PermissionDenied => permission,
         ErrorKind::DeviceBusy => {
             "wait for exclusive microphone use to end or choose another microphone in Settings"
         }

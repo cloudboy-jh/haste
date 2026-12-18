@@ -334,8 +334,16 @@ impl Paint {
             .hover(k.c.hover)
             .press(k.c.pressed);
         let solo = match binding.value(&s.settings) {
-            "leftalt" => Some("Left Alt"),
-            "rightctrl" => Some("Right Ctrl"),
+            "leftalt" => Some(if cfg!(target_os = "macos") {
+                "Left Option"
+            } else {
+                "Left Alt"
+            }),
+            "rightctrl" => Some(if cfg!(target_os = "macos") {
+                "Right Control"
+            } else {
+                "Right Ctrl"
+            }),
             _ => None,
         };
         let keys = if let Some(key) = solo.filter(|_| !rec.is_recording()) {

@@ -2,11 +2,11 @@
 
 # Haste
 
-**Voice control for the work around your code.** Haste is a standalone Windows app. Dictate into a field, move a window to another display, or ask about a Compi session while you keep typing. Haste works in the background without taking your mouse, keyboard, or focus.
+**Voice control for the work around your code.** Haste is a standalone desktop app for Windows and macOS. Dictate into a field, move a window to another display, or ask about a Compi session while you keep typing. Haste works in the background without taking your mouse, keyboard, or focus.
 
 ## Same words, different outcomes
 
-In Smart mode, Haste checks where you’re typing when you press **Left Alt**. Try the same sentence in a writable field and on the desktop with Brave connected:
+In Smart mode, Haste checks where you’re typing when you press **Left Option** on macOS or **Left Alt** on Windows. Try the same sentence in a writable field and on the desktop with Brave connected:
 
 ![Haste inserts “Open three new tabs in Brave” as text in a verified field. From the desktop, it opens three background tabs without switching away from the current tab.](assets/haste-smart-mode.svg)
 
@@ -21,6 +21,17 @@ Haste checks the field again before inserting text. For the browser command, it 
 For a request like **“What’s happening in my Compi session?”**, Haste can send the transcript, active-window context and tool results to a model through ChatGPT or OpenRouter. Haste checks proposed actions against your app permissions and approval settings before running them.
 
 Haste talks to Brave and Chrome through Haste Tabs or an approved Chrome DevTools Protocol connection, and to Compi through its daemon. For desktop apps, it uses Windows UI Automation and Cua Driver’s background tools. **Ctrl+Alt+K** stops the task.
+
+## Quick start (macOS)
+
+```sh
+brew install cmake
+cargo build -p haste-cli --bin haste
+tools/package-macos.sh                 # builds and ad-hoc signs target/Haste.app
+open target/Haste.app
+```
+
+Grant **Accessibility** in System Settings → Privacy & Security → Accessibility (Input Monitoring is not required). Onboarding and General show a draggable app icon and an **Open Settings** button that triggers the macOS prompt and opens the right pane. Grant **Haste** for the installed app, or **Haste Dev** for `cargo dev` (the dev runner launches a stable `target/haste-dev/Haste Dev.app` bundle so the grant survives rebuilds); if the list has a **+** button, click it and drag the icon into the window that opens. **Screen Recording** is optional for window titles and agent screenshots. Hold **Left Option** to talk and release to send (double-tap to lock; **Ctrl+Alt+K** cancels). Haste Tabs pairing writes Chrome/Brave native-messaging manifests and stores pairings in Haste's data folder; run `haste extension-install --id <id> --browser <browser>` after loading the unpacked extension. `haste doctor` reports microphone, model, permissions, Cua Driver, Compi, and hotkey status. Release builds with a Developer ID need `CODESIGN_IDENTITY=... tools/package-macos.sh --release` plus notarization.
 
 ## Quick start (Windows)
 

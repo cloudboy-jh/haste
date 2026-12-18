@@ -100,7 +100,12 @@ pub fn process_name_for_pid(pid: u32) -> Option<String> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+pub fn process_name_for_pid(pid: u32) -> Option<String> {
+    crate::macos::process_name_for_pid(pid)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn process_name_for_pid(_pid: u32) -> Option<String> {
     None
 }
@@ -175,12 +180,12 @@ pub(crate) struct Press {
     pub focus: Focus,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use crate::workspace::voice_press;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn voice_press() -> Result<Option<Press>> {
-    Err(Error::new("Window focus detection requires Windows."))
+    Err(Error::new("Window focus detection is not available on this platform."))
 }
 
 pub(crate) struct Authorized(Option<(Press, String)>);
@@ -204,9 +209,26 @@ pub(crate) fn authorize(press: Option<Press>, excluded: &[String]) -> Result<Aut
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn authorize(press: Option<Press>, excluded: &[String]) -> Result<Authorized> {
+    if !crate::workspace::interactive() {
+        return Err(Error::new("Unlock your Mac before speaking."));
+    }
+    let Some(press) = press else {
+        return Ok(Authorized(None));
+    };
+    let name = process_name_for_pid(press.pid)
+        .ok_or_else(|| Error::new("Cannot verify the active app."))?;
+    crate::agent::gate::check_app(&name, excluded).map_err(Error::new)?;
+    if press.surface != Surface::App && name != "finder" {
+        return Err(Error::new("Cannot verify the macOS desktop."));
+    }
+    Ok(Authorized(Some((press, name))))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn authorize(_: Option<Press>, _: &[String]) -> Result<Authorized> {
-    Err(Error::new("Window focus detection requires Windows."))
+    Err(Error::new("Window focus detection is not available on this platform."))
 }
 
 #[cfg(any(windows, test))]
@@ -256,7 +278,29 @@ impl Press {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    fn context(self, process_name: String) -> WindowContext {
+        let window = crate::macos::window_info(self.window_id);
+        let title = window
+            .as_ref()
+            .map(|w| w.title.clone())
+            .filter(|t| !t.is_empty())
+            .or_else(|| crate::macos::ax_focused_window_title(self.pid))
+            .unwrap_or_else(|| "(untitled)".into());
+        let display = crate::workspace::display_for(self.window_id, false);
+        let pointer_display = crate::workspace::pointer_display();
+        WindowContext {
+            title,
+            pid: self.pid,
+            window_id: self.window_id,
+            display,
+            pointer_display,
+            process_name,
+            captured_at_unix_ms: now_unix_ms(),
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn context(self, _: String) -> WindowContext {
         WindowContext::unknown()
     }

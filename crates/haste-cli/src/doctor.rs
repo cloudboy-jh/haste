@@ -22,13 +22,16 @@ struct Check {
 
 pub async fn run(json_output: bool) -> Result<()> {
     let settings = Settings::load();
-    let checks = vec![
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut checks = vec![
         check_voice(&settings),
         check_cua().await,
         check_compi().await,
         check_hotkeys(&settings),
         check_auth(),
     ];
+    #[cfg(target_os = "macos")]
+    checks.insert(0, check_permissions());
 
     let ok = checks.iter().all(|c| c.ok);
     if json_output {
@@ -57,6 +60,29 @@ pub async fn run(json_output: bool) -> Result<()> {
             "doctor found items needing attention",
             "fix the items marked NO, then re-run `haste doctor`",
         ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn check_permissions() -> Check {
+    let rows = haste_core::macos::permissions();
+    let ok = haste_core::macos::accessibility_trusted();
+    let line = rows
+        .iter()
+        .map(|(name, granted, setting)| {
+            format!("{name}: {} ({setting})", if *granted { "ok" } else { "missing" })
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Check {
+        label: "permissions",
+        ok,
+        line,
+        value: json!({
+            "accessibility": haste_core::macos::accessibility_trusted(),
+            "input_monitoring": haste_core::macos::input_monitoring_trusted(),
+            "screen_recording": haste_core::macos::screen_recording_trusted(),
+        }),
     }
 }
 

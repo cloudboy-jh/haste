@@ -33,7 +33,7 @@ impl Desktop {
 
     pub(super) fn test_microphone(&self, activity: Option<mpsc::Sender<()>>) {
         let (done, result) = oneshot::channel();
-        if self.hotkeys.is_some() {
+        if self.hotkeys.lock().unwrap().is_some() {
             let _ = self.commands.send(SessionCommand::TestMicrophone(done));
         }
         let app = self.app.clone();

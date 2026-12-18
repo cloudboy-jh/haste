@@ -118,7 +118,9 @@ fn route(
     let press = steering.is_none().then(context::voice_press);
     #[cfg(windows)]
     let pointer_display = crate::workspace::display_for(std::ptr::null_mut(), true);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let pointer_display = crate::workspace::pointer_display();
+    #[cfg(not(any(windows, target_os = "macos")))]
     let pointer_display = None;
     let settings = settings.clone();
     Box::pin(async move {

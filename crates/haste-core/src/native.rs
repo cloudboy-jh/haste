@@ -2,14 +2,18 @@
 use crate::error::Result;
 use crate::storage::Settings;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod request;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod text;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
 pub use win::{execute, focused_with, insert, verify_window, window_for};
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{execute, focused_with, insert, verify_window, window_for};
 
 /// A capture is not a license to type into whatever has focus later. The field,
 /// document and selection must all still match when insertion starts.
@@ -49,6 +53,14 @@ pub(crate) fn terminal(app: &str) -> bool {
         "WindowsTerminalPreview.exe",
         "OpenConsole.exe",
         "conhost.exe",
+        "terminal",
+        "iterm",
+        "iterm2",
+        "ghostty",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "warp",
     ]
     .iter()
     .any(|host| app.eq_ignore_ascii_case(host))
@@ -67,34 +79,34 @@ pub fn focused() -> Result<Option<Field>> {
     focused_with(&Settings::load())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod unsupported {
     use super::*;
     use crate::error::Error;
 
-    fn windows_only() -> Error {
-        Error::new("Native control and focused-field dictation require Windows UI Automation")
+    fn platform_only() -> Error {
+        Error::new("Native control and focused-field dictation are not available on this platform")
     }
 
     pub fn verify_window(_: u32, _: u64) -> Result<()> {
-        Err(windows_only())
+        Err(platform_only())
     }
 
     pub fn window_for(_: u32) -> Result<u64> {
-        Err(windows_only())
+        Err(platform_only())
     }
 
     pub async fn execute(_: &serde_json::Value) -> Result<String> {
-        Err(windows_only())
+        Err(platform_only())
     }
 
     pub fn focused_with(_: &Settings) -> Result<Option<Field>> {
-        Err(windows_only())
+        Err(platform_only())
     }
 
     pub fn insert(_: &Field, _: &str, _: &tokio_util::sync::CancellationToken) -> Result<()> {
-        Err(windows_only())
+        Err(platform_only())
     }
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use unsupported::*;

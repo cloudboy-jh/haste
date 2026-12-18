@@ -316,6 +316,10 @@ mod tests {
     fn finds_siblings_from_nested_cwd_but_never_follows_indirections_or_descends_twice() {
         let path = env::temp_dir().join(format!("haste-projects-{}", getrandom::u64().unwrap()));
         fs::create_dir(&path).unwrap();
+        // macOS temp dirs live under /var, whose prefix is a symlink; project
+        // validation intentionally rejects symlinked ancestors.
+        #[cfg(target_os = "macos")]
+        let path = fs::canonicalize(&path).unwrap();
         let fixture = Fixture(path);
         let projects = fixture.0.join("Proj");
         let extra = fixture.0.join("extra");

@@ -9,6 +9,8 @@ mod dev_display;
 pub mod headless;
 pub mod holo_painter;
 pub mod icons;
+#[cfg(target_os = "macos")]
+mod macos_tray;
 pub mod palette;
 pub mod pill;
 mod preview;
@@ -35,7 +37,7 @@ use haste_core::auth::openrouter;
 use haste_core::auth::responses::ChatGptResponsesClient;
 use haste_core::compi;
 use haste_core::error::Result;
-use haste_core::hotkey::Hotkeys;
+use haste_core::hotkey::{HotkeyEvent, Hotkeys};
 use haste_core::overlay::{Overlay, PillState, TaskView};
 use haste_core::session::{self, SessionCommand, SessionControls, SessionDeps};
 use haste_core::storage::{DevArtifacts, HistoryStore, ProviderKind, Settings};
@@ -108,6 +110,13 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
         initial_settings.first_run_complete = true;
     }
     let show_window_now = open_settings || !initial_settings.first_run_complete;
+    #[cfg(target_os = "macos")]
+    if !preview
+        && (!initial_settings.first_run_complete
+            || !haste_core::macos::accessibility_trusted())
+    {
+        haste_core::macos::request_permissions();
+    }
     let initial_pinned = initial_settings.pill.pinned;
     let history_store = Arc::new(HistoryStore::default_store());
 
@@ -137,6 +146,10 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
 
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
+    // Bare macOS dev runs have no bundle Info.plist, so give the Dock and
+    // app switcher the same Haste icon the packaged bundle carries.
+    #[cfg(target_os = "macos")]
+    let _ = rune::set_app_icon(include_bytes!("../../../assets/app-icon/icon.icns").as_slice());
     let config = initial_settings.clone();
     let mut app = App::new_with(spec, move || {
         SettingsState::new(initial_settings, Vec::new(), actions)
@@ -230,7 +243,7 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
         tray,
         history: history_store,
         voice: Arc::new(voice),
-        hotkeys: None,
+        hotkeys: Arc::new(Mutex::new(None)),
         commands,
         preview,
     };
@@ -251,27 +264,114 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
                     });
                     runtime.speech(SpeechAction::Check, startup.clone());
                     runtime.refresh_models(startup);
+                    let deps = runtime.session_deps(overlay).await;
+                    let controls = SessionControls {
+                        commands: session_cmd_rx,
+                        dev_activity,
+                    };
+                    let (hotkey_tx, hotkey_rx) = mpsc::unbounded_channel::<HotkeyEvent>();
+                    tokio::spawn(session::run(deps, hotkey_rx, Some(controls)));
+                    let hotkey_slot = runtime.hotkeys.clone();
                     match Hotkeys::listen() {
-                        Ok((mut listener, rx)) => {
-                            {
+                        Ok((listener, rx)) => {
+                            let status = {
                                 let cfg = runtime.settings.read().unwrap();
-                                if let Err(e) = listener.rebind_configured(&cfg) {
-                                    runtime
-                                        .app
-                                        .update(move |s, _| s.hotkey_error = Some(e.message));
+                                attach_hotkeys(
+                                    listener,
+                                    rx,
+                                    hotkey_tx.clone(),
+                                    &hotkey_slot,
+                                    &cfg,
+                                )
+                            };
+                            if let Err(message) = status {
+                                runtime
+                                    .app
+                                    .update(move |s, _| s.hotkey_error = Some(message));
+                            }
+                        }
+                        Err(e) => {
+                            let message = error_text(e);
+                            runtime
+                                .app
+                                .update(move |s, _| s.hotkey_error = Some(message));
+                            #[cfg(target_os = "macos")]
+                            {
+                                let slot = hotkey_slot.clone();
+                                let settings_arc = runtime.settings.clone();
+                                let app_handle = runtime.app.clone();
+                                let tx = hotkey_tx.clone();
+                                tokio::spawn(async move {
+                                    // Keep the session's hotkey channel open until a
+                                    // listener can be attached once Accessibility is granted.
+                                    let _keep_open = tx.clone();
+                                    loop {
+                                        tokio::time::sleep(std::time::Duration::from_millis(500))
+                                            .await;
+                                        if slot.lock().unwrap().is_some() {
+                                            break;
+                                        }
+                                        if !haste_core::macos::accessibility_trusted() {
+                                            continue;
+                                        }
+                                        match Hotkeys::listen() {
+                                            Ok((listener, rx)) => {
+                                                let status = {
+                                                    let cfg = settings_arc.read().unwrap();
+                                                    attach_hotkeys(
+                                                        listener,
+                                                        rx,
+                                                        tx.clone(),
+                                                        &slot,
+                                                        &cfg,
+                                                    )
+                                                };
+                                                match status {
+                                                    Ok(()) => {
+                                                        app_handle.update(|s, _| {
+                                                            s.hotkey_error = None;
+                                                            s.permission_rev =
+                                                                s.permission_rev.wrapping_add(1);
+                                                        });
+                                                    }
+                                                    Err(message) => {
+                                                        let app = app_handle.clone();
+                                                        app.update(move |s, _| {
+                                                            s.hotkey_error = Some(message)
+                                                        });
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let app_handle = runtime.app.clone();
+                        tokio::spawn(async move {
+                            let snapshot = || {
+                                (
+                                    haste_core::macos::accessibility_trusted(),
+                                    haste_core::macos::screen_recording_trusted(),
+                                )
+                            };
+                            let mut last = snapshot();
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                                let now = snapshot();
+                                if now != last {
+                                    last = now;
+                                    app_handle.update(|s, _| {
+                                        s.permission_rev = s.permission_rev.wrapping_add(1);
+                                    });
                                 }
                             }
-                            runtime.hotkeys = Some(listener);
-                            let deps = runtime.session_deps(overlay).await;
-                            let controls = SessionControls {
-                                commands: session_cmd_rx,
-                                dev_activity,
-                            };
-                            tokio::spawn(session::run(deps, rx, Some(controls)));
-                        }
-                        Err(e) => runtime
-                            .app
-                            .update(move |s, _| s.hotkey_error = Some(e.message)),
+                        });
                     }
                 } else {
                     tokio::spawn(async move {
@@ -307,9 +407,37 @@ struct Desktop {
     tray: Arc<TrayController>,
     history: Arc<HistoryStore>,
     voice: Arc<LocalVoiceEngine>,
-    hotkeys: Option<Hotkeys>,
+    hotkeys: Arc<Mutex<Option<Hotkeys>>>,
     commands: mpsc::UnboundedSender<SessionCommand>,
     preview: bool,
+}
+
+fn error_text(error: haste_core::error::Error) -> String {
+    match error.fix {
+        Some(fix) => format!("{} {fix}", error.message),
+        None => error.message,
+    }
+}
+
+fn attach_hotkeys(
+    mut listener: Hotkeys,
+    mut rx: mpsc::UnboundedReceiver<HotkeyEvent>,
+    events: mpsc::UnboundedSender<HotkeyEvent>,
+    slot: &Arc<Mutex<Option<Hotkeys>>>,
+    settings: &Settings,
+) -> std::result::Result<(), String> {
+    let result = listener
+        .rebind_configured(settings)
+        .map_err(error_text);
+    *slot.lock().unwrap() = Some(listener);
+    tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if events.send(event).is_err() {
+                break;
+            }
+        }
+    });
+    result
 }
 
 impl Desktop {
@@ -385,11 +513,11 @@ impl Desktop {
             && std::env::var_os("HASTE_INSTANCE").is_none()
             && current.launch_at_startup != next.launch_at_startup;
         if rebind {
-            self.hotkeys
-                .as_mut()
+            let mut slot = self.hotkeys.lock().unwrap();
+            slot.as_mut()
                 .ok_or("Global shortcuts are unavailable")?
                 .rebind_configured(&next)
-                .map_err(|e| e.message)?;
+                .map_err(error_text)?;
         }
         let result = (|| {
             if login {
@@ -402,7 +530,7 @@ impl Desktop {
                 let _ = startup::set_enabled(current.launch_at_startup);
             }
             if rebind {
-                if let Some(h) = &mut self.hotkeys {
+                if let Some(h) = self.hotkeys.lock().unwrap().as_mut() {
                     let _ = h.rebind_configured(&current);
                 }
             }

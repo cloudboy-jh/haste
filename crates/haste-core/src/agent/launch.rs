@@ -2,8 +2,10 @@
 
 use crate::error::{Error, Result};
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod index;
+#[cfg(target_os = "macos")]
+mod mac;
 mod project;
 pub(super) use project::Project;
 
@@ -52,10 +54,12 @@ pub(crate) fn application(name: &str) -> Option<(&'static str, &'static str)> {
 pub fn resolve(name: &str) -> Result<(String, String)> {
     #[cfg(windows)]
     return win::catalog(|index| index.resolve(name));
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return mac::resolve(name);
+    #[cfg(not(any(windows, target_os = "macos")))]
     application(name)
         .map(|(exe, display)| (exe.into(), display.into()))
-        .ok_or_else(|| Error::new("Application discovery requires Windows."))
+        .ok_or_else(|| Error::new("Application discovery is not available on this platform."))
 }
 
 // Grammar-only aliases are not evidence that the target is available.
@@ -69,7 +73,9 @@ pub(super) fn resolve_target(name: &str) -> Result<String> {
             Ok(exe.to_owned())
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return mac::resolve_target(name);
+    #[cfg(not(any(windows, target_os = "macos")))]
     resolve(name).map(|(exe, _)| exe)
 }
 
@@ -84,26 +90,32 @@ pub(super) async fn open_project(project: Project) -> Result<String> {
         .await
         .map_err(|_| Error::new("Could not verify the VS Code window."))?
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return mac::open_project(project).await;
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = project;
-        Err(Error::new("Opening projects in VS Code requires Windows."))
+        Err(Error::new("Opening projects in VS Code is not available on this platform."))
     }
 }
 
 pub fn count() -> usize {
     #[cfg(windows)]
     return win::catalog(index::Index::count);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return mac::count();
+    #[cfg(not(any(windows, target_os = "macos")))]
     0
 }
 
 pub(super) async fn open(exe: &str) -> Result<String> {
     #[cfg(windows)]
     return win::open(exe).await;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return mac::open(exe).await;
+    #[cfg(not(any(windows, target_os = "macos")))]
     Err(Error::new(format!(
-        "Background launch of {exe} requires Windows."
+        "Background launch of {exe} is not available on this platform."
     )))
 }
 

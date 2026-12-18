@@ -225,6 +225,10 @@ fn vk_for_key(key: &str) -> Option<u32> {
 mod windows;
 #[cfg(windows)]
 pub use windows::Hotkeys;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::Hotkeys;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -318,17 +322,17 @@ impl Hotkeys {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub struct Hotkeys;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Hotkeys {
     pub fn listen() -> Result<(Self, mpsc::UnboundedReceiver<HotkeyEvent>)> {
-        Err(Error::new("Global hotkeys are only available on Windows"))
+        Err(Error::new("Global hotkeys are not available on this platform"))
     }
 
     fn bind(&mut self, _bindings: &[(Role, &Chord)]) -> Result<()> {
-        Err(Error::new("Global hotkeys are only available on Windows"))
+        Err(Error::new("Global hotkeys are not available on this platform"))
     }
 }
 

@@ -12,6 +12,8 @@ mod registration;
 mod security;
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "macos")]
+mod macos;
 
 const PROTOCOL: u32 = 2;
 
@@ -31,8 +33,10 @@ pub fn install(id: &str, browser: &str) -> Result<()> {
     }
     #[cfg(windows)]
     return windows::install(id, browser);
-    #[cfg(not(windows))]
-    Err(Error::new("the Haste tab bridge requires Windows"))
+    #[cfg(target_os = "macos")]
+    return macos::install(id, browser);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Err(Error::new("the Haste tab bridge is not available on this platform"))
 }
 
 /// Called before command-line parsing. Standard output is exclusively Chromium's
@@ -40,8 +44,10 @@ pub fn install(id: &str, browser: &str) -> Result<()> {
 pub fn host() -> Result<()> {
     #[cfg(windows)]
     return windows::host();
-    #[cfg(not(windows))]
-    Err(Error::new("the Haste tab bridge requires Windows"))
+    #[cfg(target_os = "macos")]
+    return macos::host();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Err(Error::new("the Haste tab bridge is not available on this platform"))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -186,14 +192,26 @@ fn failure(code: &str, done: u32, requested: u32) -> Error {
     Error::new(format!("{code}: {reason} ({done}/{requested} confirmed)"))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn exchange(_: &str, _: &[u8]) -> Result<Vec<u8>> {
     Err(Error::new(
-        "unavailable: the Haste tab bridge requires Windows",
+        "unavailable: the Haste tab bridge is not available on this platform",
     ))
 }
 #[cfg(windows)]
 use windows::exchange;
+#[cfg(target_os = "macos")]
+use macos::exchange;
+
+#[cfg(windows)]
+fn paired_id(browser: &str) -> Result<Option<String>> {
+    registration::read_id(browser)
+}
+
+#[cfg(target_os = "macos")]
+fn paired_id(browser: &str) -> Result<Option<String>> {
+    macos::read_id(browser)
+}
 
 fn request_id() -> Result<String> {
     let mut entropy = [0u8; 16];
@@ -218,7 +236,7 @@ fn envelope(id: &str, command: &Value) -> Result<Vec<u8>> {
     .map_err(|_| Error::new("invalid tab request"))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn verified_status(bytes: &[u8], id: &str, browser: &str, extension: &str) -> bool {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -236,9 +254,9 @@ fn verified_status(bytes: &[u8], id: &str, browser: &str, extension: &str) -> bo
     })
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) async fn status(browser: &str) -> &'static str {
-    let extension = match registration::read_id(browser) {
+    let extension = match paired_id(browser) {
         Ok(Some(id)) => id,
         Ok(None) => return "not paired",
         Err(_) => return "registration invalid — pair again",
@@ -258,9 +276,9 @@ pub(super) async fn status(browser: &str) -> &'static str {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(super) async fn status(_: &str) -> &'static str {
-    "requires Windows"
+    "not available on this platform"
 }
 
 pub async fn execute(args: &Value) -> Result<String> {

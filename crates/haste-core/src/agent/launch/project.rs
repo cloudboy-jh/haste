@@ -3,7 +3,7 @@ use super::{Error, Result};
 use std::path::PathBuf;
 
 pub(in crate::agent) struct Project {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) path: PathBuf,
     #[cfg(windows)]
     _directory: std::fs::File,
@@ -52,14 +52,28 @@ impl Project {
                 _directory: directory,
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            // Revalidate the configured path again immediately before handing
+            // it to VS Code.
+            let directory = std::fs::File::open(&path)
+                .map_err(|_| Error::new("Cannot verify the configured project folder."))?;
+            if !directory
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
+            {
+                return Err(Error::new("Cannot verify the configured project folder."));
+            }
+            Ok(Self { path })
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = path;
-            Err(Error::new("Opening projects in VS Code requires Windows."))
+            Err(Error::new("Opening projects in VS Code is not available on this platform."))
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn revalidate(&self, roots: &[String]) -> Result<()> {
         if configured(roots)? != self.path {
             return Err(Error::new(
@@ -70,7 +84,7 @@ impl Project {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(super) fn code_title_matches(title: &str, folder: &str) -> bool {
     // The default title is [file – ]folder – Visual Studio Code. Don't
     // accept a filename, partial folder name or an unrelated editor window.
@@ -94,6 +108,10 @@ mod tests {
         let folder =
             std::env::temp_dir().join(format!("haste-editor-{}", getrandom::u64().unwrap()));
         std::fs::create_dir(&folder).unwrap();
+        // macOS temp dirs live under /var, whose prefix is a symlink; project
+        // validation intentionally rejects symlinked ancestors.
+        #[cfg(target_os = "macos")]
+        let folder = std::fs::canonicalize(&folder).unwrap();
         let root = folder.to_str().unwrap().to_owned();
         assert!(configured(&[]).is_err());
         assert!(configured(std::slice::from_ref(&root)).is_err());
