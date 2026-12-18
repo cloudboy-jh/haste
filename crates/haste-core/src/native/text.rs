@@ -6,7 +6,7 @@ use std::ops::Range;
 pub(super) const LIMIT: usize = 1024 * 1024;
 
 pub(super) fn invalid_selection() -> Error {
-    Error::new("The editor did not expose one exact selection. Place the caret in a plain text field and try again")
+    Error::new("Haste can’t tell where to type. Click once in a plain text box and try again.")
 }
 
 /// Chromium and other providers can expose LF in ValuePattern and CRLF in
@@ -123,7 +123,9 @@ impl Snapshot {
     pub fn replace(&self, text: &str) -> Result<Self> {
         let size = self.value.len() - self.selection.len() + text.len();
         if size > LIMIT {
-            return Err(Error::new("The field is too large to verify safely"));
+            return Err(Error::new(
+                "This document is too large. Try a smaller text box.",
+            ));
         }
         let mut value = String::with_capacity(size);
         value.push_str(&self.value[..self.selection.start]);

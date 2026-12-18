@@ -14,6 +14,13 @@ pub enum PillState {
         partial: String,
     },
     Thinking,
+    Reply {
+        text: String,
+    },
+    Answer {
+        text: String,
+    },
+    Discover,
     ToolRunning {
         tool: String,
         activity: String,
@@ -57,6 +64,8 @@ impl PillState {
                 }
             }
             PillState::Thinking => "thinking…".to_string(),
+            PillState::Reply { text } | PillState::Answer { text } => text.clone(),
+            PillState::Discover => "I can open apps, manage windows, control browser tabs, check console errors, work with Compi and dictate text. Try “Open Spotify”.".into(),
             PillState::ToolRunning { activity, .. } => activity.clone(),
             PillState::NeedsApproval { action } => format!("needs approval: {action}"),
             PillState::Done { summary, .. } => format!("done: {summary}"),
@@ -83,9 +92,8 @@ pub struct TaskView {
 pub trait Overlay: Send + Sync {
     fn set(&self, state: PillState);
     fn tasks(&self, _tasks: Vec<TaskView>) {}
-    /// Fast path for ~30 Hz microphone RMS level (`0.0..=1.0`) driving the
-    /// holographic shimmer speed and ambient glow while listening.
-    fn set_level(&self, _level: f32) {}
+    /// Audio-driven display update, independent of transcript delivery.
+    fn set_level(&self, _level: crate::voice::VoiceLevel) {}
     /// The agent cursor glides along an eased arc to target pixel coordinates.
     fn cursor_to(&self, x: i64, y: i64);
     /// A click was delivered successfully. Movement alone never implies a click.

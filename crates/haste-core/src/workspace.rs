@@ -10,11 +10,13 @@ mod win;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(windows)]
-pub(crate) use shell::{interactive, voice_press};
+pub(crate) use shell::{command_press, interactive, voice_press};
 #[cfg(windows)]
 pub(crate) use win::{display_for, move_window};
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{display_for, interactive, move_window, pointer_display, voice_press};
+pub(crate) use mac::{
+    command_press, display_for, interactive, move_window, pointer_display, voice_press,
+};
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn move_window(_: u32, _: u64, _: Display) -> Result<String> {

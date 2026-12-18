@@ -54,6 +54,7 @@ struct Task {
     target_window: String,
     model: String,
     started_at: Instant,
+    voice_warm: Option<bool>,
     artifacts: Arc<Mutex<DevArtifacts>>,
     steer: mpsc::UnboundedSender<SteerMsg>,
     pause: watch::Sender<bool>,
@@ -149,6 +150,10 @@ impl Task {
                 .attempts
                 .iter()
                 .any(|a| mentions_clipboard(&a.action));
+        let first_action = first.map(|t| t.saturating_duration_since(self.started_at));
+        if let (Some(elapsed), Some(warm)) = (first_action, self.voice_warm) {
+            crate::timing::record_voice(crate::timing::Metric::FirstAction, elapsed, warm);
+        }
         let mut entry = HistoryEntry {
             id: format!("{}-{}", HistoryEntry::new_id(), self.run),
             timestamp_unix_ms: now_unix_ms(),
@@ -163,8 +168,7 @@ impl Task {
             },
             status,
             summary,
-            first_action_ms: first
-                .map(|t| t.saturating_duration_since(self.started_at).as_millis() as u64),
+            first_action_ms: first_action.map(|elapsed| elapsed.as_millis() as u64),
             duration_ms: self.started_at.elapsed().as_millis() as u64,
             steps,
             artifacts,
@@ -216,13 +220,12 @@ impl Tasks {
         transcript: String,
         context: WindowContext,
         started_at: Instant,
-    ) -> Result<()> {
+        voice_warm: Option<bool>,
+    ) -> Result<(), Failure> {
         let config = {
             let settings = deps.settings.read().unwrap();
             if !self.has_room(&settings) {
-                return Err(Error::new(
-                    "Task limit reached. Finish or stop a task first.",
-                ));
+                return Err(Failure::TaskLimit);
             }
             settings.limits.to_run_config()
         };
@@ -262,6 +265,7 @@ impl Tasks {
             target_window,
             model: run.model_id().to_owned(),
             started_at,
+            voice_warm,
             artifacts,
             steer,
             pause,
@@ -423,7 +427,7 @@ impl Tasks {
             });
         }
         if self.armed == Some(task.reply()) {
-            let key = &settings.agent_hotkey;
+            let key = crate::hotkey::shortcut_label(settings.command_hotkey());
             let gesture = if settings.tap_to_talk { "Tap" } else { "Hold" };
             return Some(PillState::ToolRunning {
                 tool: "steer".into(),
@@ -448,7 +452,7 @@ impl Tasks {
         self.armed.take()
     }
 
-    pub(super) fn direct(&mut self, reply: Reply, text: String) -> Result<()> {
+    pub(super) fn direct(&mut self, reply: Reply, text: String) -> Result<(), Failure> {
         let accepted = self
             .live
             .iter_mut()
@@ -457,9 +461,7 @@ impl Tasks {
         if accepted {
             Ok(())
         } else {
-            Err(Error::new(
-                "The task or approval changed. Voice direction discarded.",
-            ))
+            Err(Failure::ReplyChanged)
         }
     }
 

@@ -342,7 +342,10 @@ pub(crate) fn launch(layout: &Layout, args: &Args, background: bool) -> io::Resu
         .open(&control_path)?;
 
     let mut cmd = Command::new("/usr/bin/open");
-    cmd.arg("-n");
+    cmd.arg("-n")
+        .env_remove("HASTE_PREVIEW")
+        .env_remove("HASTE_DEV_AUTH_INSTANCE")
+        .env_remove("HASTE_DEV_AUTH_DIR");
     if background {
         cmd.arg("-g");
     }
@@ -357,6 +360,10 @@ pub(crate) fn launch(layout: &Layout, args: &Args, background: bool) -> io::Resu
     ];
     if args.preview {
         envs.push(("HASTE_PREVIEW".into(), "1".into()));
+    }
+    if let Some(auth) = &layout.auth {
+        envs.push(("HASTE_DEV_AUTH_INSTANCE".into(), auth.instance.clone()));
+        envs.push(("HASTE_DEV_AUTH_DIR".into(), auth.dir.display().to_string()));
     }
     for key in ["PATH", "HOME", "TMPDIR", "USER"] {
         if let Some(value) = std::env::var_os(key) {

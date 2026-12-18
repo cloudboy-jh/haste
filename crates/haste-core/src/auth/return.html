@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+<title>Haste · Sign-in</title>
+<style>
+  :root { color-scheme: dark; background: #17171b; color: #f3f2f7; font: 16px/1.55 system-ui, sans-serif }
+  body { margin: 0; display: grid; min-height: 100svh; place-items: center }
+  main { width: min(26rem, 86vw); padding-block: 3rem }
+  header { display: flex; align-items: center; gap: .7rem; font-size: 2rem; font-weight: 700; letter-spacing: -.055em }
+  img { display: block; border-radius: 26% }
+  h1 { margin: 2rem 0 .6rem; font-size: clamp(1.6rem, 6vw, 2rem); line-height: 1.2; letter-spacing: -.035em; font-weight: 600 }
+  p { margin: 0; color: #bbb9c6; text-wrap: pretty }
+</style>
+<main>
+  <header><img alt="" width="52" height="52" src="data:image/png;base64,{icon}">Haste</header>
+  <h1>{heading}</h1>
+  <p>{message}</p>
+</main>
+</html>

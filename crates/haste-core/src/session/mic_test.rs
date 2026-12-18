@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) struct MicTest {
-    pub levels: mpsc::Receiver<f32>,
+    pub levels: mpsc::Receiver<crate::voice::VoiceLevel>,
     _stop: std::sync::mpsc::Sender<()>,
 }
 
@@ -24,7 +24,7 @@ pub(super) fn start(deps: &SessionDeps, done: oneshot::Sender<Result<f32>>) -> M
             preferred,
             avoid_bluetooth,
             |level| {
-                peak = peak.max(level);
+                peak = peak.max(level.amplitude);
                 let _ = tx.try_send(level);
             },
             stopped,

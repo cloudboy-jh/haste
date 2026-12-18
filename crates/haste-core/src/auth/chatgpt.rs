@@ -5,9 +5,8 @@
 //!   and persistent `ext_agent_host_id`.
 //! - Persists the issued `client_id` (`oaiapp_...`) before code exchange.
 //! - Serializes rotating 30-day refresh tokens under a lock.
-//! - Installed-app tokens live in the OS keychain; isolated macOS dev builds
-//!   keep them in a private file under the dev data directory so rebuilds do
-//!   not re-prompt for Keychain access.
+//! - Installed-app tokens live in the OS keychain; macOS dev builds use a
+//!   private file so rebuilds do not re-prompt for Keychain access.
 
 use crate::auth::{
     keychain, open_browser, pkce_s256, random_b64url, random_uuid_v4, wait_loopback_callback,
@@ -35,6 +34,11 @@ const AGENT_NAME_HINT: &str = "Haste";
 // The model client, startup refresh and Settings own separate HTTP clients
 // but share one keychain service. A refresh must never undo a sign-out.
 static REFRESH_LOCK: Mutex<()> = Mutex::const_new(());
+
+async fn lock_session() -> Result<(tokio::sync::MutexGuard<'static, ()>, Option<std::fs::File>)> {
+    let guard = REFRESH_LOCK.lock().await;
+    Ok((guard, keychain::lock_chatgpt_refresh().await?))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatGptSession {
@@ -100,19 +104,27 @@ impl ChatGptAuth {
 
     /// Run the browser **Continue with ChatGPT** loopback PKCE flow.
     pub async fn sign_in(&self) -> Result<ChatGptSession> {
-        let mut session = ChatGptSession::load()?.unwrap_or(ChatGptSession {
-            host_id: format!("urn:uuid:{}", random_uuid_v4()?),
-            client_id: None,
-            access_token: None,
-            refresh_token: None,
-            id_token: None,
-            scopes: Vec::new(),
-            expires_at_unix_secs: 0,
-            email: None,
-            name: None,
-        });
-        // Persist host_id before the first authorization request.
-        session.save()?;
+        let session = {
+            let _guard = lock_session().await?;
+            if let Some(session) = ChatGptSession::load()? {
+                session
+            } else {
+                let session = ChatGptSession {
+                    host_id: format!("urn:uuid:{}", random_uuid_v4()?),
+                    client_id: None,
+                    access_token: None,
+                    refresh_token: None,
+                    id_token: None,
+                    scopes: Vec::new(),
+                    expires_at_unix_secs: 0,
+                    email: None,
+                    name: None,
+                };
+                // Persist host_id before the first authorization request.
+                session.save()?;
+                session
+            }
+        };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -170,6 +182,18 @@ impl ChatGptAuth {
         if params.get("state").map(String::as_str) != Some(state.as_str()) {
             return Err(Error::new("ChatGPT OAuth state mismatch"));
         }
+
+        // Don't hold the lock while waiting for the browser. Re-read under
+        // it so a callback can't write back stale tokens after a rotation or
+        // undo a sign-out in another worktree.
+        let _guard = lock_session().await?;
+        let mut session = ChatGptSession::load()?
+            .filter(|current| {
+                current.host_id == session.host_id
+                    && current.client_id == session.client_id
+                    && current.is_signed_in() == session.is_signed_in()
+            })
+            .ok_or_else(|| Error::new("ChatGPT sign-in changed; start sign-in again"))?;
 
         // Save the issued client_id BEFORE exchanging the one-time code.
         if let Some(issued) = params.get("client_id").filter(|s| !s.is_empty()) {
@@ -229,7 +253,7 @@ impl ChatGptAuth {
     /// Return a valid access token, refreshing under a lock if it is close to
     /// expiry so rotating refresh tokens cannot race.
     pub async fn valid_access_token(&self) -> Result<String> {
-        let _guard = REFRESH_LOCK.lock().await;
+        let _guard = lock_session().await?;
         let mut session = ChatGptSession::load()?.ok_or_else(|| {
             Error::with_fix(
                 "not signed in with ChatGPT",
@@ -287,7 +311,7 @@ impl ChatGptAuth {
     /// Revoke the refresh token and clear tokens while preserving `host_id`
     /// and `client_id` so re-auth stays clean.
     pub async fn sign_out(&self) -> Result<()> {
-        let _guard = REFRESH_LOCK.lock().await;
+        let (_guard, dev_lock) = lock_session().await?;
         if let Some(mut session) = ChatGptSession::load()? {
             if let (Some(client_id), Some(refresh)) = (
                 session.client_id.as_deref(),
@@ -312,6 +336,9 @@ impl ChatGptAuth {
             session.email = None;
             session.name = None;
             session.save()?;
+        } else if dev_lock.is_some() {
+            // Even a worktree with no session can explicitly sign out the repo.
+            keychain::clear_chatgpt_raw()?;
         }
         Ok(())
     }

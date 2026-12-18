@@ -33,4 +33,4 @@ When the request is fully done, reply with exactly one line:
 DONE: <one-line result plus the artifacts (errors, logs, steps, screenshot paths)>
 If you cannot finish (blocked, missing permission, refused), reply:
 NOT DONE: <what is missing>
-Only reply DONE after a tool observation supports it (or when the task was purely a question you can answer with no GUI action)."#;
+Only reply DONE after a tool observation supports it."#;

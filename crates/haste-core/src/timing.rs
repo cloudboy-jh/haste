@@ -10,8 +10,13 @@ const CAPACITY: usize = 128;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Metric {
     Listening,
+    Activation,
+    CommandRouting,
+    SmartRouting,
+    DictationRouting,
     FirstWord,
     Recognition,
+    FirstAction,
     Insertion,
     ThreeTabs,
 }
@@ -92,8 +97,13 @@ pub fn summary() -> Vec<Summary> {
         .map(|(&(metric, warm), samples)| {
             let name = match metric {
                 Metric::Listening => "Press to pill",
+                Metric::Activation => "Press to mic ready",
+                Metric::CommandRouting => "Command routing",
+                Metric::SmartRouting => "Smart routing",
+                Metric::DictationRouting => "Dictation routing",
                 Metric::FirstWord => "Press to first word",
                 Metric::Recognition => "Release to text",
+                Metric::FirstAction => "Release to first action",
                 Metric::Insertion => "Release to insert",
                 Metric::ThreeTabs => "Three Brave tabs",
             };

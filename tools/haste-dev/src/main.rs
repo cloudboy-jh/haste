@@ -4,8 +4,8 @@
 //!   Haste's own crates).
 //! - Stages a runnable copy into `<target>/haste-dev/bin/` so a running
 //!   Windows `.exe` never blocks Cargo's linker.
-//! - Isolates local data under `<target>/haste-dev/` and dev credentials under
-//!   a private file there (not Keychain, whose grants break on rebuilds).
+//! - Isolates local data under `<target>/haste-dev/`. Live worktrees share
+//!   only the dev ChatGPT session, scoped to the main checkout.
 //! - On macOS, launches through a stable ad-hoc `Haste Dev.app` bundle so TCC
 //!   attributes Accessibility to Haste Dev and the grant survives rebuilds.
 //! - Keeps the current app running until the replacement builds and work drains.
@@ -71,12 +71,13 @@ struct Layout {
     bin_dir: PathBuf,
     data_dir: PathBuf,
     instance: String,
+    auth: Option<DevAuth>,
     pid_file: PathBuf,
     stop_file: PathBuf,
 }
 
 impl Layout {
-    fn discover(preview: bool) -> io::Result<Self> {
+    fn discover(args: &Args) -> io::Result<Self> {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)
@@ -88,7 +89,7 @@ impl Layout {
         };
         let root = target.join("haste-dev");
         let bin_dir = root.join("bin");
-        let data_dir = root.join(if preview { "preview-data" } else { "data" });
+        let data_dir = root.join(if args.preview { "preview-data" } else { "data" });
         // storage::data_dir expects a UTF-8 environment value. Never let an
         // unrepresentable dev path make the child fall back to production.
         if data_dir.to_str().is_none() {
@@ -99,6 +100,11 @@ impl Layout {
         }
         let canonical = fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
         let instance = instance_name(&canonical);
+        let auth = if args.preview || args.stop || args.build_only {
+            None
+        } else {
+            Some(DevAuth::discover(&canonical, &instance)?)
+        };
         let pid_file = root.join("preview.pid");
         let stop_file = root.join("stop");
         Ok(Self {
@@ -108,6 +114,7 @@ impl Layout {
             bin_dir,
             data_dir,
             instance,
+            auth,
             pid_file,
             stop_file,
         })
@@ -173,6 +180,63 @@ impl Layout {
     }
 }
 
+struct DevAuth {
+    instance: String,
+    dir: PathBuf,
+}
+
+impl DevAuth {
+    fn discover(workspace: &Path, local_instance: &str) -> io::Result<Self> {
+        let instance = main_checkout(workspace)
+            .as_deref()
+            .map(instance_name)
+            .unwrap_or_else(|| local_instance.to_owned());
+
+        #[cfg(windows)]
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(target_os = "macos")]
+        let base = std::env::home_dir().map(|home| home.join("Library/Application Support"));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| std::env::home_dir().map(|home| home.join(".local/share")));
+
+        let base = base
+            .filter(|path| path.is_absolute() && path.to_str().is_some())
+            .ok_or_else(|| io::Error::other("no absolute user data path for dev credentials"))?;
+        let dir = base.join("haste-dev").join(&instance);
+        Ok(Self { instance, dir })
+    }
+}
+
+fn main_checkout(workspace: &Path) -> Option<PathBuf> {
+    // A linked worktree has a .git file. Don't adopt an enclosing repository
+    // when running from an unpacked source tree, or a caller's Git environment.
+    if !workspace.join(".git").is_file() {
+        return None;
+    }
+    let output = Command::new("git")
+        .current_dir(workspace)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    fs::canonicalize(first_worktree(&output.stdout)?).ok()
+}
+
+fn first_worktree(list: &[u8]) -> Option<&Path> {
+    // Git lists the main checkout first. NUL delimiters disable path quoting.
+    let first = list.split(|&byte| byte == 0).next()?;
+    let main = std::str::from_utf8(first.strip_prefix(b"worktree ")?).ok()?;
+    Some(Path::new(main))
+}
+
 fn exe_name(base: &str) -> String {
     if cfg!(windows) {
         format!("{base}.exe")
@@ -208,7 +272,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> io::Result<ExitCode> {
-    let layout = Layout::discover(args.preview)?;
+    let layout = Layout::discover(&args)?;
     layout.ensure_dirs()?;
     let (_owner, stopped) = layout.claim(args.stop)?;
     if args.stop {
@@ -531,7 +595,13 @@ impl Runner<'_> {
             .env("HASTE_INSTANCE", &self.layout.instance)
             .env_remove("HASTE_PREVIEW")
             .env_remove("HASTE_DEV_RUNNER")
+            .env_remove("HASTE_DEV_AUTH_INSTANCE")
+            .env_remove("HASTE_DEV_AUTH_DIR")
             .env_remove("OPENROUTER_API_KEY");
+        if let Some(auth) = &self.layout.auth {
+            cmd.env("HASTE_DEV_AUTH_INSTANCE", &auth.instance)
+                .env("HASTE_DEV_AUTH_DIR", &auth.dir);
+        }
         if self.args.extra.is_empty() {
             cmd.env("HASTE_DEV_RUNNER", "1")
                 .stdin(Stdio::piped())
@@ -631,5 +701,18 @@ fn walk(path: &Path, out: &mut HashMap<PathBuf, (SystemTime, u64)>) {
         for entry in entries.flatten() {
             walk(&entry.path(), out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_worktrees_use_the_main_checkout_even_with_spaces_and_non_utf8_metadata() {
+        let list = b"worktree /src/main repo\0HEAD abc\0branch refs/heads/main\0\0\
+                     worktree /src/feature\0HEAD def\0locked reason\xff\0\0";
+        assert_eq!(first_worktree(list), Some(Path::new("/src/main repo")));
+        assert_eq!(first_worktree(b""), None);
     }
 }

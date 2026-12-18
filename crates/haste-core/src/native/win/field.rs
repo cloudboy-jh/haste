@@ -30,13 +30,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 fn changed() -> Error {
-    Error::new(
-        "The focused field, text or selection changed. Place the caret again before inserting",
-    )
+    Error::new("The text or selection changed. Click where you want to dictate and try again.")
 }
 
 fn unsupported() -> Error {
-    Error::new("This editor does not expose a writable plain text value and selection. Use a standard Windows edit field")
+    Error::new("Haste can’t type in this editor. Try a plain text box instead.")
 }
 
 pub fn focused_with(settings: &Settings) -> Result<Option<Field>> {
@@ -52,9 +50,7 @@ pub fn focused_with(settings: &Settings) -> Result<Option<Field>> {
 
 pub fn insert(field: &Field, text: &str, cancel: &CancellationToken) -> Result<()> {
     if text.is_empty() || text.len() > LIMIT || text.contains('\0') {
-        return Err(Error::new(
-            "Provide non-empty plain text without NUL characters",
-        ));
+        return Err(Error::new("Try dictating a shorter passage of plain text."));
     }
     // The caller owns a blocking worker through verification, even on cancel.
     apartment(|uia| {
@@ -564,7 +560,9 @@ impl Plain {
             }
             let value = self.value.CurrentValue().map_err(|_| unsupported())?;
             if value.len() > LIMIT {
-                return Err(Error::new("The field is too large to verify safely"));
+                return Err(Error::new(
+                    "This document is too large. Try a smaller text box.",
+                ));
             }
             let value = String::from_utf16(&value).map_err(|_| unsupported())?;
             let text = &self.text;

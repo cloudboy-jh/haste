@@ -1,15 +1,20 @@
-//! Live task controls share the existing non-activating host, not its shader.
+//! The drawer and capsule share a non-activating host and one liquid silhouette.
 use super::*;
 use rune::ScrollSpec;
 
 pub(super) const STOP: (Color, Color, Color) =
     (CORAL_SOFT, CORAL, crate::palette::rgba8(248, 113, 113, 82));
-pub(super) const GAP: f32 = 10.0;
-const RADIUS: f32 = 16.0;
-const LEFT: f32 = (PILL_SURFACE.0 - MAX_WIDTH) * 0.5;
-const HEADER: f32 = 44.0;
+pub(super) const NECK: f32 = 14.0;
+pub(super) const RADIUS: f32 = 26.0;
+const MENU_WIDTH: f32 = 172.0;
+const MENU_PAD: f32 = 8.0;
+const MENU_ROW: f32 = 40.0;
+const INSET: f32 = 22.0;
+const HEADER: f32 = 56.0;
 const ROW: f32 = 62.0;
-const BOTTOM: f32 = 8.0;
+const BOTTOM: f32 = 14.0;
+const DECISION_HEIGHT: f32 = 28.0;
+const DECISION_GAP: f32 = 8.0;
 
 impl PillOverlayState {
     pub(crate) fn set_tasks(&mut self, tasks: Vec<TaskView>) {
@@ -19,10 +24,12 @@ impl PillOverlayState {
             self.outgoing_tasks = std::mem::take(&mut self.tasks);
         }
         self.tasks = tasks;
-        if self.expanded && self.tasks.is_empty() && self.problem().is_none() {
-            self.expand(false);
-        } else if self.expanded {
-            self.place();
+        if self.expanded {
+            match self.panel {
+                Panel::Tasks if self.tasks.is_empty() && self.problem().is_none() => self.expand(false),
+                Panel::Menu if !self.idle_capsule() => self.expand(false),
+                _ => self.place(),
+            }
         }
     }
 
@@ -47,16 +54,38 @@ impl PillOverlayState {
     }
 
     pub(crate) fn expand(&mut self, open: bool) {
-        self.expanded = open && (!self.tasks.is_empty() || self.problem().is_some());
-        self.reset_deadline();
-        if !self.shown {
+        let panel = if self.has_reading() {
+            Panel::Reading
+        } else if self.idle_capsule() {
+            Panel::Menu
+        } else {
+            Panel::Tasks
+        };
+        self.set_panel(panel, open);
+    }
+
+    pub(super) fn set_panel(&mut self, panel: Panel, open: bool) {
+        if open {
+            self.panel = panel;
+        }
+        self.expanded = open
+            && match panel {
+                Panel::Tasks => !self.tasks.is_empty() || self.problem().is_some(),
+                Panel::Reading => self.has_reading(),
+                Panel::Menu => self.idle_capsule(),
+            };
+        // Opening task controls must not restart a conversational reply.
+        if !matches!(self.state, PillState::Reply { .. }) {
+            self.reset_deadline();
+        }
+        if !self.shown && self.handle.is_none() {
             self.motion.drawer.settle(self.expanded);
         }
         if self.expanded && self.handle.is_some() {
             self.work_area =
                 WorkArea::for_overlay(self.handle.as_ref(), self.work_area.map(|a| a.origin));
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             self.dismiss_watch = self
                 .handle
@@ -67,39 +96,89 @@ impl PillOverlayState {
         self.place();
     }
 
+    // Choose the roomier side of the resting capsule, not of the resized
+    // native window. Keep this choice steady throughout a drag.
+    pub(super) fn above(&self) -> bool {
+        let offset = self.dragging.as_ref().map_or(self.drag_offset, |d| d.start);
+        self.work_area.is_none_or(|area| offset.1 >= (PILL_SURFACE.1 - area.height) * 0.5)
+    }
+
+    pub(super) fn direction(&self) -> f32 {
+        if self.above() { -1.0 } else { 1.0 }
+    }
+
+    fn anchor_span(&self) -> f32 {
+        (PILL_SURFACE.1 + self.target_size().1) * 0.5 + NECK
+    }
+
     fn panel_top(&self) -> f32 {
-        (PILL_SURFACE.1 + self.target_size().1) * 0.5 + GAP
+        if self.above() { RADIUS } else { self.anchor_span() }
+    }
+
+    pub(super) fn rise(&self, height: f32) -> f32 {
+        if self.above() { (height - PILL_SURFACE.1).max(0.0) } else { 0.0 }
+    }
+
+    pub(super) fn panel_width(&self) -> f32 {
+        if self.panel == Panel::Menu { MENU_WIDTH } else { MAX_WIDTH }
     }
 
     pub(super) fn panel_height(&self) -> f32 {
         let available = self.work_area.map_or(380.0, |area| {
-            let content = area.height - 2.0 * area.inset - self.target_size().1 - GAP;
+            let content = area.height - 2.0 * area.inset - self.target_size().1 - NECK;
             let available = if area.contain_host {
-                content.min(area.height - self.panel_top() - RADIUS)
+                content.min(area.height - self.anchor_span() - RADIUS)
             } else {
                 content
             };
             available.clamp(0.0, 380.0)
         });
+        if self.panel == Panel::Menu {
+            return (2.0 * (MENU_PAD + MENU_ROW)).min(available);
+        }
+        if self.panel == Panel::Reading {
+            return self.reading_height.min(available);
+        }
         let tasks = self.panel_tasks();
-        let approvals = tasks.iter().filter(|t| t.approval.is_some()).count();
-        let details = if self.problem().is_some() { 104.0 } else { 0.0 };
-        (HEADER + BOTTOM + details + ROW * tasks.len() as f32 + 86.0 * approvals as f32)
-            .min(available)
+        let mut height = HEADER + BOTTOM + ROW * tasks.len() as f32;
+        if let Some(message) = self.problem() {
+            height += detail_height(problem_copy(message).1, available);
+            if !tasks.is_empty() {
+                height += HEADER;
+            }
+        }
+        for task in tasks {
+            if height >= available {
+                return available;
+            }
+            if let Some(prompt) = &task.approval {
+                height += detail_height(prompt, available) + DECISION_HEIGHT + 2.0 * DECISION_GAP;
+            }
+        }
+        height.min(available)
     }
 
     pub(crate) fn surface_size(&self) -> (f32, f32) {
         if self.drawer_mounted() {
             (
                 PILL_SURFACE.0,
-                self.panel_top() + self.panel_height() + RADIUS,
+                self.anchor_span() + self.panel_height() + RADIUS,
             )
         } else {
             PILL_SURFACE
         }
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn dismiss_from(&mut self, click: Option<(f32, f32)>) -> bool {
+        if self.dragging.is_some() || click.is_some_and(|point| self.contains_pointer(point)) {
+            return false;
+        }
+        self.expand(false);
+        true
+    }
+
+    #[cfg(any(windows, target_os = "macos", test))]
     fn contains_pointer(&self, (x, y): (f32, f32)) -> bool {
         let inside = |[left, top, width, height]: [f32; 4], radius: f32| {
             STRIPS.iter().any(|&(dx, dy)| {
@@ -110,28 +189,27 @@ impl PillOverlayState {
             })
         };
         let pill = self.drawn.get();
-        inside(pill, corner_radius(pill[3]))
-            || (self.expanded
-                && inside(
-                    [
-                        LEFT,
-                        self.panel_top() + self.motion.panel_offset.get()[1],
-                        MAX_WIDTH,
-                        self.panel_height() * self.motion.drawer.value.get(),
-                    ],
-                    RADIUS,
-                ))
+        let on_pill = inside(pill, corner_radius(pill[3]));
+        if on_pill || !self.expanded {
+            return on_pill;
+        }
+        let [cx, cy, w, h] = self.liquid_panel(pill);
+        let neck = neck_width(pill[2]);
+        let anchor = pill[0] + pill[2] * 0.5;
+        let edge = pill[1] + pill[3] * 0.5;
+        inside([cx - w * 0.5, cy - h * 0.5, w, h], RADIUS)
+            || ((x - anchor).abs() <= neck * 0.5 && (edge.min(cy)..=edge.max(cy)).contains(&y))
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const ESCAPE: u8 = 1;
 
 // A nonactivating overlay cannot receive Escape or presses that pass through
 // to another app. Sample just those buttons off the render loop, without a
 // global hook or capture. Dropping the drawer's token also invalidates any
 // queued press from this opening, even if it was immediately reopened.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn watch_dismissal(handle: &OverlayHandle<PillOverlayState>) -> Arc<()> {
     let token = Arc::new(());
     let watch = Arc::downgrade(&token);
@@ -159,16 +237,7 @@ fn watch_dismissal(handle: &OverlayHandle<PillOverlayState>) -> Arc<()> {
                 Some(point)
             };
             let opening = watch.clone();
-            handle.update_if(move |s, _| {
-                if opening.strong_count() == 0
-                    || s.dragging.is_some()
-                    || click.is_some_and(|point| s.contains_pointer(point))
-                {
-                    return false;
-                }
-                s.expand(false);
-                true
-            });
+            handle.update_if(move |s, _| opening.strong_count() != 0 && s.dismiss_from(click));
         })
         .expect("spawn drawer dismissal watcher");
     token
@@ -185,33 +254,109 @@ fn dismiss_keys() -> u8 {
     down(VK_ESCAPE) | (down(VK_LBUTTON) << 1) | (down(VK_RBUTTON) << 2) | (down(VK_MBUTTON) << 3)
 }
 
-pub(super) fn toggle(s: &PillOverlayState) -> El {
-    let tasks = s.capsule_tasks();
-    let count = tasks.len();
-    let noun = if count == 1 { "task" } else { "tasks" };
-    let arrow = if s.expanded { "▴" } else { "▾" };
-    let mut colors = if tasks.iter().any(|task| task.approval.is_some()) {
-        (GOLD_SOFT, GOLD, GOLD_BORDER)
-    } else {
-        ACCENT
-    };
-    if s.uses_chrome() {
-        colors.0 = OBSIDIAN_CARD;
+#[cfg(target_os = "macos")]
+fn dismiss_keys() -> u8 {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceKeyState(source: i32, key: u16) -> bool;
+        fn CGEventSourceButtonState(source: i32, button: u32) -> bool;
     }
-    action(
-        "pill-tasks",
-        &format!("{count} {noun}  {arrow}"),
-        colors,
-        |s, _| s.expand(!s.expanded),
-    )
-    .label(if s.expanded {
-        "Hide tasks"
-    } else {
-        "Show tasks"
-    })
+    const COMBINED_SESSION: i32 = 0;
+    const ESCAPE_KEY: u16 = 53;
+    // SAFETY: these read-only queries take scalar key and mouse button codes.
+    unsafe {
+        u8::from(CGEventSourceKeyState(COMBINED_SESSION, ESCAPE_KEY))
+            | (u8::from(CGEventSourceButtonState(COMBINED_SESSION, 0)) << 1)
+            | (u8::from(CGEventSourceButtonState(COMBINED_SESSION, 1)) << 2)
+            | (u8::from(CGEventSourceButtonState(COMBINED_SESSION, 2)) << 3)
+    }
 }
 
-pub(super) fn panel(s: &PillOverlayState, reduced: bool) -> El {
+pub(super) fn toggle(s: &PillOverlayState) -> El {
+    let tasks = s.capsule_tasks();
+    let open = s.expanded && s.panel == Panel::Tasks;
+    let tint = if tasks.iter().any(|task| task.approval.is_some()) {
+        GOLD
+    } else if open {
+        VIOLET
+    } else {
+        PEARL_TEXT
+    };
+    text_control(
+        "pill-tasks",
+        if open { "Hide tasks" } else { "Show tasks" },
+        move |s, _| s.set_panel(Panel::Tasks, !open),
+    )
+    .px(6.0)
+    .gap(4.0)
+    .child(glyph(Glyph::Tasks, tint))
+    .child(text(tasks.len().to_string().as_str()).font(LABEL).color(tint))
+}
+
+fn text_control(
+    key: &str,
+    label: &str,
+    handler: impl Fn(&mut PillOverlayState, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .label(label)
+        .h(DECISION_HEIGHT)
+        .px(10.0)
+        .center()
+        .radius(DECISION_HEIGHT * 0.5)
+        .hover(PEARL_TEXT.alpha(0.07))
+        .press(PEARL_TEXT.alpha(0.12))
+        .cursor(Cursor::Pointer)
+        .on_press(handler)
+}
+
+fn detail_height(message: &str, available: f32) -> f32 {
+    // Only budget the viewport here. Rune wraps the complete text below, including
+    // URLs and identifiers. Avoid scanning large reports on every animation frame.
+    const COLUMNS: usize = 48;
+    if (message.len() / COLUMNS) as f32 * BODY.line_height >= available {
+        return available;
+    }
+    let lines: usize = message
+        .lines()
+        .map(|line| line.len().max(1).div_ceil(COLUMNS))
+        .sum();
+    lines as f32 * BODY.line_height
+}
+
+fn detail_text(message: &str) -> El {
+    text(message)
+        .w_full()
+        .font(BODY)
+        .color(PEARL_TEXT)
+        .wrap_anywhere()
+}
+
+fn heading(title: &str) -> El {
+    row()
+        .w_full()
+        .h(HEADER)
+        .pl(INSET)
+        .pr(INSET - 6.0)
+        .pt(6.0)
+        .center_y()
+        .gap(4.0)
+        .child(text(title).font(HEADING).color(TITLE_INK).truncate())
+        .child(spacer())
+}
+
+// Promote a short diagnosis, but never truncate the only copy of a failure.
+fn problem_copy(message: &str) -> (&str, &str) {
+    match message.split_once('\n') {
+        Some((title, fix)) if !title.is_empty() && title.len() <= 26 && !fix.trim().is_empty() => {
+            (title.trim_end_matches('.'), fix)
+        }
+        _ => ("Couldn’t finish", message),
+    }
+}
+
+fn task_contents(s: &PillOverlayState, panel: El) -> El {
     let mut list = col()
         .key("task-list")
         .w_full()
@@ -219,72 +364,110 @@ pub(super) fn panel(s: &PillOverlayState, reduced: bool) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        });
-    let problem = s.problem();
-    if let Some(message) = problem {
-        list = list.child(
-            col()
-                .w_full()
-                .px(16.0)
-                .pb(12.0)
-                .child(text(message).font(type_::BODY).color(PEARL_TEXT).wrap()),
-        );
-    }
-    for task in s.panel_tasks() {
-        list = list.child(task_row(task));
-    }
-    let header = row()
-        .w_full()
-        .h(HEADER)
-        .pl(16.0)
-        .pr(12.0)
-        .center_y()
-        .gap(12.0);
-    let header = if problem.is_some() {
-        header
-            .child(text("What happened").font(type_::BODY).color(PEARL_TEXT))
-            .child(spacer())
-            .child(action("copy-details", "Copy details", ACCENT, |s, _| {
+        })
+        .scroll_edge_fade(10.0);
+    let tasks = s.panel_tasks();
+    let header = if let Some(message) = s.problem() {
+        let (title, detail) = problem_copy(message);
+        list = list.child(col().w_full().px(INSET).child(detail_text(detail)));
+        if !tasks.is_empty() {
+            list = list.child(heading("Tasks"));
+        }
+        heading(title).child(icon_button(
+            "copy-details",
+            "Copy details",
+            Glyph::Copy,
+            PEARL_TEXT,
+            |s, _| {
                 if let Some(message) = s.problem() {
                     let _ = clipboard::copy_text(message);
                 }
-            }))
+            },
+        ))
     } else {
-        header
-            .child(text("Tasks").font(type_::BODY).color(PEARL_TEXT))
-            .child(
-                text("Select a task to follow its progress")
-                    .font(CAPTION)
-                    .color(SLATE_MUTED),
-            )
-            .child(spacer())
+        heading(if tasks.iter().any(|t| t.approval.is_some()) {
+            "Waiting for your approval"
+        } else if tasks.iter().all(|t| t.paused) {
+            "Work paused"
+        } else {
+            "In progress"
+        })
     };
-    let header = header.child(action("tasks-hide", "Hide", NEUTRAL, |s, _| {
-        s.expand(false)
-    }));
-    let mut panel = col()
-        .key("task-panel")
+    for task in tasks {
+        list = list.child(task_row(task));
+    }
+    let header = header.child(icon_button(
+        "tasks-hide",
+        "Hide",
+        Glyph::Collapse,
+        SLATE_MUTED,
+        |s, _| s.expand(false),
+    ));
+    panel.key("task-panel").pb(BOTTOM).child(header).child(list)
+}
+
+fn menu_row(
+    key: &str,
+    label: &str,
+    icon: Glyph,
+    handler: impl Fn(&mut PillOverlayState, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .label(label)
+        .w_full()
+        .h(MENU_ROW)
+        .center_y()
+        .px(14.0)
+        .gap(12.0)
+        .radius(RADIUS - MENU_PAD)
+        .hover(PEARL_TEXT.alpha(0.09))
+        .press(PEARL_TEXT.alpha(0.15))
+        .cursor(Cursor::Pointer)
+        .on_press(handler)
+        .child(glyph(icon, PEARL_TEXT))
+        .child(text(label).font(LABEL).color(TITLE_INK))
+}
+
+fn menu_contents(panel: El) -> El {
+    panel
+        .key("pill-menu")
+        .padding(MENU_PAD)
+        .child(menu_row("menu-settings", "Settings", Glyph::Settings, |s, _| {
+            s.expand(false);
+            (s.callbacks.on_open_settings)();
+        }))
+        .child(menu_row("menu-auto-hide", "Auto-hide", Glyph::EyeOff, |s, _| {
+            s.expand(false);
+            s.set_pinned(false);
+            (s.callbacks.on_pin_changed)(false);
+        }))
+}
+
+pub(super) fn panel(s: &PillOverlayState, reduced: bool) -> El {
+    let left = (PILL_SURFACE.0 - s.panel_width()) * 0.5;
+    let shell = col()
         .transition_motion(Anim::INSTANT, Anim::INSTANT)
-        .pin(Some(LEFT), Some(s.panel_top()), Some(LEFT), None)
+        .pin(Some(left), Some(s.panel_top()), Some(left), None)
         .h(s.panel_height())
-        .pb(BOTTOM)
-        .fill(OBSIDIAN_CARD)
-        .radius(RADIUS)
-        .clip_rounded(RADIUS)
-        .border(1.0, OBSIDIAN_BORDER)
-        .child(header)
-        .child(list);
+        .clip_rounded(RADIUS);
+    // Keep hit regions behind content so the wheel reaches the viewport.
+    let shell = rounded_hit(shell, RADIUS);
+    let mut panel = match s.panel {
+        Panel::Tasks => task_contents(s, shell),
+        Panel::Reading => conversation::contents(s, shell),
+        Panel::Menu => menu_contents(shell),
+    };
     if !reduced {
-        // The scroll viewport stays laid out. Reveal its clip from the top
+        // The scroll viewport stays laid out. Reveal from the attached edge
         // instead of shrinking the text and reflowing rows on every frame.
         panel = panel
-            .origin(0.5, 0.0)
-            .live_h_frac(&s.motion.drawer.value)
-            .live_opacity(&s.motion.drawer.value)
+            .origin(0.5, if s.above() { 1.0 } else { 0.0 })
+            .live_h_frac(&s.motion.extent)
+            .live_opacity(&s.motion.content)
             .live_offset(&s.motion.panel_offset);
     }
-    let panel = rounded_hit(panel, RADIUS);
-    if s.expanded {
+    if s.expanded && (reduced || s.motion.content.get() > 0.0) {
         panel
     } else {
         panel.inert()
@@ -296,25 +479,31 @@ fn task_row(task: &TaskView) -> El {
     // by it so a press can never finish on a replacement approval or row.
     let id = task.id;
     let paused = task.paused;
-    let color = if task.approval.is_some() {
+    let pending = task.approval.is_some();
+    let color = if pending {
         GOLD
-    } else if paused {
-        SLATE_MUTED
-    } else {
+    } else if task.selected && !paused {
         VIOLET
+    } else {
+        SLATE_MUTED
     };
-    let mut detail = row().center_y().gap(6.0).child(dot(color));
-    if task.selected {
-        detail = detail.child(text("Selected").font(CAPTION).color(VIOLET));
+    let mut detail = row().w_full().center_y().gap(6.0).child(
+        el().key("status-dot")
+            .size(5.0, 5.0)
+            .radius(2.5)
+            .fill(color),
+    );
+    if task.selected && !pending {
+        detail = detail.child(text("Selected").font(SECONDARY).color(VIOLET));
     }
     if paused {
-        detail = detail.child(text("Paused").font(CAPTION).color(PEARL_TEXT));
+        detail = detail.child(text("Paused").font(SECONDARY).color(PEARL_TEXT));
     }
     if !paused || task.activity != "Paused" {
         detail = detail.child(
             text(task.activity.as_str())
-                .font(CAPTION)
-                .color(SLATE_MUTED)
+                .font(SECONDARY)
+                .color(if pending { GOLD } else { SLATE_MUTED })
                 .truncate(),
         );
     }
@@ -322,9 +511,9 @@ fn task_row(task: &TaskView) -> El {
         .key(format!("select-{id}").as_str())
         .min_w(0.0)
         .grow(1.0)
-        .gap(4.0)
+        .gap(3.0)
         .padding(6.0)
-        .radius(8.0)
+        .radius(10.0)
         .hover(PEARL_TEXT.alpha(0.07))
         .press(PEARL_TEXT.alpha(0.12))
         .cursor(Cursor::Pointer)
@@ -334,76 +523,74 @@ fn task_row(task: &TaskView) -> El {
         })
         .child(
             text(task.title.as_str())
-                .font(type_::BODY)
+                .w_full()
+                .font(SUBHEAD)
                 .color(PEARL_TEXT)
                 .truncate(),
         )
         .child(detail);
     let main = row()
         .w_full()
-        .h(ROW - 1.0)
+        .h(ROW)
         .center_y()
-        .pl(10.0)
-        .pr(12.0)
-        .gap(6.0)
+        .px(INSET - 6.0)
+        .gap(4.0)
         .child(summary)
-        .child(action(
+        .child(icon_button(
             &format!("pause-{id}"),
             if paused { "Resume" } else { "Pause" },
-            if paused { ACCENT } else { NEUTRAL },
+            if paused { Glyph::Resume } else { Glyph::Pause },
+            if paused { VIOLET } else { SLATE_MUTED },
             move |s, _| {
                 (s.callbacks.on_command)(SessionCommand::Pause(id, !paused));
             },
         ))
-        .child(action(
+        .child(icon_button(
             &format!("steer-{id}"),
             "Steer",
-            NEUTRAL,
+            Glyph::Steer,
+            SLATE_MUTED,
             move |s, _| {
                 (s.callbacks.on_command)(SessionCommand::SteerTask(id));
             },
         ))
-        .child(action(&format!("stop-{id}"), "Stop", STOP, move |s, _| {
-            (s.callbacks.on_command)(SessionCommand::StopTask(id));
-        }));
-    let mut item = col()
-        .key(id.to_string().as_str())
-        .w_full()
-        .child(el().h(1.0).w_full().fill(OBSIDIAN_BORDER))
-        .child(main);
-    if task.selected {
-        item = item.fill(VIOLET_SOFT);
-    }
+        .child(icon_button(
+            &format!("stop-{id}"),
+            "Stop",
+            Glyph::Stop,
+            SLATE_MUTED,
+            move |s, _| {
+                (s.callbacks.on_command)(SessionCommand::StopTask(id));
+            },
+        ));
+    let mut item = col().key(id.to_string().as_str()).w_full().child(main);
     if let Some(prompt) = &task.approval {
         // Never ellipsize a decision. The buttons follow the complete wrapped
         // prompt inside the scrollable region, even for a very long request.
+        let deny = text_control(&format!("deny-{id}"), "Deny", move |s, _| {
+            (s.callbacks.on_command)(SessionCommand::Decide(id, false));
+        })
+        .child(text("Deny").font(LABEL).color(PEARL_TEXT));
+        let approve = text_control(&format!("approve-{id}"), "Approve", move |s, _| {
+            (s.callbacks.on_command)(SessionCommand::Decide(id, true));
+        })
+        .gap(4.0)
+        .child(glyph(Glyph::Check, GOLD))
+        .child(text("Approve").font(LABEL).color(GOLD));
         item = item.child(
             col()
                 .w_full()
-                .px(16.0)
-                .pb(12.0)
-                .gap(8.0)
-                .child(text(prompt.as_str()).font(type_::BODY).color(GOLD).wrap())
+                .px(INSET)
+                .gap(DECISION_GAP)
+                .pb(DECISION_GAP)
+                .child(detail_text(prompt))
                 .child(
                     row()
-                        .center_y()
-                        .gap(8.0)
-                        .child(action(
-                            &format!("deny-{id}"),
-                            "Deny",
-                            NEUTRAL,
-                            move |s, _| {
-                                (s.callbacks.on_command)(SessionCommand::Decide(id, false));
-                            },
-                        ))
-                        .child(action(
-                            &format!("approve-{id}"),
-                            "Approve",
-                            (GOLD_SOFT, GOLD, GOLD_BORDER),
-                            move |s, _| {
-                                (s.callbacks.on_command)(SessionCommand::Decide(id, true));
-                            },
-                        )),
+                        .w_full()
+                        .justify_end()
+                        .gap(6.0)
+                        .child(deny)
+                        .child(approve),
                 ),
         );
     }
@@ -433,7 +620,7 @@ mod tests {
             pill_view,
             size,
             rune::Env::default(),
-            rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
+            rune::text::TextSystem::new(FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.settle_all();
         rt.frame(0.0);
@@ -441,11 +628,48 @@ mod tests {
     }
 
     #[test]
-    fn long_partials_never_crowd_out_the_hare_or_lock_or_resize_chrome_only() {
-        use ListeningStyle::{Both, Holofilm, Transcript};
+    fn thinking_sweeps_across_the_matrix_then_gives_way_to_task_text() {
+        let mut s = PillOverlayState::new(false, PillCallbacks::default());
+        s.set_pill_state(PillState::Listening {
+            locked: false,
+            partial: String::new(),
+        });
+        s.sync_visibility();
+        let mut rt = runtime(s);
+        let s = &mut rt.state;
+        assert_eq!(s.uniforms(PILL_SURFACE, 1.0).matrix, [14.0, 0.0, 4.0, 1.0]);
+        s.set_pill_state(PillState::Thinking);
+        let peak = |s: &PillOverlayState| {
+            s.bands
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0
+        };
+        s.advance(0.05, false);
+        let first = peak(s);
+        s.advance(0.2, false);
+        assert!(peak(s) > first);
+        s.set_pill_state(PillState::ToolRunning {
+            tool: "browser".into(),
+            activity: "Reading page".into(),
+        });
+        s.step_motion(0.2);
+        s.step_motion(0.26);
+        let reveal = s.uniforms(PILL_SURFACE, 1.0).matrix[3];
+        assert!(reveal > 0.0 && reveal < 1.0);
+        s.step_motion(0.4);
+        assert_eq!(s.uniforms(PILL_SURFACE, 1.0).matrix[3], 0.0);
+        assert_eq!(s.holo_mode(), HoloMode::Working);
+    }
+
+    #[test]
+    fn long_partials_never_crowd_out_the_hare_or_lock_or_resize_matrix_only() {
+        use ListeningStyle::{Both, Matrix, Transcript};
         for (style, holographic, words) in [
-            (Holofilm, true, false),
-            (Holofilm, false, false),
+            (Matrix, true, false),
+            (Matrix, false, false),
             (Both, true, true),
             (Transcript, true, true),
         ] {
@@ -459,9 +683,9 @@ mod tests {
             let rt = runtime(s);
             let [_, _, width, height] = rt.state.uniforms(PILL_SURFACE, 1.0).size;
             if words {
-                assert!(width > CHROME_SIZE.0 && width <= MAX_WIDTH);
+                assert!(width > MATRIX_SIZE.0 && width <= CAPSULE_MAX);
             } else {
-                assert_eq!((width, height), CHROME_SIZE);
+                assert_eq!((width, height), MATRIX_SIZE);
             }
             assert_eq!(rt.find("live-words-clip").is_some(), words);
             let left = (PILL_SURFACE.0 - width) * 0.5;
@@ -506,6 +730,170 @@ mod tests {
     }
 
     #[test]
+    fn reply_holds_for_three_seconds_without_delaying_new_speech_or_hiding_tasks() {
+        let mut s = PillOverlayState::new(false, PillCallbacks::default());
+        let start = Instant::now();
+        s.set_pill_state(crate::preview::example_reply());
+        let deadline = s.auto_hide_at.unwrap();
+        assert!(deadline >= start + Duration::from_secs(3));
+        assert!(deadline <= Instant::now() + Duration::from_secs(3));
+        s.set_pill_state(PillState::Idle);
+        assert!(!s.expire(deadline - Duration::from_millis(1)));
+        assert!(matches!(s.state, PillState::Reply { .. }));
+        s.set_tasks(vec![task(7, false)]);
+        s.expand(true);
+        assert!(s.expire(deadline));
+        assert!(s.is_visible() && s.expanded);
+        assert!(matches!(s.state, PillState::Idle));
+
+        s.set_pill_state(crate::preview::example_reply());
+        s.set_pill_state(PillState::Listening {
+            locked: false,
+            partial: String::new(),
+        });
+        assert!(!s.expire(Instant::now() + Duration::from_secs(60)));
+        assert!(matches!(s.state, PillState::Listening { .. }));
+    }
+
+    #[test]
+    fn answer_wraps_unbroken_text_and_scrolls_to_the_end_with_actions_in_reach() {
+        let mut s = PillOverlayState::new(false, PillCallbacks::default());
+        let body = format!("A long identifier:\n{}\nLast line.", "K".repeat(1600));
+        s.set_pill_state(PillState::Answer { text: body.clone() });
+        assert!(s.expanded && s.auto_hide_at.is_none());
+        let mut rt = runtime(s);
+        let answer = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("answer-text"))
+            .unwrap();
+        assert_eq!(answer.text.as_deref(), Some(body.as_str()));
+        let ([_, _, width, height], _) = rt.presented("reading-scroll").unwrap();
+        let [text_width, text_height] = answer.text_size.unwrap();
+        assert!(text_width <= width && text_height > height);
+        let copy = rt.find("answer-copy").unwrap();
+        let (x, y) = rt.find("reading-scroll").unwrap();
+        let (_, range) = rt.scroll_max_f64("reading-scroll").unwrap();
+        assert!(range >= f64::from(text_height - height), "range {range}");
+        rt.pointer_move(x, y);
+        rt.wheel(x, y, -text_height);
+        rt.frame(1.0 / 60.0);
+        let (_, offset) = rt.scroll_offset_f64("reading-scroll").unwrap();
+        assert_eq!(offset, range, "wheel at {x}, {y}");
+        assert_eq!(rt.scroll_at_bottom("reading-scroll"), Some(true));
+        assert_eq!(rt.find("answer-copy"), Some(copy));
+        rt.click("pill-expand");
+        assert!(!rt.state.expanded && rt.state.is_visible());
+        rt.click("pill-expand");
+        assert!(rt.state.expanded && rt.state.auto_hide_at.is_none());
+        rt.click("pill-dismiss");
+        assert!(!rt.state.is_visible());
+    }
+
+    #[test]
+    fn dismissing_a_reader_restores_only_current_approval_controls() {
+        let (tx, commands) = std::sync::mpsc::channel();
+        let mut s = PillOverlayState::new(
+            false,
+            PillCallbacks {
+                on_command: Arc::new(move |command| tx.send(command).unwrap()),
+                ..Default::default()
+            },
+        );
+        s.set_tasks(vec![task(1, false)]);
+        s.set_pill_state(crate::preview::example_answer());
+        s.expand(true);
+        let mut rt = runtime(s);
+        rt.click("pill-tasks");
+        assert!(rt.find("select-1").is_some());
+        rt.click("pill-expand");
+        assert!(rt.find("answer-text").is_some());
+        let mut pending = task(2, false);
+        pending.approval = Some("Submit the build?".into());
+        rt.state.set_tasks(vec![pending]);
+        rt.click("pill-dismiss");
+        assert!(rt.find("select-1").is_none());
+        rt.click("approve-2");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::Decide(2, true))
+        ));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn discover_opens_immediately_and_dismisses_back_to_the_pin() {
+        let mut s = PillOverlayState::new(true, PillCallbacks::default());
+        s.set_pill_state(PillState::Discover);
+        s.set_tasks(Vec::new());
+        let mut rt = runtime(s);
+        assert!(rt.find("discover-panel").is_some());
+        assert!(!rt.state.expire(Instant::now() + Duration::from_secs(60)));
+        rt.click("pill-dismiss");
+        assert!(rt.state.idle_capsule());
+        assert!(!rt.state.expanded && rt.state.pinned);
+    }
+
+    #[test]
+    fn idle_menu_actions_close_the_drawer_and_only_auto_hide_unpins() {
+        let (settings, opened) = std::sync::mpsc::channel();
+        let (pin, changed) = std::sync::mpsc::channel();
+        let callbacks = PillCallbacks {
+            on_open_settings: Arc::new(move || settings.send(()).unwrap()),
+            on_pin_changed: Arc::new(move |value| pin.send(value).unwrap()),
+            ..Default::default()
+        };
+        let open_menu = || {
+            let mut s = PillOverlayState::new(true, callbacks.clone());
+            s.expand(true);
+            runtime(s)
+        };
+        let mut rt = open_menu();
+        rt.click("menu-settings");
+        assert_eq!(opened.try_recv(), Ok(()));
+        assert!(!rt.state.expanded && rt.state.pinned);
+        assert!(changed.try_recv().is_err());
+
+        let mut rt = open_menu();
+        rt.click("menu-auto-hide");
+        assert_eq!(changed.try_recv(), Ok(false));
+        assert!(!rt.state.expanded && !rt.state.is_visible());
+        assert!(opened.try_recv().is_err());
+    }
+
+    #[test]
+    fn idle_menu_hits_follow_the_opening_edge_and_yield_to_new_tasks() {
+        for (offset, above) in [(0.0, true), (-610.0, false)] {
+            let mut s = PillOverlayState::new(true, PillCallbacks::default());
+            s.work_area = Some(WorkArea {
+                left: 0.0, top: 0.0, width: 1080.0, height: 720.0, inset: 6.0,
+                contain_host: false, origin: (0, 0), scale: 1.0,
+            });
+            s.drag_offset.1 = offset;
+            s.expand(true);
+            s.settle_geometry();
+            let [_, y, _, h] = s.drawn.get();
+            let top = s.panel_top();
+            assert!(if above { top + s.panel_height() < y } else { top > y + h });
+            let mid = PILL_SURFACE.0 * 0.5;
+            for row in [0.5, 1.5] {
+                let y = top + MENU_PAD + MENU_ROW * row;
+                assert!(s.contains_pointer((mid, y)));
+                assert!(!s.contains_pointer((mid + MENU_WIDTH * 0.5 + 1.0, y)));
+            }
+            assert!(!s.dismiss_from(Some((mid, y + h * 0.5))));
+            assert!(s.dismiss_from(Some((0.0, 0.0))) && !s.expanded);
+            s.expand(true);
+            assert!(s.dismiss_from(None) && !s.expanded);
+            s.expand(true);
+            s.set_tasks(vec![task(1, false)]);
+            assert!(!s.expanded);
+            s.expand(true);
+            assert!(s.expanded && s.panel == Panel::Tasks);
+        }
+    }
+
+    #[test]
     fn expanded_error_keeps_its_fix_readable_until_closed_or_interrupted() {
         let mut s = PillOverlayState::new(false, PillCallbacks::default());
         s.set_pill_state(PillState::Error {
@@ -518,7 +906,7 @@ mod tests {
         assert!(rt.next_wake().is_some());
         rt.click("pill-details");
         assert!(rt.state.expanded);
-        rt.frame(0.25);
+        rt.frame(0.5);
         assert_eq!(rt.next_wake(), None);
         rt.state.set_pill_state(PillState::Idle);
         assert!(!rt.state.expire(Instant::now() + Duration::from_secs(60)));
@@ -557,7 +945,7 @@ mod tests {
         let mut rt = runtime(state);
         let (x, y) = rt.find("pill-tasks").unwrap();
         assert!(x < PILL_SURFACE.0 && rt.state.contains_pointer((x, y)));
-        assert!(rt.find("select-9").unwrap().1 > y);
+        assert!(rt.find("select-9").unwrap().1 < y);
         rt.click("select-9");
         rt.click("pause-9");
         rt.click("pause-7");
@@ -599,18 +987,63 @@ mod tests {
     }
 
     #[test]
+    fn long_approvals_scroll_through_the_complete_prompt_before_the_decision() {
+        let mut s = PillOverlayState::new(false, PillCallbacks::default());
+        let mut pending = task(8, false);
+        let action = format!("Post to https://example.org/{}?", "a".repeat(1600));
+        pending.approval = Some(action.clone());
+        s.set_tasks(vec![pending]);
+        s.set_pill_state(PillState::NeedsApproval { action });
+        let mut rt = runtime(s);
+        let (x, y) = rt.find("task-list").unwrap();
+        let (_, range) = rt.scroll_max_f64("task-list").unwrap();
+        assert!(range > 0.0);
+        rt.wheel(x, y, -(range as f32 + 1.0));
+        rt.frame(1.0 / 60.0);
+        let ([_, top, _, height], _) = rt.presented("task-list").unwrap();
+        let (_, approve_y) = rt.find("approve-8").unwrap();
+        assert!((top..top + height).contains(&approve_y));
+    }
+
+    #[test]
+    fn reduced_motion_expands_away_from_the_screen_edge_and_closes_in_one_frame() {
+        for (y, direction) in [(0.0, -1.0), (-610.0, 1.0)] {
+            let mut s = PillOverlayState::new(true, PillCallbacks::default());
+            s.work_area = Some(WorkArea {
+                left: 0.0, top: 0.0, width: 1080.0, height: 720.0, inset: 6.0,
+                contain_host: false, origin: (0, 0), scale: 1.25,
+            });
+            s.drag_offset.1 = y;
+            s.sync_visibility();
+            s.reduce_motion = true;
+            s.set_pill_state(PillState::Discover);
+            assert!(!s.step_motion(0.0));
+            assert_eq!(s.motion.content.get(), 1.0);
+            let size = s.surface_size();
+            let u = s.uniforms(size, 1.25);
+            assert_eq!(u.join[1], direction);
+            assert_eq!(s.clamped(s.drag_offset), s.drag_offset);
+            s.expand(false);
+            assert!(!s.step_motion(0.01));
+            assert_eq!(s.surface_size(), PILL_SURFACE);
+        }
+    }
+
+    #[test]
     fn drawer_reverses_without_relocating_the_pill_or_reviving_a_removed_task() {
         let mut s = PillOverlayState::new(true, PillCallbacks::default());
         s.work_area = Some(WorkArea {
             left: 0.0,
             top: 0.0,
             width: 1280.0,
-            height: 720.0,
+            height: 240.0,
             inset: 6.0,
             contain_host: false,
             origin: (0, 0),
             scale: 1.0,
         });
+        // A short work area forces the anchored pill to yield some space.
+        s.drag_offset.1 = -70.0;
         s.set_tasks(vec![task(1, false), task(2, true)]);
         s.settle_geometry();
         s.sync_visibility();
@@ -646,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_work_area_scrolls_below_the_pill_without_moving_its_resting_point() {
+    fn a_short_work_area_scrolls_above_the_pill_without_moving_its_resting_point() {
         let mut s = PillOverlayState::new(false, PillCallbacks::default());
         let area = WorkArea {
             left: 0.0,
@@ -664,8 +1097,9 @@ mod tests {
         s.settle_geometry();
         let resting = s.clamped(s.drag_offset);
         s.expand(true);
+        s.settle_geometry();
         let (x, y) = s.clamped(s.drag_offset);
-        let top = area.height - PILL_SURFACE.1 + y;
+        let top = area.height - s.surface_size().1 + y;
         assert!(top >= 0.0 && top + s.surface_size().1 <= area.height);
         assert!(area.width * 0.5 + x + PILL_SURFACE.0 * 0.5 <= area.width);
         assert!(area.width * 0.5 + x + MAX_WIDTH * 0.5 <= area.width - area.inset);
@@ -673,8 +1107,10 @@ mod tests {
         assert!(top + s.drawn.get()[1] >= area.inset);
         let center = PILL_SURFACE.0 * 0.5;
         assert!(s.contains_pointer((center, s.panel_top() + HEADER)));
-        assert!(!s.contains_pointer((center, s.panel_top() - GAP * 0.5)));
-        assert!(!s.contains_pointer((LEFT, s.panel_top())));
+        assert!(s.contains_pointer((center, s.panel_top() + s.panel_height() + NECK * 0.5)));
+        let left = center - MAX_WIDTH * 0.5;
+        assert!(!s.contains_pointer((left + 24.0, s.panel_top() + s.panel_height() + NECK * 0.5)));
+        assert!(!s.contains_pointer((left, s.panel_top())));
         s.set_tasks(Vec::new());
         assert!(!s.is_visible());
         assert_eq!(s.clamped(s.drag_offset), resting);

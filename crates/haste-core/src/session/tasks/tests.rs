@@ -24,6 +24,7 @@ fn attach(tasks: &mut Tasks, transcript: &str) -> Worker {
         target_window: format!("{transcript} window"),
         model: "Local command".into(),
         started_at: Instant::now(),
+        voice_warm: None,
         artifacts: Arc::new(Mutex::new(DevArtifacts::default())),
         steer: tx,
         pause,
@@ -178,27 +179,120 @@ impl Overlay for Display {
     }
 }
 
-#[test]
-fn an_active_mic_owns_the_pill_across_selection_task_end_and_new_approval() {
-    let overlay = Arc::new(Display::default());
+fn session(overlay: Arc<Display>, history: HistoryStore) -> Session {
     let settings = Settings::default();
     let deps = SessionDeps {
         voice: Arc::new(LocalVoiceEngine::new(None)),
-        overlay: overlay.clone(),
+        overlay,
         model: Arc::new(RwLock::new(None)),
         tools: Arc::new(ToolRegistry::empty()),
         gate: Arc::new(DefaultGate::from_settings(&settings)),
         settings: Arc::new(RwLock::new(settings)),
         artifacts: Arc::new(Mutex::new(DevArtifacts::default())),
-        history: Arc::new(HistoryStore::default_store()),
+        history: Arc::new(history),
     };
-    let mut session = Session {
+    Session {
         deps,
         mic: mic::Mic::default(),
         tasks: Tasks::default(),
+        answers: Default::default(),
         updates: mpsc::unbounded_channel().0,
         notice: None,
-    };
+    }
+}
+
+#[test]
+fn casual_speech_needs_neither_provider_nor_task_slot() {
+    let overlay = Arc::new(Display::default());
+    let mut s = session(overlay.clone(), HistoryStore::default_store());
+    for phrase in ["Hi!", "Testing.", "What can you do?"] {
+        s.start(phrase.into(), WindowContext::unknown(), Instant::now(), None);
+    }
+    assert!(s.tasks.is_empty() && !s.answers.busy());
+    assert!(matches!(
+        overlay.0.lock().unwrap().as_slice(),
+        [PillState::Reply { .. }, PillState::Reply { .. }, PillState::Discover]
+    ));
+
+    let worker = attach(&mut s.tasks, "Review page");
+    let (_, mut decision) = prompt(&mut s.tasks, 1, "Send?");
+    s.route_speech("What are you doing?".into());
+    assert!(matches!(
+        overlay.0.lock().unwrap().last(),
+        Some(PillState::Answer { text }) if text.contains("Review page") && text.contains("approval")
+    ));
+    assert!(matches!(decision.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    assert!(!worker.cancel.is_cancelled());
+    assert_eq!(s.route_speech("Hi, open Spotify".into()).as_deref(), Some("open Spotify"));
+}
+
+#[tokio::test]
+async fn follow_ups_share_answers_but_not_tools_window_context_or_other_providers() {
+    use crate::agent::model::{ChatMessage, ChatStream, StreamEvent, ToolSpec};
+    use futures_util::future::BoxFuture;
+
+    #[derive(Default)]
+    struct Provider(Mutex<Vec<Vec<ChatMessage>>>);
+    impl ModelClient for Provider {
+        fn model_id(&self) -> &str {
+            "test"
+        }
+
+        fn chat_stream(
+            &self,
+            messages: Vec<ChatMessage>,
+            tools: Vec<ToolSpec>,
+        ) -> BoxFuture<'_, Result<ChatStream>> {
+            assert!(tools.is_empty());
+            self.0.lock().unwrap().push(messages);
+            let events = [
+                Ok(StreamEvent::Text("Rust checks ".into())),
+                Ok(StreamEvent::Text("ownership.".into())),
+                Ok(StreamEvent::Finish("completed".into())),
+            ];
+            let stream: ChatStream = Box::pin(futures_util::stream::iter(events));
+            Box::pin(async move { Ok(stream) })
+        }
+    }
+
+    let overlay = Arc::new(Display::default());
+    let mut s = session(overlay.clone(), HistoryStore::default_store());
+    let first = Arc::new(Provider::default());
+    *s.deps.model.write().unwrap() = Some(first.clone());
+    let question = "What's the difference between Rust and Go?";
+    for text in [question, "Why?"] {
+        s.start(text.into(), WindowContext::unknown(), Instant::now(), None);
+        assert!(s.tasks.is_empty() && s.answers.busy());
+        let turn = s.answers.next().await;
+        let state = s.answers.finish(turn, &s.deps);
+        s.respond(state);
+        assert!(matches!(
+            overlay.0.lock().unwrap().last(),
+            Some(PillState::Answer { text }) if text == "Rust checks ownership."
+        ));
+    }
+    {
+        let calls = first.0.lock().unwrap();
+        let history: Vec<_> = calls[1][1..].iter().map(|m| m.content.as_deref()).collect();
+        assert_eq!(history, [Some(question), Some("Rust checks ownership."), Some("Why?")]);
+    }
+    let second = Arc::new(Provider::default());
+    *s.deps.model.write().unwrap() = Some(second.clone());
+    s.route_speech("What is a mutex?".into());
+    assert!(s.answers.busy());
+    let turn = s.answers.next().await;
+    s.answers.finish(turn, &s.deps);
+    assert_eq!(second.0.lock().unwrap()[0].len(), 2);
+    s.route_speech("Explain that further".into());
+    assert!(s.answers.busy());
+    s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    assert!(!s.answers.busy());
+}
+
+#[test]
+fn an_active_mic_owns_the_pill_across_selection_task_end_and_new_approval() {
+    let overlay = Arc::new(Display::default());
+    let mut session = session(overlay.clone(), HistoryStore::default_store());
     let _one = attach(&mut session.tasks, "one");
     let _two = attach(&mut session.tasks, "two");
     session.command(SteerTask(1));
@@ -246,6 +340,86 @@ fn an_active_mic_owns_the_pill_across_selection_task_end_and_new_approval() {
     assert_eq!(decision.try_recv(), Ok(false));
 }
 
+#[test]
+fn voice_failures_save_only_the_stage_and_advice_even_after_recognition() {
+    let path = std::env::temp_dir().join(format!("{}.jsonl", HistoryEntry::new_id()));
+    let overlay = Arc::new(Display::default());
+    let mut session = session(overlay.clone(), HistoryStore::at(&path));
+    let _worker = attach(&mut session.tasks, "secret task");
+    session.deps.settings.write().unwrap().max_tasks = 1;
+    let private = || Error::with_fix("secret field value", "secret device path");
+    for failure in [
+        Failure::Activation(private()),
+        Failure::Access(private()),
+        Failure::Field(private()),
+        Failure::Recognition(private()),
+    ] {
+        session.command(SteerTask(1));
+        session.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+        session.input(mic::Input::Update(VoiceUpdate::Partial(
+            "secret words".into(),
+        )));
+        session.input(mic::Input::Final(Err(failure)));
+    }
+
+    session.command(SteerTask(1));
+    session.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    session.input(mic::Input::Final(Ok((
+        mic::Route::Task(WindowContext {
+            title: "secret title".into(),
+            process_name: "secret app".into(),
+            ..WindowContext::unknown()
+        }),
+        StopOutcome::Transcript("secret speech".into()),
+    ))));
+    assert!(matches!(
+        overlay.0.lock().unwrap().last(),
+        Some(PillState::Error { message }) if message.contains("stop a task")
+    ));
+    let entries = session.deps.history.list();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(entries.len(), 5);
+    assert!(entries[0].summary.contains("Task limit"));
+    assert!(entries[1].summary.contains("Transcription"));
+    assert!(entries[2].summary.contains("text box"));
+    assert!(entries[3].summary.contains("allowed app"));
+    assert!(entries[4].summary.contains("microphone"));
+    for entry in entries {
+        assert_eq!(entry.status, "error");
+        assert!(entry.transcript.is_empty() && entry.target_window.is_empty());
+        assert!(entry.first_action_ms.is_none());
+        assert!(!serde_json::to_string(&entry).unwrap().contains("secret"));
+    }
+}
+
+#[tokio::test]
+async fn a_fast_denial_waits_for_a_confirmed_modifier_not_a_discarded_chord() {
+    let path = std::env::temp_dir().join(format!("{}.jsonl", HistoryEntry::new_id()));
+    let mut session = session(Arc::new(Display::default()), HistoryStore::at(&path));
+    let _worker = attach(&mut session.tasks, "one");
+    session.command(SteerTask(1));
+    session.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    let denial = || mic::Input::Final(Err(Failure::Access(Error::new("protected"))));
+    session.input(denial());
+    session.hotkey(HotkeyEvent::Discard(Talk::Agent), None);
+    assert!(!path.exists());
+    assert!(session.notice.is_none());
+
+    session.command(SteerTask(1));
+    session.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    session.input(denial());
+    session.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+    while session.mic.busy() {
+        let event = session.mic.next().await;
+        session.input(event);
+    }
+    let entries = session.deps.history.list();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].summary.contains("Routing"));
+    assert!(session.notice.is_some());
+}
+
 #[tokio::test]
 async fn interrupted_runs_keep_their_own_steps_and_artifacts_even_if_a_worker_exits() {
     let mut tasks = Tasks::default();
@@ -281,7 +455,7 @@ async fn interrupted_runs_keep_their_own_steps_and_artifacts_even_if_a_worker_ex
         .send(RunEvent::Finished {
             outcome: RunOutcome::Cancelled,
             steps: vec!["inspect".into()],
-            first_action: Some(Instant::now()),
+            first_action: Some(tasks.live[1].started_at + Duration::from_millis(37)),
         })
         .unwrap();
     let path = std::env::temp_dir().join(format!(
@@ -306,6 +480,8 @@ async fn interrupted_runs_keep_their_own_steps_and_artifacts_even_if_a_worker_ex
     assert_eq!(entries[0].artifacts.console_errors, ["first only"]);
     assert_eq!(entries[1].transcript, "two");
     assert_eq!(entries[1].status, "cancelled");
+    assert_eq!(entries[0].first_action_ms, None);
+    assert_eq!(entries[1].first_action_ms, Some(37));
     assert_eq!(entries[1].steps, ["inspect"]);
     assert_eq!(entries[1].artifacts.console_errors, ["second only"]);
 }

@@ -46,12 +46,18 @@ pub enum StopOutcome {
     NoSpeech,
 }
 
-/// Live events emitted while recording so the pill can animate its holo
-/// shimmer with voice amplitude and stream partial words in real time.
+pub const VOICE_BANDS: usize = 27;
+
+/// Local display levels, low to high frequency. No samples or phase data.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VoiceLevel {
+    pub amplitude: f32,
+    pub bands: [u8; VOICE_BANDS],
+}
+
 #[derive(Debug, Clone)]
 pub enum VoiceUpdate {
-    /// Smoothed microphone amplitude in `[0.0, 1.0]`.
-    Level(f32),
+    Level(VoiceLevel),
     /// Latest live transcript (`committed` + `tentative`).
     Partial(String),
 }
@@ -314,22 +320,12 @@ pub(crate) fn classify_transcript(text: &str) -> StopOutcome {
     }
 }
 
-pub(crate) fn compute_rms(samples: &[f32]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum: f32 = samples.iter().map(|s| s * s).sum();
-    (sum / samples.len() as f32).sqrt()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn rms_and_classification() {
-        assert_eq!(compute_rms(&[]), 0.0);
-        assert!((compute_rms(&[0.5, -0.5, 0.5, -0.5]) - 0.5).abs() < 1e-6);
+    fn transcript_classification() {
         assert_eq!(classify_transcript("  \n "), StopOutcome::NoSpeech);
         assert_eq!(
             classify_transcript(" check console errors "),

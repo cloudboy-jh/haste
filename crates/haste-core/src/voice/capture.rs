@@ -1,7 +1,7 @@
 //! CPAL only publishes raw packets. The mic thread converts them, independently
 //! of the (occasionally much slower) native decoder on the STT thread.
 
-use super::{compute_rms, VoiceUpdate, START_TIMEOUT, TARGET_SAMPLE_RATE};
+use super::{VoiceLevel, VoiceUpdate, START_TIMEOUT, TARGET_SAMPLE_RATE};
 use crate::error::{Error, Result};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{ErrorKind, SampleFormat};
@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use transcribe_cpp::CancelToken;
 
 mod activity;
+mod spectrum;
 pub(super) use activity::SpeechActivity;
 
 const CHUNK: usize = TARGET_SAMPLE_RATE as usize * 80 / 1000;
@@ -30,7 +31,7 @@ const PREVIEW: Duration = Duration::from_secs(10);
 pub fn preview_microphone(
     preferred: Option<String>,
     avoid_bluetooth: bool,
-    level: impl FnMut(f32) + Send,
+    level: impl FnMut(VoiceLevel) + Send,
     stop: std_mpsc::Receiver<()>,
 ) -> Result<()> {
     let deadline = Instant::now() + PREVIEW;
@@ -42,7 +43,11 @@ pub fn preview_microphone(
     if stopped() || Instant::now() >= deadline {
         return Ok(());
     }
-    let (input, errors, mut audio) = Audio::new(mic.config.channels as usize, mic.format);
+    let (input, errors, mut audio) = Audio::new(
+        mic.config.channels as usize,
+        mic.format,
+        mic.config.sample_rate,
+    );
     let _stream = mic.open(input, errors, &mut audio)?;
     audio.last_packet = Instant::now();
     audio.preview(level, &stop, deadline)
@@ -221,7 +226,7 @@ impl Recorder {
         if self.cancel.is_cancelled() {
             return Ok(0);
         }
-        let (input, errors, mut audio) = Audio::new(channels, format);
+        let (input, errors, mut audio) = Audio::new(channels, format, rate);
         let mut resampler = Resampler::new(rate, samples);
         let level = |value| {
             let _ = self.updates.send(VoiceUpdate::Level(value));
@@ -345,15 +350,14 @@ struct Audio {
     format: SampleFormat,
     channels: usize,
     mono: Vec<f32>,
-    level: f32,
-    last_level: Instant,
+    spectrum: spectrum::Spectrum,
     last_packet: Instant,
     name: String,
     received: bool,
 }
 
 impl Audio {
-    fn new(channels: usize, format: SampleFormat) -> (Input, StreamErrors, Self) {
+    fn new(channels: usize, format: SampleFormat, rate: u32) -> (Input, StreamErrors, Self) {
         let queue = Arc::new(Queue {
             packets: (0..PACKETS)
                 .map(|_| Packet {
@@ -386,8 +390,7 @@ impl Audio {
             format,
             channels,
             mono: Vec::with_capacity(frames),
-            level: 0.0,
-            last_level: Instant::now(),
+            spectrum: spectrum::Spectrum::new(rate),
             last_packet: Instant::now(),
             name: String::new(),
             received: false,
@@ -397,7 +400,7 @@ impl Audio {
 
     fn preview(
         &mut self,
-        mut level: impl FnMut(f32),
+        mut level: impl FnMut(VoiceLevel),
         stop: &std_mpsc::Receiver<()>,
         deadline: Instant,
     ) -> Result<()> {
@@ -447,7 +450,7 @@ impl Audio {
     fn drain(
         &mut self,
         mut resampler: Option<&mut Resampler<'_>>,
-        mut on_level: impl FnMut(f32),
+        mut on_level: impl FnMut(VoiceLevel),
     ) -> Result<()> {
         self.check_errors()?;
         for _ in 0..PACKETS {
@@ -463,7 +466,7 @@ impl Audio {
                 if let Some(resampler) = &mut resampler {
                     resampler.end_segment()?;
                 }
-                self.level = 0.0;
+                self.spectrum.reset();
                 self.generation = generation;
             }
             let data = &slot.data[..len];
@@ -492,19 +495,13 @@ impl Audio {
 
             self.last_packet = Instant::now();
             self.received = true;
-            let rms = compute_rms(&self.mono);
-            if !rms.is_finite() {
+            if self.mono.iter().any(|sample| !sample.is_finite()) {
                 return Err(Error::with_fix(
                     "Microphone returned invalid audio samples",
                     "reconnect it or select another input in Settings",
                 ));
             }
-            let level = (rms * 6.5).clamp(0.0, 1.0);
-            self.level = self.level * 0.55 + level * 0.45;
-            if self.last_packet.duration_since(self.last_level) >= Duration::from_millis(33) {
-                self.last_level = self.last_packet;
-                on_level(self.level);
-            }
+            self.spectrum.push(&self.mono, &mut on_level);
             if let Some(resampler) = &mut resampler {
                 resampler.push(&self.mono)?;
             }

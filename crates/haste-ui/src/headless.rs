@@ -8,6 +8,7 @@
 use crate::cursor::{CursorPainter, CursorUniforms};
 use crate::holo_painter::HoloPainter;
 use crate::pill::{pill_view, PillCallbacks, PillOverlayState, HOLO_EFFECT_MARK};
+use crate::preview::example_level;
 use crate::settings::{view as settings_view, SettingsState, Tab, UiActions, WINDOW_SIZE};
 use haste_core::auth::chatgpt::{ChatGptSession, MANAGE_USAGE_URL, PLAN_SCOPE};
 use haste_core::error::{Error, Result};
@@ -23,7 +24,7 @@ fn format() -> rune::wgpu::TextureFormat {
 }
 
 fn new_text_system() -> TextSystem {
-    TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES)
+    TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES)
 }
 fn render_pill_png(
     gpu: &Gpu,
@@ -34,11 +35,25 @@ fn render_pill_png(
     env: Env,
 ) -> Result<()> {
     state.settle_geometry();
-    if matches!(state.state, PillState::Listening { .. }) {
+    if matches!(state.state, PillState::Listening { .. } | PillState::Thinking) {
         // Same elapsed time for every level, using the live response curve.
         state.advance(1.65, false);
     }
-    let size = state.surface_size();
+    let initial = state.surface_size();
+    let mut rt = Runtime::with_text(state, pill_view, initial, env, new_text_system());
+    rt.set_srgb_blend(true);
+    rt.settle_all();
+    rt.frame(0.0);
+    // Rune delivers the wrapped text layout to the observer on the next turn.
+    if initial.1 > crate::pill::PILL_SURFACE.1 {
+        rt.frame(1.0 / 60.0);
+    }
+    let size = rt.state.surface_size();
+    if size != initial {
+        rt.set_viewport(size, env.scale);
+        rt.settle_all();
+        rt.frame(0.0);
+    }
     let scale = env.scale;
     let (w, h) = (
         (size.0 * scale).round() as u32,
@@ -51,11 +66,6 @@ fn render_pill_png(
     } else {
         [0.94, 0.95, 0.97, 1.0]
     };
-    let mut rt = Runtime::with_text(state, pill_view, size, env, new_text_system());
-    rt.set_srgb_blend(true);
-    rt.settle_all();
-    rt.frame(0.0);
-
     let uniforms = rt.state.uniforms(size, scale);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     renderer.prepare(
@@ -337,6 +347,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                 ..Default::default()
             },
         );
+        st.set_tasks(crate::preview::approval_tasks(&pill_state));
         st.set_pill_state(pill_state);
         st.phase = phase;
         let path = out_dir.join(file);
@@ -344,11 +355,62 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         written.push(path);
     }
 
-    use ListeningStyle::{Both, Holofilm, Transcript};
+    for (file, scale, dark, hover, menu) in [
+        ("pill-idle-125.png", 1.25, true, false, false),
+        ("pill-idle-150.png", 1.5, false, false, false),
+        ("pill-hover.png", 1.5, true, true, false),
+        ("pill-menu.png", 1.0, true, false, true),
+        ("pill-menu-150.png", 1.5, false, false, true),
+    ] {
+        let mut st = PillOverlayState::new(true, PillCallbacks::default());
+        if hover {
+            st.hover_at(72.0);
+        }
+        if menu {
+            st.expand(true);
+        }
+        let path = out_dir.join(file);
+        render_pill_png(&gpu, &mut renderer, &holo, &path, st, Env::new(dark, scale))?;
+        written.push(path);
+    }
+
+    for (file, state, expanded) in [
+        ("pill-reply.png", crate::preview::example_reply(), false),
+        ("pill-answer.png", crate::preview::example_answer(), false),
+        (
+            "pill-answer-expanded.png",
+            crate::preview::example_answer(),
+            true,
+        ),
+        ("pill-discover.png", PillState::Discover, true),
+        ("pill-error-details.png", PillState::Error {
+            message: "Could not reach Chrome.\nCheck the Haste Tabs connection in Automation.".into(),
+        }, true),
+    ] {
+        let mut st = PillOverlayState::new(false, PillCallbacks::default());
+        st.set_pill_state(state);
+        st.expand(expanded);
+        let path = out_dir.join(file);
+        render_pill_png(&gpu, &mut renderer, &holo, &path, st, desktop)?;
+        written.push(path);
+    }
+
+    for (file, scale, dark) in [
+        ("pill-discover-125.png", 1.25, true),
+        ("pill-discover-150.png", 1.5, false),
+    ] {
+        let mut st = PillOverlayState::new(false, PillCallbacks::default());
+        st.set_pill_state(PillState::Discover);
+        let path = out_dir.join(file);
+        render_pill_png(&gpu, &mut renderer, &holo, &path, st, Env::new(dark, scale))?;
+        written.push(path);
+    }
+
+    use ListeningStyle::{Both, Matrix, Transcript};
     for (file, style, level, reduced, locked, env) in [
         (
             "pill-listening-silence.png",
-            Holofilm,
+            Matrix,
             0.0,
             false,
             false,
@@ -356,16 +418,16 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         ),
         (
             "pill-listening-quiet.png",
-            Holofilm,
+            Matrix,
             0.12,
             false,
             false,
             desktop,
         ),
-        ("pill-listening.png", Holofilm, 0.48, false, false, desktop),
+        ("pill-listening.png", Matrix, 0.48, false, false, desktop),
         (
             "pill-listening-light.png",
-            Holofilm,
+            Matrix,
             0.48,
             false,
             false,
@@ -373,7 +435,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         ),
         (
             "pill-listening-125.png",
-            Holofilm,
+            Matrix,
             0.48,
             false,
             false,
@@ -381,7 +443,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         ),
         (
             "pill-listening-light-125.png",
-            Holofilm,
+            Matrix,
             0.48,
             false,
             false,
@@ -389,7 +451,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         ),
         (
             "pill-listening-dark-150.png",
-            Holofilm,
+            Matrix,
             0.48,
             false,
             false,
@@ -397,7 +459,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         ),
         (
             "pill-listening-150.png",
-            Holofilm,
+            Matrix,
             0.48,
             false,
             false,
@@ -405,7 +467,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         ),
         (
             "pill-listening-loud.png",
-            Holofilm,
+            Matrix,
             1.0,
             false,
             false,
@@ -413,7 +475,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         ),
         (
             "pill-listening-reduced.png",
-            Holofilm,
+            Matrix,
             0.48,
             true,
             false,
@@ -428,7 +490,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
             false,
             desktop,
         ),
-        ("pill-locked.png", Holofilm, 0.48, false, true, desktop),
+        ("pill-locked.png", Matrix, 0.48, false, true, desktop),
     ] {
         let mut st = PillOverlayState::new(false, PillCallbacks::default());
         st.listening = style;
@@ -437,7 +499,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
             locked,
             partial: "Reproduce the checkout bug in Chrome and grab console errors".into(),
         });
-        st.voice_level = level;
+        st.voice_level = example_level(level);
         let path = out_dir.join(file);
         render_pill_png(&gpu, &mut renderer, &holo, &path, st, env)?;
         written.push(path);
@@ -483,7 +545,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                 partial: "The fix is ready to review. Please check the payment flow on mobile."
                     .into(),
             });
-            st.voice_level = 0.76;
+            st.voice_level = example_level(0.76);
         } else {
             st.set_pill_state(PillState::ToolRunning {
                 tool: "cdp_logs".into(),
@@ -546,8 +608,8 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 #[test]
-#[ignore = "requires a GPU; set HASTE_FLOW_FRAMES to export the native motion preview"]
-fn speech_never_opens_a_gap_in_the_chrome() {
+#[ignore = "requires a GPU"]
+fn speech_lights_both_halves_of_the_matrix_without_touching_the_hare_or_shell() {
     let gpu = Gpu::headless();
     let mut renderer = Renderer::new(&gpu.device, format());
     renderer.set_srgb_blend(true);
@@ -579,36 +641,26 @@ fn speech_never_opens_a_gap_in_the_chrome() {
         &rt.instances,
         (w, h),
     );
-    let out = std::env::var_os("HASTE_FLOW_FRAMES").map(PathBuf::from);
-    if let Some(dir) = &out {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    // Compare alpha, not luminance: a dark reflection must still be solid metal.
-    let mut silhouette = Vec::new();
-    for frame in 0..150 {
-        rt.state.voice_level = [0.0, 0.12, 0.48, 1.0, 0.0][frame / 30];
-        rt.state.advance(1.0 / 30.0, false);
-        holo.write_uniforms(&gpu.queue, &rt.state.uniforms(size, 1.0));
-        let pixels = draw_pill(&gpu, &renderer, &holo, &target, [0.0; 4]);
-        let alpha = pixels.iter().skip(3).step_by(4).copied();
-        if frame == 0 {
-            silhouette.extend(alpha);
-            for row in silhouette
-                .chunks_exact(w as usize)
-                .skip(h as usize / 2 - 19)
-                .take(38)
-            {
-                let center = w as usize / 2;
-                assert!(row[center - 65..center + 65].iter().all(|&a| a == 255));
-            }
-        } else {
-            assert!(
-                alpha.eq(silhouette.iter().copied()),
-                "silhouette changed at {frame}"
-            );
+    let render = |state: &PillOverlayState| {
+        holo.write_uniforms(&gpu.queue, &state.uniforms(size, 1.0));
+        draw_pill(&gpu, &renderer, &holo, &target, [0.0; 4])
+    };
+    let silent = render(&rt.state);
+    rt.state.voice_level = example_level(1.0);
+    rt.state.advance(0.04, false);
+    let loud = render(&rt.state);
+    let mut lit = [0; 2];
+    for (i, (a, b)) in silent.chunks_exact(4).zip(loud.chunks_exact(4)).enumerate() {
+        assert_eq!(a[3], b[3], "speech changed the silhouette");
+        if a == b {
+            continue;
         }
-        if let Some(dir) = &out {
-            write_png(&dir.join(format!("{frame:03}.png")), w, h, &pixels).unwrap();
+        let x = (i % w as usize) as i32 - w as i32 / 2;
+        let y = (i / w as usize) as i32 - h as i32 / 2;
+        assert!((-40..68).contains(&x) && (-14..14).contains(&y), "spill at {x},{y}");
+        if !(-2..2).contains(&y) && b[1] > a[1].saturating_add(40) {
+            lit[usize::from(y >= 0)] += 1;
         }
     }
+    assert!(lit.iter().all(|&n| n > 60), "missing voice response: {lit:?}");
 }

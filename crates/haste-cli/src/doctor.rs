@@ -6,7 +6,7 @@ use haste_core::auth::chatgpt::ChatGptSession;
 use haste_core::auth::keychain;
 use haste_core::compi::CompiClient;
 use haste_core::error::{Error, Result};
-use haste_core::hotkey::{parse_chord, Hotkeys};
+use haste_core::hotkey::Hotkeys;
 use haste_core::storage::Settings;
 use haste_core::voice::{
     list_microphones, model_status, selected_microphone, ENGINE_NAME, ENGINE_VERSION,
@@ -211,27 +211,22 @@ fn check_hotkeys(settings: &Settings) -> Check {
         line: String::new(),
         value: Value::Null,
     };
-    let (talk, kill) = match (
-        parse_chord(&settings.talk_hotkey),
-        parse_chord(&settings.kill_hotkey),
-    ) {
-        (Ok(talk), Ok(kill)) => (talk, kill),
-        _ => {
-            check.line = "could not parse configured chords".to_string();
-            check.value = json!({"error": check.line});
-            return check;
-        }
-    };
-    match Hotkeys::spawn(&talk, &kill) {
+    match Hotkeys::spawn_configured(settings) {
         Ok((hotkeys, _rx)) => {
             drop(hotkeys);
             check.ok = true;
-            check.line = format!("{} and {} are free", talk.label(), kill.label());
-            check.value = json!({"talk": talk.label(), "kill": kill.label(), "available": true});
+            check.line = "All configured shortcuts are available".into();
+            check.value = json!({
+                "talk": settings.talk_hotkey,
+                "command": settings.command_hotkey(),
+                "dictation": settings.dictation_hotkey,
+                "kill": settings.kill_hotkey,
+                "available": true,
+            });
         }
         Err(e) => {
             check.line = e.message.clone();
-            check.value = json!({"talk": talk.label(), "kill": kill.label(), "error": e.message});
+            check.value = json!({"talk": settings.talk_hotkey, "kill": settings.kill_hotkey, "error": e.message});
         }
     }
     check

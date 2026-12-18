@@ -22,7 +22,7 @@ enum Intent {
 fn intent(key: Talk, editable: bool, reply: Option<tasks::Reply>) -> Result<Intent> {
     match key {
         Talk::Dictation | Talk::Smart if editable => Ok(Intent::Dictate),
-        Talk::Dictation => Err(Error::new("Select an editable field before dictating.")),
+        Talk::Dictation => Err(Error::new("Click in a text box before dictating.")),
         Talk::Smart => Ok(Intent::Task),
         Talk::Agent => Ok(reply.map_or(Intent::Task, Intent::Reply)),
     }
@@ -35,9 +35,11 @@ fn resolve(
     probe: impl FnOnce() -> Result<Option<dictation::Target>>,
     current: impl Fn() -> Result<Option<context::Press>>,
     window: impl FnOnce() -> WindowContext,
-) -> Result<Route> {
-    let changed = || Error::new("Focus changed. Start again in the intended field.");
-    let now = current()?;
+) -> Result<Route, Failure> {
+    let changed =
+        || Error::new("The text box changed. Click where you want to dictate and try again.");
+    let unverified = || Failure::Field(Error::new("Click in a plain text box and try again."));
+    let now = current().map_err(Failure::Access)?;
     // A null foreground can be a handoff. Check an emerging editor for
     // safety, but it was never authorized to receive this dictation.
     let candidate = match key {
@@ -52,21 +54,21 @@ fn resolve(
             context::Focus::Control(0) | context::Focus::Caret(0)
         ) || (p.pid == std::process::id() && matches!(p.focus, context::Focus::Caret(_)))
     }) {
-        return Err(Error::new("Cannot verify the focused text field."));
+        return Err(unverified());
     }
     let destination = if let Some(candidate) = candidate.filter(|p| p.pid != std::process::id()) {
         // A negative probe in a different window says nothing about the
         // original field. Never turn a lost edit into a task or a spoken yes.
         if now != Some(candidate) {
-            return Err(changed());
+            return Err(Failure::Field(changed()));
         }
         // Don't let a background mutation slip between the snapshot and
         // reservation. A busy non-editor can still originate a command.
         let reservation = control::reserve(candidate.pid);
-        let target = probe()?;
+        let target = probe().map_err(Failure::Field)?;
         if let Some(target) = target {
             if press != Some(candidate) || !target.matches_press(candidate) {
-                return Err(changed());
+                return Err(Failure::Field(changed()));
             }
             // Only a positively identified, permitted field can reach this
             // path. Finish recognition for Paste Last if the edit was lost.
@@ -76,18 +78,18 @@ fn resolve(
             };
             Some((target, reservation))
         } else {
-            if current()? != now {
-                return Err(changed());
+            if current().map_err(Failure::Access)? != now {
+                return Err(Failure::Field(changed()));
             }
             if matches!(candidate.focus, context::Focus::Caret(_)) {
-                return Err(Error::new("Cannot verify the focused text field."));
+                return Err(unverified());
             }
             None
         }
     } else {
         None
     };
-    match intent(key, destination.is_some(), reply)? {
+    match intent(key, destination.is_some(), reply).map_err(Failure::Field)? {
         Intent::Dictate => {
             let (target, reservation) = destination.unwrap();
             Ok(match reservation {
@@ -108,39 +110,54 @@ fn resolve(
 /// a window which happens to appear later a dictation destination.
 fn route(
     key: Talk,
-    settings: &Settings,
+    settings: &Arc<RwLock<Settings>>,
     reply: Option<tasks::Reply>,
     activity: Option<mpsc::Sender<()>>,
-) -> BoxFuture<'static, Result<Route>> {
-    // Explicit steering is already bound to its task. Check privacy when
-    // recording starts, without reading any unrelated title or focused field.
-    let steering = reply.filter(|_| key == Talk::Agent);
-    let press = steering.is_none().then(context::voice_press);
-    #[cfg(windows)]
-    let pointer_display = crate::workspace::display_for(std::ptr::null_mut(), true);
-    #[cfg(target_os = "macos")]
-    let pointer_display = crate::workspace::pointer_display();
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let pointer_display = None;
-    let settings = settings.clone();
+) -> BoxFuture<'static, Result<Route, Failure>> {
+    // Commands need an authorized app, never a focused control, even on a
+    // second foreground check or an explicitly armed voice reply.
+    let read_press = match key {
+        Talk::Agent => context::command_press,
+        Talk::Smart | Talk::Dictation => context::voice_press,
+    };
+    let steering = key == Talk::Agent && reply.is_some();
+    let press = (!steering).then(read_press);
+    let pointer_display = if steering || key == Talk::Dictation {
+        None
+    } else {
+        #[cfg(windows)]
+        let display = crate::workspace::display_for(std::ptr::null_mut(), true);
+        #[cfg(target_os = "macos")]
+        let display = crate::workspace::pointer_display();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let display = None;
+        display
+    };
+    let excluded = settings.read().unwrap().excluded_apps.clone();
+    let settings = Arc::clone(settings);
     Box::pin(async move {
-        let press = press.unwrap_or_else(context::voice_press)?;
+        let press = press.unwrap_or_else(read_press).map_err(Failure::Access)?;
         if press.is_none() {
             tokio::time::sleep(context::HANDOFF).await;
         }
         tokio::task::spawn_blocking(move || {
             // A discarded modifier can outlive its caller inside a UIA provider.
             let _activity = activity;
-            let authorized = context::authorize(press, &settings.excluded_apps)?;
+            let authorized = context::authorize(press, &excluded).map_err(Failure::Access)?;
             let mut route = resolve(
                 key,
                 reply,
                 press,
-                || dictation::capture(&settings),
                 || {
-                    let current = context::voice_press()?;
+                    // Only field probes need the full settings. Release the
+                    // lock before calling a potentially slow editor provider.
+                    let snapshot = settings.read().unwrap().clone();
+                    dictation::capture(&snapshot)
+                },
+                || {
+                    let current = read_press()?;
                     if current != press {
-                        context::authorize(current, &settings.excluded_apps)?;
+                        context::authorize(current, &excluded)?;
                     }
                     Ok(current)
                 },
@@ -152,9 +169,11 @@ fn route(
             Ok(route)
         })
         .await
-        .map_err(|_| Error::new("Could not check the focused field"))?
+        .map_err(|_| Failure::Access(Error::new("Could not check the active app.")))?
     })
 }
+
+type CaptureResult = Result<(Route, StopOutcome), Failure>;
 
 struct Capture {
     key: Talk,
@@ -166,7 +185,8 @@ struct Capture {
     sent_at: Option<Instant>,
     submit: Option<oneshot::Sender<Instant>>,
     updates: mpsc::UnboundedReceiver<VoiceUpdate>,
-    result: BoxFuture<'static, Result<(Route, StopOutcome)>>,
+    result: BoxFuture<'static, CaptureResult>,
+    provisional_failure: Option<Failure>,
 }
 
 impl Capture {
@@ -180,15 +200,17 @@ impl Capture {
 
 pub(super) enum Input {
     Update(VoiceUpdate),
-    Final(Result<(Route, StopOutcome)>),
+    Final(CaptureResult),
+    ConfirmedFailure,
     Released(Result<()>),
-    Delivered(Result<()>),
+    Delivered(Result<(), Failure>),
     DeliveryCancelled,
 }
 
 struct Delivery {
     cancel: CancellationToken,
-    job: JoinHandle<Result<()>>,
+    job: JoinHandle<Result<(), Failure>>,
+    started_at: Instant,
 }
 
 struct Speech {
@@ -217,9 +239,11 @@ impl Mic {
     }
 
     pub(super) fn listening(&self) -> bool {
-        self.capture
-            .as_ref()
-            .is_some_and(|capture| capture.submit.is_some() && capture.provisional_until.is_none())
+        self.capture.as_ref().is_some_and(|capture| {
+            capture.submit.is_some()
+                && capture.provisional_until.is_none()
+                && capture.provisional_failure.is_none()
+        })
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
@@ -231,17 +255,25 @@ impl Mic {
         if let Some(cleanup) = self.cleanup.as_mut() {
             return Input::Released(cleanup.await);
         }
-        if let Some(Delivery { job, cancel }) = self.delivery.as_mut() {
+        if let Some(Delivery { job, cancel, .. }) = self.delivery.as_mut() {
             return Input::Delivered(match job.await {
                 _ if cancel.is_cancelled() => return Input::DeliveryCancelled,
                 Ok(result) => result,
                 Err(e) if e.is_cancelled() => return Input::DeliveryCancelled,
-                Err(_) => Err(Error::new("Dictation ended unexpectedly")),
+                Err(_) => Err(Failure::Delivery(Error::new(
+                    "Dictation stopped. Check the text before trying again.",
+                ))),
             });
         }
         let Some(capture) = &mut self.capture else {
             return pending().await;
         };
+        if capture.provisional_failure.is_some() {
+            if capture.provisional_until.is_some() {
+                return pending().await;
+            }
+            return Input::ConfirmedFailure;
+        }
         tokio::select! {
             biased;
             result = &mut capture.result => Input::Final(result),
@@ -259,11 +291,8 @@ impl Mic {
     ) {
         let started_at = Instant::now();
         let mut machine = Machine::new();
-        let destination = {
-            let settings = deps.settings.read().unwrap();
-            machine.tap_to_talk = settings.tap_to_talk;
-            route(key, &settings, reply, activity)
-        };
+        machine.tap_to_talk = deps.settings.read().unwrap().tap_to_talk;
+        let destination = route(key, &deps.settings, reply, activity);
         machine.on(
             event,
             started_at,
@@ -275,19 +304,32 @@ impl Mic {
         let (tx, updates) = mpsc::unbounded_channel();
         let (submit, release) = oneshot::channel::<Instant>();
         let result = Box::pin(async move {
+            // Both clocks start at the press, not when the other branch
+            // finishes. In particular, never charge speech time to routing.
+            let routing = async {
+                let result = destination.await;
+                let metric = match key {
+                    Talk::Agent => Metric::CommandRouting,
+                    Talk::Smart => Metric::SmartRouting,
+                    Talk::Dictation => Metric::DictationRouting,
+                };
+                timing::record_voice(metric, started_at.elapsed(), warm);
+                result
+            };
             let audio = async {
-                voice.start(tx).await?;
+                voice.start(tx).await.map_err(Failure::Activation)?;
+                timing::record_voice(Metric::Activation, started_at.elapsed(), warm);
                 let sent_at = release
                     .await
-                    .map_err(|_| Error::new("Voice gesture ended"))?;
-                let result = voice.stop().await?;
+                    .map_err(|_| Failure::Activation(Error::new("Voice gesture ended")))?;
+                let result = voice.stop().await.map_err(Failure::Recognition)?;
                 if matches!(&result, StopOutcome::Transcript(text) if !text.trim().is_empty()) {
                     // Exclude a slow UIA probe still running in the other branch.
                     timing::record_voice(Metric::Recognition, sent_at.elapsed(), warm);
                 }
                 Ok(result)
             };
-            tokio::try_join!(destination, audio)
+            tokio::try_join!(routing, audio)
         });
         let capture = Capture {
             key,
@@ -303,6 +345,7 @@ impl Mic {
             submit: Some(submit),
             updates,
             result,
+            provisional_failure: None,
         };
         timing::listening_started(started_at, warm);
         deps.overlay.set(capture.listening());
@@ -316,6 +359,12 @@ impl Mic {
         let now = Instant::now();
         if matches!(event, Ev::Up | Ev::Timer) {
             capture.provisional_until = None;
+        }
+        if capture.provisional_failure.is_some() {
+            if event == Ev::Discard {
+                self.capture = None;
+            }
+            return;
         }
         let actions = capture.machine.on(event, now, false, false);
         if capture.machine.mode == Mode::TapPending && event == Ev::Up {
@@ -333,7 +382,7 @@ impl Mic {
                         let _ = submit.send(sent_at);
                     }
                     capture.updates.close();
-                    deps.overlay.set_level(0.0);
+                    deps.overlay.set_level(Default::default());
                     deps.overlay.set(PillState::Thinking);
                 }
                 Act::DiscardRecording => {
@@ -346,9 +395,11 @@ impl Mic {
     }
 
     fn discard(&mut self, deps: &SessionDeps) {
-        if self.capture.take().is_some() {
-            deps.overlay.set_level(0.0);
-            self.release(deps);
+        if let Some(capture) = self.capture.take() {
+            deps.overlay.set_level(Default::default());
+            if capture.provisional_failure.is_none() {
+                self.release(deps);
+            }
         }
     }
 
@@ -368,50 +419,48 @@ impl Mic {
         }
     }
 
-    fn paste(&mut self, deps: &SessionDeps, activity: Option<mpsc::Sender<()>>) -> Result<()> {
+    fn paste(
+        &mut self,
+        deps: &SessionDeps,
+        activity: Option<mpsc::Sender<()>>,
+        started_at: Instant,
+    ) -> Result<(), Failure> {
         if self.owns_pill() {
             return Ok(());
         }
-        let text = dictation::last()?;
+        let text = dictation::last().ok_or(Failure::NothingToPaste)?;
         // Sample the press here, not later on an arbitrary executor thread.
-        let target = route(
-            Talk::Dictation,
-            &deps.settings.read().unwrap(),
-            None,
-            activity,
-        );
+        let target = route(Talk::Dictation, &deps.settings, None, activity);
         deps.overlay.set(PillState::Thinking);
-        self.deliver(deps, target, text, None);
+        self.deliver(deps, target, text, None, started_at);
         Ok(())
     }
 
     fn deliver(
         &mut self,
         deps: &SessionDeps,
-        destination: impl Future<Output = Result<Route>> + Send + 'static,
+        destination: impl Future<Output = Result<Route, Failure>> + Send + 'static,
         text: Arc<str>,
         speech: Option<Speech>,
+        started_at: Instant,
     ) {
         let settings = deps.settings.read().unwrap().clone();
         let cancel = CancellationToken::new();
         let token = cancel.clone();
         let job = tokio::spawn(async move {
-            let result = async {
-                let route = tokio::select! {
-                    biased;
-                    _ = token.cancelled() => return Err(Error::new("Dictation cancelled")),
-                    route = destination => route?,
-                };
-                let (target, _reservation) = match route {
-                    Route::Dictate(target, reservation) => (target, reservation),
-                    Route::Recover(error) => return Err(error),
-                    Route::Reply(_) | Route::Task(_) => unreachable!(),
-                };
-                target.insert(&text, &settings, token).await
-            }
-            .await;
+            let route = tokio::select! {
+                biased;
+                _ = token.cancelled() => return Ok(()),
+                route = destination => route?,
+            };
+            let result = match route {
+                Route::Dictate(target, _reservation) => target.insert(&text, &settings, token).await,
+                Route::Recover(error) => Err(error),
+                Route::Reply(_) | Route::Task(_) => unreachable!(),
+            };
             if let Some(speech) = speech {
-                let inserted = result.map_err(|e| dictation::retry(e, &settings))?;
+                let inserted =
+                    result.map_err(|e| Failure::Delivery(dictation::retry(e, &settings)))?;
                 timing::record_voice(Metric::Insertion, speech.sent_at.elapsed(), speech.warm);
                 if settings.statistics {
                     crate::events::dictation(
@@ -420,11 +469,15 @@ impl Mic {
                     );
                 }
             } else {
-                result?;
+                result.map_err(Failure::Delivery)?;
             }
             Ok(())
         });
-        self.delivery = Some(Delivery { cancel, job });
+        self.delivery = Some(Delivery {
+            cancel,
+            job,
+            started_at,
+        });
     }
 }
 
@@ -433,9 +486,10 @@ impl Session {
         let (key, edge) = match hotkey {
             HotkeyEvent::Kill => return self.kill(),
             HotkeyEvent::PasteLast => {
-                self.notice = None;
-                if let Err(error) = self.mic.paste(&self.deps, activity) {
-                    self.error(error);
+                self.interrupt_answer();
+                let started_at = Instant::now();
+                if let Err(error) = self.mic.paste(&self.deps, activity, started_at) {
+                    self.error(error, started_at);
                 }
                 return;
             }
@@ -452,7 +506,7 @@ impl Session {
                 }
             }
         } else if self.mic.delivery.is_none() && matches!(edge, Ev::Down | Ev::SoloDown) {
-            self.notice = None;
+            self.interrupt_answer();
             // A pending prompt belongs to its explicitly armed Agent shortcut.
             // Even a cancelled Smart gesture must leave that binding intact.
             let reply = if key == Talk::Agent {
@@ -500,18 +554,22 @@ impl Session {
                 self.project(None);
             }
             Input::Delivered(result) => {
-                self.mic.delivery = None;
+                let delivery = self.mic.delivery.take().unwrap();
                 match result {
                     Ok(()) => self.project(Some(PillState::Done {
                         summary: "Inserted".into(),
                         artifacts: Default::default(),
                     })),
-                    Err(e) => self.error(e),
+                    Err(e) => self.error(e, delivery.started_at),
                 }
             }
-            Input::Final(result) => {
+            Input::ConfirmedFailure => {
                 let capture = self.mic.capture.take().unwrap();
-                self.deps.overlay.set_level(0.0);
+                self.error(capture.provisional_failure.unwrap(), capture.started_at);
+            }
+            Input::Final(result) => {
+                let mut capture = self.mic.capture.take().unwrap();
+                self.deps.overlay.set_level(Default::default());
                 let (route, text) = match result {
                     Ok((route, StopOutcome::Transcript(text))) if !text.trim().is_empty() => {
                         (route, text)
@@ -519,7 +577,15 @@ impl Session {
                     Ok(_) => return self.project(None),
                     Err(error) => {
                         self.mic.release(&self.deps);
-                        return self.error(error);
+                        // A fast privacy denial can beat the Tab in Alt+Tab.
+                        // Stop audio immediately, but wait for a real gesture
+                        // before displaying an error or writing History.
+                        if capture.provisional_until.is_some() {
+                            capture.provisional_failure = Some(error);
+                            self.mic.capture = Some(capture);
+                            return;
+                        }
+                        return self.error(error, capture.started_at);
                     }
                 };
                 let sent_at = capture.sent_at.unwrap_or_else(Instant::now);
@@ -527,7 +593,7 @@ impl Session {
                     Route::Dictate(..) | Route::Recover(_) => {
                         let text = match dictation::remember(&text) {
                             Ok(text) => text,
-                            Err(error) => return self.error(error),
+                            Err(error) => return self.error(Failure::Recognition(error), sent_at),
                         };
                         let speech = Speech {
                             sent_at,
@@ -536,11 +602,16 @@ impl Session {
                                 .as_millis() as u64,
                             warm: capture.warm,
                         };
-                        self.mic
-                            .deliver(&self.deps, ready(Ok(route)), text, Some(speech));
+                        self.mic.deliver(
+                            &self.deps,
+                            ready(Ok(route)),
+                            text,
+                            Some(speech),
+                            sent_at,
+                        );
                     }
-                    Route::Task(context) => self.start(text, context, sent_at),
-                    Route::Reply(reply) => self.direct(reply, text),
+                    Route::Task(context) => self.start(text, context, sent_at, Some(capture.warm)),
+                    Route::Reply(reply) => self.direct(reply, text, sent_at),
                 }
             }
         }
@@ -564,7 +635,92 @@ mod tests {
     }
 
     #[test]
-    fn an_unverified_focus_handle_never_starts_a_command() {
+    fn commands_bypass_editor_probes_but_dictation_must_verify_the_field() {
+        for (app, surface, focus) in [
+            ("Compi.exe", Surface::App, Focus::Caret(42)),
+            ("Code.exe", Surface::App, Focus::Control(43)),
+            ("brave.exe", Surface::App, Focus::Control(44)),
+            ("WindowsTerminal.exe", Surface::App, Focus::Caret(45)),
+            ("explorer.exe", Surface::Desktop, Focus::Idle),
+            ("Compi.exe", Surface::App, Focus::Control(0)),
+        ] {
+            let press = Some(origin(surface, focus));
+            let route = resolve(
+                Talk::Agent,
+                None,
+                press,
+                || panic!("commands must never read the editor"),
+                || Ok(press),
+                || WindowContext {
+                    process_name: app.into(),
+                    ..WindowContext::unknown()
+                },
+            );
+            assert!(matches!(route, Ok(Route::Task(ctx)) if ctx.process_name == app));
+            let rejected = resolve(
+                Talk::Dictation,
+                None,
+                press,
+                || Err(Error::new("unsupported editor")),
+                || Ok(press),
+                || panic!("lost dictation cannot become a task"),
+            );
+            assert!(matches!(rejected, Err(Failure::Field(_))));
+        }
+    }
+
+    #[test]
+    fn an_excluded_foreground_blocks_commands_and_replies_without_reading_context() {
+        let press = Some(origin(Surface::App, Focus::Idle));
+        let excluded = ["Compi".into()];
+        let reply = tasks::Reply {
+            id: 3,
+            answering: true,
+        };
+        for key in [Talk::Agent, Talk::Smart, Talk::Dictation] {
+            for app in ["Compi.exe", "CredentialUIBroker.exe"] {
+                for reply in [None, Some(reply)] {
+                    let denied = resolve(
+                        key,
+                        reply,
+                        press,
+                        || panic!("no field inspection"),
+                        || {
+                            crate::agent::gate::check_app(app, &excluded).map_err(Error::new)?;
+                            Ok(press)
+                        },
+                        || panic!("no title capture"),
+                    );
+                    assert!(matches!(denied, Err(Failure::Access(_))));
+                }
+            }
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    #[ignore = "times the current authorized foreground; no microphone, field probe or dispatch"]
+    async fn command_route_latency() {
+        let settings = Arc::new(RwLock::new(Settings::load()));
+        let mut samples = [Duration::ZERO; 21];
+        for elapsed in &mut samples {
+            let start = Instant::now();
+            let route = route(Talk::Agent, &settings, None, None).await.unwrap();
+            *elapsed = start.elapsed();
+            assert!(matches!(route, Route::Task(_)));
+        }
+        let (first, warm) = samples.split_first_mut().unwrap();
+        warm.sort_unstable();
+        eprintln!(
+            "Command routing: first {first:?}, median {:?}, p95 {:?} (n={})",
+            (warm[9] + warm[10]) / 2,
+            warm[18],
+            warm.len()
+        );
+    }
+
+    #[test]
+    fn an_unverified_focus_handle_never_starts_a_smart_command() {
         for focus in [Focus::Control(0), Focus::Caret(0)] {
             let press = Some(origin(Surface::App, focus));
             assert!(resolve(

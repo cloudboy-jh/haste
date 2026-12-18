@@ -1,11 +1,29 @@
 use super::*;
 use haste_core::auth::{chatgpt::MANAGE_USAGE_URL, open_browser};
+use haste_core::hotkey::shortcut_label;
 use haste_core::storage::{ApprovalPolicy, ListeningStyle, ProviderKind};
-use rune::{Color, Cursor, ScrollSpec};
+#[cfg(target_os = "macos")]
+use rune::Cursor;
+use rune::{Color, ScrollSpec};
 use rune_kit::{Button, ButtonVariant, SegmentedControl, Select, SelectOption};
 
-pub(super) fn general(s: &SettingsState, p: Paint) -> El {
+fn shortcut_hint(cfg: &Settings) -> String {
+    let primary = shortcut_label(&cfg.talk_hotkey);
+    let dictate = shortcut_label(&cfg.dictation_hotkey);
+    let gesture = if cfg.tap_to_talk { "Tap" } else { "Hold" };
+    match cfg.activation_behavior {
+        ActivationBehavior::CommandFirst => {
+            format!("{gesture} {primary} for commands or {dictate} to dictate.")
+        }
+        ActivationBehavior::Smart => {
+            format!("{gesture} {primary} for Smart routing or {dictate} to dictate.")
+        }
+    }
+}
+
+pub(super) fn general(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
     let k = p.k;
+    let hint;
     let (status, message, action, color) = if s.preview {
         (
             "Preview mode",
@@ -44,16 +62,8 @@ pub(super) fn general(s: &SettingsState, p: Paint) -> El {
             k.c.text_muted,
         )
     } else {
-        (
-            "Ready",
-            if s.settings.tap_to_talk {
-                "Press the shortcut to start and stop talking."
-            } else {
-                "Hold the shortcut to talk, or double-tap to lock."
-            },
-            el(),
-            Color::srgb(0x75cc98),
-        )
+        hint = shortcut_hint(&s.settings);
+        ("Ready", hint.as_str(), el(), Color::srgb(0x75cc98))
     };
     let dot = el().w(8.0).h(8.0).radius(4.0).fill(color);
     let status = p
@@ -70,10 +80,49 @@ pub(super) fn general(s: &SettingsState, p: Paint) -> El {
             s.save();
         })
         .build(k);
+    let smart = s.settings.activation_behavior == ActivationBehavior::Smart;
+    let behavior = p.select(
+        s,
+        layer,
+        "Activation behavior",
+        Select::options(
+            "activation-behavior",
+            [
+                SelectOption::new("command_first", "Command first"),
+                SelectOption::new("smart", "Smart"),
+            ],
+        ),
+        if smart { "smart" } else { "command_first" },
+        |cfg, v| {
+            cfg.activation_behavior = if v == "smart" {
+                ActivationBehavior::Smart
+            } else {
+                ActivationBehavior::CommandFirst
+            };
+        },
+    );
+    let mut primary = col().child(p.shortcut(s, Binding::Talk));
+    if smart || !s.settings.agent_hotkey.is_empty() {
+        primary = primary.child(
+            col().key("agent-shortcut")
+                .child(p.divider())
+                .child(p.shortcut(s, Binding::Agent)),
+        );
+    }
     let activation = p.group(
         "activation",
         [
-            p.shortcut(s, Binding::Talk),
+            p.item(
+                &SPEECH,
+                "Activation behavior",
+                if smart {
+                    "Use the focused field to choose between dictation and commands."
+                } else {
+                    "The primary shortcut always starts a command, even in a text field."
+                },
+                behavior,
+            ),
+            primary,
             p.item(
                 &HAND,
                 "Shortcut mode",
@@ -84,7 +133,6 @@ pub(super) fn general(s: &SettingsState, p: Paint) -> El {
                 },
                 mode,
             ),
-            p.shortcut(s, Binding::Agent),
             p.shortcut(s, Binding::Dictate),
             p.shortcut(s, Binding::Paste),
             p.shortcut(s, Binding::Stop),
@@ -490,13 +538,13 @@ pub(super) fn appearance(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El
         Select::options(
             "listening-style",
             [
-                SelectOption::new("holofilm", "Holofilm"),
-                SelectOption::new("both", "Holofilm + live transcript"),
+                SelectOption::new("matrix", "Voice matrix"),
+                SelectOption::new("both", "Matrix + live transcript"),
                 SelectOption::new("transcript", "Live transcript"),
             ],
         ),
         match cfg.listening {
-            ListeningStyle::Holofilm => "holofilm",
+            ListeningStyle::Matrix => "matrix",
             ListeningStyle::Both => "both",
             ListeningStyle::Transcript => "transcript",
         },
@@ -504,7 +552,7 @@ pub(super) fn appearance(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El
             cfg.pill.listening = match value {
                 "both" => ListeningStyle::Both,
                 "transcript" => ListeningStyle::Transcript,
-                _ => ListeningStyle::Holofilm,
+                _ => ListeningStyle::Matrix,
             };
         },
     );
@@ -547,14 +595,14 @@ pub(super) fn appearance(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El
             p.switch(
                 &icons::MODELS,
                 "Holographic effects",
-                "Show liquid chrome while listening and an iridescent rim on the pill and cursor.",
+                "Show the voice matrix and an iridescent rim on the pill and cursor.",
                 cfg.holographic,
                 |c| c.pill.holographic ^= true,
             ),
             p.switch(
                 &SPEECH,
                 "Reduce motion",
-                "Keep the chrome still. Speech changes only the light.",
+                "Keep the dots still. Speech changes only their brightness.",
                 cfg.reduce_motion,
                 |c| c.pill.reduce_motion ^= true,
             ),
@@ -573,7 +621,7 @@ pub(super) fn appearance(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El
                 p.item(
                     &SPEECH,
                     "While listening",
-                    "Holofilm responds to your voice without showing words.",
+                    "Show your voice as dots, live words, or both.",
                     style,
                 ),
                 microphone_test(s, p),
@@ -876,6 +924,14 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
             stick_bottom: false,
         });
     let mut selected = None;
+    // Activation and routing errors intentionally carry no transcript.
+    fn title(e: &HistoryEntry) -> &str {
+        if e.transcript.is_empty() {
+            &e.summary
+        } else {
+            &e.transcript
+        }
+    }
     let matches = |e: &&HistoryEntry| {
         query.is_empty()
             || [&e.transcript, &e.summary, &e.target_window]
@@ -902,7 +958,7 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
                 .padding(10.0)
                 .radius(k.radius.md)
                 .role("button")
-                .label(e.transcript.as_str())
+                .label(title(e))
                 .focusable(true)
                 .focus_ring(1.5, -1.0, k.c.border_focus)
                 .hover(k.c.hover)
@@ -911,7 +967,7 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
                     s.selected_history_id = Some(id.clone())
                 })
                 .child(
-                    text(e.transcript.as_str())
+                    text(title(e))
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .truncate(),
@@ -960,7 +1016,11 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
                 let Some(e) = s.history.iter().find(|e| e.id == id) else {
                     return;
                 };
-                let md = e.artifacts.to_markdown(&e.transcript, &e.summary);
+                let md = if e.transcript.is_empty() && e.artifacts.is_empty() {
+                    e.summary.clone()
+                } else {
+                    e.artifacts.to_markdown(&e.transcript, &e.summary)
+                };
                 if send {
                     s.emit(UiAction::SendArtifactToCompi(md));
                 } else {
@@ -990,18 +1050,22 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
                     })),
             )
             .child(
-                text(e.transcript.as_str())
+                text(title(e))
                     .font(k.ty.body_medium)
                     .color(k.c.text_base)
                     .wrap(),
-            )
-            .child(p.caption(&e.summary));
+            );
+        if !e.transcript.is_empty() {
+            detail = detail.child(p.caption(&e.summary));
+        }
         if e.status == "done" {
             let task = e.id.clone();
             detail = detail
                 .child(p.button("Create skill from task", move |s| skills::promote(s, &task)));
         }
-        detail = detail.child(data::strategies(&e.artifacts.report, p));
+        if !e.transcript.is_empty() || !e.artifacts.is_empty() {
+            detail = detail.child(data::strategies(&e.artifacts.report, p));
+        }
         let artifacts = &e.artifacts;
         for (name, value) in [
             ("Target", e.target_window.clone()),
@@ -1158,19 +1222,32 @@ fn mac_permissions(s: &SettingsState, p: Paint) -> El {
 
 pub(super) fn onboarding(s: &SettingsState, p: Paint) -> El {
     let k = p.k;
-    let content = col().w(580.0).gap(20.0).py(24.0)
-        .child(row().gap(14.0).center_y().child(el().w(56.0).h(56.0).pixels(&s.app_icon).radius(12.0))
-            .child(text("Welcome to Haste").font(TextStyle::new(22.0, 560.0)).color(k.c.text_base)))
-        .child(text("Speech stays on this device. Direct commands and dictation work without an account. For other tasks, your provider may receive instructions, screenshots and app accessibility data.").font(k.ty.ui).color(k.c.text_muted).wrap())
-        .child(p.section("Optional model provider", accounts(s, p)))
-        .child(p.section("Haste Voice", speech(s, p)));
+    let ready = s.speech_model.installed && s.speech_error.is_none();
+    let heading = if ready { "Your voice is ready" } else { "Set up your voice" };
+    let content = col().w_full().max_w(640.0).px(24.0).gap(24.0).py(32.0)
+        .child(wordmark(s, k, 32.0))
+        .child(
+            col().gap(6.0)
+                .child(text(heading).role("heading")
+                    .font(TextStyle::new(24.0, 620.0).tracking(-0.7)).color(k.c.text_base))
+                .child(text("Audio stays on this device. Dictation and direct commands work without an account.")
+                    .font(k.ty.ui).color(k.c.text_muted).wrap()),
+        )
+        .child(col().gap(10.0)
+            .child(speech(s, p))
+            .child(text(shortcut_hint(&s.settings)).font(k.ty.ui).color(k.c.text_accent).wrap()));
     #[cfg(target_os = "macos")]
     let content = content.child(p.section("macOS permissions", mac_permissions(s, p)));
-    let mut content = content;
+    let mut content = content.child(
+        col().gap(10.0)
+            .child(text("Connect a provider (optional)").role("heading")
+                .font(TextStyle::new(17.0, 600.0).tracking(-0.3)).color(k.c.text_base))
+            .child(p.caption("For questions and agent tasks, your provider may receive instructions, screenshots and app accessibility data."))
+            .child(accounts(s, p)),
+    );
     if let Some(note) = &s.notice {
         content = content.child(p.notice(note));
     }
-    let ready = s.speech_model.installed && s.speech_error.is_none();
     content = content.child(
         row().center_y().child(spacer()).child(
             Button::new(if ready {

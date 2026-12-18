@@ -2,6 +2,8 @@
 //! streaming words → transcript routing, plus steering / approvals / kill and
 //! automatic History, including interrupted tasks.
 
+mod answers;
+mod conversation;
 mod mic;
 mod mic_test;
 mod tasks;
@@ -76,6 +78,8 @@ pub enum SessionCommand {
     StopTask(u64),
     Decide(u64, bool),
     SteerTask(u64),
+    /// An explicit Discover selection starts new work, never a steering reply.
+    Example(&'static str),
     SimulateUtterance(String),
 }
 
@@ -297,6 +301,79 @@ pub struct SessionDeps {
     pub history: Arc<HistoryStore>,
 }
 
+// Only these fixed descriptions may reach History. Provider errors (including
+// their fixes) can contain device names, paths, or details about an editor.
+#[derive(Debug)]
+enum Failure {
+    Activation(Error),
+    Recognition(Error),
+    Access(Error),
+    Field(Error),
+    Delivery(Error),
+    NothingToPaste,
+    TaskLimit,
+    ReplyChanged,
+}
+
+impl Failure {
+    fn summary(&self) -> &'static str {
+        match self {
+            Self::Activation(_) => {
+                "Activation failed. Check your microphone and voice model in Settings."
+            }
+            Self::Recognition(_) => "Transcription failed. Check your microphone and speak again.",
+            Self::Access(_) => {
+                "Routing failed. Unlock your desktop and try again in an allowed app."
+            }
+            Self::Field(_) => {
+                "Routing failed. Choose a plain text box or use the command shortcut."
+            }
+            Self::Delivery(_) => {
+                "Dictation not confirmed. Check the text before using Paste Last."
+            }
+            Self::NothingToPaste => "Nothing to paste. Dictate some text first.",
+            Self::TaskLimit => "Task limit reached. Finish or stop a task first.",
+            Self::ReplyChanged => {
+                "The task or approval changed. Select the task again to give directions."
+            }
+        }
+    }
+
+    fn entry(&self, elapsed: Duration) -> HistoryEntry {
+        HistoryEntry {
+            id: HistoryEntry::new_id(),
+            timestamp_unix_ms: now_unix_ms(),
+            transcript: String::new(),
+            target_window: String::new(),
+            model: String::new(),
+            status: "error".into(),
+            summary: self.summary().into(),
+            duration_ms: elapsed.as_millis() as u64,
+            first_action_ms: None,
+            steps: Vec::new(),
+            artifacts: DevArtifacts::default(),
+        }
+    }
+
+    fn message(self) -> String {
+        let mut error = match self {
+            Self::Activation(e) | Self::Recognition(e) if e.fix.is_some() => e,
+            Self::Access(mut e) => {
+                e.fix
+                    .get_or_insert_with(|| "Try again in an allowed app.".into());
+                e
+            }
+            Self::Field(e) | Self::Delivery(e) => e,
+            _ => return self.summary().into(),
+        };
+        if let Some(fix) = error.fix {
+            error.message.push('\n');
+            error.message.push_str(&fix);
+        }
+        error.message
+    }
+}
+
 /// One actor owns all control decisions, including UI projection. Audio,
 /// focused-field detection and independent runs return through separate
 /// channels; none of them can consume another task's approval or transcript.
@@ -304,6 +381,7 @@ struct Session {
     deps: SessionDeps,
     mic: mic::Mic,
     tasks: tasks::Tasks,
+    answers: answers::Answers,
     updates: mpsc::UnboundedSender<tasks::Update>,
     notice: Option<Instant>,
 }
@@ -335,6 +413,7 @@ pub async fn run(
         deps,
         mic: mic::Mic::default(),
         tasks: tasks::Tasks::default(),
+        answers: answers::Answers::default(),
         updates,
         notice: None,
     };
@@ -370,7 +449,7 @@ pub async fn run(
                             if test.is_some() || session.mic.busy() || !session.tasks.is_empty() {
                                 let _ = done.send(Err(Error::new("Finish the current recording or task first.")));
                             } else {
-                                session.notice = None;
+                                session.interrupt_answer();
                                 test = Some(mic_test::start(&session.deps, done));
                             }
                         }
@@ -417,6 +496,10 @@ pub async fn run(
                 }
                 session.input(event);
             }
+            answer = session.answers.next() => {
+                let state = session.answers.finish(answer, &session.deps);
+                session.respond(state);
+            }
             (run, event) = session.tasks.next() => {
                 if !session.mic.owns_pill() {
                     let cue = match &event {
@@ -447,7 +530,7 @@ pub async fn run(
         // Keep the same lease through mic startup, tap grace, final
         // transcription, approval, tool cleanup and the history write. The
         // pill may already show Idle while cancellation is still draining.
-        if test.is_none() && !session.mic.busy() && session.tasks.is_empty() {
+        if test.is_none() && !session.mic.busy() && session.tasks.is_empty() && !session.answers.busy() {
             activity = None;
         }
     }
@@ -466,44 +549,70 @@ impl Session {
     fn command(&mut self, command: SessionCommand) {
         match command {
             SessionCommand::Cancel => self.kill(),
+            SessionCommand::Example(phrase) => {
+                if self.mic.busy() || self.answers.busy() {
+                    return;
+                }
+                let now = Instant::now();
+                let origin = context::capture_allowed(&self.deps.settings.read().unwrap().excluded_apps);
+                match origin {
+                    Ok(context) => self.start(phrase.into(), context, now, None),
+                    Err(error) => self.error(Failure::Access(error), now),
+                }
+            }
             SessionCommand::SimulateUtterance(text) => {
                 if text.trim().is_empty() {
                     return;
                 }
+                self.interrupt_answer();
                 if let Some(reply) = self.tasks.take_reply() {
-                    self.direct(reply, text);
+                    self.direct(reply, text, Instant::now());
                 } else {
                     let context = context::capture_filtered(
                         &self.deps.settings.read().unwrap().excluded_apps,
                     );
-                    self.start(text, context, Instant::now());
+                    self.start(text, context, Instant::now(), None);
                 }
             }
             command => {
-                self.notice = None;
+                self.interrupt_answer();
                 self.tasks.command(command);
                 self.refresh(None);
             }
         }
     }
 
-    fn start(&mut self, text: String, context: WindowContext, sent_at: Instant) {
-        match self
-            .tasks
-            .start(&self.deps, self.updates.clone(), text, context, sent_at)
-        {
+    fn start(
+        &mut self,
+        text: String,
+        context: WindowContext,
+        sent_at: Instant,
+        voice_warm: Option<bool>,
+    ) {
+        let text = match self.route_speech(text) {
+            Some(command) => command,
+            None => return,
+        };
+        match self.tasks.start(
+            &self.deps,
+            self.updates.clone(),
+            text,
+            context,
+            sent_at,
+            voice_warm,
+        ) {
             Ok(()) => {
                 self.cue(Cue::Accepted);
                 self.refresh(None);
             }
-            Err(error) => self.error(error),
+            Err(error) => self.error(error, sent_at),
         }
     }
 
-    fn direct(&mut self, reply: tasks::Reply, text: String) {
+    fn direct(&mut self, reply: tasks::Reply, text: String, sent_at: Instant) {
         match self.tasks.direct(reply, text) {
             Ok(()) => self.refresh(None),
-            Err(error) => self.error(error),
+            Err(error) => self.error(error, sent_at),
         }
     }
 
@@ -522,20 +631,22 @@ impl Session {
             .set(selected.or(terminal).unwrap_or(PillState::Idle));
     }
 
-    fn error(&mut self, error: Error) {
+    fn error(&mut self, failure: Failure, started_at: Instant) {
+        let entry = failure.entry(started_at.elapsed());
         if !self.mic.owns_pill() {
             self.cue(Cue::Error);
             self.notice = Some(Instant::now() + Duration::from_secs(3));
-            let mut message = error.message;
-            if let Some(fix) = error.fix {
-                message.push('\n');
-                message.push_str(&fix);
-            }
-            self.deps.overlay.set(PillState::Error { message });
+            self.deps.overlay.set(PillState::Error {
+                message: failure.message(),
+            });
+        }
+        if self.deps.history.append(&entry).is_err() {
+            eprintln!("Haste: could not save voice failure history");
         }
     }
 
     fn kill(&mut self) {
+        self.answers = answers::Answers::default();
         self.tasks.cancel_all();
         self.mic.cancel(&self.deps);
         self.notice = None;

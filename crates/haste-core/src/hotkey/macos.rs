@@ -195,13 +195,6 @@ struct Shared {
     keys: Mutex<(Bindings, u64)>,
 }
 
-impl Shared {
-    fn load(&self) -> (Bindings, u64) {
-        let guard = self.keys.lock().unwrap();
-        (guard.0.clone(), guard.1)
-    }
-}
-
 struct Solo {
     code: u16,
     talk: Talk,
@@ -217,7 +210,7 @@ struct Keyboard {
     suppressed: Option<u16>,
     solo: Option<Solo>,
     solo_deadline: Option<Instant>,
-    last_release: Option<(Talk, u64)>,
+    last_release: Option<(u16, u64)>,
     recorder: usize,
 }
 
@@ -275,18 +268,15 @@ impl Keyboard {
         flags
     }
 
-    fn sync_generation(&mut self, shared: &Shared) -> bool {
-        let (keys, generation) = shared.load();
-        if generation != self.generation {
-            self.generation = generation;
-            let changed = keys != self.keys;
-            self.keys = keys;
-            if changed {
-                self.drop_solo();
-                self.last_release = None;
-            }
+    fn sync_generation(&mut self, shared: &Shared) {
+        let guard = shared.keys.lock().unwrap();
+        if guard.1 != self.generation {
+            self.generation = guard.1;
+            self.keys.clone_from(&guard.0);
+            drop(guard);
+            self.drop_solo();
+            self.last_release = None;
         }
-        true
     }
 
     fn sync_recorder(&mut self) -> bool {
@@ -349,7 +339,7 @@ impl Keyboard {
                         // A clean quick tap beat the grace timer.
                         let _ = self.events.send(HotkeyEvent::SoloDown(talk));
                     }
-                    self.last_release = Some((talk, timestamp_ms));
+                    self.last_release = Some((code, timestamp_ms));
                     let _ = self.events.send(HotkeyEvent::Up(talk));
                     wake();
                 }
@@ -372,8 +362,8 @@ impl Keyboard {
                         talk,
                         listening: false,
                     });
-                    if let Some((last_talk, last)) = self.last_release.take() {
-                        if last_talk == talk && timestamp_ms.saturating_sub(last) < DOUBLE_TAP_MS {
+                    if let Some((last_code, last)) = self.last_release.take() {
+                        if last_code == code && timestamp_ms.saturating_sub(last) < DOUBLE_TAP_MS {
                             self.start_solo();
                         }
                     }
@@ -650,6 +640,9 @@ fn listen(
             if let Some(state) = slot.as_mut() {
                 if let Some(deadline) = state.keyboard.solo_deadline {
                     if Instant::now() >= deadline {
+                        // Rebinding or starting the recorder need not produce a key event.
+                        state.keyboard.sync_generation(&state.shared);
+                        state.keyboard.sync_recorder();
                         state.keyboard.start_solo();
                     }
                 }
@@ -671,7 +664,8 @@ fn listen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hotkey::parse_chord;
+    use crate::hotkey::{configured, parse_chord};
+    use crate::storage::{ActivationBehavior, Settings};
     use HotkeyEvent::*;
 
     fn pair(talk: &str, kill: &str) -> Bindings {
@@ -710,41 +704,70 @@ mod tests {
         assert!(keycode_for_token("f24").is_none());
     }
 
-    #[test]
-    fn solo_timer_starts_listening_once_and_clean_release_finishes() {
-        let (mut kb, mut rx, _shared) = listener();
-        kb.solo = Some(Solo {
-            code: KEYCODE_LEFT_OPTION,
-            talk: Talk::Smart,
-            listening: false,
-        });
-        kb.solo_deadline = Some(Instant::now());
-        kb.start_solo();
-        kb.start_solo();
-        assert_eq!(drain(&mut rx), [SoloDown(Talk::Smart)]);
-        let solo = kb.solo.take().unwrap();
-        kb.last_release = Some((solo.talk, 1000));
-        let _ = kb.events.send(HotkeyEvent::Up(solo.talk));
-        assert_eq!(drain(&mut rx), [Up(Talk::Smart)]);
-        assert!(kb.last_release.is_some());
+    fn rebind(shared: &Shared, settings: &Settings) {
+        configured(settings, |keys| {
+            let mut guard = shared.keys.lock().unwrap();
+            guard.0 = keys
+                .iter()
+                .map(|&(role, key)| (role, MacKey::from_chord(key).unwrap()))
+                .collect();
+            guard.1 += 1;
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
-    fn a_second_press_within_the_lock_window_starts_immediately() {
-        let (mut kb, mut rx, _shared) = listener();
-        kb.last_release = Some((Talk::Smart, 1000));
-        kb.solo = Some(Solo {
-            code: KEYCODE_LEFT_OPTION,
-            talk: Talk::Smart,
-            listening: false,
-        });
-        if let Some((talk, last)) = kb.last_release.take() {
-            if 1300u64.saturating_sub(last) < DOUBLE_TAP_MS {
-                kb.start_solo();
-                let _ = talk;
-            }
-        }
-        assert_eq!(drain(&mut rx), [SoloDown(Talk::Smart)]);
+    fn rebind_changes_both_taps_and_discards_the_old_provisional_press() {
+        let (mut kb, mut rx, shared) = listener();
+        let mut settings = Settings::default();
+        rebind(&shared, &settings);
+        let alt = KEYCODE_LEFT_OPTION;
+        kb.input(12, alt, FLAG_ALT, 10, false, &shared);
+        kb.start_solo();
+        kb.start_solo();
+        kb.input(12, alt, 0, 100, false, &shared);
+        kb.input(12, alt, FLAG_ALT, 200, false, &shared);
+        assert_eq!(
+            drain(&mut rx),
+            [SoloDown(Talk::Agent), Up(Talk::Agent), SoloDown(Talk::Agent)]
+        );
+        settings.activation_behavior = ActivationBehavior::Smart;
+        rebind(&shared, &settings);
+        kb.input(12, alt, 0, 210, false, &shared);
+        kb.input(12, alt, FLAG_ALT, 300, false, &shared);
+        kb.input(12, alt, 0, 350, false, &shared);
+        kb.input(12, KEYCODE_RIGHT_CONTROL, FLAG_CTRL, 400, false, &shared);
+        kb.input(12, KEYCODE_RIGHT_CONTROL, 0, 410, false, &shared);
+        assert_eq!(
+            drain(&mut rx),
+            [
+                Discard(Talk::Agent),
+                SoloDown(Talk::Smart),
+                Up(Talk::Smart),
+                SoloDown(Talk::Dictation),
+                Up(Talk::Dictation),
+            ]
+        );
+    }
+
+    #[test]
+    fn releasing_a_second_command_key_does_not_end_the_first_hold() {
+        let (mut kb, mut rx, shared) = listener();
+        let settings = Settings {
+            talk_hotkey: "f8".into(),
+            agent_hotkey: "f9".into(),
+            ..Settings::default()
+        };
+        rebind(&shared, &settings);
+        let first = keycode_for_token("f8").unwrap();
+        let second = keycode_for_token("f9").unwrap();
+        kb.input(10, first, 0, 10, false, &shared);
+        kb.input(10, second, 0, 20, false, &shared);
+        kb.input(11, second, 0, 30, false, &shared);
+        assert_eq!(drain(&mut rx), [Down(Talk::Agent)]);
+        kb.input(11, first, 0, 40, false, &shared);
+        assert_eq!(drain(&mut rx), [Up(Talk::Agent)]);
     }
 
     #[test]

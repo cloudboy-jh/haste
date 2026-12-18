@@ -32,12 +32,8 @@ impl Recall {
         Ok(text)
     }
 
-    fn last(&self) -> Result<Arc<str>> {
-        self.0
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| Error::new("No dictation to paste yet"))
+    fn last(&self) -> Option<Arc<str>> {
+        self.0.lock().unwrap().clone()
     }
 
     fn clear(&self) {
@@ -55,14 +51,14 @@ pub(crate) fn remember(raw: &str) -> Result<Arc<str>> {
     LAST.remember(raw)
 }
 
-pub(crate) fn last() -> Result<Arc<str>> {
+pub(crate) fn last() -> Option<Arc<str>> {
     LAST.last()
 }
 
 pub(crate) fn retry(mut error: Error, settings: &Settings) -> Error {
     let retry = format!(
-        "Check the text, then focus a writable field and press {} to paste the last dictation",
-        settings.paste_hotkey
+        "Check the text first. To retry, click in a text box and press {}.",
+        crate::hotkey::shortcut_label(&settings.paste_hotkey)
     );
     error.fix = Some(match error.fix {
         Some(fix) => format!("{fix}. {retry}"),
@@ -154,7 +150,7 @@ mod tests {
         assert!(recall.remember("bad\0speech").is_err());
         assert_eq!(&*recall.last().unwrap(), "new draft");
         recall.clear();
-        assert!(recall.last().is_err());
+        assert!(recall.last().is_none());
     }
 
     #[test]

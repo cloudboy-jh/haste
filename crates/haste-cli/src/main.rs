@@ -11,10 +11,10 @@ use haste_core::auth::responses::ChatGptResponsesClient;
 use haste_core::compi;
 use haste_core::context;
 use haste_core::error::{Error, Result};
-use haste_core::hotkey::{parse_chord, Hotkeys};
+use haste_core::hotkey::{shortcut_label, Hotkeys};
 use haste_core::overlay::ConsoleOverlay;
 use haste_core::session::{self, SessionDeps};
-use haste_core::storage::{DevArtifacts, HistoryStore, ProviderKind, Settings};
+use haste_core::storage::{ActivationBehavior, DevArtifacts, HistoryStore, ProviderKind, Settings};
 use haste_core::voice::{self, ensure_model_downloaded, model_status, LocalVoiceEngine};
 use serde_json::json;
 use std::path::PathBuf;
@@ -59,6 +59,7 @@ enum Cmd {
     },
     /// Run headless (console overlay + hotkeys + embedded voice + agent loop)
     Run {
+        /// Override the primary command or Smart shortcut
         #[arg(long)]
         hotkey: Option<String>,
         #[arg(long)]
@@ -356,14 +357,12 @@ async fn cmd_run(
     kill_hotkey: Option<String>,
     model_override: Option<String>,
 ) -> Result<()> {
-    let settings = Settings::load();
-    let talk = parse_chord(hotkey.as_deref().unwrap_or(&settings.talk_hotkey))?;
-    let kill = parse_chord(kill_hotkey.as_deref().unwrap_or(&settings.kill_hotkey))?;
-    if talk == kill {
-        return Err(Error::with_fix(
-            "the talk and kill chords are the same",
-            "pick a different `--kill-hotkey`",
-        ));
+    let mut settings = Settings::load();
+    if let Some(key) = hotkey {
+        settings.talk_hotkey = key;
+    }
+    if let Some(key) = kill_hotkey {
+        settings.kill_hotkey = key;
     }
 
     let model_client = build_model_client(&settings, model_override)?;
@@ -393,26 +392,37 @@ async fn cmd_run(
     }
     let history = Arc::new(HistoryStore::default_store());
 
-    let (hotkeys, rx) = Hotkeys::spawn_configured(&talk, &kill, &settings)?;
+    let (hotkeys, rx) = Hotkeys::spawn_configured(&settings)?;
     if json_out {
         println!(
             "{}",
             json!({
                 "event": "started",
-                "talk": talk.label(),
-                "kill": kill.label(),
+                "talk": settings.talk_hotkey,
+                "activation_behavior": settings.activation_behavior,
+                "command": settings.command_hotkey(),
+                "dictation": settings.dictation_hotkey,
+                "kill": settings.kill_hotkey,
                 "model": model_id,
                 "tools": tools.specs().len(),
                 "stt_installed": model_status().installed,
             })
         );
     } else {
+        let gesture = if settings.tap_to_talk { "tap" } else { "hold" };
         println!(
-            "haste: hold {} to speak (kill: {}), model {model_id}, {} tools",
-            talk.label(),
-            kill.label(),
+            "haste: {gesture} {} for commands, {} to dictate (kill: {}), model {model_id}, {} tools",
+            shortcut_label(settings.command_hotkey()),
+            shortcut_label(&settings.dictation_hotkey),
+            shortcut_label(&settings.kill_hotkey),
             tools.specs().len()
         );
+        if settings.activation_behavior == ActivationBehavior::Smart {
+            println!(
+                "haste: {gesture} {} for Smart routing",
+                shortcut_label(&settings.talk_hotkey)
+            );
+        }
         println!("haste: Haste Voice (NVIDIA Parakeet, on device); Ctrl+C to quit");
     }
 

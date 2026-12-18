@@ -113,13 +113,56 @@ pub(crate) async fn wait_loopback_callback(
                 .into_owned()
                 .collect();
 
-        let html = "<!doctype html><html><body style='background:#090A0E;color:#EEF2F8;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'><div style='text-align:center'><h2 style='color:#22D3EE'>Signed in to Haste</h2><p>You can close this tab and return to work.</p></div></body></html>";
+        // The app still has to verify state and exchange the code. Never echo
+        // provider parameters or claim the account is connected here.
+        let (heading, message) = if params.contains_key("error")
+            || !params.get("code").is_some_and(|code| !code.is_empty())
+        {
+            ("Sign-in didn’t finish", "Close this tab and try signing in again from Haste.")
+        } else {
+            ("Return to Haste", "You can close this tab. Check Haste to see whether your account connected.")
+        };
+        let icon = base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("../../../../assets/app-icon/shell-64.png"));
+        let html = include_str!("return.html")
+            .replace("{heading}", heading)
+            .replace("{message}", message)
+            .replace("{icon}", &icon);
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
             html.len()
         );
         let _ = stream.write_all(resp.as_bytes()).await;
         let _ = stream.flush().await;
         return Ok(params);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn callback_page_distinguishes_denial_without_exposing_provider_data() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    for (query, heading) in [
+        ("code=private", "Return to Haste"),
+        ("error=private", "Sign-in didn’t finish"),
+        ("state=private", "Sign-in didn’t finish"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let callback = wait_loopback_callback(listener, "/return", Duration::from_secs(3));
+        let request = async {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(format!("GET /return?{query} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        let (params, response) = tokio::join!(callback, request);
+        assert!(params.unwrap().values().any(|v| v == "private"));
+        assert!(response.contains(heading));
+        assert!(!response.contains("private"));
     }
 }

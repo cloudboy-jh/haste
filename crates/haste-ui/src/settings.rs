@@ -7,7 +7,7 @@ mod skills;
 
 use crate::icons::app_icon_pixels;
 use haste_core::auth::chatgpt::ChatGptSession;
-use haste_core::storage::{HistoryEntry, Settings};
+use haste_core::storage::{ActivationBehavior, HistoryEntry, Settings};
 use haste_core::voice::ModelStatus;
 use rune::{col, el, icon, row, spacer, text, Cx, El, Icon, Pixels, TextEdit, TextStyle, Tx};
 use rune_kit::{Kit, ShortcutRecorderState};
@@ -324,7 +324,7 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         panel = panel.child(p.notice(note));
     }
     let body = match s.tab {
-        Tab::General => pages::general(s, p),
+        Tab::General => pages::general(s, p, &mut layer),
         Tab::Dictation => pages::dictation(s, p, &mut layer),
         Tab::Sound => pages::sound(s, p, &mut layer),
         Tab::Automation => pages::automation(s, p, &mut layer),
@@ -344,6 +344,19 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     rune_kit::root(window, layer)
 }
 
+fn wordmark(s: &SettingsState, k: &Kit, size: f32) -> El {
+    let icon = size * 1.6;
+    row()
+        .center_y()
+        .gap(size * 0.22)
+        .child(el().size(icon, icon).pixels(&s.app_icon).a11y_hidden())
+        .child(
+            text("Haste")
+                .font(TextStyle::new(size, 700.0).tracking(-size * 0.055))
+                .color(k.c.text_base),
+        )
+}
+
 fn sidebar(s: &SettingsState, k: &Kit) -> El {
     let mut side = col()
         .key("sidebar")
@@ -353,24 +366,7 @@ fn sidebar(s: &SettingsState, k: &Kit) -> El {
         .pt(20.0)
         .pb(16.0)
         .gap(4.0)
-        .child(
-            row()
-                .center_y()
-                .gap(10.0)
-                .px(8.0)
-                .pb(22.0)
-                .child(
-                    el().size(34.0, 34.0)
-                        .radius(9.0)
-                        .pixels(&s.app_icon)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text("Haste")
-                        .font(TextStyle::new(18.0, 650.0))
-                        .color(k.c.text_base),
-                ),
-        );
+        .child(wordmark(s, k, 22.0).px(4.0).pb(21.0));
     for tab in Tab::ALL {
         if tab == Tab::Profile {
             side = side.child(spacer()).child(
@@ -484,7 +480,7 @@ mod tests {
         );
         rt.frame(0.0);
         rt.click("listening-style-trigger");
-        rt.click_by_role("option", "Holofilm + live transcript");
+        rt.click_by_role("option", "Matrix + live transcript");
         rt.click("Reduce motion");
         let UiAction::SaveSettings(_) = received.try_recv().unwrap() else {
             panic!()
@@ -507,6 +503,45 @@ mod tests {
             received.try_recv(),
             Ok(UiAction::TestMicrophone(false))
         ));
+    }
+
+    #[test]
+    fn history_uses_the_error_summary_when_no_transcript_was_saved() {
+        let entry = |id: &str, summary: &str| HistoryEntry {
+            id: id.into(),
+            timestamp_unix_ms: 0,
+            transcript: String::new(),
+            target_window: String::new(),
+            model: String::new(),
+            status: "error".into(),
+            summary: summary.into(),
+            duration_ms: 10,
+            first_action_ms: None,
+            steps: vec![],
+            artifacts: Default::default(),
+        };
+        let message = "Routing failed. Choose a supported text field.";
+        let mut state = SettingsState::new(
+            Settings {
+                first_run_complete: true,
+                ..Settings::default()
+            },
+            vec![entry("a", "Activation failed. Check the microphone."), entry("b", message)],
+            UiActions {
+                dispatch: Arc::new(|_| unreachable!()),
+            },
+        );
+        state.tab = Tab::History;
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            WINDOW_MIN_SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.0);
+        rt.click_by_role("button", message);
+        assert_eq!(rt.state.selected_history_id.as_deref(), Some("b"));
     }
 
     #[test]
@@ -538,6 +573,40 @@ mod tests {
     }
 
     #[test]
+    fn switching_activation_changes_the_command_key_without_changing_dictation_style() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = Settings {
+            first_run_complete: true,
+            dictation_mode: "raw".into(),
+            talk_hotkey: "f9".into(),
+            ..Settings::default()
+        };
+        let actions = UiActions {
+            dispatch: Arc::new(move |a| tx.send(a).unwrap()),
+        };
+        let mut rt = Runtime::with_text(
+            SettingsState::new(cfg, vec![], actions),
+            view,
+            WINDOW_MIN_SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.0);
+        for choice in ["Smart", "Command first"] {
+            rt.click("activation-behavior-trigger");
+            rt.click_by_role("option", choice);
+            let UiAction::SaveSettings(saved) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(saved.dictation_mode, "raw");
+            assert_eq!(saved.talk_hotkey, "f9");
+            assert_eq!(saved.command_hotkey() == "f9", choice == "Command first");
+            let extra = &rt.state.shortcuts[Binding::Agent as usize];
+            assert_eq!(extra.keycaps().is_empty(), choice == "Command first");
+        }
+    }
+
+    #[test]
     fn scaled_settings_keep_shortcuts_distinct_and_switches_interactive() {
         let (tx, rx) = std::sync::mpsc::channel();
         let actions = UiActions {
@@ -564,7 +633,7 @@ mod tests {
             rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.frame(0.0);
-        rt.click("Shortcut");
+        rt.click("Primary shortcut");
         let chord = |key| PhysicalInput::Key {
             key,
             mods: Mods {
@@ -609,7 +678,7 @@ mod tests {
             panic!()
         };
         assert_eq!(cfg.talk_hotkey, "ctrl+alt+j");
-        rt.click("Shortcut");
+        rt.click("Primary shortcut");
         for pressed in [true, false] {
             rt.physical_input(PhysicalInput::Key {
                 key: PhysicalKeyCode::AltLeft,

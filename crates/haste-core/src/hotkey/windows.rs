@@ -102,7 +102,7 @@ struct Keyboard {
     held: [bool; 256],
     pressed: Option<(u32, Talk)>,
     solo: Option<Solo>,
-    last_release: Option<(Talk, u32)>,
+    last_release: Option<(u32, u32)>,
     recorder: usize,
 }
 
@@ -197,7 +197,7 @@ impl Keyboard {
             if self.solo.as_ref().is_some_and(|s| s.vk == vk) {
                 self.start_solo(); // A clean quick tap beat the grace timer.
                 let talk = self.solo.take().unwrap().talk;
-                self.last_release = Some((talk, event.time));
+                self.last_release = Some((vk, event.time));
                 let _ = self.events.send(HotkeyEvent::Up(talk));
             }
             return;
@@ -219,7 +219,7 @@ impl Keyboard {
                     // Don't let the first tap's deadline win while waiting
                     // to disambiguate a second press of the same key.
                     if self.last_release.take().is_some_and(|(last_key, last)| {
-                        last_key == talk && event.time.wrapping_sub(last) < DOUBLE_TAP_MS as u32
+                        last_key == vk && event.time.wrapping_sub(last) < DOUBLE_TAP_MS as u32
                     }) {
                         self.start_solo();
                     }
@@ -436,7 +436,8 @@ fn listen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hotkey::parse_chord;
+    use crate::hotkey::{configured, parse_chord};
+    use crate::storage::{ActivationBehavior, Settings};
     use HotkeyEvent::*;
 
     const ALT: u16 = VK_LMENU;
@@ -469,6 +470,80 @@ mod tests {
 
     fn drain(rx: &mut UnboundedReceiver<HotkeyEvent>) -> Vec<HotkeyEvent> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn rebind(kb: &mut Keyboard, settings: &Settings) {
+        configured(settings, |keys| {
+            kb.bind(keys.iter().map(|&(role, key)| (role, Key::from(key))).collect());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn rebind_changes_both_taps_and_discards_the_old_provisional_press() {
+        let (mut kb, mut rx) = listener();
+        let mut settings = Settings::default();
+        rebind(&mut kb, &settings);
+        key(&mut kb, ALT, 0);
+        key(&mut kb, ALT, LLKHF_UP);
+        key(&mut kb, ALT, 0);
+        assert_eq!(
+            drain(&mut rx),
+            [SoloDown(Talk::Agent), Up(Talk::Agent), SoloDown(Talk::Agent)]
+        );
+        settings.activation_behavior = ActivationBehavior::Smart;
+        rebind(&mut kb, &settings);
+        key(&mut kb, ALT, LLKHF_UP);
+        key(&mut kb, ALT, 0);
+        key(&mut kb, ALT, LLKHF_UP);
+        key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED);
+        key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED | LLKHF_UP);
+        assert_eq!(
+            drain(&mut rx),
+            [
+                Discard(Talk::Agent),
+                SoloDown(Talk::Smart),
+                Up(Talk::Smart),
+                SoloDown(Talk::Dictation),
+                Up(Talk::Dictation),
+            ]
+        );
+    }
+
+    #[test]
+    fn different_standalone_command_keys_do_not_bypass_chord_grace() {
+        let (mut kb, mut rx) = listener();
+        let settings = Settings {
+            agent_hotkey: "rightctrl".into(),
+            dictation_hotkey: "f8".into(),
+            ..Settings::default()
+        };
+        rebind(&mut kb, &settings);
+        key(&mut kb, ALT, 0);
+        key(&mut kb, ALT, LLKHF_UP);
+        key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED);
+        key(&mut kb, b'C' as u16, 0);
+        key(&mut kb, b'C' as u16, LLKHF_UP);
+        key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED | LLKHF_UP);
+        assert_eq!(drain(&mut rx), [SoloDown(Talk::Agent), Up(Talk::Agent)]);
+    }
+
+    #[test]
+    fn releasing_a_second_command_key_does_not_end_the_first_hold() {
+        let (mut kb, mut rx) = listener();
+        let settings = Settings {
+            talk_hotkey: "f8".into(),
+            agent_hotkey: "f9".into(),
+            ..Settings::default()
+        };
+        rebind(&mut kb, &settings);
+        key(&mut kb, 0x77, 0);
+        key(&mut kb, 0x78, 0);
+        key(&mut kb, 0x78, LLKHF_UP);
+        assert_eq!(drain(&mut rx), [Down(Talk::Agent)]);
+        key(&mut kb, 0x77, LLKHF_UP);
+        assert_eq!(drain(&mut rx), [Up(Talk::Agent)]);
     }
 
     #[test]

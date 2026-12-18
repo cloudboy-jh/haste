@@ -121,10 +121,10 @@ pub fn capture() -> Result<WindowContext> {
     capture_allowed(&[])
 }
 
-fn capture_allowed(excluded: &[String]) -> Result<WindowContext> {
-    let press = voice_press()?;
+pub(crate) fn capture_allowed(excluded: &[String]) -> Result<WindowContext> {
+    let press = command_press()?;
     let authorized = authorize(press, excluded)?;
-    if press.is_none() || voice_press()? != press {
+    if press.is_none() || command_press()? != press {
         return Ok(WindowContext::unknown());
     }
     Ok(authorized.context())
@@ -181,7 +181,10 @@ pub(crate) struct Press {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) use crate::workspace::voice_press;
+pub(crate) use crate::workspace::{command_press, voice_press};
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) use self::voice_press as command_press;
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn voice_press() -> Result<Option<Press>> {
@@ -280,6 +283,9 @@ impl Press {
 
     #[cfg(target_os = "macos")]
     fn context(self, process_name: String) -> WindowContext {
+        if self.window_id == 0 {
+            return WindowContext::unknown();
+        }
         let window = crate::macos::window_info(self.window_id);
         let title = window
             .as_ref()

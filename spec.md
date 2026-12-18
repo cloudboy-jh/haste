@@ -18,7 +18,7 @@ tags:
 # Haste spec
 
 > [!info] Status
-> Approved for build, December 15, 2026. Updated December 17, 2026 with the macOS port. Haste Voice runs on-device without Hex. The Windows and macOS apps include the Holofilm pill, agent cursor, Settings, tray and first-run setup. ChatGPT and OpenRouter are optional.
+> Approved for build, December 15, 2026. Updated December 17, 2026 with the macOS port. Haste Voice runs on-device without Hex. The Windows and macOS apps include the voice matrix pill, agent cursor, Settings, tray and first-run setup. ChatGPT and OpenRouter are optional.
 
 ## Pitch
 
@@ -27,7 +27,7 @@ tags:
 - **Built for dev surfaces.** The browser (including devtools and dev dashboards), Compi, the editor, terminals and the file explorer. Disappears when idle unless pinned.
 - **Its own agent.** Haste runs a small, tight agent loop of its own, with a system prompt built around dev tasks. There is no bundled general-purpose coding agent.
 - **Direct control first, background only.** The browser is driven through the Chrome DevTools Protocol and Compi through its daemon. Screen actions fall back to Cua Driver's background tools.
-- **Standalone on-device voice.** No Hex installation required. Haste captures mic audio directly (`cpal`) and runs local streaming speech-to-text (`transcribe-cpp`, Parakeet Unified English by default — the same engine Hex uses), giving live streaming transcripts and real mic amplitude for the pill's holographic shimmer.
+- **Standalone on-device voice.** No Hex installation required. Haste captures mic audio directly (`cpal`) and runs local streaming speech-to-text (`transcribe-cpp`, Parakeet Unified English by default — the same engine Hex uses), giving live streaming transcripts and frequency levels for the pill’s voice matrix.
 
 ## Where Haste fits in development
 
@@ -57,9 +57,9 @@ The goal is very low friction: install once, sign in once, then hold and talk.
 
 1. **Start Haste.** From a source checkout, run `cargo dev --settings` to open Settings with an isolated development profile. On macOS, grant Accessibility for the chosen app (`Haste` or `Haste Dev`); screen recording is optional. Signed installers are planned.
 2. **First run.** Haste Voice verifies and reuses a compatible local NVIDIA Parakeet model. If none is available, locate one or explicitly download it. ChatGPT and OpenRouter are optional for tasks requiring reasoning. Credentials stay in the OS keychain.
-3. **Use it.** Hold Left Alt on Windows (Left Option on macOS) and speak. The hare stays visible while liquid chrome responds to the microphone. Live words are optional. Release to send.
+3. **Use it.** Hold Left Alt on Windows (Left Option on macOS) for a command, or Right Ctrl to dictate. The hare stays visible while the dot matrix responds to the microphone. Live words are optional. Release to send.
 4. **Long instructions.** Double-tap the hotkey to lock recording on. Press it once more to stop and send.
-5. **Steer.** Choose Steer on a task and use the Agent shortcut (Right Ctrl by default).
+5. **Steer.** Choose Steer on a task and use the command shortcut shown in General.
 6. **Approvals.** Approve or deny the displayed action, or use the explicitly armed Agent shortcut. Normal dictation never answers an approval.
 7. **Stop.** Ctrl+Alt+K cancels dictation or the active task.
 
@@ -70,13 +70,13 @@ The goal is very low friction: install once, sign in once, then hold and talk.
 3. Haste:
    - Uses window context when available and permitted. A global command does not require a focused app.
    - Shows the non-activating pill on the monitor under the pointer, unless you have saved a position.
-   - Starts local microphone capture and streaming recognition. The microphone level changes the chrome’s speed and light. Show partial words only when selected in Appearance.
+   - Starts local microphone capture and streaming recognition. Each column lights up with a band of speech frequencies. Show partial words only when selected in Appearance.
 4. You let go (or, after a double-tap lock, press again).
-5. In Smart mode, Haste inserts dictated words only into a verified editable field. Silence closes the pill without taking action.
+5. Command first (default) skips editor inspection, even when typing. Dictation only inserts into a verified editable field. Optional Smart mode checks the field to choose between dictation and a command. Silence closes the pill without taking action.
 6. Haste handles simple launch, navigation, and localhost tab lookup commands directly. Other tasks use the model with the transcript and available context.
 7. The agent calls the model and runs actions until verified complete, preferring direct control (browser via CDP, Compi via Compi's daemon) and falling back to Cua Driver background tools.
    - When the task ends, History keeps the attempted steps, timing, and available artifacts, even on cancellation. Copy or send results to Compi from History.
-   - Simple actions and dictation confirm briefly. While tasks run, the pill stays visible with a task count and a downward list. Dictation can run alongside them.
+   - Simple actions and dictation confirm briefly. While tasks run, the pill stays visible with a task count. The list opens on the roomier side. Dictation can run alongside tasks.
    - The agent cursor glides to each action's position.
 
 ## Loop details
@@ -109,12 +109,15 @@ Some loop ideas below are borrowed from [Freefall](https://github.com/walidboula
 
 ```mermaid
 flowchart TD
-    U([Hold Left Alt and speak]) --> V[Parakeet on your PC]
-    U --> X[Check focus at press]
-    X --> R{Smart mode}
+    U([Hold shortcut and speak]) --> V[Parakeet on your PC]
+    U --> X[Check app exclusions at press]
+    X --> R{Activation behavior}
     V -->|Transcript| R
-    R -->|Verified text field| D[Recheck field and insert text]
-    R -->|New task| P{Local command match?}
+    R -->|Dictation or Smart| F{Verify field}
+    F -->|Writable| D[Recheck field and insert text]
+    F -->|Smart, confirmed non-editor| P{Local command match?}
+    F -->|Unsupported or uncertain| E1[Show how to retry]
+    R -->|Command first| P
     P -->|Yes| G[Check permissions and approvals]
     P -->|No| A[Haste agent]
     A -->|Transcript, context and tool results| M[Model via ChatGPT or OpenRouter]
@@ -131,8 +134,8 @@ flowchart TD
 | Layer | Implementation |
 | --- | --- |
 | **Platforms** | Windows and macOS, with native hotkeys, context capture, dictation, window control, app launch, and extension bridge backends. |
-| **UI, tray and overlay** | **Rune** ([anomalyco/rune](https://github.com/anomalyco/rune)), pinned to rev `21b8b993`: tray icon, non-activating holographic pill, click-through gliding pointer and five-tab Settings. |
-| **Local dev loop** | `cargo dev` runs the live agent with isolated settings and credentials. The dev window opens on the leftmost display. Rebuilds defer restart until idle. `cargo dev --preview` runs only the UI. |
+| **UI, tray and overlay** | **Rune** ([anomalyco/rune](https://github.com/anomalyco/rune)), pinned to rev `21b8b993`: tray icon, non-activating Mercury pill, click-through gliding pointer and grouped Settings. |
+| **Local dev loop** | `cargo dev` shares one development ChatGPT session across linked worktrees, separate from the installed app. Settings, history and OpenRouter are per checkout. The dev window opens on the leftmost display. Rebuilds defer restart until idle. `cargo dev --preview` runs only the UI. |
 | **Global hotkey** | Native hotkey (`RegisterHotKey` on Windows; Carbon/CGEventTap on macOS). Hold-to-talk, double-tap to lock, mid-task steering, spoken approval answers, and a separate kill chord. |
 | **Voice input** | Haste Voice uses `cpal` and `transcribe-cpp` with NVIDIA Parakeet Unified English (0.6B Q8_0). Check a saved location, Haste and Hex model folders and Hugging Face caches before offering a download. Never change another app's weights. No Hex dependency. |
 | **Context capture** | Foreground window title, PID, and process name on press (Win32 `GetForegroundWindow` + `QueryFullProcessImageNameW`; macOS `NSWorkspace`). |
@@ -172,11 +175,15 @@ The original holographic hare in `assets/app-icon/` is Haste's application artwo
 - **Drag & pin:**
   - Drag anywhere on the pill to reposition it; remembers the last spot (resettable in Settings).
   - Normally **disappears completely when idle** (0 opacity / unmounted).
-  - **Always show pill** in Appearance or the tray keeps a compact pill visible when idle. The pill accepts clicks without taking window focus; its transparent margins pass clicks through.
-- **States (same capsule morphing via Rune springs):**
-  - **Listening (hold):** 170 × 40 pt by default, with the hare and one continuous Soft flow liquid chrome surface. Holofilm colors the reflections. Voice increases speed by up to 24% and light by up to 5.5%, without changing the shape or adding waveform layers. Reduced motion holds the surface still. Show the lock indicator when locked. Optional live words can expand the pill.
-  - **Thinking / working:** holo shifts from voice-reactive to a steady directional sweep; center text swaps to one crisp live step line (e.g., `Reading console errors in Chrome`).
-  - **Needs approval:** pill springs taller into a compact 2-line card; rim shifts to warm gold/amber. Shows the pending action, a voice hint and Approve/Deny buttons.
+  - **Always show pill** in Appearance or the tray keeps a 96 × 38 pt obsidian capsule visible. A centered holographic hare and reflective end caps replace idle text and buttons. The settled pill requests no animation frames.
+  - **Hover** shifts the reflections and reveals a pearl chevron pointing toward the roomier side. **Click** opens an attached 172 × 96 pt menu with Settings (gear) and Auto-hide (crossed-out eye). Clicking the pill again, clicking outside, Escape or starting speech closes it. Dragging never opens it. The pill does not take focus; transparent margins pass clicks through.
+- **States of the same capsule:**
+  - **Pinned idle ↔ voice matrix:** recording starts immediately. Chrome gathers around the hare (0–60 ms), the shell widens and the hare slides left (60–160 ms), the matrix emerges (100–220 ms) and the hare turns pearl (180–280 ms). A direct return to idle reverses the motion from its current frame. Reduced motion switches immediately. Listening never opens a panel.
+  - **Listening (hold):** 156 × 38 pt obsidian shell with a graphite hairline, no halo. A stationary 20 pt pearl hare sits to the left of a 27 × 7 matrix. Speech lights the dots symmetrically from a dim centerline, with a single holographic reflection and pearl peaks. Attack 25 ms, decay 160 ms. Reduced motion changes only centerline brightness. Show the lock indicator when locked. Optional live words can expand the pill.
+  - **Thinking / working:** a wave travels across the matrix, then makes way for one live step line (e.g., `Reading console errors in Chrome`).
+  - **Conversation:** greetings and microphone checks get a three-second reply. “What can you do?” opens Discover with clickable examples. General questions open an answer with Copy, Collapse and Dismiss. The provider receives only the question and recent conversation, never tools or window context. Keep the last three exchanges in memory for three minutes, separate from tasks, approvals and History.
+  - **Expansion:** answers, Discover, tasks, approvals and error details grow out of the pill on the roomier side of the screen. A single obsidian silhouette with a liquid metal join expands over 460 ms and returns to the capsule on collapse. New speech can interrupt it. Reduced motion switches immediately.
+  - **Needs approval:** open task controls with the complete pending action and gold approval accent. Approve or deny only the displayed request.
   - **Done / error / stuck / limit:** the rim settles to pearl-violet or coral. Open **Details** to read and copy a failure without a timeout. A ChatGPT plan limit offers **Manage usage**.
 
 ### 2. Agent cursor & trail
@@ -194,18 +201,18 @@ The original holographic hare in `assets/app-icon/` is Haste's application artwo
 
 Two-column window with the hare and Haste wordmark above navigation, grouped settings rows, and Quit and Version in the footer.
 
-1. **General** — status, shortcuts, Hold or Tap activation and launch at login.
+1. **General** — status, shortcuts, Command first or Smart behavior, Hold or Tap activation and launch at login.
 2. **Dictation and Sound** — Haste Voice, model location, microphone selection, text style, vocabulary and cues.
-3. **Appearance** — preview microphone response, choose Holofilm, Holofilm with live text or live text alone, pin or reset the pill, toggle the pointer, holographic effects and reduced motion.
+3. **Appearance** — preview microphone response, choose voice matrix, matrix with live text or live text alone, pin or reset the pill, toggle the pointer, holographic effects and reduced motion.
 4. **Intelligence, Automation and Skills** — optional providers, Haste Tabs pairing, debugging connection, projects and saved commands.
 5. **Privacy & Safety, History and Profile** — approval policy, exclusions, tasks, artifacts and local diagnostics.
 
 ### 5. First-run onboarding
 
-Shown inside the main Rune window on first launch (no separate wizard bloat):
-1. Plain privacy statement (mic audio stays on-device; screenshots & accessibility trees go to your chosen model).
-2. Model sign-in (**Continue with ChatGPT** or **Sign in with OpenRouter** / paste key) + one-time ChatGPT plan-usage confirmation after grant.
-3. Haste Voice shows the model source when ready, or offers Locate model and Download model.
+The main Rune window opens with the same hare and Haste wordmark as Settings.
+1. Haste Voice shows the local model source or offers Download model and Locate model. Audio stays on-device. Show the configured shortcuts and macOS permissions where applicable.
+2. Optional provider sign-in explains what may leave the device. Offer ChatGPT or OpenRouter, including API key entry. The browser directs users back to Haste for connection status or retry; receiving a code alone does not prove sign-in.
+3. Continue when ready or finish setup later.
 
 ## Approvals and control
 
@@ -233,7 +240,9 @@ Shown inside the main Rune window on first launch (no separate wizard bloat):
 ## Build milestones & next steps
 
 - [x] **Spec + `cargo dev`** — `spec.md`, `[profile.preview]`, `.cargo/config.toml`, `tools/haste-dev` isolated watch/hot-restart runner.
-- [x] **Rune shell, Holo Pill, Agent Cursor & Tray** — `wgpu` moving holo rim on the pill & gliding pointer, cursor-monitor bottom-center anchoring, downward task/details drawer, native app/tray icons, verified with headless GPU PNG renders.
+- [x] **Rune shell, Mercury pill, agent cursor and tray** — persistent placement, attached idle menu, reactive voice matrix and reversible transitions. Verified with GPU snapshots and Windows preview.
+- [x] **Conversation** — local greetings, microphone checks and Discover, plus provider answers and short follow-ups without desktop tools.
+- [x] **First-run design** — local voice first, shared Haste wordmark and branded browser sign-in return.
 - [x] **Embedded Voice & Smart Dictation** — `cpal` + `transcribe-cpp` Parakeet Unified English, single-key `Left Alt` hold-to-talk, Bluetooth-avoidance mic hygiene, and UIA `ValuePattern`/`TextPattern` dictation (including GPUI/Compi composers).
 - [x] **Auth, Settings, Profile & Safety** — OS keychain, ChatGPT Responses API PKCE, OpenRouter PKCE/key paste, flush dark Rune Settings (General, Dictation, Sound, Intelligence, Automation, Skills, Appearance, Privacy & Safety, History, Profile with nested My System), allowlist & excluded-app safety gate.
 - [x] **Direct Control Layer (Windows)** — local app and window commands, multi-monitor placement, authorized Brave/Chrome sessions, Windows UI Automation, Compi daemon IPC and Cua Driver background tools.
@@ -246,8 +255,8 @@ Shown inside the main Rune window on first launch (no separate wizard bloat):
 
 - Name: **Haste** (`publish = false`, binary `haste`).
 - Standalone embedded STT (`cpal` + `transcribe-cpp`, Parakeet Unified English — offline, no Hex dependency).
-- Visual identity: flush neutral dark settings, violet accent, moving holofoil edges on the active pill and pointer.
-- Floating pill: starts bottom-center on the cursor's monitor, follows cursor monitor on each Left Alt press, session-draggable, optional "Always show pill" in Settings.
+- Visual identity: graphite Settings, violet accents, an obsidian Mercury pill and a pearl hare beside the active voice matrix.
+- Floating pill: bottom-center on the pointer’s monitor unless dragged to a saved position. Appearance controls visibility and placement reset.
 - Model access: **Continue with ChatGPT** (public Responses API + `127.0.0.1` PKCE) and **Sign in with OpenRouter** (PKCE on `localhost` + paste), stored in OS keychain.
 - Fast Compi-style `cargo dev` workflow (`tools/haste-dev` + `[profile.preview]`).
 - Separate process from Compi; controls Compi through Compi's daemon and dictates into its composer via UIA.

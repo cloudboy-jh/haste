@@ -1,5 +1,5 @@
 use super::*;
-use haste_core::hotkey::{parse_chord, set_recording_shortcut};
+use haste_core::hotkey::{parse_chord, set_recording_shortcut, solo_label};
 use rune::{Color, PhysicalInput, PhysicalKeyCode, ScrollSpec, ShortcutError};
 use rune_kit::{
     headless::shortcut::{decorate_control, ShortcutStep},
@@ -78,8 +78,19 @@ impl Binding {
         }
     }
 
+    fn active(self, cfg: &Settings) -> Option<&str> {
+        match self {
+            Self::Agent => cfg.agent_shortcut(),
+            _ => Some(self.value(cfg)),
+        }
+    }
+
+    fn recorder(self, cfg: &Settings) -> ShortcutRecorderState {
+        ShortcutRecorderState::new(self.active(cfg).and_then(|key| key.parse().ok()))
+    }
+
     pub fn recorders(cfg: &Settings) -> [ShortcutRecorderState; Self::ALL.len()] {
-        Self::ALL.map(|b| ShortcutRecorderState::new(b.value(cfg).parse().ok()))
+        Self::ALL.map(|b| b.recorder(cfg))
     }
 
     fn voice(self) -> bool {
@@ -155,17 +166,19 @@ impl Paint {
         col().key(key).fill(self.k.c.layer_01).radius(12.0)
     }
 
+    pub fn divider(self) -> El {
+        el().h(self.hair)
+            .ml(44.0)
+            .mr(16.0)
+            .fill(self.k.c.border_muted)
+            .a11y_hidden()
+    }
+
     pub fn group(self, key: &str, rows: impl IntoIterator<Item = El>) -> El {
         let mut group = self.surface(key);
         for (i, item) in rows.into_iter().enumerate() {
             if i != 0 {
-                group = group.child(
-                    el().h(self.hair)
-                        .ml(44.0)
-                        .mr(16.0)
-                        .fill(self.k.c.border_muted)
-                        .a11y_hidden(),
-                );
+                group = group.child(self.divider());
             }
             group = group.child(item);
         }
@@ -268,7 +281,12 @@ impl Paint {
             .on_close(|s: &mut SettingsState| s.menu = None)
             .on_choose(move |s: &mut SettingsState, v: &str, _: &mut Tx| {
                 s.menu = None;
+                let previous = s.settings.activation_behavior;
                 apply(&mut s.settings, v);
+                if previous != s.settings.activation_behavior {
+                    s.cancel_recording();
+                    s.shortcuts[Binding::Agent as usize] = Binding::Agent.recorder(&s.settings);
+                }
                 s.save();
             })
             .build(self.k, layer)
@@ -308,13 +326,16 @@ impl Paint {
         let (glyph, title, hint) = match binding {
             Binding::Talk => (
                 &KEYS,
-                "Shortcut",
-                "Dictate into a text field or give a command elsewhere.",
+                "Primary shortcut",
+                match s.settings.activation_behavior {
+                    ActivationBehavior::CommandFirst => "Give a command or reply after choosing Steer.",
+                    ActivationBehavior::Smart => "Dictate in a text field or give a command elsewhere.",
+                },
             ),
             Binding::Agent => (
                 &ROUTE,
-                "Agent command",
-                "Give a command even when typing, or reply to a task after choosing Steer.",
+                "Command only",
+                "Give a command even when typing, or reply after choosing Steer.",
             ),
             Binding::Dictate => (&MIC, "Dictate only", "Speak into the current text field."),
             Binding::Paste => (
@@ -333,19 +354,7 @@ impl Paint {
             .focus_ring(1.5, 1.0, k.c.border_focus)
             .hover(k.c.hover)
             .press(k.c.pressed);
-        let solo = match binding.value(&s.settings) {
-            "leftalt" => Some(if cfg!(target_os = "macos") {
-                "Left Option"
-            } else {
-                "Left Alt"
-            }),
-            "rightctrl" => Some(if cfg!(target_os = "macos") {
-                "Right Control"
-            } else {
-                "Right Ctrl"
-            }),
-            _ => None,
-        };
+        let solo = solo_label(binding.value(&s.settings));
         let keys = if let Some(key) = solo.filter(|_| !rec.is_recording()) {
             vec![key.to_owned()]
         } else {
@@ -470,13 +479,10 @@ impl SettingsState {
         let chord = parse_chord(key).map_err(|e| ShortcutError::InvalidAccelerator(e.message))?;
         if Binding::ALL.into_iter().any(|other| {
             other != binding
-                && parse_chord(other.value(&self.settings)).is_ok_and(|existing| {
-                    existing.vk == chord.vk
-                        && existing.ctrl == chord.ctrl
-                        && existing.alt == chord.alt
-                        && existing.shift == chord.shift
-                        && existing.win == chord.win
-                })
+                && other
+                    .active(&self.settings)
+                    .and_then(|key| parse_chord(key).ok())
+                    .is_some_and(|existing| existing.same_key(&chord))
         }) {
             return Err(ShortcutError::Conflict);
         }
@@ -489,6 +495,9 @@ impl SettingsState {
             Binding::Stop => &mut cfg.kill_hotkey,
         };
         *slot = chord.label();
+        if cfg.agent_hotkey.is_empty() && cfg.activation_behavior == ActivationBehavior::Smart {
+            self.shortcuts[Binding::Agent as usize] = Binding::Agent.recorder(cfg);
+        }
         self.save();
         Ok(())
     }

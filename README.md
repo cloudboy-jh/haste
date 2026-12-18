@@ -6,7 +6,9 @@
 
 ## Same words, different outcomes
 
-In Smart mode, Haste checks where you’re typing when you press **Left Option** on macOS or **Left Alt** on Windows. Try the same sentence in a writable field and on the desktop with Brave connected:
+By default, hold **Left Alt** (**Left Option** on macOS) for a command, even while typing in an editor. Hold **Right Ctrl** to dictate into a writable field. Release to send.
+
+Prefer one shortcut for both? Choose **General → Activation behavior → Smart**. Haste checks where you’re typing when you press the primary shortcut. Try the same sentence in a writable field and on the desktop with Brave connected:
 
 ![Haste inserts “Open three new tabs in Brave” as text in a verified field. From the desktop, it opens three background tabs without switching away from the current tab.](assets/haste-smart-mode.svg)
 
@@ -38,15 +40,30 @@ Grant **Accessibility** in System Settings → Privacy & Security → Accessibil
 ```sh
 cargo run -p haste-cli -- model status    # check for an existing compatible model
 cargo run -p haste-cli -- model download  # only if missing (731 MB)
-cargo run -p haste-cli -- auth chatgpt    # optional, for tasks that need a provider
+cargo dev -- auth chatgpt                  # optional, sign in for development
 cargo dev                                 # Isolated live companion with hot reload
 ```
 
+`cargo dev` reuses your ChatGPT sign-in across restarts and linked worktrees of this repository. Signing out applies to all of them. Settings, history and OpenRouter stay per checkout. The installed app has a separate sign-in.
+
 Hold **Left Alt** to talk and release to send (double-tap for hands-free; **Ctrl+Alt+K** cancels).
+
+Try “Hi”, “Testing”, “What can you do?” or “What are you doing?” These work offline. General questions use your selected provider, without desktop context or tools. Ask a follow-up like “Why?” within three minutes. Haste keeps up to three exchanges in memory, not in task History. **Right Ctrl** still dictates the words literally.
 
 **Haste Voice** runs NVIDIA Parakeet Unified English (0.6B Q8_0) on your PC. Haste checks your selected path, its own models, Hex’s models and Hugging Face caches. It verifies the weights and uses a match in place. In **Dictation**, choose **Locate model** to supply another file or **Manage model** to change the location. `haste model locate <path>` and `haste model automatic` also work.
 
-The hare stays visible while the chrome responds to your voice. **Appearance → While listening** lets you add live words or switch to text. **Test microphone** shows the real pill for up to 10 seconds without transcription. For a failed insertion, focus the right field and use **Ctrl+Alt+Shift+V** to paste the last dictation. To answer a particular task, choose **Steer** and use the Agent shortcut (default **Right Ctrl**).
+First run starts with local voice setup. Connecting a provider is optional. After browser sign-in, return to Haste to check the connection. You can also connect later in **Intelligence**.
+
+### Use the pill
+
+Haste hides when idle by default. Turn on **Always show pill** in Appearance or the tray to keep a small black capsule with a holographic hare on screen.
+
+- **Hover** to see which way the menu will open. **Click** the capsule for Settings or Auto-hide. Click again, click outside or press Escape to close it.
+- **Drag** to move the pill. Haste remembers the position. Reset it in Appearance to follow the pointer’s monitor again.
+- **Talk** to start recording immediately. The hare slides left as the voice matrix lights up. Listening stays inside the pill. Choose **Appearance → While listening** to add live words or use text alone.
+- **Read or act** in the attached panel. Answers, examples, tasks and error details open above or below the pill, wherever there’s more room. To answer a particular task, choose **Steer** and use the command shortcut shown in General.
+
+**Test microphone** shows the real pill for up to 10 seconds without transcription. For a failed insertion, focus the right field and use **Ctrl+Alt+Shift+V** to paste the last dictation.
 
 If the pill doesn’t respond, open **Dictation → Microphone** and select a wired or built-in mic. **Test microphone** checks whether the device actually sends audio; `haste doctor` only checks whether Haste can select it. If the device opens but sends no audio, check its privacy switch or choose another input. Haste won’t switch devices mid-recording.
 

@@ -3,8 +3,9 @@
 use crate::cursor::{self, CursorOverlayState};
 use crate::settings::SettingsState;
 use haste_core::auth::chatgpt::MANAGE_USAGE_URL;
-use haste_core::overlay::{Overlay, PillState};
+use haste_core::overlay::{Overlay, PillState, TaskView};
 use haste_core::storage::DevArtifacts;
+use haste_core::voice::VoiceLevel;
 use rune::{AppHandle, OverlayHandle};
 use std::io::{self, BufRead};
 use std::sync::Arc;
@@ -36,6 +37,50 @@ pub(crate) fn watch(
             app.quit();
         })
         .expect("spawn dev runner controls");
+}
+
+// One vowel-shaped spectrum for the UI-only preview and reference renders.
+pub(crate) fn example_level(amplitude: f32) -> VoiceLevel {
+    let bands = [
+        28, 46, 71, 135, 216, 168, 96, 63, 86, 136, 189, 255, 216, 138, 82, 51, 76, 120,
+        166, 194, 130, 83, 65, 92, 72, 53, 27,
+    ];
+    VoiceLevel {
+        amplitude,
+        bands: bands.map(|v| (v as f32 * amplitude.sqrt()) as u8),
+    }
+}
+
+pub(crate) fn approval_tasks(state: &PillState) -> Vec<TaskView> {
+    let PillState::NeedsApproval { action } = state else {
+        return Vec::new();
+    };
+    vec![TaskView {
+        id: 1,
+        title: "Review request".into(),
+        activity: "Needs approval".into(),
+        approval: Some(action.clone()),
+        paused: false,
+        selected: true,
+    }]
+}
+
+pub(crate) fn example_reply() -> PillState {
+    PillState::Reply {
+        text: "Hey, I’m here.".into(),
+    }
+}
+
+pub(crate) fn example_answer() -> PillState {
+    PillState::Answer {
+        text: "HTTP 429 means the server is asking you to slow down.\n\n\
+               Check the Retry-After header first. If it says 60, wait a minute before trying again. \
+               If it’s missing, increase the delay between retries and add a little randomness \
+               so clients don’t all retry at once.\n\n\
+               In Chrome, open the Network panel and look for repeated requests to the same URL. \
+               A polling loop or a retry on every render can use up a rate limit quickly."
+            .into(),
+    }
 }
 
 // Construct only the selected example. Idle ends the cycle so the first press
@@ -75,6 +120,9 @@ const PILLS: &[fn() -> PillState] = &[
     || PillState::Error {
         message: "Lost connection to Chrome".into(),
     },
+    example_reply,
+    example_answer,
+    || PillState::Discover,
     || PillState::Idle,
 ];
 
@@ -99,7 +147,7 @@ pub(crate) fn start(
                         };
                         eprintln!("haste-dev: pill: {}", state.line());
                         overlay.set(state);
-                        overlay.set_level(level);
+                        overlay.set_level(example_level(level));
                     }
                     "c" => cursor::preview(&cursor),
                     command @ ("s" | "o") => {

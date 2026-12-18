@@ -14,7 +14,7 @@ pub(crate) fn interactive() -> bool {
     macos::interactive()
 }
 
-pub(crate) fn voice_press() -> Result<Option<Press>> {
+pub(crate) fn command_press() -> Result<Option<Press>> {
     if !interactive() {
         return Err(Error::new("Unlock your Mac before speaking."));
     }
@@ -27,21 +27,28 @@ pub(crate) fn voice_press() -> Result<Option<Press>> {
     let Some(app) = macos::frontmost_app() else {
         return Ok(None);
     };
-    let Some(window) = macos::frontmost_window(app.pid) else {
-        return Ok(None);
-    };
-    let focus = macos::ax_focused_for_pid(app.pid)
-        .and_then(|element| macos::ax_identity(&element))
-        .filter(|&id| id != 0)
-        .map(Focus::Control)
-        .unwrap_or(Focus::Idle);
+    // A windowless app still has a process to check against exclusions.
     Ok(Some(Press {
-        window_id: window.id,
+        window_id: macos::frontmost_window(app.pid).map_or(0, |window| window.id),
         pid: app.pid,
         thread: 0,
         surface: Surface::App,
-        focus,
+        focus: Focus::Idle,
     }))
+}
+
+pub(crate) fn voice_press() -> Result<Option<Press>> {
+    let Some(mut press) = command_press()? else {
+        return Ok(None);
+    };
+    if press.window_id != 0 {
+        press.focus = macos::ax_focused_for_pid(press.pid)
+            .and_then(|element| macos::ax_identity(&element))
+            .filter(|&id| id != 0)
+            .map(Focus::Control)
+            .unwrap_or(Focus::Idle);
+    }
+    Ok(Some(press))
 }
 
 fn to_display(screen: &Screen) -> Display {

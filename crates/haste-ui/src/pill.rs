@@ -1,13 +1,16 @@
 //! Non-activating status pill. Rune owns the content, layout spring and input
 //! regions. The shader follows the rectangle Rune actually drew this frame.
 
+mod conversation;
+mod glyph;
 mod motion;
 mod tasks;
 
 use crate::holo_painter::{HoloMode, HoloPainter, HoloUniforms};
+use glyph::{glyph, icon_button, Glyph};
 use crate::icons::{hare_active_pixels, hare_pearl_pixels};
 use crate::palette::{
-    CAPTION, CORAL, CORAL_SOFT, GOLD, GOLD_BORDER, GOLD_SOFT, OBSIDIAN_BG, OBSIDIAN_BORDER,
+    CAPTION, CORAL, CORAL_SOFT, GOLD, OBSIDIAN_BG, OBSIDIAN_BORDER,
     OBSIDIAN_CARD, PEARL_TEXT, SLATE_MUTED, VIOLET, VIOLET_BORDER, VIOLET_SOFT,
 };
 use haste_core::auth::open_browser;
@@ -15,8 +18,9 @@ use haste_core::clipboard;
 use haste_core::overlay::{PillState, TaskView};
 use haste_core::session::SessionCommand;
 use haste_core::storage::{ListeningStyle, PillConfig};
+use haste_core::voice::{VoiceLevel, VOICE_BANDS};
 use rune::compose::{Compositor, Frame};
-use rune::tok::type_;
+use rune::tok::{Family, TextStyle};
 use rune::{
     col, el, row, spacer, text, Align, Anim, Color, Cursor, Curve, Cx, Drag, Easing, El, KeyPolicy,
     Live, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Phase,
@@ -26,15 +30,35 @@ use std::f32::consts::TAU;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(crate) const FONTS: &[&[u8]] = &[
+    rune_theme_opencode::FONTS[0],
+    rune_theme_opencode::FONTS[1],
+    rune_theme_opencode::FONTS[2],
+    include_bytes!("../../../assets/fonts/geist/Geist.ttf"),
+];
+
+const fn geist(size: f32, weight: f32) -> TextStyle {
+    TextStyle::new(size, weight).family(Family::Named("Geist"))
+}
+
+const HEADING: TextStyle = geist(21.0, 600.0).tracking(-0.55).lh(28.0);
+const SUBHEAD: TextStyle = geist(16.0, 550.0).tracking(-0.25).lh(21.0);
+const BODY: TextStyle = geist(14.0, 400.0).lh(21.0);
+const LABEL: TextStyle = geist(14.0, 500.0).tracking(-0.12).lh(19.0);
+const SECONDARY: TextStyle = geist(12.0, 400.0).lh(16.0);
+const TITLE_INK: Color = crate::palette::rgba8(247, 246, 253, 255);
+
 pub const PILL_SURFACE: (f32, f32) = (520.0, 124.0);
 pub const HOLO_EFFECT_MARK: u32 = 0x484F_4C4F;
-const MAX_WIDTH: f32 = 472.0;
+const MAX_WIDTH: f32 = 420.0;
+const CAPSULE_MAX: f32 = 472.0;
 const CONFIRMATION: Duration = Duration::from_millis(850);
 const RESULT: Duration = Duration::from_millis(2200);
+const REPLY: Duration = Duration::from_secs(3);
 const PROBLEM: Duration = Duration::from_secs(6);
 const AUTO_HIDE: rune::WakeKey = rune::WakeKey::new(1);
-const IDLE_SIZE: (f32, f32) = (136.0, 36.0);
-const CHROME_SIZE: (f32, f32) = (170.0, 40.0);
+const IDLE_SIZE: (f32, f32) = (96.0, 38.0);
+const MATRIX_SIZE: (f32, f32) = (156.0, 38.0);
 
 #[derive(Clone)]
 pub struct PillCallbacks {
@@ -253,10 +277,18 @@ impl Material {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Panel {
+    Tasks,
+    Reading,
+    Menu,
+}
+
 pub struct PillOverlayState {
     pub state: PillState,
     pub pinned: bool,
-    pub voice_level: f32,
+    pub voice_level: VoiceLevel,
+    bands: [f32; VOICE_BANDS],
     pub phase: f32,
     pub width: f32,
     pub height: f32,
@@ -269,8 +301,6 @@ pub struct PillOverlayState {
     holographic: bool,
     pub(crate) listening: ListeningStyle,
     pub(crate) reduce_motion: bool,
-    // Gradient noise is not periodic. Keep it separate from the wrapped foil clock.
-    flow_time: f64,
     system_reduce_motion: bool,
     shown: bool,
     hide_armed: bool,
@@ -282,11 +312,17 @@ pub struct PillOverlayState {
     work_area: Option<WorkArea>,
     placed: Option<OverlayPlacement>,
     drawn: Live<[f32; 4]>,
+    matrix_rect: Live<[f32; 4]>,
     material: Material,
     tasks: Vec<TaskView>,
     outgoing_tasks: Vec<TaskView>,
     expanded: bool,
-    #[cfg(windows)]
+    panel: Panel,
+    reading_height: f32,
+    answer_copied: Option<bool>,
+    hovered: bool,
+    pointer_x: f32,
+    #[cfg(any(windows, target_os = "macos"))]
     dismiss_watch: Option<Arc<()>>,
 }
 
@@ -295,7 +331,8 @@ impl PillOverlayState {
         Self {
             state: PillState::Idle,
             pinned,
-            voice_level: 0.0,
+            voice_level: VoiceLevel::default(),
+            bands: [0.0; VOICE_BANDS],
             phase: 0.0,
             width: IDLE_SIZE.0,
             height: IDLE_SIZE.1,
@@ -306,8 +343,7 @@ impl PillOverlayState {
             callbacks,
             handle: None,
             holographic: true,
-            listening: ListeningStyle::Holofilm,
-            flow_time: 0.0,
+            listening: ListeningStyle::Matrix,
             reduce_motion: false,
             system_reduce_motion: false,
             shown: false,
@@ -320,11 +356,17 @@ impl PillOverlayState {
             work_area: None,
             placed: None,
             drawn: Live::new([0.0; 4]),
+            matrix_rect: Live::new([0.0; 4]),
             material: Material::REST,
             tasks: Vec::new(),
             outgoing_tasks: Vec::new(),
             expanded: false,
-            #[cfg(windows)]
+            panel: Panel::Tasks,
+            reading_height: conversation::MAX_HEIGHT,
+            answer_copied: None,
+            hovered: false,
+            pointer_x: 0.0,
+            #[cfg(any(windows, target_os = "macos"))]
             dismiss_watch: None,
         }
     }
@@ -348,10 +390,33 @@ impl PillOverlayState {
             return;
         }
         if !matches!(next, PillState::Listening { .. }) {
-            self.voice_level = 0.0;
+            self.voice_level = VoiceLevel::default();
         }
         let old = std::mem::replace(&mut self.state, next);
-        if self.expanded && self.tasks.is_empty() && self.problem().is_none() {
+        self.answer_copied = None;
+        if self.has_reading() {
+            self.reading_height = conversation::MAX_HEIGHT;
+            self.expand(true);
+        } else if self.expanded && self.panel == Panel::Menu {
+            if !self.idle_capsule() {
+                self.expand(false);
+            }
+        } else if matches!(self.state, PillState::Listening { .. }) && self.expanded {
+            self.expand(false);
+        } else if matches!(self.state, PillState::NeedsApproval { .. })
+            && !matches!(old, PillState::NeedsApproval { .. })
+            && !self.tasks.is_empty()
+        {
+            self.set_panel(Panel::Tasks, true);
+        } else if self.expanded && self.panel == Panel::Reading {
+            // A new utterance or decision replaces the reader. Return directly
+            // to any live controls, never a copy of an old task snapshot.
+            if self.tasks.is_empty() {
+                self.expand(false);
+            } else {
+                self.set_panel(Panel::Tasks, true);
+            }
+        } else if self.expanded && self.tasks.is_empty() && self.problem().is_none() {
             self.expand(false);
         }
         if self.is_visible() {
@@ -368,7 +433,9 @@ impl PillOverlayState {
 
     fn reset_deadline(&mut self) {
         let hold = match &self.state {
-            _ if self.dragging.is_some() || self.expanded => None,
+            _ if self.dragging.is_some() => None,
+            PillState::Reply { .. } => Some(REPLY),
+            _ if self.expanded => None,
             PillState::Done { artifacts, .. } if quick_result(artifacts) => Some(CONFIRMATION),
             PillState::Cancelled => Some(CONFIRMATION),
             PillState::Done { .. } => Some(RESULT),
@@ -391,6 +458,9 @@ impl PillOverlayState {
 
     fn set_pinned(&mut self, pinned: bool) {
         self.pinned = pinned;
+        if !pinned && self.expanded && self.panel == Panel::Menu {
+            self.expand(false);
+        }
         self.sync_visibility();
     }
 
@@ -434,15 +504,52 @@ impl PillOverlayState {
         self.outgoing.as_ref().unwrap_or(&self.state)
     }
 
+    fn idle_capsule(&self) -> bool {
+        self.pinned && matches!(self.state, PillState::Idle) && self.tasks.is_empty()
+    }
+
+    fn mercury_target(&self) -> Option<bool> {
+        if !self.capsule_tasks().is_empty() || self.compact_anchor() {
+            return None;
+        }
+        match self.display_state() {
+            PillState::Idle => Some(false),
+            PillState::Listening { .. }
+                if self.pinned && self.holographic && self.listening == ListeningStyle::Matrix =>
+            {
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn hover_at(&mut self, x: f32) {
+        self.hovered = true;
+        self.pointer_x = (2.0 * x / IDLE_SIZE.0 - 1.0).clamp(-1.0, 1.0);
+    }
+
+    fn step_mercury(&mut self, clock: f64, reduced: bool) -> bool {
+        if !self.idle_capsule() {
+            self.hovered = false;
+        }
+        let hover = self.hovered && !self.expanded && self.dragging.is_none();
+        self.motion.mercury.step(clock, self.mercury_target(), hover, reduced)
+    }
+
     // Change identity for a new kind of message, not for every partial word.
     fn message_key(&self) -> &'static str {
         match self.display_state() {
             PillState::Idle if !self.capsule_tasks().is_empty() => "task-status",
             PillState::Idle => "ready",
             PillState::Listening { .. } => "listening",
+            PillState::Thinking if self.uses_matrix() => "listening",
+            PillState::ToolRunning { .. } if self.retracting() => "listening",
             PillState::Thinking => "thinking",
             PillState::ToolRunning { .. } => "tool",
             PillState::NeedsApproval { .. } => "review",
+            PillState::Reply { .. } => "reply",
+            PillState::Answer { .. } => "answer",
+            PillState::Discover => "discover",
             PillState::Done { .. } => "done",
             PillState::Cancelled => "cancelled",
             PillState::Stuck { .. } => "stuck",
@@ -461,18 +568,24 @@ impl PillOverlayState {
     /// Width floor and height. Rune measures the actual label, icon and actions
     /// together, including proportional type, wide characters and font fallback.
     pub fn target_size(&self) -> (f32, f32) {
+        if self.compact_anchor() {
+            return (104.0, 44.0);
+        }
         match self.display_state() {
-            PillState::Idle if self.drawer_mounted() || !self.capsule_tasks().is_empty() => {
-                (194.0, 44.0)
-            }
+            // Keep the task drawer's host height stable while removed rows fold away.
+            PillState::Idle if !self.capsule_tasks().is_empty()
+                || (self.panel == Panel::Tasks && self.drawer_mounted()) => (194.0, 44.0),
             PillState::Idle => IDLE_SIZE,
             PillState::Listening { .. } if self.listening != ListeningStyle::Transcript => {
-                CHROME_SIZE
+                MATRIX_SIZE
             }
             PillState::Listening { .. } => (138.0, 40.0),
+            PillState::Thinking if self.uses_matrix() => MATRIX_SIZE,
+            PillState::ToolRunning { .. } if self.retracting() => MATRIX_SIZE,
             PillState::Thinking | PillState::ToolRunning { .. } => (194.0, 44.0),
-            PillState::NeedsApproval { .. } if !self.capsule_tasks().is_empty() => (238.0, 44.0),
-            PillState::NeedsApproval { .. } => (MAX_WIDTH, 82.0),
+            PillState::NeedsApproval { .. } => (194.0, 44.0),
+            PillState::Reply { .. } => (104.0, 38.0),
+            PillState::Answer { .. } | PillState::Discover => (104.0, 40.0),
             PillState::Done { artifacts, .. } if quick_result(artifacts) => (104.0, 38.0),
             PillState::Done { .. } => (186.0, 44.0),
             PillState::Limit {
@@ -492,7 +605,12 @@ impl PillOverlayState {
             PillState::Idle if !self.capsule_tasks().is_empty() => HoloMode::Working,
             PillState::Thinking | PillState::ToolRunning { .. } => HoloMode::Working,
             PillState::NeedsApproval { .. } => HoloMode::Approval,
-            PillState::Done { .. } | PillState::Idle | PillState::Cancelled => HoloMode::Done,
+            PillState::Reply { .. }
+            | PillState::Answer { .. }
+            | PillState::Discover
+            | PillState::Done { .. }
+            | PillState::Idle
+            | PillState::Cancelled => HoloMode::Done,
             PillState::Stuck { .. } | PillState::Limit { .. } | PillState::Error { .. } => {
                 HoloMode::Error
             }
@@ -503,35 +621,62 @@ impl PillOverlayState {
     pub fn settle_geometry(&mut self) {
         self.motion.pill.settle(self.is_visible());
         self.motion.drawer.settle(self.expanded);
-        self.motion.position(Some((0.0, 0.0)));
+        self.motion.matrix.settle(self.uses_matrix());
+        self.step_mercury(0.0, true);
+        self.bands = self.voice_level.bands.map(|v| f32::from(v) / 255.0);
+        self.motion.position(Some((0.0, 0.0)), self.direction());
         (self.width, self.height) = self.target_size();
         self.material = self.target_material();
         self.drawn.set([
             (PILL_SURFACE.0 - self.width) * 0.5,
-            (PILL_SURFACE.1 - self.height) * 0.5,
+            self.rise(self.surface_size().1) + (PILL_SURFACE.1 - self.height) * 0.5,
             self.width,
             self.height,
         ]);
     }
 
-    fn uses_chrome(&self) -> bool {
+    fn compact_anchor(&self) -> bool {
+        self.expanded && self.panel == Panel::Tasks && !matches!(
+            self.display_state(),
+            PillState::Listening { .. } | PillState::Thinking | PillState::Reply { .. }
+                | PillState::Answer { .. } | PillState::Discover
+        )
+    }
+
+    fn uses_matrix(&self) -> bool {
         self.holographic
             && self.listening != ListeningStyle::Transcript
-            && matches!(self.display_state(), PillState::Listening { .. })
+            && match self.display_state() {
+                PillState::Listening { .. } => true,
+                PillState::Thinking => !self.reduce_motion && !self.system_reduce_motion,
+                _ => false,
+            }
+    }
+
+    fn retracting(&self) -> bool {
+        matches!(self.display_state(), PillState::ToolRunning { .. })
+            && self.motion.matrix.value.get() > 0.0
+            && !self.reduce_motion
+            && !self.system_reduce_motion
     }
 
     fn target_material(&self) -> Material {
-        if matches!(self.display_state(), PillState::Cancelled)
-            || (matches!(self.display_state(), PillState::Idle) && self.capsule_tasks().is_empty())
+        if matches!(
+            self.display_state(),
+            PillState::Cancelled
+                | PillState::Reply { .. }
+                | PillState::Answer { .. }
+                | PillState::Discover
+        ) || (matches!(self.display_state(), PillState::Idle) && self.capsule_tasks().is_empty())
         {
             return Material::REST;
         }
         let mode = self.holo_mode();
-        let voice = if self.uses_chrome() {
-            self.voice_level.clamp(0.0, 1.0)
+        let voice = if self.uses_matrix() {
+            self.voice_level.amplitude.clamp(0.0, 1.0)
         } else if mode == HoloMode::Listening && self.holographic && !self.reduce_motion {
             // Preserve the original transcript rim's response.
-            let v = self.voice_level.clamp(0.0, 1.0);
+            let v = self.voice_level.amplitude.clamp(0.0, 1.0);
             v * (2.0 - v)
         } else {
             0.0
@@ -545,31 +690,46 @@ impl PillOverlayState {
 
     pub(crate) fn advance(&mut self, dt: f32, reduced: bool) -> bool {
         let target = self.target_material();
-        if self.uses_chrome() {
-            // The lab's attack/release (0.055/0.024 per 110 samples at 22.05 kHz)
-            // in seconds, independent of render cadence. Integrate the envelope
-            // over the frame rather than scaling elapsed time by the latest level.
-            let old = self.material.voice;
-            let rate = if target.voice > old {
-                11.339784
-            } else {
-                4.869581
-            };
-            let delta = (target.voice - old) * -(-rate * dt).exp_m1();
-            let voice = old + delta;
-            let settled = (target.voice - voice).abs() < 0.001;
-            self.material = Material {
-                voice: if settled { target.voice } else { voice },
-                ..target
-            };
-            if self.reduce_motion || reduced {
-                return !settled;
+        if self.uses_matrix() {
+            self.material = target;
+            let thinking = matches!(self.display_state(), PillState::Thinking);
+            let still = self.reduce_motion || reduced;
+            // Reach 90% of a new peak in 25 ms, release 90% in 160 ms.
+            let attack = 10.0_f32.powf(-dt / 0.025);
+            let decay = 10.0_f32.powf(-dt / 0.160);
+            if thinking && !still {
+                self.phase = (self.phase + 4.6 * dt) % TAU;
             }
-            let energy = target.voice * dt - delta / rate;
-            self.flow_time += 0.73 * (f64::from(dt) + 0.24 * f64::from(energy));
-            return true;
+            let mut peak = 0.0_f32;
+            let mut changing = false;
+            for (i, band) in self.bands.iter_mut().enumerate() {
+                let goal = if thinking {
+                    let angle = TAU * i as f32 / VOICE_BANDS as f32 - self.phase;
+                    0.12 + 0.78 * (0.5 + 0.5 * angle.cos()).powi(6)
+                } else {
+                    f32::from(self.voice_level.bands[i]) / 255.0
+                };
+                let tail = (*band - goal) * if goal > *band { attack } else { decay };
+                if tail.abs() < 0.002 {
+                    *band = goal;
+                } else {
+                    *band = goal + tail;
+                    changing = true;
+                }
+                peak = peak.max(*band);
+            }
+            self.material.voice = peak;
+            if !thinking && !still {
+                self.phase = (self.phase + peak * dt * 1.8) % TAU;
+            }
+            return changing || (!still && (thinking || peak > 0.0));
         }
-        if !self.painted() || !self.holographic || self.reduce_motion || reduced {
+        if !self.retracting() {
+            self.bands.fill(0.0);
+        }
+        if self.mercury_target() == Some(false)
+            || !self.painted() || !self.holographic || self.reduce_motion || reduced
+        {
             self.material = Material {
                 voice: 0.0,
                 ..target
@@ -585,27 +745,73 @@ impl PillOverlayState {
         speed > 0.0 || self.material != target
     }
 
+    // Grow out of the actual drawn capsule, even when Rune is still
+    // interpolating its width or the host is moving in from a screen edge.
+    fn liquid_panel(&self, [x, y, w, h]: [f32; 4]) -> [f32; 4] {
+        let t = self.motion.drawer.value.get();
+        let spread = motion::smooth(0.06, 0.82, t);
+        let length = motion::smooth(0.0, 0.93, t);
+        let base = neck_width(w);
+        let width = base + (self.panel_width() - base) * spread;
+        let height = self.panel_height() * length;
+        let cx = x + w * 0.5;
+        let from_edge = tasks::NECK * motion::smooth(0.0, 0.35, t) + height * 0.5;
+        [
+            cx + (PILL_SURFACE.0 * 0.5 - cx) * spread,
+            y + h * 0.5 + self.direction() * (h * 0.5 + from_edge),
+            width,
+            height,
+        ]
+    }
+
     pub fn uniforms(&self, viewport: (f32, f32), scale: f32) -> HoloUniforms {
         let [x, y, w, h] = self.drawn.get();
-        let (clock, response, finish) = if self.uses_chrome() {
-            (
-                self.flow_time as f32,
-                1.0 + 0.055 * self.material.voice,
-                2.0,
-            )
+        let mut matrix = [0.0; 4];
+        let mut bands = [0.0; 28];
+        let reduced = self.reduce_motion || self.system_reduce_motion;
+        let transfer = &self.motion.mercury;
+        let idle = self.mercury_target().map_or(-1.0, |_| 1.0 - transfer.activation);
+        let finish = if self.uses_matrix() || self.retracting() || (0.0..1.0).contains(&idle) {
+            matrix = if idle >= 0.0 {
+                let reveal = motion::smooth(0.100, 0.220, transfer.activation * 0.280);
+                [14.0, 0.0, 108.0 / VOICE_BANDS as f32, reveal]
+            } else {
+                let [left, top, width, height] = self.matrix_rect.get();
+                [
+                    left - x + (width - w) * 0.5,
+                    top - y + (height - h) * 0.5,
+                    width / VOICE_BANDS as f32,
+                    self.motion.matrix.value.get(),
+                ]
+            };
+            if reduced {
+                bands[..VOICE_BANDS].fill(self.material.voice);
+                3.0
+            } else {
+                bands[..VOICE_BANDS].copy_from_slice(&self.bands);
+                2.0
+            }
+        } else if self.holographic {
+            1.0
         } else {
-            (
-                self.phase,
-                self.material.voice,
-                if self.holographic { 1.0 } else { 0.0 },
-            )
+            0.0
         };
+        let mut panel = [0.0; 4];
+        let mut join = [0.0; 4];
+        if self.motion.drawer.value.get() > 0.0 && viewport.1 > PILL_SURFACE.1 + 1.0 {
+            panel = self.liquid_panel([x, y, w, h]);
+            panel[0] -= x + w * 0.5;
+            panel[1] -= y + h * 0.5;
+            join = [self.motion.drawer.value.get(), self.direction(), tasks::RADIUS, neck_width(w)];
+        }
         HoloUniforms {
+            panel,
+            join,
             size: [viewport.0, viewport.1, w, h],
             geom: [x + w * 0.5, y + h * 0.5, corner_radius(h), scale],
             anim: [
-                clock,
-                response,
+                self.phase,
+                self.material.voice,
                 finish,
                 if self.painted() {
                     self.material.emphasis
@@ -614,6 +820,14 @@ impl PillOverlayState {
                 },
             ],
             weights: self.material.weights,
+            mercury: [
+                idle,
+                transfer.hover.value.get(),
+                if reduced { 0.0 } else { self.pointer_x },
+                self.direction(),
+            ],
+            matrix,
+            bands,
         }
     }
 
@@ -626,27 +840,23 @@ impl PillOverlayState {
             return offset;
         };
         let mut adjusted = if drawer {
-            // Lift the stack just enough to clear a taskbar. Never write the
-            // temporary lift into the saved offset of the pill itself.
-            let extra = self.panel_height() + tasks::GAP;
+            let extra = self.panel_height() + tasks::NECK;
+            let shift = self.direction() * extra * 0.5;
             let (x, y) = area.clamp(
-                (offset.0, offset.1 + extra * 0.5),
-                (MAX_WIDTH, self.target_size().1 + extra),
+                (offset.0, offset.1 + shift),
+                (self.panel_width(), self.target_size().1 + extra),
             );
-            (x, y - extra * 0.5)
+            (x, y - shift)
         } else {
             area.clamp(offset, (self.width, self.height))
         };
         if area.contain_host {
             // Keep the entire resting host on its chosen dev display.
             let dx = ((area.width - PILL_SURFACE.0) * 0.5).max(0.0);
-            let top = PILL_SURFACE.1 - area.height;
-            let height = if drawer {
-                self.surface_size().1
-            } else {
-                PILL_SURFACE.1
-            };
-            let bottom = (PILL_SURFACE.1 - height).max(top);
+            let height = if drawer { self.surface_size().1 } else { PILL_SURFACE.1 };
+            let rise = self.rise(height);
+            let top = PILL_SURFACE.1 - area.height + rise;
+            let bottom = (PILL_SURFACE.1 - height + rise).max(top);
             adjusted.0 = adjusted.0.clamp(-dx, dx);
             adjusted.1 = adjusted.1.clamp(top, bottom);
         }
@@ -662,9 +872,10 @@ impl PillOverlayState {
         } else {
             self.clamped(self.drag_offset)
         };
-        let next = self
-            .work_area
-            .map(|area| area.placement(offset, self.surface_size().1));
+        let height = self.surface_size().1;
+        let next = self.work_area.map(|area| {
+            area.placement((offset.0, offset.1 - self.rise(height)), height)
+        });
         if next != self.placed {
             handle.set_placement(next);
             self.placed = next;
@@ -698,7 +909,10 @@ impl PillOverlayState {
                 original: self.work_area,
                 start,
                 moved: false,
-                grip: [px - PILL_SURFACE.0 * 0.5, py - PILL_SURFACE.1 * 0.5],
+                grip: [
+                    px - PILL_SURFACE.0 * 0.5,
+                    py - PILL_SURFACE.1 * 0.5 - self.rise(self.surface_size().1),
+                ],
             });
             self.auto_hide_at = None;
             return;
@@ -755,7 +969,10 @@ impl PillOverlayState {
                     self.drag_offset.1,
                     self.work_area.map(|a| a.origin),
                 );
-            } else if !drag.cancelled() && (!self.tasks.is_empty() || self.problem().is_some()) {
+            } else if !drag.cancelled()
+                && (self.idle_capsule() || self.has_reading()
+                    || !self.tasks.is_empty() || self.problem().is_some())
+            {
                 self.expand(!self.expanded);
             }
         }
@@ -783,17 +1000,22 @@ impl PillOverlayState {
             let stack = self.clamped(self.drag_offset);
             (rest.0 - stack.0, rest.1 - stack.1)
         });
-        let running = self.motion.step(
+        let reduced = self.reduce_motion || self.system_reduce_motion;
+        let mut running = self.motion.step(
             clock,
             visible,
             self.expanded,
-            self.reduce_motion || self.system_reduce_motion,
+            visible && self.uses_matrix(),
+            reduced,
         );
+        running |= self.step_mercury(clock, reduced);
         let finished = !visible && self.motion.pill.value.get() == 0.0;
         if finished {
             self.motion.drawer.settle(false);
+            self.motion.matrix.settle(false);
+            self.bands.fill(0.0);
         }
-        self.motion.position(lift);
+        self.motion.position(lift, self.direction());
         if had_drawer && !self.drawer_mounted() {
             self.place();
         }
@@ -826,6 +1048,11 @@ impl PillOverlayState {
             tx.cancel_wake(AUTO_HIDE);
             self.hide_armed = false;
         }
+        let had_drawer = self.drawer_mounted();
+        let interactive = self.motion.content.get() > 0.0;
+        if self.step_motion(clock) {
+            tx.wake_after(Duration::ZERO);
+        }
         let key = self.message_key();
         if self.is_visible() && self.content_key != key {
             if !self.content_key.is_empty() {
@@ -834,12 +1061,9 @@ impl PillOverlayState {
             }
             self.content_key = key;
         }
-        let had_drawer = self.drawer_mounted();
-        if self.step_motion(clock) {
-            tx.wake_after(Duration::ZERO);
-        }
         // Intermediate frames only update live paint and hit-test bindings.
         changed || !self.shown || had_drawer != self.drawer_mounted()
+            || interactive != (self.motion.content.get() > 0.0)
     }
 }
 
@@ -870,6 +1094,10 @@ pub fn configure(
     });
 }
 
+fn neck_width(width: f32) -> f32 {
+    (width * 0.49).clamp(42.0, 112.0)
+}
+
 fn corner_radius(height: f32) -> f32 {
     (height * 0.5).min(22.0)
 }
@@ -894,7 +1122,7 @@ fn action(
         .press(OBSIDIAN_BG.alpha(0.22))
         .cursor(Cursor::Pointer)
         .on_press(handler)
-        .child(text(label).font(type_::LABEL).color(fg))
+        .child(text(label).font(LABEL).color(fg))
 }
 
 const NEUTRAL: (Color, Color, Color) = (OBSIDIAN_CARD, PEARL_TEXT, OBSIDIAN_BORDER);
@@ -926,7 +1154,7 @@ fn line() -> El {
 fn status(label: &str, color: Color) -> El {
     text(label)
         .key("status-label")
-        .font(type_::BODY)
+        .font(BODY)
         .color(color)
         .truncate()
 }
@@ -953,33 +1181,41 @@ fn alert(label: &str) -> El {
 }
 
 fn listening(s: &PillOverlayState, locked: bool, partial: &str) -> El {
-    let chrome = s.uses_chrome();
-    // The same hare is ink on reflective metal and violet on the dark pill.
-    let accent = if chrome { OBSIDIAN_BG } else { VIOLET };
-    let mut content = line().px(17.0).child(
-        el().key("hare")
-            .size(18.0, 18.0)
-            .pixels(&s.hare_active)
-            .pixels_tint(accent),
-    );
-    if s.listening != ListeningStyle::Holofilm {
-        let ink = if chrome { OBSIDIAN_BG } else { PEARL_TEXT };
-        content = content.child(live_words(partial, ink));
-    } else if chrome {
-        content = content.child(spacer().key("space"));
-    } else {
+    let matrix = s.uses_matrix() || s.retracting();
+    let speaking = matches!(s.display_state(), PillState::Listening { .. });
+    let words = speaking && s.listening != ListeningStyle::Matrix;
+    let mut content = line()
+        .gap(8.0)
+        .pl(10.0)
+        .pr(if words || !matrix { 16.0 } else { 10.0 })
+        .child(el().key("hare").size(20.0, 20.0).pixels(&s.hare_pearl));
+    if matrix {
+        content = content.child(
+            el().key("voice-matrix")
+                .label(if speaking { "Listening" } else { "Thinking" })
+                .size(108.0, 28.0)
+                .drawn_rect_into(&s.matrix_rect),
+        );
+    }
+    if words {
+        content = content.child(live_words(partial));
+    } else if !matrix {
         content = content.child(status("Listening…", PEARL_TEXT));
     }
     if locked {
-        content = content.child(dot(accent).key("lock-dot"));
+        content = content.child(
+            dot(VIOLET)
+                .key("lock-dot")
+                .pin(Some(29.0), Some(26.0), None, None),
+        );
     }
     content
 }
 
-fn live_words(partial: &str, ink: Color) -> El {
+fn live_words(partial: &str) -> El {
     let spoken = partial.trim();
     if spoken.is_empty() {
-        status("Listening…", ink)
+        status("Listening…", PEARL_TEXT)
     } else {
         // An intrinsic-width, unwrapped child overflows to the left. Leading
         // padding keeps the first letter opaque until there really is overflow.
@@ -988,9 +1224,15 @@ fn live_words(partial: &str, ink: Color) -> El {
             .shrink()
             .center_y()
             .justify_end()
-            .ml(-12.0)
-            .clip_fade_x_edges(12.0, 0.0)
-            .child(text(spoken).nowrap().pl(12.0).font(type_::BODY).color(ink))
+            .ml(-4.0)
+            .clip_fade_x_edges(8.0, 0.0)
+            .child(
+                text(spoken)
+                    .nowrap()
+                    .pl(8.0)
+                    .font(BODY)
+                    .color(PEARL_TEXT),
+            )
     }
 }
 
@@ -1004,6 +1246,10 @@ fn working(s: &PillOverlayState, label: &str) -> El {
         )
         .child(status(label, PEARL_TEXT))
         .child(spacer().key("space"));
+    with_stop(s, content)
+}
+
+fn with_stop(s: &PillOverlayState, content: El) -> El {
     if let Some(task) = s.capsule_tasks().iter().find(|task| task.selected) {
         let id = task.id;
         content.child(action(
@@ -1019,52 +1265,6 @@ fn working(s: &PillOverlayState, label: &str) -> El {
     } else {
         content
     }
-}
-
-fn preview_approval(pending: &str) -> El {
-    col()
-        .px(17.0)
-        .gap(8.0)
-        .center()
-        .child(
-            row()
-                .key("approval-question")
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(dot(GOLD))
-                .child(text("Approve?").font(type_::LABEL).color(GOLD))
-                .child(
-                    text(pending)
-                        .font(type_::BODY)
-                        .color(PEARL_TEXT)
-                        .truncate_middle(),
-                ),
-        )
-        .child(
-            row()
-                .key("approval-actions")
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text("Use your shortcut and say “yes” or “no”")
-                        .font(CAPTION)
-                        .color(SLATE_MUTED),
-                )
-                .child(spacer())
-                .child(action("pill-deny", "Deny", NEUTRAL, |s, _| {
-                    (s.callbacks.on_command)(SessionCommand::Approve(false))
-                }))
-                .child(action(
-                    "pill-approve",
-                    "Approve",
-                    (GOLD_SOFT, GOLD, GOLD_BORDER),
-                    |s, _| {
-                        (s.callbacks.on_command)(SessionCommand::Approve(true));
-                    },
-                )),
-        )
 }
 
 fn usage_limit(reason: &str) -> El {
@@ -1117,6 +1317,15 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
     }
     let tasks = s.capsule_tasks();
     let content = match s.display_state() {
+        _ if s.compact_anchor() => {
+            let mut anchor = line().gap(4.0)
+                .child(el().key("hare").size(18.0, 18.0).pixels(&s.hare_pearl));
+            if s.problem().is_some() {
+                anchor = anchor.child(glyph(Glyph::Alert, CORAL))
+                    .child(icon_button("pill-details", "Collapse", Glyph::Collapse, PEARL_TEXT, |s, _| s.expand(false)));
+            }
+            anchor
+        }
         PillState::Idle if !tasks.is_empty() => {
             let label = tasks
                 .iter()
@@ -1124,21 +1333,34 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
                 .map_or("Tasks", |t| t.activity.as_str());
             line().child(dot(VIOLET)).child(status(label, PEARL_TEXT))
         }
-        PillState::Idle => line()
-            .child(el().key("hare").size(18.0, 18.0).pixels(&s.hare_pearl))
-            .child(action("pill-settings", "Settings", NEUTRAL, |s, _| {
-                (s.callbacks.on_open_settings)()
-            }))
-            .child(pin(s.pinned || !s.is_visible())),
-        PillState::Listening { locked, partial } => listening(s, *locked, partial),
-        PillState::Thinking => working(s, "Thinking…"),
-        PillState::ToolRunning { activity, .. } => working(s, activity),
-        PillState::NeedsApproval { action } if s.callbacks.preview && tasks.is_empty() => {
-            preview_approval(action)
+        PillState::Idle => row().center()
+            .label("Haste menu")
+            .child(el().key("hare").size(26.0, 26.0)),
+        PillState::Listening { locked, .. } if s.mercury_target().is_some() => {
+            let mut voice = row().child(
+                el().key("voice-matrix").label("Listening").w_full().h_full(),
+            );
+            if *locked {
+                voice = voice.child(
+                    dot(VIOLET).key("lock-dot").pin(Some(29.0), Some(26.0), None, None),
+                );
+            }
+            voice
         }
+        PillState::Listening { locked, partial } => listening(s, *locked, partial),
+        PillState::Thinking | PillState::ToolRunning { .. }
+            if s.uses_matrix() || s.retracting() =>
+        {
+            with_stop(s, listening(s, false, ""))
+        }
+        PillState::Thinking => working(s, "Thinking…"),
+        PillState::Reply { text } => conversation::reply(s, text),
+        PillState::Answer { text } => conversation::controls(s, Some(text)),
+        PillState::Discover => conversation::controls(s, None),
+        PillState::ToolRunning { activity, .. } => working(s, activity),
         PillState::NeedsApproval { action } => line()
             .child(dot(GOLD))
-            .child(text("Review").font(type_::LABEL).color(GOLD))
+            .child(text("Review").font(LABEL).color(GOLD))
             .child(status(action, PEARL_TEXT)),
         PillState::Done { summary, artifacts } if quick_result(artifacts) => line()
             .px(16.0)
@@ -1179,15 +1401,16 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
     };
     let (min_width, height) = s.target_size();
     let radius = corner_radius(height);
-    let content = content
-        .key(s.message_key())
-        .w_fit()
-        .min_w(min_width)
-        .max_w(MAX_WIDTH)
-        .h(height)
-        // Retire old glyphs before revealing the next message. The capsule
-        // keeps its own continuous motion, even across rapid state changes.
-        .transition_motion(Curve::tween(0.115, Easing::EASE_OUT), Anim::INSTANT);
+    let content = if s.mercury_target().is_some() {
+        // The shader paints the same hare throughout; don't crossfade two rows.
+        content.key("mercury").live_width(&s.motion.mercury.width)
+    } else {
+        content.key(s.message_key())
+            .w_fit()
+            .min_w(min_width)
+            .max_w(CAPSULE_MAX)
+            .transition_motion(Curve::tween(0.115, Easing::EASE_OUT), Anim::INSTANT)
+    }.h(height);
     let mut capsule = row()
         .key("pill-drag-box")
         .w_fit()
@@ -1205,10 +1428,22 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
             Cursor::Grab
         })
         .on_drag(PillOverlayState::drag);
+    if s.idle_capsule() {
+        capsule = capsule
+            .on_hover_change(|s: &mut PillOverlayState, inside, tx| {
+                s.hovered = inside;
+                tx.live_only();
+                tx.request_poll();
+            })
+            .on_pointer_move_local(|s: &mut PillOverlayState, p, tx| {
+                s.hover_at(p.x);
+                tx.live_only();
+            });
+    }
     // Placement takes effect on a later host turn. Use the transform for the
     // actual surface, including the last tall frame before it shrinks.
     let tall = cx.window_size().1 > PILL_SURFACE.1 + 1.0;
-    if !reduced {
+    if !reduced && (tall || !s.uses_matrix()) {
         let offset = if tall {
             &s.motion.stack_offset
         } else {
@@ -1223,7 +1458,7 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
         .w_full()
         .h_full()
         .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), None)
+            el().pin(Some(0.0), Some(s.rise(cx.window_size().1)), Some(0.0), None)
                 .h(PILL_SURFACE.1)
                 .center()
                 .child(capsule),
@@ -1233,6 +1468,16 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
         root = root.live_opacity(&s.motion.pill.value);
     }
     if s.drawer_mounted() && (s.expanded || !reduced) && (tall || s.handle.is_none()) {
+        if s.expanded && (reduced || s.motion.content.get() > 0.0) {
+            let throat = neck_width(s.target_size().0);
+            let top = s.rise(cx.window_size().1) + PILL_SURFACE.1 * 0.5
+                + s.direction() * (height + tasks::NECK) * 0.5;
+            root = root.child(el().pin(
+                Some((PILL_SURFACE.0 - throat) * 0.5),
+                Some(top - tasks::NECK * 0.5),
+                None, None,
+            ).size(throat, tasks::NECK).hit());
+        }
         root = root.child(tasks::panel(s, reduced));
     }
     if s.is_visible() {
@@ -1422,6 +1667,106 @@ mod tests {
     }
 
     #[test]
+    fn mercury_tracks_the_pointer_without_opening_or_keeping_idle_frames_alive() {
+        let mut s = PillOverlayState::new(true, PillCallbacks::default());
+        s.sync_visibility();
+        s.settle_geometry();
+        let mut rt = rune::Runtime::with_text(
+            s, pill_view, PILL_SURFACE, rune::Env::new(true, 1.25),
+            rune::text::TextSystem::new(FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.poll = Some(PillOverlayState::poll);
+        rt.frame(0.0);
+        let (x, y) = rt.find("hare").unwrap();
+        rt.pointer_move(x + 24.0, y);
+        rt.frame(0.01);
+        rt.frame(0.01);
+        rt.frame(0.2);
+        let hover = rt.state.uniforms(PILL_SURFACE, 1.25);
+        assert_eq!(hover.mercury[1], 1.0);
+        assert!((hover.mercury[2] - 0.5).abs() < 0.03);
+        assert!(!rt.state.expanded && rt.next_wake().is_none());
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 12.0, y);
+        rt.pointer_up(x + 12.0, y);
+        rt.frame(0.02);
+        assert!(!rt.state.expanded && rt.state.anchor.is_some());
+        rt.click("hare");
+        assert!(rt.state.expanded && rt.state.panel == Panel::Menu);
+        rt.state.set_pill_state(PillState::Listening { locked: false, partial: String::new() });
+        assert!(!rt.state.expanded);
+    }
+
+    #[test]
+    fn mercury_hit_box_follows_the_shell_in_both_directions() {
+        let mut s = PillOverlayState::new(true, PillCallbacks::default());
+        s.sync_visibility();
+        s.settle_geometry();
+        let mut rt = rune::Runtime::with_text(
+            s, pill_view, PILL_SURFACE, rune::Env::new(true, 1.5),
+            rune::text::TextSystem::new(FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.poll = Some(PillOverlayState::poll);
+        rt.frame(0.0);
+        for (state, start, end) in [
+            (PillState::Listening { locked: false, partial: String::new() }, 96.0, 156.0),
+            (PillState::Idle, 156.0, 96.0),
+        ] {
+            rt.update(|s, _| s.set_pill_state(state));
+            rt.frame(0.0);
+            for i in 0..=18 {
+                let [left, _, width, _] = rt.state.drawn.get();
+                let expected = rt.state.motion.mercury.width.get();
+                assert!((width - expected).abs() <= 1.0, "frame {i}: {width} vs {expected}");
+                assert!((left * 2.0 + width - PILL_SURFACE.0).abs() <= 1.0);
+                if i == 0 {
+                    assert_eq!(width, start);
+                }
+                rt.frame(1.0 / 60.0);
+            }
+            assert_eq!(rt.state.drawn.get()[2], end);
+            assert!(rt.next_wake().is_none());
+        }
+    }
+
+    #[test]
+    fn mercury_handoff_reverses_in_place_and_lands_without_a_render_loop() {
+        let mut s = PillOverlayState::new(true, PillCallbacks::default());
+        s.sync_visibility();
+        s.settle_geometry();
+        let listen = || PillState::Listening { locked: false, partial: String::new() };
+        s.set_pill_state(listen());
+        s.voice_level = crate::preview::example_level(0.8);
+        assert!(s.step_motion(10.0));
+        s.advance(0.025, false);
+        assert!(s.bands[11] > 0.7);
+        assert!(s.step_motion(10.05));
+        assert_eq!(s.motion.mercury.width.get(), 96.0);
+        assert!(s.step_motion(10.13));
+        let width = s.motion.mercury.width.get();
+        let matrix = s.uniforms(PILL_SURFACE, 1.0).matrix;
+        assert!(width > 96.0 && width < 156.0 && matrix[3] > 0.0 && matrix[3] < 1.0);
+        s.set_pill_state(PillState::Idle);
+        assert!(s.step_motion(10.14));
+        assert_eq!(s.motion.mercury.width.get(), width);
+        assert_eq!(s.uniforms(PILL_SURFACE, 1.0).matrix, matrix);
+        assert!(s.step_motion(10.19));
+        assert!(s.motion.mercury.width.get() < width);
+        assert!(!s.step_motion(10.31));
+        assert!(!s.advance(0.016, false));
+        assert_eq!(s.motion.mercury.width.get(), 96.0);
+        s.set_pill_state(listen());
+        assert!(s.step_motion(10.32));
+        assert!(!s.step_motion(10.601));
+        assert_eq!(s.motion.mercury.width.get(), 156.0);
+        assert_eq!(s.uniforms(PILL_SURFACE, 1.0).matrix[3], 1.0);
+        s.reduce_motion = true;
+        s.set_pill_state(PillState::Idle);
+        assert!(!s.step_motion(10.61));
+        assert_eq!(s.motion.mercury.width.get(), 96.0);
+    }
+
+    #[test]
     fn pin_returns_to_idle_and_reduced_motion_lands_without_an_extra_frame() {
         let mut s = PillOverlayState::new(true, PillCallbacks::default());
         s.set_pill_state(PillState::Cancelled);
@@ -1439,92 +1784,49 @@ mod tests {
     }
 
     #[test]
-    fn speech_can_be_interrupted_without_a_jump_or_permanent_redraw() {
-        let mut state = PillOverlayState::new(false, PillCallbacks::default());
-        state.set_pill_state(PillState::Listening {
-            locked: false,
-            partial: String::new(),
-        });
-        state.voice_level = 0.9;
-        state.settle_geometry();
-        let peak = state.material.voice;
-        state.set_pill_state(PillState::Thinking);
-        assert!(state.advance(0.016, false));
-        assert!(state.material.voice > 0.0 && state.material.voice < peak);
-        state.set_pill_state(PillState::Done {
-            summary: "Saved".into(),
-            artifacts: Default::default(),
-        });
-        assert!(state.advance(0.016, false));
-        assert!(state.material.weights[0] > 0.0);
-        for _ in 0..90 {
-            state.advance(0.016, false);
-        }
-        assert!(!state.advance(0.016, false));
-        assert_eq!(state.material.weights, HoloMode::Done.weights());
-        assert_eq!(state.material.voice, 0.0);
-    }
-
-    #[test]
-    fn reduced_motion_freezes_flow_but_keeps_light_until_the_level_settles() {
-        let mut state = PillOverlayState::new(false, PillCallbacks::default());
-        state.set_pill_state(PillState::Listening {
-            locked: true,
-            partial: String::new(),
-        });
-        state.voice_level = 0.85;
-        assert!(state.advance(0.016, false));
-        let [time, light, ..] = state.uniforms(PILL_SURFACE, 1.0).anim;
-        assert!(state.advance(0.016, true));
-        let [still, brighter, ..] = state.uniforms(PILL_SURFACE, 1.0).anim;
-        assert_eq!(still, time);
-        assert!(brighter > light);
-        state.reduce_motion = true;
-        state.voice_level = 0.0;
-        for _ in 0..120 {
-            state.advance(0.016, false);
-        }
-        assert!(!state.advance(0.016, false));
-        let [still, baseline, ..] = state.uniforms(PILL_SURFACE, 1.0).anim;
-        assert_eq!((still, baseline), (time, 1.0));
-        state.holographic = false;
-        state.reduce_motion = false;
-        assert!(!state.advance(0.016, false));
-        assert!(!state.uses_chrome());
-    }
-
-    #[test]
-    fn level_steps_only_change_light_and_future_flow_speed_even_past_a_full_turn() {
+    fn speech_lights_its_band_quickly_then_decays_to_rest() {
         let mut s = PillOverlayState::new(false, PillCallbacks::default());
         s.set_pill_state(PillState::Listening {
             locked: false,
             partial: String::new(),
         });
         s.settle_geometry();
-        for _ in 0..200 {
+        assert!(!s.advance(0.016, false));
+        let silent = s.uniforms(PILL_SURFACE, 1.0);
+        s.voice_level.amplitude = 1.0;
+        s.voice_level.bands[11] = 255;
+        assert!(s.advance(0.025, false));
+        assert!((s.bands[11] - 0.9).abs() < 0.01);
+        assert!(s.bands[10] < s.bands[11]);
+        assert_eq!(s.uniforms(PILL_SURFACE, 1.0).size, silent.size);
+        s.voice_level = Default::default();
+        s.advance(0.16, false);
+        assert!((s.bands[11] - 0.09).abs() < 0.01);
+        for _ in 0..20 {
             s.advance(0.05, false);
         }
+        assert!(!s.advance(0.016, false));
+        assert_eq!(s.uniforms(PILL_SURFACE, 1.0).bands, silent.bands);
+    }
+
+    #[test]
+    fn reduced_motion_changes_only_the_centerline_brightness() {
+        let mut s = PillOverlayState::new(false, PillCallbacks::default());
+        s.set_pill_state(PillState::Listening {
+            locked: true,
+            partial: String::new(),
+        });
+        s.reduce_motion = true;
+        s.settle_geometry();
         let silent = s.uniforms(PILL_SURFACE, 1.0);
-        assert!((silent.anim[0] - 7.3).abs() < 1e-5);
-        assert_eq!(silent.anim[1], 1.0);
-        s.voice_level = 1.0;
-        s.advance(0.0, false);
-        assert_eq!(s.uniforms(PILL_SURFACE, 1.0).anim, silent.anim);
-        s.advance(0.02, false);
-        let onset = s.uniforms(PILL_SURFACE, 1.0);
-        let step = onset.anim[0] - silent.anim[0];
-        assert!(step > 0.73 * 0.02 && step < 0.73 * 1.24 * 0.02);
-        assert!(onset.anim[1] > 1.0 && onset.anim[1] < 1.055);
-        for _ in 0..50 {
-            s.advance(0.02, false);
-        }
-        let peak = s.uniforms(PILL_SURFACE, 1.0);
-        assert_eq!(peak.size, silent.size);
-        assert_eq!(peak.geom, silent.geom);
-        assert_eq!(peak.anim[1], 1.055);
-        s.advance(0.02, false);
-        let next = s.uniforms(PILL_SURFACE, 1.0);
-        assert!((next.anim[0] - peak.anim[0] - 0.73 * 1.24 * 0.02).abs() < 1e-5);
+        s.voice_level = crate::preview::example_level(0.85);
+        s.advance(0.025, false);
+        let lit = s.uniforms(PILL_SURFACE, 1.0);
+        assert_eq!(lit.anim[0], silent.anim[0]);
+        assert!(lit.bands[0] > silent.bands[0]);
+        assert!(lit.bands[..27].iter().all(|&b| b == lit.bands[0]));
+        s.set_pill_state(PillState::Thinking);
+        assert!(!s.uses_matrix());
     }
 
     #[test]
@@ -1625,7 +1927,7 @@ mod tests {
                 system_dark: true,
                 scale: 1.5,
             },
-            rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
+            rune::text::TextSystem::new(FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.frame(0.0);
         rt.click("pill-pin");

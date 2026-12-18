@@ -542,9 +542,7 @@ impl AgentRun {
                         },
                     };
                 };
-                if proof == Evidence::Observed
-                    || (proof == Evidence::None && is_question(&self.transcript))
-                {
+                if proof == Evidence::Observed {
                     return self.done(summary.to_owned());
                 }
                 if done_checks >= self.config.done_checks
@@ -704,15 +702,6 @@ fn error_to_outcome(err: crate::error::Error) -> RunOutcome {
     RunOutcome::Error {
         message: err.message,
     }
-}
-
-fn is_question(input: &str) -> bool {
-    let lower = input.trim_start().to_ascii_lowercase();
-    [
-        "what ", "why ", "when ", "where ", "who ", "how ", "explain ",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix))
 }
 
 fn initial_user_message(transcript: &str, context: &WindowContext) -> String {

@@ -117,6 +117,7 @@ fn diagnostics_json(
         "speech_device": cfg.speech_device,
         "avoid_bluetooth": cfg.avoid_bluetooth,
         "custom_mic": cfg.microphone.is_some(),
+        "activation_behavior": cfg.activation_behavior,
         "dictation_mode": cfg.dictation_mode,
         "shortcut_error": shortcut_error,
         "sound_enabled": cfg.sound.enabled,

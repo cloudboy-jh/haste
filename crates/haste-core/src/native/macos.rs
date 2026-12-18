@@ -39,7 +39,7 @@ fn uncertain() -> Error {
 }
 
 fn unsupported() -> Error {
-    Error::new("This editor does not expose a writable plain text value and selection. Use a standard macOS text field")
+    Error::new("Haste can’t insert text here. Click in a plain text field and try again.")
 }
 
 fn unavailable() -> Error {

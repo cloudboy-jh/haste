@@ -57,7 +57,10 @@ pub struct RuneOverlay {
 impl Overlay for RuneOverlay {
     fn set(&self, state: PillState) {
         let status = match &state {
-            PillState::Idle => "Idle".to_string(),
+            PillState::Idle
+            | PillState::Reply { .. }
+            | PillState::Answer { .. }
+            | PillState::Discover => "Idle".to_string(),
             PillState::Listening { .. } => "Listening…".to_string(),
             PillState::Thinking => "Thinking…".to_string(),
             PillState::ToolRunning { activity, .. } => activity.clone(),
@@ -71,6 +74,9 @@ impl Overlay for RuneOverlay {
         self.tray.set_status(&status);
 
         self.pill.update(move |st, _| {
+            if st.callbacks.preview {
+                st.set_tasks(preview::approval_tasks(&state));
+            }
             st.set_pill_state(state);
             st.sync_visibility();
         });
@@ -83,9 +89,14 @@ impl Overlay for RuneOverlay {
         });
     }
 
-    fn set_level(&self, level: f32) {
-        self.pill.update(move |st, _| {
-            st.voice_level = level.clamp(0.0, 1.0);
+    fn set_level(&self, level: haste_core::voice::VoiceLevel) {
+        self.pill.update_if(move |st, tx| {
+            if st.voice_level == level {
+                return false;
+            }
+            st.voice_level = level;
+            tx.live_only();
+            true
         });
     }
 
@@ -141,7 +152,7 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
 
     let mut spec = AppSpec::<SettingsState>::without_init("Haste", WINDOW_SIZE, settings::view);
     spec.min_size = Some(WINDOW_MIN_SIZE);
-    spec.fonts = rune_theme_opencode::FONTS;
+    spec.fonts = pill::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
 
     #[cfg(windows)]
@@ -377,7 +388,10 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
                     tokio::spawn(async move {
                         while let Some(command) = session_cmd_rx.recv().await {
                             overlay.set(match command {
-                                SessionCommand::Approve(true) => PillState::Done {
+                                SessionCommand::Example(phrase) => PillState::Reply {
+                                    text: format!("Preview: {phrase}"),
+                                },
+                                SessionCommand::Approve(true) | SessionCommand::Decide(_, true) => PillState::Done {
                                     summary: "Approved in preview".into(),
                                     artifacts: DevArtifacts::default(),
                                 },
@@ -504,7 +518,8 @@ impl Desktop {
     fn save(&mut self, next: Settings) -> std::result::Result<(), String> {
         let mut current = self.settings.write().unwrap();
         let rebind = !self.preview
-            && (current.talk_hotkey != next.talk_hotkey
+            && (current.activation_behavior != next.activation_behavior
+                || current.talk_hotkey != next.talk_hotkey
                 || current.kill_hotkey != next.kill_hotkey
                 || current.dictation_hotkey != next.dictation_hotkey
                 || current.agent_hotkey != next.agent_hotkey
@@ -875,4 +890,18 @@ fn model_client(
         return Some(Arc::new(client));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_chatgpt_works_before_provider_setup_but_respects_openrouter() {
+        let mut settings = Settings::default();
+        assert!(model_client(&settings, true, || None).is_some());
+
+        settings.provider = Some(ProviderKind::OpenRouter);
+        assert!(model_client(&settings, true, || None).is_none());
+    }
 }

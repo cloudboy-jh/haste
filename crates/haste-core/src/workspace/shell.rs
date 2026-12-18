@@ -134,14 +134,22 @@ fn focus(info: &GUITHREADINFO, idle_shell: impl FnOnce(HWND) -> bool) -> Focus {
     }
 }
 
+pub(crate) fn command_press() -> Result<Option<Press>> {
+    press(false)
+}
+
 pub(crate) fn voice_press() -> Result<Option<Press>> {
+    press(true)
+}
+
+fn press(inspect_focus: bool) -> Result<Option<Press>> {
     if !on_input_desktop() {
         return Err(Error::new("Unlock Windows before speaking."));
     }
-    foreground(unsafe { GetForegroundWindow() })
+    foreground(unsafe { GetForegroundWindow() }, inspect_focus)
 }
 
-fn foreground(root: HWND) -> Result<Option<Press>> {
+fn foreground(root: HWND, inspect_focus: bool) -> Result<Option<Press>> {
     if root.is_null() {
         return Ok(None);
     }
@@ -155,11 +163,15 @@ fn foreground(root: HWND) -> Result<Option<Press>> {
     });
     // A fullscreen window can have no keyboard focus. Conversely a focused
     // root can host a virtual editor, even when it has no native child HWND.
-    let focus = gui_info(thread).map_or(Focus::Control(0), |info| {
-        focus(&info, |handle| {
-            shell.is_some_and(|(surface, shell)| shell_focus(surface, root, pid, shell, handle))
+    let focus = if inspect_focus {
+        gui_info(thread).map_or(Focus::Control(0), |info| {
+            focus(&info, |handle| {
+                shell.is_some_and(|(surface, shell)| shell_focus(surface, root, pid, shell, handle))
+            })
         })
-    });
+    } else {
+        Focus::Idle
+    };
     Ok(Some(Press {
         window_id: root as u64,
         pid,
@@ -192,6 +204,8 @@ mod tests {
 
     #[test]
     fn a_null_foreground_is_a_windowless_press_without_a_pointer_target() {
-        assert_eq!(foreground(null_mut()).unwrap(), None);
+        for inspect_focus in [false, true] {
+            assert_eq!(foreground(null_mut(), inspect_focus).unwrap(), None);
+        }
     }
 }

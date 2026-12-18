@@ -1,6 +1,6 @@
 ---
 name: haste
-description: Standalone Windows voice companion for developers. Built on Rune with local NVIDIA Parakeet recognition, a voice-reactive Holofilm pill, verified dictation, Haste Direct commands, paired browser control, Compi and Cua Driver background tools. Use when building, testing, or debugging Haste.
+description: Windows and macOS voice companion for developers. Built on Rune with local NVIDIA Parakeet recognition, the Mercury pill and voice matrix, verified dictation, conversation, Haste Direct commands, paired browser control, Compi and Cua Driver background tools. Use when building, testing, or debugging Haste.
 ---
 
 # haste
@@ -15,7 +15,7 @@ dependency.
 ## Commands
 
 ```sh
-cargo dev                      # live agent, isolated credentials and data, watch + restart
+cargo dev                      # live agent, per-checkout data, watch + restart
 cargo dev --preview            # UI only, no mic, sign-in or global shortcuts
 cargo dev --stop               # stop any running dev instance for this checkout
 
@@ -32,5 +32,9 @@ python extension/package.py    # package Haste Tabs for Brave or Chrome
 haste context [--json]         # inspect active foreground window
 ```
 
+- Linked worktrees share the dev ChatGPT sign-in and sign-out. OpenRouter, settings and history remain per checkout. The installed app signs in separately.
+- First run offers local voice setup before optional accounts. Check connection status in Intelligence, not in the browser return page. Never echo authorization codes or provider errors into HTML.
+- Command first skips editor inspection. Verify dictation targets separately. “Hi”, “Testing” and “What can you do?” work without a provider.
+- For pill changes, inspect idle, hover, menu and listening snapshots. Check that dragging does not open the menu, speech interrupts it and reduced motion skips the handoff.
 - Every CLI command supports `--json`; failures print `error:` / `fix:` to stderr and exit 1.
 - Never wire Haste to foreground/real input (`SendInput`, `SetForegroundWindow`, foreground Cua).
