@@ -75,6 +75,6 @@ With usage statistics enabled, **Profile → My system → Show details** report
 - **Browser distribution:** Publish signed companion extension packages for Chrome and Brave.
 - **Workflow skills & learning:** Promote repeated local commands into one-phrase skills from Profile/Skills and surface strategy win-rates automatically.
 - **Multi-step agent reliability:** Expand structured UIA + Cua recovery for complex cross-app tasks outside the direct fast path.
-- **macOS port & packaging:** Native macOS Accessibility/Screen Recording onboarding, signed installers, and `v*` release builds.
+- **macOS validation & signing:** Verify real-hardware dictation, focus capture, tray, and browser extension flows across apps; add Developer ID signing, notarization, and `v*` release builds.
 
 See [spec.md](spec.md), [docs/control-layer-plan.md](docs/control-layer-plan.md), and [AGENTS.md](AGENTS.md).

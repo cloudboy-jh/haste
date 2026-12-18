@@ -28,8 +28,8 @@ Rust workspace (`crates/haste-core`, `crates/haste-ui`, `crates/haste-cli`, `too
 
 ## Layout
 
-- `crates/haste-core`: `voice.rs` (`cpal` + `transcribe-cpp` Parakeet streaming), `auth/` (OS keychain, ChatGPT 127.0.0.1 PKCE, OpenRouter PKCE, Responses API client), `context.rs`, `hotkey.rs`, `storage.rs` (Settings + HistoryStore + DevArtifacts), `clipboard.rs`, `compi.rs` (daemon IPC v50), `session.rs`, `overlay.rs`, `agent/` (`cdp.rs`, `cua.rs`, `mcp.rs`, `gate.rs`, `model.rs`, `prompt.rs`, `tools.rs`, `run.rs`).
-- `crates/haste-ui`: `palette.rs` (obsidian + pearl-chrome + `#22D3EE` cyan), `holo.wgsl` + `holo_painter.rs`, `pill.rs` (bottom-center draggable/pinnable pill), `cursor.wgsl` + `cursor.rs` (click-through gliding pointer + iridescent trail), `settings.rs` (4-tab Hex-style Settings + First-Run), `tray.rs`, `icons.rs`, `headless.rs`.
+- `crates/haste-core`: `voice.rs` (`cpal` + `transcribe-cpp` Parakeet streaming), `auth/` (OS keychain, ChatGPT 127.0.0.1 PKCE, OpenRouter PKCE, Responses API client), `context.rs`, `hotkey.rs`, `macos.rs` (shared macOS FFI), `native/`, `workspace/`, `storage.rs` (Settings + HistoryStore + DevArtifacts), `clipboard.rs`, `compi.rs` (daemon IPC v50), `session.rs`, `overlay.rs`, `agent/` (`cdp.rs`, `cua.rs`, `mcp.rs`, `gate.rs`, `model.rs`, `prompt.rs`, `tools.rs`, `run.rs`).
+- `crates/haste-ui`: `palette.rs` (obsidian + pearl-chrome + `#22D3EE` cyan), `holo.wgsl` + `holo_painter.rs`, `pill.rs` (bottom-center draggable/pinnable pill), `cursor.wgsl` + `cursor.rs` (click-through gliding pointer + iridescent trail), `settings.rs` (Hex-style Settings + First-Run), `tray.rs`, `macos_tray.rs` (native menu-bar dropdown), `icons.rs`, `headless.rs`.
 - `crates/haste-cli`: `haste` binary (`app`, `snap`, `run`, `auth`, `model`, `context`, `doctor`).
 - `tools/haste-dev`: `cargo dev` isolated preview runner.
 
@@ -39,3 +39,4 @@ Rust workspace (`crates/haste-core`, `crates/haste-ui`, `crates/haste-cli`, `too
 - `cargo run -p haste-cli -- snap --out target/haste-snaps` (GPU PNGs of every UI state).
 - `cargo run -p haste-cli -- doctor` (live voice/Cua/Compi/hotkey/auth check).
 - `cargo dev --build-only` (preview profile + staging verification).
+- `tools/package-macos.sh` (build and ad-hoc sign `target/Haste.app`; `cargo dev` creates the stable `target/haste-dev/Haste Dev.app` bundle so macOS permission grants survive rebuilds).

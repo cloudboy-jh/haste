@@ -18,11 +18,11 @@ tags:
 # Haste spec
 
 > [!info] Status
-> Approved for build, December 15, 2026. Haste Voice runs on-device without Hex. The Windows app includes the Holofilm pill, agent cursor, Settings, tray and first-run setup. ChatGPT and OpenRouter are optional.
+> Approved for build, December 15, 2026. Updated December 17, 2026 with the macOS port. Haste Voice runs on-device without Hex. The Windows and macOS apps include the Holofilm pill, agent cursor, Settings, tray and first-run setup. ChatGPT and OpenRouter are optional.
 
 ## Pitch
 
-**Haste** is a standalone voice companion for developers on Windows, with macOS planned. It transcribes speech on your machine. Dictation goes to the field you’re editing, and built-in commands run without a remote model. For tasks that need reasoning, Haste’s agent uses your chosen provider and background tools while you keep working.
+**Haste** is a standalone voice companion for developers on Windows and macOS. It transcribes speech on your machine. Dictation goes to the field you’re editing, and built-in commands run without a remote model. For tasks that need reasoning, Haste’s agent uses your chosen provider and background tools while you keep working.
 
 - **Built for dev surfaces.** The browser (including devtools and dev dashboards), Compi, the editor, terminals and the file explorer. Disappears when idle unless pinned.
 - **Its own agent.** Haste runs a small, tight agent loop of its own, with a system prompt built around dev tasks. There is no bundled general-purpose coding agent.
@@ -55,9 +55,9 @@ Coding agents work in your repository and terminal. Haste handles the work aroun
 
 The goal is very low friction: install once, sign in once, then hold and talk.
 
-1. **Start Haste on Windows.** From a source checkout, run `cargo dev --settings` to open Settings with an isolated development profile. Signed installers and macOS support are planned.
+1. **Start Haste.** From a source checkout, run `cargo dev --settings` to open Settings with an isolated development profile. On macOS, grant Accessibility for the chosen app (`Haste` or `Haste Dev`); screen recording is optional. Signed installers are planned.
 2. **First run.** Haste Voice verifies and reuses a compatible local NVIDIA Parakeet model. If none is available, locate one or explicitly download it. ChatGPT and OpenRouter are optional for tasks requiring reasoning. Credentials stay in the OS keychain.
-3. **Use it.** Hold Left Alt on Windows and speak. The hare stays visible while liquid chrome responds to the microphone. Live words are optional. Release to send.
+3. **Use it.** Hold Left Alt on Windows (Left Option on macOS) and speak. The hare stays visible while liquid chrome responds to the microphone. Live words are optional. Release to send.
 4. **Long instructions.** Double-tap the hotkey to lock recording on. Press it once more to stop and send.
 5. **Steer.** Choose Steer on a task and use the Agent shortcut (Right Ctrl by default).
 6. **Approvals.** Approve or deny the displayed action, or use the explicitly armed Agent shortcut. Normal dictation never answers an approval.
@@ -130,7 +130,7 @@ flowchart TD
 
 | Layer | Implementation |
 | --- | --- |
-| **Platforms** | Windows first, macOS in Slice 7. |
+| **Platforms** | Windows and macOS, with native hotkeys, context capture, dictation, window control, app launch, and extension bridge backends. |
 | **UI, tray and overlay** | **Rune** ([anomalyco/rune](https://github.com/anomalyco/rune)), pinned to rev `21b8b993`: tray icon, non-activating holographic pill, click-through gliding pointer and five-tab Settings. |
 | **Local dev loop** | `cargo dev` runs the live agent with isolated settings and credentials. The dev window opens on the leftmost display. Rebuilds defer restart until idle. `cargo dev --preview` runs only the UI. |
 | **Global hotkey** | Native hotkey (`RegisterHotKey` on Windows; Carbon/CGEventTap on macOS). Hold-to-talk, double-tap to lock, mid-task steering, spoken approval answers, and a separate kill chord. |
@@ -187,8 +187,8 @@ The original holographic hare in `assets/app-icon/` is Haste's application artwo
 
 ### 3. System tray icon & menu
 
-- Use the original hare artwork in the Windows title bar, taskbar, executable and tray. Show state in the tooltip and menu.
-- Quick menu: current status, **Open Settings**, **History & Artifacts**, **Always show pill**, and **Quit Haste**.
+- Use the original hare artwork in the Windows title bar, taskbar, executable and tray. On macOS, the menu bar uses the monochrome hare template and opens a dropdown on click.
+- Quick menu: current status, **Open Settings**, **History & Artifacts**, **Always show pill**, and **Quit Haste**. On macOS the top item is the full-color app icon + **Open Haste…**, which opens Settings.
 
 ### 4. Dedicated Settings window
 
@@ -239,7 +239,8 @@ Shown inside the main Rune window on first launch (no separate wizard bloat):
 - [x] **Direct Control Layer (Windows)** — local app and window commands, multi-monitor placement, authorized Brave/Chrome sessions, Windows UI Automation, Compi daemon IPC and Cua Driver background tools.
 - [ ] **Browser extension rollout** — publish/sideload and verify the companion extension (`extension/`) for full multi-window tab control (switch/close/reopen/explicit window targeting).
 - [ ] **Workflow promotion & multi-step recovery** — promote frequent local patterns to skills and harden Cua/UIA fallback recovery on multi-step LLM tasks.
-- [ ] **Second platform (macOS) & Packaging** — macOS Accessibility/Screen Recording port, signed installers, and GitHub Actions `v*` releases.
+- [x] **Second platform (macOS)** — native CGEventTap hotkeys, Accessibility onboarding, AX dictation/context/window backends, app launch and Tabs bridge, native menu-bar dropdown tray, rounded app icon, and `tools/package-macos.sh`.
+- [ ] **macOS validation & distribution** — verify real-hardware voice, insertion, focus and extension flows across apps; add Developer ID signing, notarization, and GitHub Actions `v*` releases.
 
 ## Decisions
 
