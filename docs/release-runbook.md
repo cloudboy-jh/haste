@@ -134,4 +134,4 @@ gh release edit v0.1.0 --draft=false
 
 ## Tag-triggered CI (`.github/workflows/release.yml`)
 
-Pushing any `v*` tag also triggers `.github/workflows/release.yml` (`macos-14` + `windows-latest` in parallel with `Swatinem/rust-cache`), which builds `Haste.app`, `haste.exe`, and `haste-tabs.zip`, generates `SHA256SUMS.txt`, and publishes the GitHub Release automatically. Use the local steps above when you want a faster warm-cache release from `therig` + `thedeck`.
+Pushing any `v*` tag also triggers `.github/workflows/release.yml` (`macos-latest` + `windows-latest` in parallel with `Swatinem/rust-cache`), which builds `Haste.app`, `haste.exe`, and `haste-tabs.zip`, generates `SHA256SUMS.txt`, and publishes the GitHub Release automatically. Use the local steps above when you want a faster warm-cache release from `therig` + `thedeck`.
