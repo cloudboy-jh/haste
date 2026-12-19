@@ -90,8 +90,9 @@ With usage statistics enabled, **Profile → My system → Show details** report
 ## Next steps
 
 - **Browser distribution:** Publish signed companion extension packages for Chrome and Brave.
+- **Decision triage queue:** Source-agnostic **Needs you** / **In progress** / **Done** queue in the pill with keyboard approve/deny, Steer on the active item, and auto-advance (see [docs/decision-triage-queue.md](docs/decision-triage-queue.md)).
 - **Workflow skills & learning:** Promote repeated local commands into one-phrase skills from Profile/Skills and surface strategy win-rates automatically.
 - **Multi-step agent reliability:** Expand structured UIA + Cua recovery for complex cross-app tasks outside the direct fast path.
 - **macOS validation & signing:** Verify real-hardware dictation, focus capture, tray, and browser extension flows across apps; add Developer ID signing, notarization, and `v*` release builds.
 
-See [spec.md](spec.md), [docs/control-layer-plan.md](docs/control-layer-plan.md), and [AGENTS.md](AGENTS.md).
+See [spec.md](spec.md), [docs/control-layer-plan.md](docs/control-layer-plan.md), [docs/decision-triage-queue.md](docs/decision-triage-queue.md), and [AGENTS.md](AGENTS.md).
