@@ -50,7 +50,7 @@ pub struct CompiThread {
     pub chat: CompiChat,
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "thread_model")]
     pub model: Option<String>,
     #[serde(default)]
     pub created_ms: u64,
@@ -60,6 +60,21 @@ pub struct CompiThread {
     pub activity: String,
     #[serde(default)]
     pub open: bool,
+}
+
+// Compi sends either a model ID or a picker entry with a separate display name.
+fn thread_model<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Model {
+        Id(String),
+        Picker { value: String },
+    }
+    Ok(Option::<Model>::deserialize(de)?.map(|model| match model {
+        Model::Id(id) | Model::Picker { value: id } => id,
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -511,6 +526,20 @@ fn parse_daemon_protocol(msg: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_threads_accepts_mixed_model_formats() {
+        let chat = json!({"id": "demo", "folder": "site"});
+        let threads: Vec<CompiThread> = serde_json::from_value(json!([
+            {"chat": chat, "model": {"value": "provider/id", "name": "Display"}},
+            {"chat": chat, "model": "old/id"},
+            {"chat": chat, "model": null},
+            {"chat": chat}
+        ]))
+        .unwrap();
+        let ids: Vec<_> = threads.iter().map(|t| t.model.as_deref()).collect();
+        assert_eq!(ids, [Some("provider/id"), Some("old/id"), None, None]);
+    }
 
     #[tokio::test]
     async fn frame_round_trip() {
