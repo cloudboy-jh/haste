@@ -50,3 +50,4 @@ Rust workspace (`crates/haste-core`, `crates/haste-ui`, `crates/haste-cli`, `too
 - `spec.md` — product and UI source of truth
 - `docs/control-layer-plan.md` — background-only routing, verification, browser and native limits
 - `docs/decision-triage-queue.md` — source-agnostic pill decision queue (keyboard + voice triage, auto-advance)
+- `docs/release-runbook.md` — macOS signing, notarization, and release builds

@@ -24,6 +24,10 @@ For a request like **“What’s happening in my Compi session?”**, Haste can 
 
 Haste talks to Brave and Chrome through Haste Tabs or an approved Chrome DevTools Protocol connection, and to Compi through its daemon. For desktop apps, it uses Windows UI Automation and Cua Driver’s background tools. **Ctrl+Alt+K** stops the task.
 
+## Download
+
+Prebuilt archives for Windows x64 (`haste.exe`), macOS arm64 (`Haste.app`), and the Haste Tabs extension are published on [GitHub Releases](https://github.com/cloudboy-jh/haste/releases). Unzip and open `haste.exe` on Windows or `Haste.app` on macOS, then download or locate the Parakeet speech model during first-run setup.
+
 ## Quick start (macOS)
 
 ```sh
@@ -95,4 +99,4 @@ With usage statistics enabled, **Profile → My system → Show details** report
 - **Multi-step agent reliability:** Expand structured UIA + Cua recovery for complex cross-app tasks outside the direct fast path.
 - **macOS validation & signing:** Verify real-hardware dictation, focus capture, tray, and browser extension flows across apps; add Developer ID signing, notarization, and `v*` release builds.
 
-See [spec.md](spec.md), [docs/control-layer-plan.md](docs/control-layer-plan.md), [docs/decision-triage-queue.md](docs/decision-triage-queue.md), and [AGENTS.md](AGENTS.md).
+See [spec.md](spec.md), [docs/control-layer-plan.md](docs/control-layer-plan.md), [docs/decision-triage-queue.md](docs/decision-triage-queue.md), [docs/release-runbook.md](docs/release-runbook.md), and [AGENTS.md](AGENTS.md).
