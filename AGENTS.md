@@ -44,3 +44,10 @@ Rust workspace (`crates/haste-core`, `crates/haste-ui`, `crates/haste-cli`, `too
 - `cargo run -p haste-cli -- doctor` (live voice/Cua/Compi/hotkey/auth check).
 - `cargo dev --build-only` (preview profile + staging verification).
 - `tools/package-macos.sh` (build and ad-hoc sign `target/Haste.app`; `cargo dev` creates the stable `target/haste-dev/Haste Dev.app` bundle so macOS permission grants survive rebuilds).
+
+## Design docs
+
+- `spec.md` — product and UI source of truth
+- `docs/control-layer-plan.md` — background-only routing, verification, browser and native limits
+- `docs/decision-triage-queue.md` — source-agnostic pill decision queue (keyboard + voice triage, auto-advance)
+- `docs/release-runbook.md` — macOS signing, notarization, and release builds
