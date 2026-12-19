@@ -1,0 +1,163 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS arm64
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Ensure cmake
+        shell: bash
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          cmake --version
+
+      - name: Build and package Haste.app
+        shell: bash
+        env:
+          CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY || '-' }}
+        run: |
+          tools/package-macos.sh --release
+          target/Haste.app/Contents/MacOS/haste --version
+          mkdir -p dist/release
+          ditto -c -k --sequesterRsrc --keepParent \
+            target/Haste.app \
+            "dist/release/haste-${{ steps.tag.outputs.tag }}-macos-arm64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/release/haste-*-macos-arm64.zip
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Resolve release tag
+        id: tag
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "tag=${{ inputs.tag }}" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            "tag=$env:GITHUB_REF_NAME" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Ensure cmake
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            $vsCmake = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Microsoft Visual Studio", "$env:ProgramFiles\Microsoft Visual Studio" -Filter cmake.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($vsCmake) {
+              $vsCmake.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              choco install cmake -y --no-progress
+              "$env:ProgramFiles\CMake\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          cmake --version
+
+      - name: Build Windows release binary and package extension
+        shell: pwsh
+        run: |
+          cargo build --release -p haste-cli --bin haste
+          .\target\release\haste.exe --version
+          python extension/package.py
+          python -m unittest discover -s extension -p "test_*.py"
+          node --test extension/tabs.test.mjs
+          New-Item -ItemType Directory -Force -Path dist\release | Out-Null
+          Compress-Archive -Force `
+            -Path target\release\haste.exe `
+            -DestinationPath "dist\release\haste-${{ steps.tag.outputs.tag }}-windows-x86_64.zip"
+          Copy-Item -Force target\haste-tabs.zip "dist\release\haste-${{ steps.tag.outputs.tag }}-tabs-extension.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/release/haste-*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & GitHub Release
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          merge-multiple: true
+
+      - name: Verify checksums and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          cd dist/release
+          sha256sum haste-"$TAG"-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          NOTES="First-run setup: run \`haste model download\` (or locate/download Parakeet in Settings -> Dictation; the ~731 MB speech model is not bundled).
+
+          - **Windows x64** (\`haste-${TAG}-windows-x86_64.zip\`): unzip \`haste.exe\` and open it (or run \`haste.exe app\`).
+          - **macOS arm64** (\`haste-${TAG}-macos-arm64.zip\`): unzip \`Haste.app\` (ad-hoc signed unless a Developer ID certificate was supplied) and grant Accessibility in System Settings.
+          - **Haste Tabs** (\`haste-${TAG}-tabs-extension.zip\`): unpack and load via Developer mode in Brave or Chrome, then pair in Settings -> Automation."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" haste-"$TAG"-*.zip SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --draft=false --title "Haste $TAG"
+          else
+            gh release create "$TAG" haste-"$TAG"-*.zip SHA256SUMS.txt \
+              --title "Haste $TAG" \
+              --notes "$NOTES" \
+              --generate-notes
+          fi

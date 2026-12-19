@@ -111,9 +111,9 @@ enum ModelCmd {
 }
 
 fn main() {
-    // A macOS .app bundle launches with no arguments; default to the desktop
-    // companion there. The CLI still requires an explicit subcommand elsewhere.
-    #[cfg(target_os = "macos")]
+    // Launching with no arguments opens the desktop companion on Windows and
+    // macOS; subcommands and flags still route through clap.
+    #[cfg(any(target_os = "macos", windows))]
     if std::env::args_os().len() == 1 {
         if let Err(err) = haste_ui::run_desktop_app(false) {
             eprintln!("error: {}", err.message);
