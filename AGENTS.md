@@ -1,6 +1,6 @@
 # haste — agent notes
 
-Rust workspace (`crates/haste-core`, `crates/haste-ui`, `crates/haste-cli`, `tools/haste-dev`). Haste is a standalone voice-driven dev companion: global hold-to-talk hotkey, on-device Parakeet STT (`cpal` + `transcribe-cpp`, no Hex dependency), a Mercury pill, gliding agent cursor, grouped Rune Settings and a background agent loop (direct browser CDP + Compi daemon first, Cua Driver MCP fallback). `spec.md` is the source of truth.
+Rust workspace (`crates/haste-core`, `crates/haste-ui`, `crates/haste-cli`, `tools/haste-dev`). Haste is a standalone voice-driven dev companion: global hold-to-talk hotkey, on-device Parakeet STT (`cpal` + `transcribe-cpp`, no Hex dependency), a Mercury pill, gliding agent cursor, grouped Rune Settings and a background agent loop (direct browser CDP + Compi daemon first, Cua Driver MCP fallback). `spec.md` is the source of truth. Marketing render specs (no media in-repo): [docs/demo-video-3d-icon-spec.md](docs/demo-video-3d-icon-spec.md).
 
 ## Fast dev loop (`cargo dev`)
 

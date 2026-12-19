@@ -94,4 +94,4 @@ With usage statistics enabled, **Profile → My system → Show details** report
 - **Multi-step agent reliability:** Expand structured UIA + Cua recovery for complex cross-app tasks outside the direct fast path.
 - **macOS validation & signing:** Verify real-hardware dictation, focus capture, tray, and browser extension flows across apps; add Developer ID signing, notarization, and `v*` release builds.
 
-See [spec.md](spec.md), [docs/control-layer-plan.md](docs/control-layer-plan.md), and [AGENTS.md](AGENTS.md).
+See [spec.md](spec.md), [docs/control-layer-plan.md](docs/control-layer-plan.md), [docs/demo-video-3d-icon-spec.md](docs/demo-video-3d-icon-spec.md) (15–20s X demo + Baku 3D icon), and [AGENTS.md](AGENTS.md).
