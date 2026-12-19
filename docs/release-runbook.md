@@ -132,10 +132,6 @@ gh release edit v0.1.0 --draft=false
 - [ ] `haste-v0.1.0-tabs-extension.zip` loads unpacked in Brave and pairs in Settings -> Automation
 - [ ] Release notes mention first-run `haste model download` (Parakeet is not bundled)
 
-## Future CI Upgrade Path (when needed)
+## Tag-triggered CI (`.github/workflows/release.yml`)
 
-Do not add default 4-core `windows-latest` GitHub Actions release jobs. When you want tag-triggered CI (for outside contributors or fully hands-off releases):
-
-1. Run the exact same build and zip steps on 8 to 16 core runners with persistent NVMe cache (for example Blacksmith or GitHub larger runners) in parallel (`windows` + `macos-14`).
-2. Add `Swatinem/rust-cache` plus a nightly cache-warmer on `main` so tags never cold-build `rune`, `wgpu`, or `transcribe-cpp`.
-3. Keep release jobs focused on build, sign, and upload; keep heavy test matrices on PR/nightly workflows.
+Pushing any `v*` tag also triggers `.github/workflows/release.yml` (`macos-14` + `windows-latest` in parallel with `Swatinem/rust-cache`), which builds `Haste.app`, `haste.exe`, and `haste-tabs.zip`, generates `SHA256SUMS.txt`, and publishes the GitHub Release automatically. Use the local steps above when you want a faster warm-cache release from `therig` + `thedeck`.
