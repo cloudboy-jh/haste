@@ -44,3 +44,7 @@ Rust workspace (`crates/haste-core`, `crates/haste-ui`, `crates/haste-cli`, `too
 - `cargo run -p haste-cli -- doctor` (live voice/Cua/Compi/hotkey/auth check).
 - `cargo dev --build-only` (preview profile + staging verification).
 - `tools/package-macos.sh` (build and ad-hoc sign `target/Haste.app`; `cargo dev` creates the stable `target/haste-dev/Haste Dev.app` bundle so macOS permission grants survive rebuilds).
+
+## Demo video (docs only)
+
+Next demo runbook: UI screen capture on **thedeck** (macOS) or **therig** (Windows), 3D shots via [Baku](https://github.com/anomalyco/baku) v0.7.5 on **therig** GPU, assembly in an external NLE. No video scripts or encodes in-repo — see [docs/demo-video-pipeline.md](docs/demo-video-pipeline.md).
