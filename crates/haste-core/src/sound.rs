@@ -155,7 +155,7 @@ fn worker() {
         if request.level > 0 && request.redundant(previous) {
             continue;
         }
-        if request.level > 0 && !request.allowed(crate::system::meeting_active) {
+        if request.level > 0 && !request.allowed(crate::platform::system::meeting_active) {
             request.level = 0;
         }
         if output

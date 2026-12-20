@@ -23,7 +23,7 @@ pub(super) async fn prepare(raw: &str, edges: Edges, settings: &Settings) -> Str
     // model still leaves deterministic on-device cleanup and the user's terms.
     let model = settings.local_model.trim();
     let refined = if polished && !model.is_empty() && raw.split_whitespace().nth(4).is_some() {
-        crate::intelligence::polish(raw, model)
+        crate::brain::local::polish(raw, model)
             .await
             .ok()
             .filter(|s| !s.trim().is_empty() && valid_text(s))

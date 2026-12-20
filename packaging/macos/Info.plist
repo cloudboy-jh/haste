@@ -16,6 +16,6 @@
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Haste transcribes your voice on this Mac. Audio never leaves the device.</string>
   <key>NSAccessibilityUsageDescription</key><string>Haste uses Accessibility to dictate into the focused field and control apps you ask it to.</string>
-  <key>NSAppleEventsUsageDescription</key><string>Haste opens system settings when you ask it to grant a required privacy permission.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Haste controls playback in Spotify or Music and opens privacy settings only when you ask.</string>
 </dict>
 </plist>

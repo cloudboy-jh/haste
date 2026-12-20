@@ -5,7 +5,7 @@
 mod format;
 
 use crate::error::{Error, Result};
-use crate::native::{self, Field};
+use crate::platform::native::{self, Field};
 use crate::storage::Settings;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;

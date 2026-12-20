@@ -3,7 +3,15 @@
 //! implement this trait.
 
 use crate::storage::DevArtifacts;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsPage {
+    General,
+    History,
+    Microphone,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -65,7 +73,7 @@ impl PillState {
             }
             PillState::Thinking => "thinking…".to_string(),
             PillState::Reply { text } | PillState::Answer { text } => text.clone(),
-            PillState::Discover => "I can open apps, manage windows, control browser tabs, check console errors, work with Compi and dictate text. Try “Open Spotify”.".into(),
+            PillState::Discover => "Try “Split this window left”, “Pause Spotify”, “Open Haste Settings” or “Open GitHub in a new tab”.".into(),
             PillState::ToolRunning { activity, .. } => activity.clone(),
             PillState::NeedsApproval { action } => format!("needs approval: {action}"),
             PillState::Done { summary, .. } => format!("done: {summary}"),
@@ -92,6 +100,12 @@ pub struct TaskView {
 pub trait Overlay: Send + Sync {
     fn set(&self, state: PillState);
     fn tasks(&self, _tasks: Vec<TaskView>) {}
+    /// Request a Settings page without activating the app or waiting for a frame.
+    fn open_settings(&self, _page: SettingsPage) -> crate::error::Result<()> {
+        Err(crate::error::Error::new(
+            "Haste Settings is only available in the desktop app.",
+        ))
+    }
     /// Audio-driven display update, independent of transcript delivery.
     fn set_level(&self, _level: crate::voice::VoiceLevel) {}
     /// The agent cursor glides along an eased arc to target pixel coordinates.

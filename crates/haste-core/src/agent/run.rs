@@ -13,14 +13,14 @@ mod desktop;
 mod dispatch;
 mod evidence;
 
-use crate::agent::direct::{Direct, Plan};
-use crate::agent::gate::{Decision, SafetyGate, TaskPermissions};
 use crate::agent::model::{ChatMessage, ModelClient, StreamEvent, ToolCall};
 use crate::agent::prompt::DEV_TASK_PROMPT;
 use crate::agent::tools::ToolRegistry;
 use crate::auth::chatgpt::MANAGE_USAGE_URL;
+use crate::brain::{Direct, Plan};
 use crate::context::WindowContext;
 use crate::overlay::{Overlay, PillState};
+use crate::safety::{Decision, SafetyGate, TaskPermissions};
 use crate::storage::{DevArtifacts, Settings};
 use dispatch::Failure;
 use evidence::Evidence;
@@ -149,7 +149,7 @@ pub struct AgentRun {
     model: Option<Arc<dyn ModelClient>>,
     direct: Option<Plan>,
     plan_error: Option<String>,
-    pub(super) settings: Settings,
+    pub(crate) settings: Settings,
     app: String,
     pause: Option<tokio::sync::watch::Receiver<bool>>,
     isolated: bool,
@@ -195,39 +195,9 @@ impl AgentRun {
         channels: RunChannels,
     ) -> Self {
         let isolated = transcript.strip_prefix("isolated browser: ");
-        let mut plan_error = None;
-        let direct = if let Some(text) = isolated {
-            match Direct::parse(text) {
-                Some(action) => Some(Plan::Steps(vec![action])),
-                None => {
-                    if !matches!(Plan::parse(text), Ok(None)) {
-                        plan_error =
-                            Some("That command isn't available in an isolated browser.".into());
-                    }
-                    None
-                }
-            }
-        } else {
-            match crate::skills::expand(&transcript) {
-                Ok(Some(commands)) => {
-                    let plan = commands
-                        .iter()
-                        .map(|s| Direct::plan(s))
-                        .collect::<Option<Vec<_>>>();
-                    if plan.as_ref().is_none_or(Vec::is_empty) {
-                        plan_error = Some("The workflow contains an unsupported action.".into());
-                    }
-                    plan.map(|parts| Plan::Steps(parts.into_iter().flatten().collect()))
-                }
-                Ok(None) => Plan::parse(&transcript).unwrap_or_else(|error| {
-                    plan_error = Some(error.message);
-                    None
-                }),
-                Err(e) => {
-                    plan_error = Some(e.message);
-                    None
-                }
-            }
+        let (direct, plan_error) = match crate::brain::understand(&transcript, isolated) {
+            Ok(plan) => (plan, None),
+            Err(error) => (None, Some(error.message)),
         };
         Self {
             model,
@@ -300,7 +270,7 @@ impl AgentRun {
             let settings = Settings::load();
             if settings.statistics || settings.learning {
                 let report = &self.artifacts.lock().unwrap().report;
-                if let Err(e) = crate::events::record(&self.app, ok, report, &settings) {
+                if let Err(e) = crate::storage::events::record(&self.app, ok, report, &settings) {
                     eprintln!("Haste: could not save task statistics: {e}");
                 }
             }
@@ -323,12 +293,14 @@ impl AgentRun {
 
     async fn run_loop(&mut self) -> RunOutcome {
         if let Some(message) = self.plan_error.take() {
+            self.steps
+                .push("Could not identify a safe command. Nothing ran.".into());
             return RunOutcome::Error { message };
         }
         self.wait_running().await;
         if self.direct.is_none() && !self.settings.local_model.trim().is_empty() && !self.isolated {
             self.direct =
-                crate::intelligence::route(&self.transcript, &self.settings, &self.artifacts)
+                crate::brain::local::route(&self.transcript, &self.settings, &self.artifacts)
                     .await
                     .map(Plan::Steps);
         }
@@ -344,6 +316,13 @@ impl AgentRun {
                     return self.open_projects(names, browser, monitor).await;
                 }
             };
+            self.steps
+                .extend(commands.iter().filter_map(|command| match command {
+                    Direct::Local(command) => {
+                        Some(format!("Understood: {}", command.description()))
+                    }
+                    _ => None,
+                }));
             let summary = match self.sequence(&commands).await {
                 Ok(summary) => summary,
                 Err(failure) => return desktop::interrupted(failure),
@@ -353,7 +332,7 @@ impl AgentRun {
                 && Settings::load().learning
                 && !cfg!(test)
             {
-                let parts = super::direct::split_commands(&self.transcript);
+                let parts = crate::brain::split_commands(&self.transcript);
                 if parts.len() == commands.len() {
                     if let Err(e) = crate::skills::observe(&parts) {
                         eprintln!("Haste: workflow observation failed: {e}");
@@ -738,7 +717,7 @@ fn target_from_args(args: &Value) -> Option<Target> {
 fn cursor_position(
     name: &str,
     args: &Value,
-    cua: Option<&super::cua::CuaClient>,
+    cua: Option<&crate::integrations::cua::CuaClient>,
 ) -> Option<(i64, i64)> {
     // move_cursor already takes screen pixels. Browser tools use CSS pixels,
     // which are not a physical location on the desktop.
@@ -810,7 +789,7 @@ mod tests {
     async fn move_from_desktop_checks_placement_and_preserves_focus() {
         use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
         let probe = || {
-            crate::workspace::windows()
+            crate::platform::workspace::windows()
                 .into_iter()
                 .find(|w| {
                     w.process_name
@@ -827,7 +806,7 @@ mod tests {
         let result = AgentRun::new(
             None,
             Arc::new(ToolRegistry::empty()),
-            Arc::new(crate::agent::gate::DefaultGate::from_settings(
+            Arc::new(crate::safety::DefaultGate::from_settings(
                 &Settings::default(),
             )),
             Arc::new(SilentOverlay),
@@ -870,7 +849,7 @@ mod tests {
         let result = AgentRun::new(
             None,
             Arc::new(ToolRegistry::empty()),
-            Arc::new(crate::agent::gate::DefaultGate::from_settings(&settings)),
+            Arc::new(crate::safety::DefaultGate::from_settings(&settings)),
             Arc::new(SilentOverlay),
             RunConfig::default(),
             "Start three new tabs in Brave Browser".into(),
@@ -920,7 +899,7 @@ mod tests {
             let mut run = AgentRun::new(
                 Some(Arc::new(model)),
                 Arc::new(ToolRegistry::empty()),
-                Arc::new(crate::agent::gate::DefaultGate::new()),
+                Arc::new(crate::safety::DefaultGate::new()),
                 Arc::new(SilentOverlay),
                 RunConfig::default(),
                 text.into(),
@@ -964,7 +943,7 @@ mod tests {
         let run = AgentRun::new(
             None,
             Arc::new(ToolRegistry::empty()),
-            Arc::new(crate::agent::gate::DefaultGate::from_settings(&settings)),
+            Arc::new(crate::safety::DefaultGate::from_settings(&settings)),
             Arc::new(SilentOverlay),
             RunConfig::default(),
             "Open cmd and Brave".into(),
@@ -991,6 +970,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_commands_stay_local_even_when_execution_is_unavailable() {
+        let mut settings = Settings::default();
+        settings.excluded_apps.push("spotify.exe".into());
+        for (text, action, reason) in [
+            ("Open Haste Settings", "haste_settings", "desktop app"),
+            ("Pause Spotify", "media_control", "excluded"),
+            ("Split this window left", "arrange_window", "Name the app"),
+        ] {
+            let (_tx, steer) = mpsc::unbounded_channel();
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let run = AgentRun::new(
+                None,
+                Arc::new(ToolRegistry::empty()),
+                Arc::new(crate::safety::DefaultGate::from_settings(&settings)),
+                Arc::new(SilentOverlay),
+                RunConfig::default(),
+                text.into(),
+                WindowContext::unknown(),
+                RunChannels {
+                    steer,
+                    events,
+                    cancel: Default::default(),
+                },
+            );
+            let artifacts = run.artifacts.clone();
+            let outcome = run.run().await;
+            assert!(
+                outcome.summary_text().contains(reason),
+                "{text}: {outcome:?}"
+            );
+            let Some(RunEvent::Finished { steps, .. }) = rx.recv().await else {
+                panic!("{text}")
+            };
+            assert!(steps[0].starts_with("Understood:"));
+            let report = &artifacts.lock().unwrap().report;
+            assert_eq!(report.model_calls, 0);
+            assert_eq!(report.attempts.len(), 1);
+            assert_eq!(report.attempts[0].action, action);
+            assert_eq!(report.attempts[0].completed, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn planner_cannot_manufacture_local_media_or_settings_requests() {
+        let (_tx, steer) = mpsc::unbounded_channel();
+        let (events, _rx) = mpsc::unbounded_channel();
+        let mut run = AgentRun::new(
+            None,
+            Arc::new(ToolRegistry::empty()),
+            Arc::new(AllowAll),
+            Arc::new(SilentOverlay),
+            RunConfig::default(),
+            "check the console".into(),
+            WindowContext::unknown(),
+            RunChannels {
+                steer,
+                events,
+                cancel: Default::default(),
+            },
+        );
+        for (name, args) in [
+            ("media_control", json!({"op":"pause","player":"spotify"})),
+            ("haste_settings", json!({"page":"general"})),
+            (
+                "arrange_window",
+                json!({"layout":"left","pid":1,"window_id":2}),
+            ),
+        ] {
+            assert!(matches!(run.dispatch(name, args, false).await,
+                Err(Failure::Recover(note)) if note.contains("explicit local command")));
+        }
+        assert!(run.first_action.is_none());
+    }
+
+    #[tokio::test]
     async fn steering_during_direct_approval_does_not_escalate_to_the_model() {
         let (tx, steer) = mpsc::unbounded_channel();
         let (events, mut rx) = mpsc::unbounded_channel();
@@ -1001,7 +1055,7 @@ mod tests {
         let run = AgentRun::new(
             Some(Arc::new(model)),
             Arc::new(ToolRegistry::empty()),
-            Arc::new(crate::agent::gate::DefaultGate::new()),
+            Arc::new(crate::safety::DefaultGate::new()),
             Arc::new(SilentOverlay),
             RunConfig::default(),
             "Close the last two tabs in Brave".into(),

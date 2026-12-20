@@ -1,6 +1,6 @@
 use super::*;
 use haste_core::{
-    events::{self, Report},
+    storage::events::{self, Report},
     storage::{data_dir, now_unix_ms},
 };
 use std::io::{self, BufWriter, Write};

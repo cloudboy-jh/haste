@@ -129,9 +129,10 @@ fn discover() -> El {
             .color(TITLE_INK),
     );
     for (key, icon, phrase) in [
-        ("example-app", Glyph::App, "Open VS Code"),
+        ("example-app", Glyph::Settings, "Open Haste Settings"),
         ("example-browser", Glyph::Browser, "Open GitHub in a new tab"),
-        ("example-search", Glyph::Search, "Find my localhost tab"),
+        ("example-window", Glyph::Split, "Split this window left"),
+        ("example-media", Glyph::Pause, "Pause Spotify"),
         (
             "example-code",
             Glyph::Code,

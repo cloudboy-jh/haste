@@ -1,137 +1,114 @@
-# Haste Release Runbook (`v0.1.0`+)
+# Haste release runbook
 
-Fast, repeatable release process for Haste targeting both production machines:
+[Control behavior](control-layer-plan.md) · [Outstanding release work](next-steps.md) · [GitHub Releases](https://github.com/cloudboy-jh/haste/releases)
 
-- **therig** (Windows x64)
-- **thedeck** (macOS Apple Silicon)
+**Pushing a `v*` tag publishes a release.** The [release workflow](../.github/workflows/release.yml) builds both apps and Haste Tabs, generates checksums and publishes without a manual review step. Test the candidate **before** pushing. Do not create a competing draft or upload local builds while the workflow runs.
 
-Goal: cut a verified GitHub Release in **2 to 5 minutes** using warm local `target/` caches instead of waiting 45 to 60 minutes on default GitHub hosted runners.
+**Mac distribution limit:** the default build is ad-hoc signed. The workflow does not notarize it. A valid ZIP and checksum do not mean macOS will allow installation. Do not advertise in-app Mac upgrades until a downloaded release passes macOS assessment and an actual upgrade. A locally signed rehearsal does not change the build that CI publishes.
 
-## Release Philosophy
+## 1. Prepare the candidate
 
-- **Build locally, publish with `gh`:** `therig` (7800X3D) and `thedeck` (M5) keep warm Cargo and CMake caches (`rune`, `wgpu`, `transcribe-cpp`). No cold compiles, no GitHub secrets cert juggling.
-- **No LTO:** Keep `[profile.release]` at `strip = "symbols"` only.
-- **Lightweight zips only:** Ship zipped binaries and `Haste.app` plus `haste-tabs.zip`. Skip installers and DMGs for `v0.1.0`.
-- **Never bundle Parakeet:** The ~650 to 731 MB speech model downloads at runtime via `haste model download`.
-- **Two-tier macOS signing:** Ad-hoc sign (`CODESIGN_IDENTITY=-`, the default in `tools/package-macos.sh`) for fast internal/demo drops. Add Developer ID signing + notarization only for public releases.
+Use a clean checkout of the intended `main` commit on Apple Silicon and Windows x64. Match the commit on both machines. Use stable Rust, CMake, native build tools, Python, Node.js and an authenticated GitHub CLI. Run commands from the repository root.
 
-## Release Artifacts (`v0.1.0`)
-
-Every release publishes four assets:
-
-| Asset | Built on | Contents |
-| --- | --- | --- |
-| `haste-v0.1.0-windows-x86_64.zip` | therig | `haste.exe` |
-| `haste-v0.1.0-macos-arm64.zip` | thedeck | `Haste.app` |
-| `haste-v0.1.0-tabs-extension.zip` | either | Packaged Haste Tabs extension (`target/haste-tabs.zip`) |
-| `SHA256SUMS.txt` | final uploader | SHA-256 checksums for all three zips |
-
-## 1. Pre-flight (once per release)
-
-Run on whichever machine tags first:
-
-```bash
-git checkout main
-git pull --ff-only origin main
+```sh
 git status --short
+git rev-parse HEAD
+gh auth status
+cargo test --workspace --locked
+cargo run --locked -p haste-cli -- snap --out target/haste-snaps
 ```
 
-Verify:
-- Working tree is clean on `main`.
-- `Cargo.toml` `[workspace.package] version` matches the tag (`0.1.0` for `v0.1.0`).
-- `gh auth status` succeeds against `cloudboy-jh/haste`.
+- Set `[workspace.package].version` in [Cargo.toml](../Cargo.toml) and commit the matching lockfile before building. Use a new stable version greater than the previous one. For example, `0.1.1` maps to `v0.1.1`. Do not reuse an existing tag.
+- Compare `onboarding.png`, `onboarding-local.png` and `settings-general.png`. Check the shortcuts and model actions. Preview builds should explain why updates are disabled.
+- Review [Compi dictation](next-steps.md#1-check-compi-chat-dictation) and the [device checks](next-steps.md#2-replay-the-mac-commands) before release. A cross-compile does not test a desktop session.
 
-Create the annotated tag and draft GitHub Release (publishing as draft lets both machines upload before going live):
+## 2. Rehearse packaging locally
 
-```bash
-git tag -a v0.1.0 -m "Haste v0.1.0"
-git push origin v0.1.0
-gh release create v0.1.0 --draft --title "Haste v0.1.0" --generate-notes
-```
+Local builds use warm caches. They are for inspection, not a second publishing path. The speech model is a separate first-run download; never include it, settings or credentials in the archives.
 
-## 2. Build and upload Windows x64 (`therig`, PowerShell 7)
+### Windows x64 (`therig`, PowerShell 7)
 
 ```powershell
-git fetch origin --tags
-git checkout v0.1.0
-
-cargo build --release -p haste-cli --bin haste
-python extension\package.py
-
-New-Item -ItemType Directory -Force -Path dist\release | Out-Null
-Compress-Archive -Force `
-  -Path target\release\haste.exe `
-  -DestinationPath dist\release\haste-v0.1.0-windows-x86_64.zip
-Copy-Item -Force target\haste-tabs.zip dist\release\haste-v0.1.0-tabs-extension.zip
-
-gh release upload v0.1.0 `
-  dist\release\haste-v0.1.0-windows-x86_64.zip `
-  dist\release\haste-v0.1.0-tabs-extension.zip `
-  --clobber
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+cargo build --locked --release -p haste-cli --bin haste
+python extension/package.py
+python -m unittest discover -s extension -p 'test_*.py'
+node --test extension/tabs.test.mjs
+$version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({ $_.name -eq 'haste-cli' }).version
+$tag = "v$version"
+New-Item -ItemType Directory -Force dist/release | Out-Null
+Compress-Archive -Force -Path target/release/haste.exe -DestinationPath "dist/release/haste-$tag-windows-x86_64.zip"
+Copy-Item -Force target/haste-tabs.zip "dist/release/haste-$tag-tabs-extension.zip"
+.\target\release\haste.exe --version
+.\target\release\haste.exe doctor
 ```
 
-Quick smoke check on `therig`:
-- Run `.\target\release\haste.exe --version` and `.\target\release\haste.exe doctor`.
-- Launch the app, test hold-to-talk (Left Alt), and verify Brave tab command completes without taking focus.
+The Windows ZIP must contain only `haste.exe` at its root. Extract to a disposable writable folder outside `target`. Check the tray, Left Alt command shortcut and [browser pairing](../README.md#pair-a-browser). Verify that three new tabs leave the current tab and foreground app unchanged.
 
-## 3. Build and upload macOS arm64 (`thedeck`, zsh)
+### macOS arm64 (`thedeck`, zsh)
 
-```zsh
-git fetch origin --tags
-git checkout v0.1.0
-
-# Internal/demo build (ad-hoc signed, fastest):
+```sh
+set -e
+version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "haste-cli") | .version')
+tag="v$version"
 tools/package-macos.sh --release
-
-# Zip preserving symlinks and extended attributes:
+app=target/Haste.app
+"$app/Contents/MacOS/haste" --version
+"$app/Contents/MacOS/haste" doctor
+test "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" = "$version"
+codesign --verify --deep --strict -R='identifier "dev.haste.app"' "$app"
 mkdir -p dist/release
-ditto -c -k --sequesterRsrc --keepParent \
-  target/Haste.app \
-  dist/release/haste-v0.1.0-macos-arm64.zip
-
-gh release upload v0.1.0 \
-  dist/release/haste-v0.1.0-macos-arm64.zip \
-  --clobber
+ditto -c -k --sequesterRsrc --keepParent "$app" "dist/release/haste-$tag-macos-arm64.zip"
 ```
 
-Optional public-release signing + notarization on `thedeck` (when distributing outside your own machines):
+The [packaging script](../tools/package-macos.sh) stamps the bundle version from the binary before signing. Preserve the `Haste.app` root and signing resources. The [installer](../crates/haste-ui/src/settings/updates/install.rs) checks the archive layout; test any new bundled resource against it before shipping. Extract the ZIP and check the menu bar, Accessibility status, Left Option command shortcut and microphone access.
 
-```zsh
-export CODESIGN_IDENTITY="Developer ID Application: <Your Name> (<TEAM_ID>)"
-tools/package-macos.sh --release
-ditto -c -k --sequesterRsrc --keepParent target/Haste.app dist/release/haste-v0.1.0-macos-arm64.zip
-xcrun notarytool submit dist/release/haste-v0.1.0-macos-arm64.zip --keychain-profile "haste-notary" --wait
-xcrun stapler staple target/Haste.app
-ditto -c -k --sequesterRsrc --keepParent target/Haste.app dist/release/haste-v0.1.0-macos-arm64.zip
+For a public Mac build, use a Developer ID Application identity, hardened runtime with the required entitlements, secure timestamp and notarization. Submit the signed archive with `xcrun notarytool submit` using a configured keychain profile. After approval, staple the ticket to the app with `xcrun stapler staple`, recreate the ZIP and verify the extracted bundle with `spctl --assess --type execute --verbose`. These steps still need to be part of the publishing workflow. Never remove quarantine as a release test.
+
+## 3. Publish once
+
+Only proceed when the automated build is suitable for the intended audience. From the tested commit, with `jq` available:
+
+```sh
+set -e
+version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "haste-cli") | .version')
+tag="v$version"
+git tag -a "$tag" -m "Haste $tag"
+git push origin "refs/tags/$tag"
 ```
 
-Quick smoke check on `thedeck`:
-- Run `target/Haste.app/Contents/MacOS/haste --version` and `haste doctor`.
-- Open `target/Haste.app`, verify menu-bar tray, Accessibility status, and Left Option hold-to-talk.
+Watch **Actions → Release** through the publish job. Manual workflow dispatch also publishes and can overwrite assets. Never rebuild a published version to deliver a fix; use a new version. A release with a missing asset or wrong checksum is not ready for the updater.
 
-## 4. Checksums and publish
+## 4. Verify what users download
 
-From either machine once all three zips are uploaded to the draft release:
+The [updater](../crates/haste-ui/src/settings/updates/release.rs) reads the latest stable GitHub release for `cloudboy-jh/haste`. It requires a newer `vMAJOR.MINOR.PATCH` tag without prerelease or build metadata. It checks the selected asset ID, size and SHA-256, including GitHub's digest when supplied. The checksums cover the final ZIP bytes, not the uncompressed binaries.
 
-```bash
-mkdir -p dist/verify && cd dist/verify
-gh release download v0.1.0 --pattern "*.zip" --clobber
-shasum -a 256 haste-v0.1.0-*.zip > SHA256SUMS.txt
-gh release upload v0.1.0 SHA256SUMS.txt --clobber
-gh release edit v0.1.0 --draft=false
+From the release shell, with `tag` still set, download to an empty directory. These are the four expected assets:
+
+```sh
+set -e
+verify=$(mktemp -d)
+gh release view "$tag" --json tagName,isDraft,isPrerelease,assets --jq '{tagName,isDraft,isPrerelease,files:[.assets[].name]}'
+gh release download "$tag" --dir "$verify"
+(
+  cd "$verify"
+  shasum -a 256 \
+    "haste-$tag-macos-arm64.zip" \
+    "haste-$tag-windows-x86_64.zip" \
+    "haste-$tag-tabs-extension.zip" > expected.txt
+  LC_ALL=C sort SHA256SUMS.txt > published.txt
+  LC_ALL=C sort expected.txt | diff -u published.txt -
+)
 ```
 
-(On PowerShell, replace `shasum -a 256` with `Get-FileHash haste-v0.1.0-*.zip -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } | Set-Content SHA256SUMS.txt`.)
+Check the downloaded apps on their own OS, not just the local candidates. Confirm the displayed version matches the tag. Confirm release notes explain how to locate or download Parakeet and how to load the extension separately.
 
-## 5. Verification checklist
+## 5. Test an installed upgrade
 
-- [ ] `v0.1.0` tag points to the intended `main` commit
-- [ ] All 4 assets attached (`windows-x86_64.zip`, `macos-arm64.zip`, `tabs-extension.zip`, `SHA256SUMS.txt`)
-- [ ] Unzipped `haste.exe` launches cleanly on `therig`
-- [ ] Unzipped `Haste.app` launches cleanly on `thedeck`
-- [ ] `haste-v0.1.0-tabs-extension.zip` loads unpacked in Brave and pairs in Settings -> Automation
-- [ ] Release notes mention first-run `haste model download` (Parakeet is not bundled)
+Use a disposable account with the previous updater-enabled release. Do not test against a working installation. A build without the updater needs a manual install first. Use a normal writable install folder, not `target`, a disk image, a translocated app, `cargo dev` or a custom `HASTE_DATA_DIR`.
 
-## Tag-triggered CI (`.github/workflows/release.yml`)
-
-Pushing any `v*` tag also triggers `.github/workflows/release.yml` (`macos-latest` + `windows-latest` in parallel with `Swatinem/rust-cache`), which builds `Haste.app`, `haste.exe`, and `haste-tabs.zip`, generates `SHA256SUMS.txt`, and publishes the GitHub Release automatically. Use the local steps above when you want a faster warm-cache release from `therig` + `thedeck`.
+1. Open **Settings → General → Updates → Check for updates**. Confirm the offered version. **Download & verify** should not replace or restart Haste.
+2. Finish active tasks, then choose **Install & restart**. On macOS, verify the bundle identity, version, signing team continuity and system approval. On Windows, check PowerShell availability, a writable folder supporting Internet-zone metadata and publisher continuity for signed installs.
+3. Confirm one running instance, working hotkeys, preserved settings, history and speech model. Check again: the same version must not be offered.
+4. If installation fails, record the message and check which version actually runs before retrying. A rejected package must not replace the current app. If recovery is needed, use the previous verified release and preserve the data directory. Do not bypass OS trust checks.

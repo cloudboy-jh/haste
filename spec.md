@@ -73,7 +73,7 @@ The goal is very low friction: install once, sign in once, then hold and talk.
    - Starts local microphone capture and streaming recognition. Each column lights up with a band of speech frequencies. Show partial words only when selected in Appearance.
 4. You let go (or, after a double-tap lock, press again).
 5. Command first (default) skips editor inspection, even when typing. Dictation only inserts into a verified editable field. Optional Smart mode checks the field to choose between dictation and a command. Silence closes the pill without taking action.
-6. Haste handles simple launch, navigation, and localhost tab lookup commands directly. Other tasks use the model with the transcript and available context.
+6. Haste handles app requests, window placement, explicit playback and speaker controls, its own Settings, navigation and tab lookup locally. Ambiguous commands ask for clarification. Complex tasks can use the model with the transcript and available context. A launch that may take focus is refused before starting the app.
 7. The agent calls the model and runs actions until verified complete, preferring direct control (browser via CDP, Compi via Compi's daemon) and falling back to Cua Driver background tools.
    - When the task ends, History keeps the attempted steps, timing, and available artifacts, even on cancellation. Copy or send results to Compi from History.
    - Simple actions and dictation confirm briefly. While tasks run, the pill stays visible with a task count. The list opens on the roomier side. Dictation can run alongside tasks.

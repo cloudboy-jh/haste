@@ -4,9 +4,11 @@ mod data;
 mod pages;
 mod projects;
 mod skills;
+mod updates;
 
 use crate::icons::app_icon_pixels;
 use haste_core::auth::chatgpt::ChatGptSession;
+use haste_core::overlay::SettingsPage;
 use haste_core::storage::{ActivationBehavior, HistoryEntry, Settings};
 use haste_core::voice::ModelStatus;
 use rune::{col, el, icon, row, spacer, text, Cx, El, Icon, Pixels, TextEdit, TextStyle, Tx};
@@ -17,6 +19,9 @@ use std::sync::Arc;
 use controls::*;
 pub(crate) use data::refresh_system;
 pub(crate) use projects::add_project_root;
+#[cfg(target_os = "macos")]
+pub(crate) use updates::wait_for_previous_app;
+pub use updates::UpdateAction;
 
 pub const WINDOW_SIZE: (f32, f32) = (980.0, 760.0);
 pub const WINDOW_MIN_SIZE: (f32, f32) = (860.0, 560.0);
@@ -94,6 +99,7 @@ pub enum UiAction {
     SendArtifactToCompi(String),
     RefreshHistory,
     RefreshSystem(u64),
+    Update(UpdateAction),
     AddProjectRoot(String),
     DeleteHistory(String),
     ClearHistory,
@@ -142,7 +148,7 @@ pub struct SettingsState {
     pub permission_rev: u64,
     app_icon: Pixels,
     #[cfg(target_os = "macos")]
-    permission_drag: Option<haste_core::macos::PermissionDragTarget>,
+    permission_drag: Option<haste_core::platform::macos::PermissionDragTarget>,
     #[cfg(target_os = "macos")]
     permission_icon: Option<Pixels>,
     actions: UiActions,
@@ -158,6 +164,7 @@ pub struct SettingsState {
     retention: TextEdit,
     library: skills::Library,
     system: data::System,
+    update: updates::State,
     projects: projects::Editor,
     confirm: Option<data::Erase>,
     allow: TextEdit,
@@ -170,11 +177,11 @@ impl SettingsState {
     pub fn new(settings: Settings, history: Vec<HistoryEntry>, actions: UiActions) -> Self {
         let preview = std::env::var_os("HASTE_PREVIEW").is_some();
         #[cfg(target_os = "macos")]
-        let permission_drag = haste_core::macos::permission_drag_target();
+        let permission_drag = haste_core::platform::macos::permission_drag_target();
         #[cfg(target_os = "macos")]
         let permission_icon = permission_drag
             .as_ref()
-            .and_then(|target| haste_core::macos::permission_icon_png(&target.path))
+            .and_then(|target| haste_core::platform::macos::permission_icon_png(&target.path))
             .and_then(|png| rune::image::png_rgba8(&png).ok())
             .map(|image| {
                 use rune::Pixels;
@@ -191,6 +198,7 @@ impl SettingsState {
             vocabulary: TextEdit::new(""),
             library: skills::Library::new(),
             system: data::System::default(),
+            update: updates::State::initial(),
             projects: projects::Editor::new(),
             confirm: None,
             model: TextEdit::new(&settings.openrouter_model),
@@ -293,6 +301,28 @@ impl SettingsState {
             .as_ref()
             .is_some_and(ChatGptSession::is_signed_in)
     }
+}
+
+pub(crate) fn show_page(
+    app: &rune::AppHandle<SettingsState>,
+    page: SettingsPage,
+) -> haste_core::error::Result<()> {
+    app.update(move |s, tx| match page {
+        SettingsPage::General => s.navigate(Tab::General),
+        SettingsPage::History => s.navigate(Tab::History),
+        SettingsPage::Microphone => {
+            s.navigate(Tab::Dictation);
+            tx.scroll_into_view("mic-trigger");
+        }
+    });
+    // Rune's open() would restore a minimized window but also activate Haste.
+    if app.is_minimized() == Some(true) {
+        return Err(haste_core::error::Error::new(
+            "Haste Settings is minimized. Restore the window to see this page.",
+        ));
+    }
+    app.show();
+    Ok(())
 }
 
 pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
@@ -455,6 +485,45 @@ fn sidebar(s: &SettingsState, k: &Kit) -> El {
 mod tests {
     use super::*;
     use rune::{Env, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
+
+    #[test]
+    fn settings_requests_reveal_controls_and_refresh_live_data() {
+        let (send, received) = std::sync::mpsc::channel();
+        let mut spec = rune::AppSpec::without_init("Haste", WINDOW_MIN_SIZE, view);
+        spec.fonts = rune_theme_opencode::FONTS;
+        spec.families = rune_theme_opencode::FAMILIES;
+        let app = rune::App::new_with(spec, move || {
+            let mut state = SettingsState::new(
+                Settings {
+                    first_run_complete: true,
+                    ..Default::default()
+                },
+                vec![],
+                UiActions {
+                    dispatch: Arc::new(move |action| send.send(action).unwrap()),
+                },
+            );
+            state.preview = false;
+            state.speech_checking = true;
+            state
+        });
+        let handle = app.handle();
+        let mut rt = app.headless_runtime(WINDOW_MIN_SIZE, Env::default());
+
+        show_page(&handle, SettingsPage::Microphone).unwrap();
+        rt.frame(0.0);
+        assert!(rt.find("mic-trigger").is_some());
+        assert!(matches!(received.try_recv(), Ok(UiAction::RefreshMicrophones)));
+
+        show_page(&handle, SettingsPage::History).unwrap();
+        rt.frame(0.0);
+        assert!(rt.find("Search history").is_some());
+        assert!(matches!(received.try_recv(), Ok(UiAction::RefreshHistory)));
+
+        show_page(&handle, SettingsPage::General).unwrap();
+        rt.frame(0.0);
+        assert!(rt.find("activation-behavior-trigger").is_some());
+    }
 
     #[test]
     fn listening_preferences_survive_other_changes_and_leaving_stops_the_audition() {

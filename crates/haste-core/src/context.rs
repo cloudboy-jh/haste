@@ -102,7 +102,7 @@ pub fn process_name_for_pid(pid: u32) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 pub fn process_name_for_pid(pid: u32) -> Option<String> {
-    crate::macos::process_name_for_pid(pid)
+    crate::platform::macos::process_name_for_pid(pid)
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -181,7 +181,7 @@ pub(crate) struct Press {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) use crate::workspace::{command_press, voice_press};
+pub(crate) use crate::platform::workspace::{command_press, voice_press};
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) use self::voice_press as command_press;
@@ -205,7 +205,7 @@ impl Authorized {
 #[cfg(windows)]
 pub(crate) fn authorize(press: Option<Press>, excluded: &[String]) -> Result<Authorized> {
     authorize_on(
-        crate::workspace::interactive(),
+        crate::platform::workspace::interactive(),
         press,
         excluded,
         process_name_for_pid,
@@ -214,7 +214,7 @@ pub(crate) fn authorize(press: Option<Press>, excluded: &[String]) -> Result<Aut
 
 #[cfg(target_os = "macos")]
 pub(crate) fn authorize(press: Option<Press>, excluded: &[String]) -> Result<Authorized> {
-    if !crate::workspace::interactive() {
+    if !crate::platform::workspace::interactive() {
         return Err(Error::new("Unlock your Mac before speaking."));
     }
     let Some(press) = press else {
@@ -222,7 +222,7 @@ pub(crate) fn authorize(press: Option<Press>, excluded: &[String]) -> Result<Aut
     };
     let name = process_name_for_pid(press.pid)
         .ok_or_else(|| Error::new("Cannot verify the active app."))?;
-    crate::agent::gate::check_app(&name, excluded).map_err(Error::new)?;
+    crate::safety::check_app(&name, excluded).map_err(Error::new)?;
     if press.surface != Surface::App && name != "finder" {
         return Err(Error::new("Cannot verify the macOS desktop."));
     }
@@ -248,7 +248,7 @@ fn authorize_on(
         return Ok(Authorized(None));
     };
     let name = process(press.pid).ok_or_else(|| Error::new("Cannot verify the active app."))?;
-    crate::agent::gate::check_app(&name, excluded).map_err(Error::new)?;
+    crate::safety::check_app(&name, excluded).map_err(Error::new)?;
     if press.surface != Surface::App && !name.eq_ignore_ascii_case("explorer.exe") {
         return Err(Error::new("Cannot verify the Windows shell."));
     }
@@ -269,7 +269,7 @@ impl Press {
                 String::from_utf16_lossy(&buf[..count.max(0) as usize])
             }
         };
-        let display = crate::workspace::display_for(hwnd, self.surface == Surface::Desktop);
+        let display = crate::platform::workspace::display_for(hwnd, self.surface == Surface::Desktop);
         WindowContext {
             title,
             pid: self.pid,
@@ -286,15 +286,15 @@ impl Press {
         if self.window_id == 0 {
             return WindowContext::unknown();
         }
-        let window = crate::macos::window_info(self.window_id);
+        let window = crate::platform::macos::window_info(self.window_id);
         let title = window
             .as_ref()
             .map(|w| w.title.clone())
             .filter(|t| !t.is_empty())
-            .or_else(|| crate::macos::ax_focused_window_title(self.pid))
+            .or_else(|| crate::platform::macos::ax_focused_window_title(self.pid))
             .unwrap_or_else(|| "(untitled)".into());
-        let display = crate::workspace::display_for(self.window_id, false);
-        let pointer_display = crate::workspace::pointer_display();
+        let display = crate::platform::workspace::display_for(self.window_id, false);
+        let pointer_display = crate::platform::workspace::pointer_display();
         WindowContext {
             title,
             pid: self.pid,

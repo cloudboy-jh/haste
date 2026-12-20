@@ -1,6 +1,6 @@
 //! User-approved direct workflows. Learning only produces suggestions; the
 //! caller dispatches expanded steps through the normal permission checks.
-use crate::agent::direct::Direct;
+use crate::brain::Direct;
 use crate::error::{Error, Result};
 use crate::storage::{data_dir, now_unix_ms, Settings};
 use serde::{Deserialize, Serialize};
@@ -287,8 +287,8 @@ fn checked_step(command: &str, count: u8) -> Result<Cow<'_, str>> {
     }
     let allowed = match tool {
         "launch_app" => args["name"].as_str().is_some_and(|name| {
-            crate::agent::launch::application(name).is_some()
-                || crate::agent::launch::resolve(name).is_ok()
+            crate::actions::launch::application(name).is_some()
+                || crate::actions::launch::resolve(name).is_ok()
         }),
         "browser_tabs" => {
             matches!(

@@ -1,7 +1,7 @@
 //! Shared streaming model events and OpenRouter chat completions.
 
 use crate::error::{Error, Result};
-use crate::events::Usage;
+use crate::storage::events::Usage;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{Stream, StreamExt};
 use serde::Serialize;

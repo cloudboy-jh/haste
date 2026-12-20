@@ -1,10 +1,10 @@
 //! `haste doctor`: checks standalone voice (microphones + Parakeet model),
 //! Cua Driver MCP, Compi daemon IPC, hotkey availability, and OS keychain auth.
 
-use haste_core::agent::cua::{driver_version, resolve_driver, CuaClient};
+use haste_core::integrations::cua::{driver_version, resolve_driver, CuaClient};
 use haste_core::auth::chatgpt::ChatGptSession;
 use haste_core::auth::keychain;
-use haste_core::compi::CompiClient;
+use haste_core::integrations::compi::CompiClient;
 use haste_core::error::{Error, Result};
 use haste_core::hotkey::Hotkeys;
 use haste_core::storage::Settings;
@@ -65,8 +65,8 @@ pub async fn run(json_output: bool) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn check_permissions() -> Check {
-    let rows = haste_core::macos::permissions();
-    let ok = haste_core::macos::accessibility_trusted();
+    let rows = haste_core::platform::macos::permissions();
+    let ok = haste_core::platform::macos::accessibility_trusted();
     let line = rows
         .iter()
         .map(|(name, granted, setting)| {
@@ -79,9 +79,9 @@ fn check_permissions() -> Check {
         ok,
         line,
         value: json!({
-            "accessibility": haste_core::macos::accessibility_trusted(),
-            "input_monitoring": haste_core::macos::input_monitoring_trusted(),
-            "screen_recording": haste_core::macos::screen_recording_trusted(),
+            "accessibility": haste_core::platform::macos::accessibility_trusted(),
+            "input_monitoring": haste_core::platform::macos::input_monitoring_trusted(),
+            "screen_recording": haste_core::platform::macos::screen_recording_trusted(),
         }),
     }
 }

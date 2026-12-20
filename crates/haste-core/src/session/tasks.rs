@@ -1,5 +1,5 @@
 use super::*;
-use crate::overlay::TaskView;
+use crate::overlay::{SettingsPage, TaskView};
 use std::future::poll_fn;
 use std::task::Poll;
 use tokio::sync::watch;
@@ -9,6 +9,7 @@ use tokio::sync::watch;
 struct TaskOverlay {
     run: u64,
     updates: mpsc::UnboundedSender<Update>,
+    desktop: Arc<dyn Overlay>,
 }
 
 pub(super) enum Update {
@@ -22,6 +23,10 @@ impl Overlay for TaskOverlay {
         if matches!(state, PillState::Thinking | PillState::ToolRunning { .. }) {
             let _ = self.updates.send(Update::Activity(self.run, state));
         }
+    }
+
+    fn open_settings(&self, page: SettingsPage) -> Result<()> {
+        self.desktop.open_settings(page)
     }
 
     fn cursor_to(&self, x: i64, y: i64) {
@@ -246,7 +251,11 @@ impl Tasks {
             deps.model.read().unwrap().clone(),
             deps.tools.for_task(artifacts.clone()),
             deps.gate.clone(),
-            Arc::new(TaskOverlay { run: id, updates }),
+            Arc::new(TaskOverlay {
+                run: id,
+                updates,
+                desktop: deps.overlay.clone(),
+            }),
             config,
             transcript,
             context,

@@ -14,6 +14,14 @@ Prefer one shortcut for both? Choose **General → Activation behavior → Smart
 
 Haste checks the field again before inserting text. For the browser command, it asks Brave to create each tab in the background and checks the new tab ID before requesting the next one. Neither path needs a remote model.
 
+Other commands that run locally:
+
+- **“Split Compi left”, “Put this window in the top right corner”, “Maximize this window”, “Center Compi”, “Restore Compi”.** Restore returns to the frame before Haste arranged the window this session. Name a display to change monitors.
+- **“Pause Spotify”, “Resume Apple Music”, “Next track”, “Set volume to 40 percent”.** Keep the player open. Name a player if several are active. Volume and mute affect speaker output, not the microphone. macOS may require Automation permission.
+- **“Open Haste Settings”, “Show Haste history”, “Open Haste microphone settings”.** These show a page in Haste itself, not a second app.
+
+Haste won’t bring an app to the front. If an app cannot start safely in the background, open it yourself first. This includes Spotify and opening projects in VS Code.
+
 ## How Haste differs from OpenAI Skydive
 
 [OpenAI describes Skydive](https://openai.com/index/meet-skydive/#how-we-built-this) as streaming voice audio and live desktop video to its model. Haste transcribes speech on your PC with Parakeet. It never streams your microphone or a live desktop feed to a model.
@@ -27,6 +35,8 @@ Haste talks to Brave and Chrome through Haste Tabs or an approved Chrome DevTool
 ## Download
 
 Prebuilt archives for Windows x64 (`haste.exe`), macOS arm64 (`Haste.app`), and the Haste Tabs extension are published on [GitHub Releases](https://github.com/cloudboy-jh/haste/releases). Unzip and open `haste.exe` on Windows or `Haste.app` on macOS, then download or locate the Parakeet speech model during first-run setup.
+
+In an installed release, use **Settings → General → Updates → Check for updates**. Choose **Download & verify**, finish any active tasks, then **Install & restart**. Updates use the stable GitHub release and its SHA-256 checksums. macOS must approve the downloaded app; ad-hoc builds may require manual installation. Dev and preview builds never replace themselves.
 
 ## Quick start (macOS)
 

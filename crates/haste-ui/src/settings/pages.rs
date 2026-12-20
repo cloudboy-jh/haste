@@ -156,11 +156,12 @@ pub(super) fn general(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
         .page("general")
         .child(status)
         .child(p.section("Shortcuts", activation))
+        .child(updates::section(s, p))
         .child(p.section("Startup", desktop))
         .child(data::diagnostics(p));
     #[cfg(target_os = "macos")]
     let page = {
-        if !haste_core::macos::accessibility_trusted() {
+        if !haste_core::platform::macos::accessibility_trusted() {
             page.child(p.section("macOS permissions", mac_permissions(s, p)))
         } else {
             page
@@ -1142,7 +1143,7 @@ fn mac_permissions(s: &SettingsState, p: Paint) -> El {
                 Some(rune::DragItem::new().file(path.clone()))
             })
             .on_press(|_: &mut SettingsState| {
-                haste_core::macos::request_permission("accessibility");
+                haste_core::platform::macos::request_permission("accessibility");
             });
         list = list.child(
             row()
@@ -1173,7 +1174,7 @@ fn mac_permissions(s: &SettingsState, p: Paint) -> El {
                 ),
         );
     }
-    let accessibility = haste_core::macos::accessibility_trusted();
+    let accessibility = haste_core::platform::macos::accessibility_trusted();
     list = list.child(
         text(if accessibility {
             "Accessibility is granted. Screen Recording is optional: it adds window titles and agent screenshots."
@@ -1184,7 +1185,7 @@ fn mac_permissions(s: &SettingsState, p: Paint) -> El {
         .color(k.c.text_muted)
         .wrap(),
     );
-    for (name, granted, setting) in haste_core::macos::permissions() {
+    for (name, granted, setting) in haste_core::platform::macos::permissions() {
         let anchor = match name {
             "Accessibility" => "accessibility",
             _ => "screen",
@@ -1213,7 +1214,7 @@ fn mac_permissions(s: &SettingsState, p: Paint) -> El {
             name,
             &detail,
             p.button("Open Settings", move |_: &mut SettingsState| {
-                haste_core::macos::request_permission(anchor);
+                haste_core::platform::macos::request_permission(anchor);
             }),
         ));
     }
