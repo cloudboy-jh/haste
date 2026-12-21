@@ -1,15 +1,16 @@
 //! One dispatch path for local commands and planner calls. Policy annotations
 //! are derived from the target and never forwarded as tool arguments.
 use super::*;
-use crate::agent::direct;
-use crate::agent::gate::Assessment;
-use crate::agent::launch::Project;
+use crate::actions;
+use crate::actions::launch;
+use crate::brain;
+use crate::safety::Assessment;
 use std::borrow::Cow;
 
 enum Binding {
     Tool,
-    Move(crate::workspace::Display),
-    Editor(Project),
+    Move(crate::platform::workspace::Display),
+    Local(actions::Local),
 }
 
 struct Prepared {
@@ -131,7 +132,7 @@ impl AgentRun {
                 Err(stop) => return Err(stop),
             };
             if name == "browser_tabs" {
-                if let Err(error) = crate::agent::browser::check_access(
+                if let Err(error) = crate::integrations::browser::check_access(
                     args["browser"].as_str().unwrap_or_default(),
                     &self.settings,
                 ) {
@@ -209,7 +210,7 @@ impl AgentRun {
             .and_then(|n| n.try_into().ok())
             .or_else(|| args["steps"].as_array().map(|items| items.len() as u32))
             .unwrap_or(1);
-        let action = if self.tools.has(name) {
+        let action = if self.tools.has(name) || actions::local_only(name) {
             name
         } else {
             "unknown"
@@ -235,6 +236,24 @@ impl AgentRun {
         args: &mut Value,
         direct: bool,
     ) -> Result<Binding, Failure> {
+        if actions::local_only(name) {
+            if !direct || self.isolated {
+                return Err(Failure::Recover(
+                    "Blocked: this requires an explicit local command.".into(),
+                ));
+            }
+            let mut display = None;
+            if name == "arrange_window" {
+                let selector = args
+                    .as_object_mut()
+                    .and_then(|fields| fields.remove("monitor"));
+                desktop::native_target(args, &self.context, &self.settings).await?;
+                if let Some(selector) = selector.as_ref().and_then(Value::as_str) {
+                    display = Some(desktop::move_destination(selector, args, &self.context).await?);
+                }
+            }
+            return Ok(Binding::Local(actions::Local::bind(name, args, display)?));
+        }
         if !self.tools.has(name)
             || name == "cdp_inspect"
             || self.isolated != name.starts_with("cdp_")
@@ -247,24 +266,20 @@ impl AgentRun {
         }
         if name == "launch_app" {
             if args.get("project").is_some() {
-                if !direct || args["project"] != true || args["name"] != "code.exe" {
-                    return Err(Failure::Recover(
-                        "Blocked: only Haste Direct can open the configured project.".into(),
-                    ));
-                }
-                let roots = self.settings.project_roots.clone();
-                let project = tokio::task::spawn_blocking(move || Project::bind(&roots))
-                    .await
-                    .map_err(|_| {
-                        Failure::Recover("Could not identify the configured project.".into())
-                    })??;
-                desktop::application("code.exe").await?;
-                return Ok(Binding::Editor(project));
+                return Err(Failure::Recover(
+                    "Blocked: opening a project in VS Code can take focus. Nothing was opened."
+                        .into(),
+                ));
             }
             let name = args["name"]
                 .as_str()
                 .ok_or_else(|| Failure::Recover("Name the app to open.".into()))?;
-            args["name"] = json!(desktop::application(name).await?);
+            let name = if direct {
+                launch::spoken_name(name, &self.settings.vocabulary)?
+            } else {
+                name
+            };
+            args["name"] = json!(desktop::application(name, self.gate.as_ref()).await?);
         }
         if name == "browser_tabs" {
             if args.get("display").is_some()
@@ -294,7 +309,7 @@ impl AgentRun {
                 None
             };
             if direct {
-                desktop::native_target(args, &self.context).await?;
+                desktop::native_target(args, &self.context, &self.settings).await?;
             }
             if let Some(selector) = move_selector {
                 let display = desktop::move_destination(&selector, args, &self.context).await?;
@@ -353,10 +368,11 @@ impl AgentRun {
             }
         };
         if let Some(pid) = playback_target(name, &policy) {
-            let playing = tokio::task::spawn_blocking(move || crate::system::playing(pid))
-                .await
-                .ok()
-                .flatten();
+            let playing =
+                tokio::task::spawn_blocking(move || crate::platform::system::playing(pid))
+                    .await
+                    .ok()
+                    .flatten();
             if playing != Some(false) {
                 return Err(Failure::Recover(if playing == Some(true) {
                     "Blocked: the target is playing audio. Use a separate background tab or window."
@@ -374,6 +390,8 @@ impl AgentRun {
         if let Some(app) = match name {
             "browser_tabs" => args["browser"].as_str().map(str::to_owned),
             "launch_app" => args["name"].as_str().map(str::to_owned),
+            "media_control" => Some(args["player"].as_str().unwrap_or("audio").to_owned()),
+            "haste_settings" => Some("haste".into()),
             "clipboard_read" | "clipboard_write" => Some("clipboard".into()),
             _ if name.starts_with("compi_") => Some("compi".into()),
             _ => policy.get("target").unwrap_or(&policy)["pid"]
@@ -388,7 +406,7 @@ impl AgentRun {
         if self.cancel.is_cancelled() {
             return Err(Failure::Stop(RunOutcome::Cancelled));
         }
-        let activity = direct::activity(name, &args);
+        let activity = brain::activity(name, &args);
         self.overlay.set(PillState::ToolRunning {
             tool: name.to_owned(),
             activity,
@@ -398,10 +416,16 @@ impl AgentRun {
             self.overlay.cursor_to(x, y);
         }
         self.first_action.get_or_insert_with(Instant::now);
-        self.steps.push(name.to_owned());
+        self.steps.push(match name {
+            "arrange_window" => format!("Target: {}", self.app),
+            "media_control" => "Send playback or speaker command".into(),
+            "haste_settings" => "Show Settings without activating Haste".into(),
+            "launch_app" => format!("Open {}", self.app),
+            _ => name.to_owned(),
+        });
         let result = match binding {
             Binding::Move(display) => desktop::move_window(&args, display).await?,
-            Binding::Editor(project) => crate::agent::launch::open_project(project).await?,
+            Binding::Local(action) => action.execute(args, self.overlay.as_ref()).await?,
             Binding::Tool => self.tools.run(name, args).await?,
         };
         if matches!(

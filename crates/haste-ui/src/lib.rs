@@ -26,19 +26,19 @@ use crate::settings::{
     WINDOW_SIZE,
 };
 use crate::tray::{TrayCallbacks, TrayController};
-use haste_core::agent::cdp::CdpHandle;
-use haste_core::agent::cua::CuaClient;
-use haste_core::agent::gate::DefaultGate;
+use haste_core::integrations::cdp::CdpHandle;
+use haste_core::integrations::cua::CuaClient;
+use haste_core::safety::DefaultGate;
 use haste_core::agent::model::{ModelClient, OpenRouterClient};
 use haste_core::agent::tools::ToolRegistry;
 use haste_core::auth::chatgpt::{ChatGptAuth, ChatGptSession};
 use haste_core::auth::keychain;
 use haste_core::auth::openrouter;
 use haste_core::auth::responses::ChatGptResponsesClient;
-use haste_core::compi;
+use haste_core::integrations::compi;
 use haste_core::error::Result;
 use haste_core::hotkey::{HotkeyEvent, Hotkeys};
-use haste_core::overlay::{Overlay, PillState, TaskView};
+use haste_core::overlay::{Overlay, PillState, SettingsPage, TaskView};
 use haste_core::session::{self, SessionCommand, SessionControls, SessionDeps};
 use haste_core::storage::{DevArtifacts, HistoryStore, ProviderKind, Settings};
 use haste_core::voice::LocalVoiceEngine;
@@ -46,9 +46,9 @@ use rune::{App, AppHandle, AppSpec, OverlayHandle};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
 
-/// Bridge from `haste_core::overlay::Overlay` into the live Rune pill,
-/// gliding agent cursor, and tray icon.
+/// Bridge from `haste_core::overlay::Overlay` into the live Rune desktop.
 pub struct RuneOverlay {
+    app: AppHandle<SettingsState>,
     pill: OverlayHandle<PillOverlayState>,
     cursor: OverlayHandle<CursorOverlayState>,
     tray: Arc<TrayController>,
@@ -89,6 +89,10 @@ impl Overlay for RuneOverlay {
         });
     }
 
+    fn open_settings(&self, page: SettingsPage) -> Result<()> {
+        settings::show_page(&self.app, page)
+    }
+
     fn set_level(&self, level: haste_core::voice::VoiceLevel) {
         self.pill.update_if(move |st, tx| {
             if st.voice_level == level {
@@ -112,6 +116,8 @@ impl Overlay for RuneOverlay {
 /// Launch the full Rune desktop companion (tray + holo pill + agent cursor +
 /// Settings window + background hotkey/voice/agent session).
 pub fn run_desktop_app(open_settings: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    settings::wait_for_previous_app();
     let preview = std::env::var_os("HASTE_PREVIEW").is_some();
     let live_runner = (!preview && std::env::var_os("HASTE_DEV_RUNNER").is_some())
         .then(|| mpsc::channel::<()>(1));
@@ -124,9 +130,9 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
     #[cfg(target_os = "macos")]
     if !preview
         && (!initial_settings.first_run_complete
-            || !haste_core::macos::accessibility_trusted())
+            || !haste_core::platform::macos::accessibility_trusted())
     {
-        haste_core::macos::request_permissions();
+        haste_core::platform::macos::request_permissions();
     }
     let initial_pinned = initial_settings.pill.pinned;
     let history_store = Arc::new(HistoryStore::default_store());
@@ -235,6 +241,7 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
     ));
 
     let overlay: Arc<dyn Overlay> = Arc::new(RuneOverlay {
+        app: app_handle.clone(),
         pill: pill_handle.clone(),
         cursor: cursor_handle.clone(),
         tray: tray.clone(),
@@ -322,7 +329,7 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
                                         if slot.lock().unwrap().is_some() {
                                             break;
                                         }
-                                        if !haste_core::macos::accessibility_trusted() {
+                                        if !haste_core::platform::macos::accessibility_trusted() {
                                             continue;
                                         }
                                         match Hotkeys::listen() {
@@ -367,8 +374,8 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
                         tokio::spawn(async move {
                             let snapshot = || {
                                 (
-                                    haste_core::macos::accessibility_trusted(),
-                                    haste_core::macos::screen_recording_trusted(),
+                                    haste_core::platform::macos::accessibility_trusted(),
+                                    haste_core::platform::macos::screen_recording_trusted(),
                                 )
                             };
                             let mut last = snapshot();
@@ -581,7 +588,7 @@ impl Desktop {
             let browser = current.browser.clone();
             self.app.update(|s, _| s.browser_status = None);
             tokio::spawn(async move {
-                if let Err(e) = haste_core::agent::browser::disconnect(&browser).await {
+                if let Err(e) = haste_core::integrations::browser::disconnect(&browser).await {
                     eprintln!("Haste: browser disconnect failed: {e}");
                 }
             });
@@ -666,14 +673,14 @@ impl Desktop {
                 tokio::spawn(async move {
                     let _activity = activity;
                     let result = match action {
-                        BrowserAction::Check => haste_core::agent::browser::status(&browser).await,
+                        BrowserAction::Check => haste_core::integrations::browser::status(&browser).await,
                         BrowserAction::Connect => {
-                            haste_core::agent::browser::connect(&browser).await
+                            haste_core::integrations::browser::connect(&browser).await
                         }
                         BrowserAction::Pair(id) => {
                             let target = browser.clone();
                             tokio::task::spawn_blocking(move || {
-                                haste_core::agent::extension::install(&id, &target)
+                                haste_core::integrations::extension::install(&id, &target)
                             })
                             .await
                             .unwrap_or_else(|_| Err(haste_core::error::Error::new("Pairing interrupted")))
@@ -689,6 +696,7 @@ impl Desktop {
                     });
                 });
             }
+            UiAction::Update(action) => action.run(app.clone()),
             UiAction::Speech(action) => self.speech(action, activity),
             UiAction::TestMicrophone(true) => self.test_microphone(activity),
             UiAction::TestMicrophone(false) => {

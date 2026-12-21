@@ -1,6 +1,6 @@
 //! Per-target mutation ownership and per-dispatch receipts. No process-wide active task.
 use crate::error::{Error, Result};
-use crate::events::Attempt;
+use crate::storage::events::Attempt;
 use crate::storage::DevArtifacts;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -25,8 +25,8 @@ fn lock(key: String) -> Arc<AsyncMutex<()>> {
 }
 
 // Blocking process creation can outlive a cancelled dispatch. Hold a second,
-// per-image reservation inside the worker until Windows has verified startup.
-#[cfg(windows)]
+// per-image reservation inside the worker until startup has been verified.
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn starting(exe: &str) -> Reservation {
     lock(format!("starting:{exe}")).lock_owned().await
 }
@@ -47,7 +47,7 @@ pub fn reserve(pid: u32) -> Result<Reservation> {
 }
 
 pub(crate) async fn acquire(tool: &str, args: &Value) -> Option<Reservation> {
-    use crate::agent::gate::READ_ONLY_TOOLS;
+    use crate::safety::READ_ONLY_TOOLS;
     if READ_ONLY_TOOLS.contains(&tool)
         || matches!(args["op"].as_str(), Some("inspect" | "list" | "localhost"))
             && matches!(tool, "browser_tabs" | "native_action")
@@ -57,6 +57,8 @@ pub(crate) async fn acquire(tool: &str, args: &Value) -> Option<Reservation> {
     let key = match tool {
         "browser_tabs" => app_key(args["browser"].as_str()?),
         "launch_app" => app_key(args["name"].as_str()?),
+        "media_control" => "media".into(),
+        "haste_settings" => "haste_settings".into(),
         "clipboard_read" | "clipboard_write" => "clipboard".into(),
         _ if tool.starts_with("compi_") => app_key("compi"),
         _ if tool.starts_with("cdp_") => "isolated-browser".into(),
@@ -117,7 +119,11 @@ pub(crate) fn code(message: &str) -> &'static str {
 
 pub(crate) fn strategy(tool: &str) -> &'static str {
     match tool {
+        "native_action" | "arrange_window" if cfg!(target_os = "macos") => "accessibility",
         "native_action" => "uia",
+        "arrange_window" => "win32",
+        "media_control" => "media",
+        "haste_settings" => "haste",
         "browser_tabs" => "cdp",
         "launch_app" => "launcher",
         "clipboard_write" | "clipboard_read" => "clipboard",

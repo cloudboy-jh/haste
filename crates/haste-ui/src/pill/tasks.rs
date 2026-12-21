@@ -700,7 +700,7 @@ mod tests {
         let mut s = PillOverlayState::new(false, PillCallbacks::default());
         let start = Instant::now();
         let mut artifacts = haste_core::storage::DevArtifacts::default();
-        artifacts.report.attempts.push(haste_core::events::Attempt {
+        artifacts.report.attempts.push(haste_core::storage::events::Attempt {
             action: "launch_app".into(),
             completed: 1,
             requested: 1,

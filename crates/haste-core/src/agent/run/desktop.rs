@@ -1,15 +1,23 @@
 use super::*;
-use crate::agent::launch;
+use crate::actions::launch;
 use crate::error::Error;
-use crate::workspace;
+use crate::platform::workspace;
 use futures_util::stream;
 
-pub(super) async fn application(name: &str) -> Result<String, Failure> {
+pub(super) async fn application(name: &str, policy: &dyn SafetyGate) -> Result<String, Failure> {
     let name = name.to_owned();
     let exe = tokio::task::spawn_blocking(move || launch::resolve_target(&name))
         .await
         .map_err(|_| Failure::Recover("Application discovery failed.".into()))??;
-    Ok(exe)
+    // Check the resolved identity before probing the running process. The
+    // normal approval and live recheck still happen before any mutation.
+    if let Decision::Deny(reason) = policy.decide("launch_app", &json!({"name":exe})) {
+        return Err(Failure::Recover(format!("Blocked: {reason}.")));
+    }
+    tokio::task::spawn_blocking(move || launch::preflight(&exe).map(|_| exe))
+        .await
+        .map_err(|_| Failure::Recover("Application preflight failed.".into()))?
+        .map_err(Failure::from)
 }
 
 pub(super) async fn move_window(
@@ -30,7 +38,11 @@ pub(super) async fn move_window(
         .await
         .map_err(|_| Error::new("Could not verify window placement."))?;
     crate::control::attempt(
-        "win32",
+        if cfg!(target_os = "macos") {
+            "accessibility"
+        } else {
+            "win32"
+        },
         1,
         u32::from(result.is_ok()),
         start.elapsed().as_millis() as u64,
@@ -63,13 +75,17 @@ pub(super) fn browser_location(args: &mut Value, current: Option<usize>) -> Resu
 pub(super) async fn native_target(
     args: &mut Value,
     context: &WindowContext,
+    settings: &Settings,
 ) -> Result<(), Failure> {
     let desired = args["monitor"]
         .as_str()
         .map(|label| workspace::resolve_display(label, context.display))
         .transpose()?;
     if let Some(name) = args["application"].as_str() {
-        let exe = application(name).await?;
+        let label = launch::spoken_name(name, &settings.vocabulary)?.to_owned();
+        let exe = tokio::task::spawn_blocking(move || launch::window_target(&label))
+            .await
+            .map_err(|_| Error::new("Could not identify the app."))??;
         let index = desired
             .as_ref()
             .map(|d| {
@@ -85,9 +101,11 @@ pub(super) async fn native_target(
         let mut candidates = windows.iter().filter(|w| {
             w.process_name.eq_ignore_ascii_case(&exe) && index.is_none_or(|i| w.display == i)
         });
-        let window = candidates
-            .next()
-            .ok_or_else(|| Error::new("No matching app window on the requested display."))?;
+        let window = candidates.next().ok_or_else(|| {
+            Error::new(format!(
+                "No open window matched {name}. Which app should I use?"
+            ))
+        })?;
         if candidates.next().is_some() {
             return Err(
                 Error::new("Multiple windows match. Specify an app on a single display.").into(),
@@ -159,7 +177,11 @@ impl AgentRun {
         let mut prepared = Vec::with_capacity(names.len());
         let mut failures = Vec::new();
         for name in names {
-            let exe = match application(&name).await {
+            let label = match launch::spoken_name(&name, &self.settings.vocabulary) {
+                Ok(label) => label,
+                Err(error) => return interrupted(error.into()),
+            };
+            let exe = match application(label, self.gate.as_ref()).await {
                 Ok(exe) => exe,
                 Err(Failure::Recover(note)) => {
                     self.record_miss("launch_app", 1, &note).await;

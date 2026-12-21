@@ -1,7 +1,7 @@
 //! Background actions available to Haste's planner and direct commands.
 
-use crate::agent::cua::CuaClient;
-use crate::agent::launch;
+use crate::integrations::cua::CuaClient;
+use crate::actions::launch;
 use crate::agent::model::ToolSpec;
 use crate::error::{Error, Result};
 use crate::storage::{DevArtifacts, Settings};
@@ -51,7 +51,7 @@ impl ToolRegistry {
             order: self.order.clone(),
         };
         if task.local.contains_key("cdp_navigate") {
-            let session = super::cdp::CdpHandle::new(Settings::load().cdp_port, artifacts);
+            let session = crate::integrations::cdp::CdpHandle::new(Settings::load().cdp_port, artifacts);
             for tool in session.tools() {
                 task.local.insert(tool.spec().name, tool);
             }
@@ -137,7 +137,7 @@ impl ToolRegistry {
         if name == "launch_app" {
             if arguments.get("project").is_some() {
                 return Err(Error::new(
-                    "Open a configured project through Haste Direct.",
+                    "Blocked: opening a project in VS Code can take focus.",
                 ));
             }
             let exe = arguments["name"]
@@ -158,7 +158,7 @@ impl ToolRegistry {
 
     async fn native(&self, args: &Value) -> Result<String> {
         let start = std::time::Instant::now();
-        let result = crate::native::execute(args).await;
+        let result = crate::platform::native::execute(args).await;
         let Err(error) = &result else { return result };
         if !error.message.starts_with("unavailable:")
             || !matches!(args["op"].as_str(), Some("inspect" | "invoke"))
@@ -222,7 +222,7 @@ async fn tabs(mut args: Value) -> Result<String> {
         .as_str()
         .ok_or_else(|| Error::new("Choose a browser."))?;
     let extension_first = !cfg!(test)
-        && crate::events::preferred(browser, "browser_tabs").as_deref() == Some("extension");
+        && crate::storage::events::preferred(browser, "browser_tabs").as_deref() == Some("extension");
     let mut prior = None;
     for extension in [extension_first, !extension_first] {
         if pinned
@@ -235,9 +235,9 @@ async fn tabs(mut args: Value) -> Result<String> {
             if cfg!(test) {
                 break;
             }
-            super::extension::execute(&args).await
+            crate::integrations::extension::execute(&args).await
         } else {
-            super::browser::execute(&args).await
+            crate::integrations::browser::execute(&args).await
         };
         match result {
             Ok(text) => {

@@ -91,7 +91,7 @@ fn pointer_position() -> Option<(i32, i32)> {
     }
     #[cfg(target_os = "macos")]
     {
-        haste_core::macos::pointer_position()
+        haste_core::platform::macos::pointer_position()
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     None

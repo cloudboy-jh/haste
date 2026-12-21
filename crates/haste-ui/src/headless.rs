@@ -232,7 +232,7 @@ fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
                     "3840 × 2160 at 150% · origin 0, 0 · 4 windows".into(),
                 ),
             ],
-            haste_core::events::Profile {
+            haste_core::storage::events::Profile {
                 tasks: st.history.len() as u64,
                 successes: st
                     .history

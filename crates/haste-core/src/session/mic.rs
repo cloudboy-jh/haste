@@ -126,9 +126,9 @@ fn route(
         None
     } else {
         #[cfg(windows)]
-        let display = crate::workspace::display_for(std::ptr::null_mut(), true);
+        let display = crate::platform::workspace::display_for(std::ptr::null_mut(), true);
         #[cfg(target_os = "macos")]
-        let display = crate::workspace::pointer_display();
+        let display = crate::platform::workspace::pointer_display();
         #[cfg(not(any(windows, target_os = "macos")))]
         let display = None;
         display
@@ -463,7 +463,7 @@ impl Mic {
                     result.map_err(|e| Failure::Delivery(dictation::retry(e, &settings)))?;
                 timing::record_voice(Metric::Insertion, speech.sent_at.elapsed(), speech.warm);
                 if settings.statistics {
-                    crate::events::dictation(
+                    crate::storage::events::dictation(
                         inserted.split_whitespace().count(),
                         speech.duration_ms,
                     );
@@ -686,7 +686,7 @@ mod tests {
                         press,
                         || panic!("no field inspection"),
                         || {
-                            crate::agent::gate::check_app(app, &excluded).map_err(Error::new)?;
+                            crate::safety::check_app(app, &excluded).map_err(Error::new)?;
                             Ok(press)
                         },
                         || panic!("no title capture"),

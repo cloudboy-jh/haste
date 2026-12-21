@@ -8,7 +8,7 @@ mod mic;
 mod mic_test;
 mod tasks;
 
-use crate::agent::gate::SafetyGate;
+use crate::safety::SafetyGate;
 use crate::agent::model::ModelClient;
 use crate::agent::run::{AgentRun, RunChannels, RunEvent, RunOutcome, SteerMsg};
 use crate::agent::tools::ToolRegistry;
@@ -419,7 +419,7 @@ pub async fn run(
     };
 
     // Build the local catalog once without holding up hotkey registration or audio.
-    tokio::task::spawn_blocking(crate::agent::launch::count);
+    tokio::task::spawn_blocking(crate::actions::launch::count);
     loop {
         let listening = session.mic.listening();
         let deadline = session.mic.deadline().or(session.notice);

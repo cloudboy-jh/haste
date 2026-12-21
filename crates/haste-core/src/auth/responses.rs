@@ -10,7 +10,7 @@
 use crate::agent::model::{ChatMessage, ChatStream, ModelClient, StreamEvent, ToolSpec};
 use crate::auth::chatgpt::{ChatGptAuth, MANAGE_USAGE_URL};
 use crate::error::{Error, Result};
-use crate::events::Usage;
+use crate::storage::events::Usage;
 use futures_util::future::BoxFuture;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};

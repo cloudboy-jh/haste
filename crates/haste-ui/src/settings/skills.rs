@@ -144,7 +144,7 @@ pub(super) fn promote(s: &mut SettingsState, id: &str) {
     let Some(task) = s.history.iter().find(|task| task.id == id) else {
         return;
     };
-    let commands = haste_core::agent::direct::split_commands(&task.transcript);
+    let commands = haste_core::brain::split_commands(&task.transcript);
     s.library.begin(None, commands);
     s.navigate(Tab::Skills);
 }

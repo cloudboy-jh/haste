@@ -176,7 +176,7 @@ Steer and skip do not bypass this check on the next approval.
 
 ## Related docs
 
-- [NVIDIA: Five controls for computer-use agents](https://research.nvidia.com/ai-security/five-controls-help-keep-computer-use-agents-within-scope) — exact-call approvals, observation-bound actions, reconciliation, evidence-gated completion
-- [control-layer-plan.md](control-layer-plan.md) — background-only contract and task ownership
-- [spec.md](../spec.md) — pill states, approvals, Steer, hotkeys
-- [README.md](../README.md) — user-facing pill and shortcut overview
+- [NVIDIA: Five controls for computer-use agents](https://research.nvidia.com/ai-security/five-controls-help-keep-computer-use-agents-within-scope): exact-call approvals, observation-bound actions, reconciliation, evidence-gated completion
+- [control-layer-plan.md](control-layer-plan.md): background-only contract and task ownership
+- [spec.md](../spec.md): pill states, approvals, Steer, hotkeys
+- [README.md](../README.md): user-facing pill and shortcut overview

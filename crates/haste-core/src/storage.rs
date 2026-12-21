@@ -3,7 +3,9 @@
 //! Every file lives under `data_dir()`, which honors `HASTE_DATA_DIR` so
 //! `cargo dev` runs completely isolated from an installed Haste.
 
-use crate::agent::gate::default_dev_surfaces;
+pub mod events;
+
+use crate::safety::default_dev_surfaces;
 use crate::agent::run::RunConfig;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -325,11 +327,11 @@ impl Settings {
     }
 
     pub fn is_excluded(&self, process_name: &str) -> bool {
-        crate::agent::gate::listed(&self.excluded_apps, process_name)
+        crate::safety::listed(&self.excluded_apps, process_name)
     }
 
     pub fn is_allowlisted(&self, process_name: &str) -> bool {
-        crate::agent::gate::listed(&self.app_allowlist, process_name)
+        crate::safety::listed(&self.app_allowlist, process_name)
     }
 }
 
@@ -342,7 +344,7 @@ pub struct DevArtifacts {
     pub network_logs: Vec<String>,
     pub screenshots: Vec<PathBuf>,
     pub repro_steps: Vec<String>,
-    pub report: crate::events::Report,
+    pub report: crate::storage::events::Report,
 }
 
 impl DevArtifacts {

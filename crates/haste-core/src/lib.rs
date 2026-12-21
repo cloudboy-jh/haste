@@ -2,34 +2,32 @@
 //! hotkeys, OS keychain auth (ChatGPT Responses API + OpenRouter PKCE),
 //! CDP/Compi/Cua background loop, safety gate, and persisted history.
 
+mod actions;
 pub mod agent;
 pub mod auth;
+pub mod brain;
 pub mod clipboard;
-pub mod compi;
 pub mod context;
 pub mod control;
 pub mod dictation;
 pub mod error;
-pub mod events;
 pub mod hotkey;
-pub mod intelligence;
-#[cfg(target_os = "macos")]
-pub mod macos;
-pub mod native;
+pub mod integrations;
 pub mod overlay;
+pub mod platform;
 pub mod projects;
+pub mod safety;
 pub mod session;
 pub mod skills;
 pub mod sound;
 pub mod storage;
-pub mod system;
 pub mod timing;
 pub mod voice;
 pub mod which;
-pub mod workspace;
 
 /// Local-only, potentially blocking inventory. Never include it wholesale in a prompt.
 pub fn system_profile(settings: &storage::Settings) -> Vec<(String, String)> {
+    use platform::{system, workspace};
     let mut rows = system::profile();
     let windows = workspace::windows();
     for (index, display) in workspace::displays().iter().enumerate() {
@@ -49,7 +47,7 @@ pub fn system_profile(settings: &storage::Settings) -> Vec<(String, String)> {
     }
     rows.push((
         "Applications indexed".into(),
-        agent::launch::count().to_string(),
+        actions::launch::count().to_string(),
     ));
     rows.push((
         "Repositories indexed".into(),

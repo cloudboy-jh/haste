@@ -1,14 +1,14 @@
 use clap::{Parser, Subcommand};
-use haste_core::agent::cdp::CdpHandle;
-use haste_core::agent::cua::CuaClient;
-use haste_core::agent::gate::DefaultGate;
+use haste_core::integrations::cdp::CdpHandle;
+use haste_core::integrations::cua::CuaClient;
+use haste_core::safety::DefaultGate;
 use haste_core::agent::model::{ModelClient, OpenRouterClient, DEFAULT_OPENROUTER_MODEL};
 use haste_core::agent::tools::ToolRegistry;
 use haste_core::auth::chatgpt::{ChatGptAuth, ChatGptSession};
 use haste_core::auth::keychain;
 use haste_core::auth::openrouter;
 use haste_core::auth::responses::ChatGptResponsesClient;
-use haste_core::compi;
+use haste_core::integrations::compi;
 use haste_core::context;
 use haste_core::error::{Error, Result};
 use haste_core::hotkey::{shortcut_label, Hotkeys};
@@ -128,7 +128,7 @@ fn main() {
         .nth(1)
         .is_some_and(|s| s.to_string_lossy().starts_with("chrome-extension://"))
     {
-        if let Err(err) = haste_core::agent::extension::host() {
+        if let Err(err) = haste_core::integrations::extension::host() {
             eprintln!("{}", err.message);
             std::process::exit(1);
         }
@@ -137,7 +137,7 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.cmd {
         Cmd::ExtensionInstall { id, browser } => {
-            haste_core::agent::extension::install(&id, &browser).map(|()| {
+            haste_core::integrations::extension::install(&id, &browser).map(|()| {
                 if cli.json {
                     println!("{}", json!({"ok": true, "browser": browser}));
                 } else {

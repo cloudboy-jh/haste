@@ -20,6 +20,11 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/target/$PROFILE/haste" "$APP/Contents/MacOS/haste"
 cp "$ROOT/assets/app-icon/icon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/packaging/macos/Info.plist" "$APP/Contents/Info.plist"
+VERSION=$("$APP/Contents/MacOS/haste" --version)
+VERSION=${VERSION##* }
+for key in CFBundleShortVersionString CFBundleVersion; do
+  /usr/bin/plutil -replace "$key" -string "$VERSION" "$APP/Contents/Info.plist"
+done
 
 # Local development sign; set CODESIGN_IDENTITY to a Developer ID for release.
 SIGN=${CODESIGN_IDENTITY:--}

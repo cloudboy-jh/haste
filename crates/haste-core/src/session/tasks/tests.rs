@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent::gate::DefaultGate;
+use crate::safety::DefaultGate;
 use crate::voice::LocalVoiceEngine;
 use SessionCommand::*;
 
@@ -437,7 +437,7 @@ async fn interrupted_runs_keep_their_own_steps_and_artifacts_even_if_a_worker_ex
         .unwrap()
         .report
         .attempts
-        .push(crate::events::Attempt {
+        .push(crate::storage::events::Attempt {
             action: "launch_app".into(),
             strategy: "launcher".into(),
             requested: 1,

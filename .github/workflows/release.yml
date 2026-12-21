@@ -20,7 +20,7 @@ env:
 jobs:
   macos:
     name: macOS arm64
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,6 +55,7 @@ jobs:
         env:
           CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY || '-' }}
         run: |
+          uname -m
           tools/package-macos.sh --release
           target/Haste.app/Contents/MacOS/haste --version
           mkdir -p dist/release
@@ -142,6 +143,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           cd dist/release
