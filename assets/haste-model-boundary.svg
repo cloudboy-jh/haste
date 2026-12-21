@@ -1,52 +1,62 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="450" viewBox="0 0 900 450" role="img" aria-labelledby="title desc">
-  <title id="title">What reaches a remote model during voice use?</title>
-  <desc id="desc">Haste transcribes audio locally with Parakeet. Dictation and built-in commands need no remote model. For agent tasks, Haste shares the transcript, window context and tool results with the selected provider. During a Skydive voice session, audio and live desktop video stream to OpenAI’s model.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="358" viewBox="0 0 1000 358" role="img" aria-labelledby="title desc">
+  <title id="title">What leaves your iPhone when you use Haste Remote?</title>
+  <desc id="desc">Audio stays on iPhone. Submitted text travels to the paired Mac. Muting speakers is a local control. A general question goes to your provider without desktop context. A desktop task such as opening Safari needs approval on the Mac first.</desc>
   <defs>
     <style>
-      text { font: 19px 'Segoe UI', Arial, sans-serif; fill: #efedf6 }
-      .heading { font-size: 26px; font-weight: 600 }
-      .label { font-size: 17px; fill: #c0becf }
-      .strong { font-weight: 600; font-size: 21px }
-      path { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round }
+      text { font-family: 'Helvetica Neue', Arial, sans-serif; fill: #f7f7ff; font-size: 20px; font-weight: 600 }
+      .note { fill: #c1c2d5; font-size: 18px; font-weight: 400 }
+      .mid { text-anchor: middle }
+      .line { stroke-width: 2; fill: none; stroke-linecap: round; stroke-linejoin: round }
     </style>
-    <path id="audio" stroke="currentColor" d="M0 0v5m6-9V9m6-19v25m6-31v37m6-27v17m6-12v7m6-12V9m6-23v33m6-29v25m6-17v9m6-6v3"/>
-    <g id="desktop" stroke="#bcbccb" fill="#222229" stroke-width="1.6">
-      <rect width="44" height="28" rx="3"/>
-      <path d="M1 7h42M14 8v19" style="stroke-width:1.5"/>
-    </g>
+    <radialGradient id="stage" cx=".25" cy=".48" r=".72">
+      <stop stop-color="#252339"/><stop offset=".8" stop-color="#0e0e15"/><stop offset="1" stop-color="#09090e"/>
+    </radialGradient>
+    <linearGradient id="foil" x2="1" y2=".35">
+      <stop stop-color="#80f1e8"/><stop offset=".19" stop-color="#f2ffff"/><stop offset=".4" stop-color="#a590ff"/><stop offset=".63" stop-color="#ffbde2"/><stop offset=".8" stop-color="#fff1ce"/><stop offset="1" stop-color="#7fe6ef"/>
+    </linearGradient>
+    <linearGradient id="glass" x2=".7" y2="1">
+      <stop stop-color="#44435f"/><stop offset=".5" stop-color="#232437"/><stop offset="1" stop-color="#0e0f16"/>
+    </linearGradient>
   </defs>
-  <rect width="900" height="450" rx="19" fill="#101015"/>
-  <path d="M626 0h255q19 0 19 19v412q0 19-19 19H626Z" style="fill:#201e2d"/>
-  <path stroke="#69647b" d="M626 0v450" stroke-dasharray="4 7" style="stroke-width:1.5"/>
-  <text x="32" y="36" class="label">On your computer</text>
-  <text x="665" y="36" class="label">Remote model</text>
-  <path d="M32 54h836M32 274h836" stroke="#474554" style="stroke-width:1"/>
-  <text x="32" y="94" class="heading">Haste</text>
-  <use href="#audio" x="34" y="155" color="#9fe7da"/>
-  <path d="M105 158h31m-7-7 7 7-7 7" stroke="#9fe7da"/>
-  <text x="152" y="154" class="strong">Parakeet</text>
-  <text x="152" y="180" class="label">Speech to text</text>
-  <path d="M274 158h13q14 0 14-14v-29q0-14 14-14h19m-7-7 7 7-7 7" stroke="#9fe7da"/>
-  <path d="M287 158q14 0 14 14v30q0 14 14 14h19m-7-7 7 7-7 7" stroke="#c5adff"/>
-  <text x="350" y="96" class="strong">Dictation or command</text>
-  <text x="350" y="123" style="fill:#9fe7da">Handled locally</text>
-  <path d="M496 117h87m0-8v16" stroke="#9fe7da"/>
-  <text x="350" y="193" class="strong">Agent task</text>
-  <text x="350" y="221" class="label">Transcript, window context</text>
-  <text x="350" y="244" class="label">and tool results</text>
-  <path d="M573 216h78m-7-7 7 7-7 7" stroke="#c5adff"/>
-  <text x="665" y="209" class="strong">ChatGPT or</text>
-  <text x="665" y="236" class="strong">OpenRouter</text>
-  <text x="32" y="317" class="heading">OpenAI Skydive</text>
-  <text x="32" y="361">Voice audio</text>
-  <text x="32" y="413">Live desktop video</text>
-  <g color="#bcbccb">
-    <use href="#audio" x="240" y="352"/><use href="#audio" x="314" y="352"/>
-    <use href="#audio" x="388" y="352"/><use href="#audio" x="462" y="352"/>
-    <use href="#desktop" x="240" y="392"/><use href="#desktop" x="300" y="392"/>
-    <use href="#desktop" x="360" y="392"/><use href="#desktop" x="420" y="392"/>
-    <use href="#desktop" x="480" y="392"/>
+  <rect width="1000" height="358" rx="22" fill="url(#stage)"/>
+  <g class="mid">
+    <rect x="63" y="60" width="105" height="186" rx="23" fill="#050509" stroke="#aaaabe" stroke-width="2"/>
+    <rect x="69" y="66" width="93" height="174" rx="18" fill="url(#glass)"/>
+    <rect x="99" y="71" width="33" height="9" rx="4.5" fill="#050508"/>
+    <rect x="77" y="134" width="77" height="38" rx="19" fill="#050509" stroke="url(#foil)" stroke-width="1.6"/>
+    <path d="M91 151v4m6-8v12m6-15v18m6-21v24m6-16v8m6-6v4m6-11v18m6-15v12m6-8v4" stroke="url(#foil)" stroke-width="3" stroke-linecap="round"/>
+    <path d="M94 197h43m-35 10h27" stroke="#77768f" stroke-width="4" stroke-linecap="round"/>
+    <text x="115" y="285">iPhone</text>
+    <text x="115" y="312" class="note">Audio stays here</text>
+    <text x="245" y="125" class="note">Submitted</text>
+    <text x="245" y="146" class="note">text</text>
+    <path d="M185 167h119m-8-8 8 8-8 8" stroke="#d1c3ff" class="line"/>
+    <rect x="325" y="109" width="153" height="104" rx="10" fill="#060609" stroke="#aaaabe" stroke-width="2"/>
+    <rect x="331" y="115" width="141" height="92" rx="6" fill="url(#glass)"/>
+    <path d="M311 212h181q-1 10-15 10H326q-14 0-15-10Z" fill="#a9a9bc"/>
+    <path d="M402 135c6 6 14 9 22 10v14q0 19-22 29-22-10-22-29v-14q12-2 22-10Z" stroke="url(#foil)" class="line"/>
+    <path d="m392 161 7 7 14-16" stroke="#a8eee3" class="line"/>
+    <text x="402" y="285">Paired Mac</text>
+    <text x="402" y="312" class="note">Checks permissions</text>
   </g>
-  <path d="M540 355h37q13 0 13 13t13 13h48m-7-7 7 7-7 7M540 406h37q13 0 13-13t13-12" stroke="#bcbccb"/>
-  <text x="665" y="388" class="strong">OpenAI model</text>
+  <g class="line" stroke="#686780">
+    <path d="M493 163h23q12 0 12-12V80q0-12 12-12h23m-7-7 7 7-7 7"/>
+    <path d="M516 163q12 0 12 12v103q0 12 12 12h23m-7-7 7 7-7 7M528 179h35m-7-7 7 7-7 7"/>
+  </g>
+  <path d="M585 123h381m-381 111h381" stroke="#333342"/>
+  <circle cx="610" cy="68" r="26" fill="#153033"/>
+  <path d="M595 63h6l8-7v24l-8-7h-6Zm20 1 9 9m0-9-9 9" class="line" stroke="#9cece3"/>
+  <text x="652" y="60">“Mute speakers”</text>
+  <text x="652" y="88" class="note" style="fill:#9cece3">Runs on your Mac. No AI needed.</text>
+  <circle cx="610" cy="179" r="26" fill="#2f2646"/>
+  <path d="M601 189a7 7 0 0 1-1-14 11 11 0 0 1 21-1 8 8 0 0 1-1 15Z" class="line" stroke="#d1bdff"/>
+  <text x="652" y="160">“What is a mutex?”</text>
+  <text x="652" y="187" class="note" style="fill:#d1bdff">Your AI provider gets the question,</text>
+  <text x="652" y="210" class="note" style="fill:#d1bdff">not your desktop context.</text>
+  <circle cx="610" cy="290" r="26" fill="#3c2734"/>
+  <g stroke="#ffc7d9" class="line">
+    <rect x="599" y="288" width="22" height="16" rx="4"/><path d="M603 288v-4a7 7 0 0 1 14 0v4m-7 6v4"/>
+  </g>
+  <text x="652" y="282">“Open Safari”</text>
+  <text x="652" y="310" class="note" style="fill:#ffc7d9">Needs your approval on the Mac.</text>
 </svg>

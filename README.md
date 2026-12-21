@@ -2,17 +2,34 @@
 
 # Haste
 
-Haste lets you dictate text and control apps by voice on Windows and macOS. Open a background tab, arrange windows or pause music without leaving your editor.
+**Control your computer with your voice.** Speak at your desk or from your iPhone. Haste transcribes speech on the device you’re speaking into.
+
+- **Haste for Windows and macOS** lets you dictate into a text field, run commands and ask an agent to work in the background while you keep typing.
+- **[Haste Remote for iPhone and iPhone Duo](#try-haste-for-iphone-development)** lets you control your Mac by voice or touch. Check what’s playing, pause music or say “Split Calendar left” without leaving your editor.
+
+![Haste Remote on an unfolded iPhone Duo hears “Split Calendar left.” On the paired Mac, Calendar moves to the left half of the screen while the editor keeps focus.](assets/haste-remote.svg)
+
+## Same words, different results
+
+On desktop, hold **Left Alt** (**Left Option** on Mac) for a command or **Right Ctrl** for dictation. Release to send. **Ctrl+Alt+K** cancels.
+
+![Say “Open one new tab in Brave.” Dictation types the sentence into the focused field. A command opens a background tab in the paired browser and leaves the current tab selected.](assets/haste-smart-mode.svg)
+
+Prefer one shortcut? Choose **Settings → General → Activation behavior → Smart**. The command shortcut now dictates in a writable field and runs commands elsewhere. Haste Remote sends commands, not dictation into Mac text fields.
+
+## What stays private
+
+Dictation and built-in commands work without an AI account. For questions and agent tasks, connect ChatGPT or OpenRouter in **Intelligence**.
+
+![Haste Remote keeps audio on iPhone and sends the submitted text to your Mac. Built-in controls run locally, general questions go to your provider without desktop context, and desktop tasks need approval on the Mac.](assets/haste-model-boundary.svg)
+
+Agent tasks can share the transcript, window context and tool results with your provider. For tasks requested through **Desktop intelligence** on iPhone, Haste asks on the Mac before reading desktop context or starting work.
 
 ## Get started
 
 Download the Windows x64 or Apple silicon Mac archive from [GitHub Releases](https://github.com/cloudboy-jh/haste/releases). Unzip it and open `haste.exe` or `Haste.app`. Allow microphone access and, on macOS, Accessibility. Download or locate the Parakeet speech model during setup.
 
-- **Command:** Hold **Left Alt** (**Left Option** on Mac), say “What can you do?” and release. **Ctrl+Alt+K** cancels.
-- **Dictation:** Click in a writable field, hold **Right Ctrl** and speak. Release to insert your words as text.
-- **One shortcut for both:** In **Settings → General → Activation behavior**, choose **Smart**. The command shortcut now dictates when a writable field is focused and runs commands elsewhere.
-
-Speech stays on your device. Dictation and built-in commands work without signing in. Connect ChatGPT or OpenRouter in **Intelligence** for questions and agent tasks. General questions send text without desktop context or tools. Agent tasks can also send window context and tool results to your provider.
+Try “What can you do?” for examples. To control Brave or Chrome, pair the browser first.
 
 ## Pair a browser
 
@@ -23,18 +40,18 @@ Speech stays on your device. Dictation and built-in commands work without signin
 
 ## Try Haste for iPhone (development)
 
-For iPhone or iPhone Duo, use **Haste Dev** and the iOS project from the same checkout, not the released desktop app. The phone sends commands to one Mac. It can’t dictate into a Mac text field; use **Right Ctrl** on the Mac for that.
+To pair Haste Remote with one Mac, use **Haste Dev** and the iOS project from the same checkout, not the released desktop app.
 
 1. Run `cargo dev --settings` on the Mac. In **Devices**, turn on **Share this Mac** and choose **Pair iPhone**. Haste Dev remembers the pairing but turns sharing off after each restart.
 2. Open `ios/Haste.xcodeproj` in Xcode with the iOS 27.1 SDK or later and the Metal Toolchain. Run the **Haste** scheme for your device:
    - **Simulator on this Mac:** Choose iPhone or iPhone Duo. Tap **Pair a Mac → Haste Dev (Simulator)**. This local connection doesn’t need Wi-Fi or a firewall change.
    - **Physical iPhone:** Choose a signing team and enable Developer Mode on the phone. Use the same Wi-Fi as the Mac, allow incoming connections to Haste Dev through the Mac firewall and grant Local Network access on iPhone. Tap **Pair a Mac** and select the Mac by name.
-3. Confirm the matching codes on both devices. Hold the phone’s pill, ask “What can you do?” and release to send. Tap a suggestion to review it, then tap **Send**. To edit spoken commands first too, turn on **Review before sending** in voice settings.
+3. Confirm the matching codes on both devices. Hold the phone’s pill, ask “What can you do?” and release to send. Tap a suggestion to review it, then tap **Send**. To check spoken commands before sending, turn on **Voice & Access → Review before sending**.
 
 Pairing lets you open one blank background tab in Brave if you’ve [paired Haste Tabs](#pair-a-browser) in one Brave profile in Haste Dev. For more, enable either permission for this phone in **Settings → Devices** on the Mac:
 
 - **Remote controls** shows apps, displays and task status. Control playback and speakers or move a background window. Window layout requires Accessibility for Haste Dev.
-- **Desktop intelligence** uses the Mac’s provider for questions. Desktop tasks requested this way need approval **on the Mac** before they start. Sending a suggestion isn’t approval. The phone can’t approve actions or steer running tasks.
+- **Desktop intelligence** lets you ask questions through the Mac’s provider and request desktop tasks. **Send** submits a request, not an approval. Only the Mac can approve actions or steer running tasks.
 
 See [iPhone controls, privacy and Simulator voice setup](docs/haste-remote-ios.md#using-the-remote).
 
