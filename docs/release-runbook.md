@@ -6,6 +6,8 @@
 
 **Mac distribution limit:** the default build is ad-hoc signed. The workflow does not notarize it. A valid ZIP and checksum do not mean macOS will allow installation. Do not advertise in-app Mac upgrades until a downloaded release passes macOS assessment and an actual upgrade. A locally signed rehearsal does not change the build that CI publishes.
 
+**iPhone:** This runbook covers desktop Haste and Haste Tabs only. The [iPhone app](haste-remote-ios.md) has separate Xcode checks and distribution. A desktop tag does not publish an iOS build.
+
 ## 1. Prepare the candidate
 
 Use a clean checkout of the intended `main` commit on Apple Silicon and Windows x64. Match the commit on both machines. Use stable Rust, CMake, native build tools, Python, Node.js and an authenticated GitHub CLI. Run commands from the repository root.

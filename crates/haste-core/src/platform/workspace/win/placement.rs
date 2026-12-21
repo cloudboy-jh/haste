@@ -29,7 +29,7 @@ pub(crate) fn arrange(
 
 fn inspect(pid: u32, window_id: u64) -> Result<(Window, Vec<Monitor>)> {
     if !crate::platform::workspace::interactive() {
-        return Err(Error::new("Unlock Windows before moving a window."));
+        return Err(Error::new("unavailable: Unlock Windows before moving a window."));
     }
     let hwnd = window_id as HWND;
     let screens = monitors();
@@ -43,7 +43,9 @@ fn inspect(pid: u32, window_id: u64) -> Result<(Window, Vec<Monitor>)> {
         .window(hwnd)
         .filter(|w| w.pid == pid && w.window_id == window_id)
         .filter(|_| unsafe { GetAncestor(hwnd, GA_ROOT) == hwnd })
-        .ok_or_else(|| Error::new("That app window is no longer available or allowed."))?;
+        .ok_or_else(|| {
+            Error::new("stale: The original window is no longer available or allowed. Choose a window and try again.")
+        })?;
     Ok((window, screens))
 }
 
@@ -133,7 +135,9 @@ fn place(
     let monitor = screens
         .iter()
         .find(|m| m.display == plan.display)
-        .ok_or_else(|| Error::new("The selected display changed or disconnected."))?;
+        .ok_or_else(|| {
+            Error::new("disconnected: The display layout changed. Choose a connected display by number.")
+        })?;
     let work = frame(monitor.work)?;
     let target = plan.target(work)?;
     let posted = if restore {
@@ -163,7 +167,9 @@ fn place(
         }
     };
     if posted == 0 {
-        return Err(Error::new("Windows couldn't position that window."));
+        return Err(Error::new(
+            "Windows couldn't position that window. Check its position before retrying.",
+        ));
     }
 
     // A successful post to another UI thread isn't evidence of placement.
@@ -182,7 +188,7 @@ fn place(
         || !on_screen(screen)
     {
         return Err(Error::new(
-            "The window or display changed during placement.",
+            "unverified: The window or display changed during placement. Check the result before retrying.",
         ));
     }
     let number = after.display + 1;

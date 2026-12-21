@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 macro_rules! glyph {
     ($name:ident, $path:literal) => {
-        pub(super) static $name: Icon = Icon {
+        pub(crate) static $name: Icon = Icon {
             name: stringify!($name), view: 24.0,
             body: concat!("<path fill='none' stroke='currentColor' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round' d='", $path, "'/>")
         };
@@ -24,6 +24,11 @@ glyph!(
     APPEARANCE,
     "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18Zm0 0v18m3-16v14m3-12v10"
 );
+glyph!(
+    HOME,
+    "M3 10l9-7 9 7v10a1 1 0 0 1-1 1h-5v-8H9v8H4a1 1 0 0 1-1-1Z"
+);
+glyph!(NEXT, "M9 6l6 6-6 6");
 glyph!(HISTORY, "M3 4v6h6M4 9a9 9 0 1 1 2 10M12 7v6l4 2");
 glyph!(KEYS, "M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2ZM6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M8 15h8");
 glyph!(HAND, "M7 12V6a1.6 1.6 0 0 1 3.2 0v5-7a1.6 1.6 0 0 1 3.2 0v7-6a1.6 1.6 0 0 1 3.2 0v7-4a1.6 1.6 0 0 1 3.2 0v7a7 7 0 0 1-12 5l-5-6a1.8 1.8 0 0 1 2.5-2.5L7 13Z");
@@ -49,6 +54,11 @@ glyph!(
     "M6 3h13v18H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm-2 16a2 2 0 0 1 2-2h13M9 8h6m-6 4h4"
 );
 glyph!(CHART, "M4 4v16h17M9 15v-4m5 4V5m5 10V8");
+#[cfg(target_os = "macos")]
+glyph!(
+    PHONE,
+    "M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2ZM10 18.5h4"
+);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Binding {
@@ -99,31 +109,42 @@ impl Binding {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Paint {
+pub(crate) struct Paint {
     pub k: &'static Kit,
     pub hair: f32,
 }
 
 impl Paint {
-    pub fn new(scale: f32) -> Self {
-        static KITS: [OnceLock<Kit>; 2] = [const { OnceLock::new() }; 2];
-        let k = KITS[rune::theme::blends_srgb() as usize].get_or_init(|| {
-            let mut k = rune_theme_opencode::kit(true).clone();
-            k.c.bg_deep = Color::srgb(0x111115);
-            k.c.bg_base = Color::srgb(0x18181d);
-            k.c.layer_01 = Color::srgb(0x202026);
-            k.c.layer_02 = Color::srgb(0x292930);
-            k.c.layer_03 = Color::srgb(0x36363f);
-            k.c.bg_button_neutral = k.c.layer_03;
-            k.c.border_muted = Color::srgb(0x313139);
-            k.c.border_base = Color::srgb(0x42414c);
-            k.c.text_base = Color::srgb(0xefeff3);
-            k.c.text_muted = Color::srgb(0xb1b0bc);
-            k.c.text_faint = Color::srgb(0x9594a4);
-            k.c.icon_muted = k.c.text_faint;
-            k.c.icon_base = Color::srgb(0xc3c2d0);
+    pub fn new(env: rune::Env) -> Self {
+        static KITS: [OnceLock<Kit>; 4] = [const { OnceLock::new() }; 4];
+        let index = 2 * env.system_dark as usize + rune::theme::blends_srgb() as usize;
+        let k = KITS[index].get_or_init(|| {
+            let mut k = rune_theme_opencode::kit(env.system_dark).clone();
+            if env.system_dark {
+                k.c.bg_deep = Color::srgb(0x111115);
+                k.c.bg_base = Color::srgb(0x18181d);
+                k.c.layer_01 = Color::srgb(0x202026);
+                k.c.layer_02 = Color::srgb(0x292930);
+                k.c.layer_03 = Color::srgb(0x36363f);
+                k.c.bg_button_neutral = k.c.layer_03;
+                k.c.border_muted = Color::srgb(0x313139);
+                k.c.border_base = Color::srgb(0x42414c);
+                k.c.text_base = Color::srgb(0xefeff3);
+                k.c.text_muted = Color::srgb(0xb1b0bc);
+                k.c.text_faint = Color::srgb(0x9594a4);
+                k.c.icon_muted = k.c.text_faint;
+                k.c.icon_base = Color::srgb(0xc3c2d0);
+                k.c.text_accent = Color::srgb(0xc8b5ff);
+            } else {
+                k.c.bg_deep = Color::srgb(0xf0eff5);
+                k.c.bg_base = Color::srgb(0xfaf9fc);
+                k.c.layer_01 = Color::srgb(0xffffff);
+                k.c.layer_02 = Color::srgb(0xf1eff7);
+                k.c.layer_03 = Color::srgb(0xe7e4f1);
+                k.c.bg_button_neutral = k.c.layer_03;
+                k.c.text_accent = Color::srgb(0x6542b8);
+            }
             k.c.bg_accent = Color::srgb(0x8461dc);
-            k.c.text_accent = Color::srgb(0xc8b5ff);
             k.c.icon_accent = k.c.text_accent;
             k.c.border_focus = k.c.text_accent;
             k.ty.ui = TextStyle::new(13.5, 470.0).lh(19.0);
@@ -133,8 +154,12 @@ impl Paint {
         });
         Self {
             k,
-            hair: 1.0 / scale,
+            hair: 1.0 / env.scale,
         }
+    }
+
+    pub fn success(self) -> Color {
+        Color::srgb(if self.k.dark { 0x75cc98 } else { 0x197246 })
     }
 
     pub fn page(self, key: &str) -> El {
@@ -238,6 +263,20 @@ impl Paint {
         on: bool,
         flip: impl Fn(&mut Settings) + 'static,
     ) -> El {
+        self.action_switch(glyph, label, detail, on, move |s| {
+            flip(&mut s.settings);
+            s.save();
+        })
+    }
+
+    pub fn action_switch(
+        self,
+        glyph: &'static Icon,
+        label: &'static str,
+        detail: &str,
+        on: bool,
+        press: impl Fn(&mut SettingsState) + 'static,
+    ) -> El {
         let control = Switch::new(on).build(self.k).focusable(false).a11y_hidden();
         self.item(glyph, label, detail, control)
             .key(label)
@@ -249,10 +288,7 @@ impl Paint {
             .radius(self.k.radius.md)
             .hover(self.k.c.hover)
             .press(self.k.c.pressed)
-            .on_press(move |s: &mut SettingsState, _: &mut Tx| {
-                flip(&mut s.settings);
-                s.save();
-            })
+            .on_press(move |s: &mut SettingsState, _: &mut Tx| press(s))
     }
 
     pub fn button(self, label: &str, press: impl Fn(&mut SettingsState) + 'static) -> El {
@@ -321,15 +357,19 @@ impl Paint {
             .key(label)
     }
 
-    pub fn shortcut(self, s: &SettingsState, binding: Binding) -> El {
+    pub(super) fn shortcut(self, s: &SettingsState, binding: Binding) -> El {
         let rec = &s.shortcuts[binding as usize];
         let (glyph, title, hint) = match binding {
             Binding::Talk => (
                 &KEYS,
                 "Primary shortcut",
                 match s.settings.activation_behavior {
-                    ActivationBehavior::CommandFirst => "Give a command or reply after choosing Steer.",
-                    ActivationBehavior::Smart => "Dictate in a text field or give a command elsewhere.",
+                    ActivationBehavior::CommandFirst => {
+                        "Give a command or reply after choosing Steer."
+                    }
+                    ActivationBehavior::Smart => {
+                        "Dictate in a text field or give a command elsewhere."
+                    }
                 },
             ),
             Binding::Agent => (
@@ -409,8 +449,12 @@ impl Paint {
 }
 
 impl SettingsState {
+    pub(crate) fn recording_shortcut(&self) -> bool {
+        self.shortcuts.iter().any(|rec| rec.is_recording())
+    }
+
     pub(crate) fn cancel_recording(&mut self) {
-        if self.shortcuts.iter().any(|rec| rec.is_recording()) {
+        if self.recording_shortcut() {
             for rec in &mut self.shortcuts {
                 rec.cancel();
             }

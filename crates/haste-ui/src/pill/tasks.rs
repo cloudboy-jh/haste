@@ -91,7 +91,7 @@ impl PillOverlayState {
                 .handle
                 .as_ref()
                 .filter(|_| self.expanded)
-                .map(watch_dismissal);
+                .map(|handle| watch_dismissal(handle, None, Self::dismiss_from));
         }
         self.place();
     }
@@ -210,7 +210,11 @@ const ESCAPE: u8 = 1;
 // global hook or capture. Dropping the drawer's token also invalidates any
 // queued press from this opening, even if it was immediately reopened.
 #[cfg(any(windows, target_os = "macos"))]
-fn watch_dismissal(handle: &OverlayHandle<PillOverlayState>) -> Arc<()> {
+pub(crate) fn watch_dismissal<T: 'static>(
+    handle: &OverlayHandle<T>,
+    toggle: Option<[i32; 4]>,
+    dismiss: fn(&mut T, Option<(f32, f32)>) -> bool,
+) -> Arc<()> {
     let token = Arc::new(());
     let watch = Arc::downgrade(&token);
     let handle = handle.clone();
@@ -231,13 +235,21 @@ fn watch_dismissal(handle: &OverlayHandle<PillOverlayState>) -> Arc<()> {
             let click = if pressed & ESCAPE != 0 {
                 None
             } else {
-                let Some(point) = pointer_position().and_then(|p| handle.screen_to_local(p)) else {
+                let Some(point) = pointer_position().and_then(|p| {
+                    // A tray click toggles on release. Don't close on its down edge.
+                    if toggle.is_some_and(|[x, y, w, h]| {
+                        (x..x + w).contains(&p.0) && (y..y + h).contains(&p.1)
+                    }) {
+                        return None;
+                    }
+                    handle.screen_to_local(p)
+                }) else {
                     continue;
                 };
                 Some(point)
             };
             let opening = watch.clone();
-            handle.update_if(move |s, _| opening.strong_count() != 0 && s.dismiss_from(click));
+            handle.update_if(move |s, _| opening.strong_count() != 0 && dismiss(s, click));
         })
         .expect("spawn drawer dismissal watcher");
     token
@@ -625,6 +637,85 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
         rt
+    }
+
+    #[test]
+    fn permission_repair_requires_a_click_and_clears_on_grant() {
+        for (permission, anchor) in [
+            (Permission::Accessibility, "accessibility"),
+            (Permission::Microphone, "microphone"),
+        ] {
+            let (send, requests) = std::sync::mpsc::channel();
+            let callbacks = PillCallbacks {
+                on_request_permission: Some(Arc::new(move |key| send.send(key.to_owned()).unwrap())),
+                ..Default::default()
+            };
+            let mut s = PillOverlayState::new(false, callbacks);
+            s.set_permission(Some(permission));
+            let mut rt = runtime(s);
+            assert!(rt.state.shown && rt.state.is_visible());
+            assert!(requests.try_recv().is_err());
+            rt.click("pill-permission");
+            assert_eq!(requests.try_recv().unwrap(), anchor);
+            assert!(rt.state.is_visible());
+            rt.state.set_permission(None);
+            assert!(!rt.state.is_visible());
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn permission_repair_waits_for_approval_tasks_and_result_expiry() {
+        let mut s = PillOverlayState::new(false, PillCallbacks::default());
+        let mut pending = task(7, false);
+        pending.approval = Some("Send the report?".into());
+        s.set_tasks(vec![pending]);
+        s.set_pill_state(PillState::NeedsApproval {
+            action: "Send the report?".into(),
+        });
+        s.set_permission(Some(Permission::Accessibility));
+        assert!(s.expanded && s.panel == Panel::Tasks);
+        assert_eq!(s.repair(), None);
+        s.set_pill_state(PillState::Idle);
+        assert_eq!(s.repair(), None);
+        assert_eq!(s.capsule_tasks()[0].id, 7);
+        s.set_tasks(Vec::new());
+        s.set_pill_state(PillState::Cancelled);
+        let deadline = s.auto_hide_at.unwrap();
+        s.set_permission(Some(Permission::Microphone));
+        assert!(matches!(s.display_state(), PillState::Cancelled));
+        assert!(s.expire(deadline));
+        assert_eq!(s.repair(), Some(Permission::Microphone));
+        assert!(!s.expire(deadline + PROBLEM));
+        s.set_pinned(true);
+        s.set_permission(None);
+        assert!(s.is_visible() && s.mercury_target() == Some(false));
+    }
+
+    #[test]
+    fn permission_repair_is_inert_in_preview_and_during_new_speech() {
+        let mut preview = PillOverlayState::new(false, PillCallbacks {
+            preview: true,
+            ..Default::default()
+        });
+        preview.set_permission(Some(Permission::Accessibility));
+        assert!(!preview.is_visible());
+
+        let mut s = PillOverlayState::new(true, PillCallbacks {
+            on_request_permission: Some(Arc::new(|_| panic!("stale press requested access"))),
+            ..Default::default()
+        });
+        s.set_permission(Some(Permission::Accessibility));
+        let mut rt = runtime(s);
+        let (x, y) = rt.find("pill-permission").unwrap();
+        rt.pointer_down(x, y);
+        rt.state.set_pill_state(PillState::Listening {
+            locked: false,
+            partial: String::new(),
+        });
+        rt.pointer_up(x, y);
+        assert_eq!(rt.state.repair(), None);
+        assert_eq!(rt.state.mercury_target(), Some(true));
     }
 
     #[test]

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key><string>Haste</string>
+    <key>NSBonjourServices</key><array><string>_haste._tcp</string></array>
+    <key>NSLocalNetworkUsageDescription</key><string>Find your Mac and send commands to Haste on your local network.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Record a request to send as text when you stop recording. Audio stays on this iPhone.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Turn speech into editable commands on this iPhone without uploading audio.</string>
+    <key>UILaunchScreen</key><dict/>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+</dict>
+</plist>

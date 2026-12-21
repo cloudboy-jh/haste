@@ -1,9 +1,15 @@
-use crate::overlay::PillState;
 use std::borrow::Cow;
 
 #[derive(Debug)]
+pub(super) enum Local {
+    Reply(String),
+    Discover,
+    Idle,
+}
+
+#[derive(Debug)]
 pub(super) enum Intent {
-    Local(PillState),
+    Local(Local),
     Status,
     Question,
     Command,
@@ -27,14 +33,21 @@ pub(super) fn classify(text: &str, has_context: bool) -> (Intent, &str) {
         }
         "test" | "testing" | "test test" | "testing testing" | "mic check" | "mic test"
         | "microphone check" | "microphone test" | "is this thing on" => reply("I hear you."),
-        "can you hear me" | "can you hear me now" | "do you hear me" | "is my mic working"
+        "can you hear me"
+        | "can you hear me now"
+        | "do you hear me"
+        | "is my mic working"
         | "is my microphone working" => reply("Loud and clear."),
-        "testing one two three" | "testing 1 2 3" | "testing 123" | "one two three" | "1 2 3"
-        | "testing testing one two three" | "testing testing 1 2 3" | "testing testing 123" => {
+        "testing one two three"
+        | "testing 1 2 3"
+        | "testing 123"
+        | "one two three"
+        | "1 2 3"
+        | "testing testing one two three"
+        | "testing testing 1 2 3"
+        | "testing testing 123" => {
             let heard = text.trim().trim_end_matches(['.', '!', '?']);
-            Intent::Local(PillState::Reply {
-                text: format!("Heard “{heard}”"),
-            })
+            Intent::Local(Local::Reply(format!("Heard “{heard}”")))
         }
         "who are you" | "whats your name" | "what is your name" => {
             reply("I'm Haste, your voice companion.")
@@ -42,17 +55,24 @@ pub(super) fn classify(text: &str, has_context: bool) -> (Intent, &str) {
         "thanks" | "thank you" | "thanks a lot" | "thank you so much" | "thanks so much" => {
             reply("Anytime.")
         }
-        "never mind" | "nevermind" | "forget it" | "no thanks" => Intent::Local(PillState::Idle),
-        "status" | "task status" | "are you working" | "are you still working" | "are you busy"
-        | "what are you doing" | "what are you doing right now" | "what are you working on"
-        | "whats your status" | "what is your status" => Intent::Status,
+        "never mind" | "nevermind" | "forget it" | "no thanks" => Intent::Local(Local::Idle),
+        "status"
+        | "task status"
+        | "are you working"
+        | "are you still working"
+        | "are you busy"
+        | "what are you doing"
+        | "what are you doing right now"
+        | "what are you working on"
+        | "whats your status"
+        | "what is your status" => Intent::Status,
         _ => request(phrase, has_context),
     };
     (intent, text)
 }
 
 fn reply(text: &str) -> Intent {
-    Intent::Local(PillState::Reply { text: text.into() })
+    Intent::Local(Local::Reply(text.into()))
 }
 
 fn without_greeting(text: &str) -> &str {
@@ -115,15 +135,25 @@ fn request(phrase: &str, has_context: bool) -> Intent {
         body = rest;
     }
     match body {
-        "help" | "help me" | "what can you do" | "what can you do for me" | "what do you do"
-        | "what can you help me with" | "how can you help" | "how can you help me"
-        | "what are your capabilities" | "show me what you can do" | "what can i say" => {
-            return Intent::Local(PillState::Discover);
+        "help"
+        | "help me"
+        | "what can you do"
+        | "what can you do for me"
+        | "what do you do"
+        | "what can you help me with"
+        | "how can you help"
+        | "how can you help me"
+        | "what are your capabilities"
+        | "show me what you can do"
+        | "what can i say" => {
+            return Intent::Local(Local::Discover);
         }
         "can you" | "could you" | "would you" | "please" | "i need you to" | "i want you to" => {
             return reply("What would you like me to do?");
         }
-        "open" | "open the" | "open my" | "launch" | "start" => return reply("What should I open?"),
+        "open" | "open the" | "open my" | "launch" | "start" => {
+            return reply("What should I open?")
+        }
         "close" | "close the" => return reply("What should I close?"),
         "check" | "check the" => return reply("What should I check?"),
         "find" | "look up" | "search" | "search for" => return reply("What should I look for?"),
@@ -148,15 +178,42 @@ fn request(phrase: &str, has_context: bool) -> Intent {
     let first = words.next().unwrap_or_default();
     let follow_up = matches!(
         body,
-        "why" | "why is that" | "how so" | "tell me more" | "elaborate" | "explain that"
-            | "explain that further" | "explain it further" | "go on"
+        "why"
+            | "why is that"
+            | "how so"
+            | "tell me more"
+            | "elaborate"
+            | "explain that"
+            | "explain that further"
+            | "explain it further"
+            | "go on"
     ) || body.starts_with("what about ")
         || body.starts_with("how about ");
     let question = matches!(
         first,
-        "what" | "whats" | "who" | "whos" | "when" | "where" | "wheres" | "why" | "which"
-            | "how" | "hows" | "is" | "are" | "was" | "were" | "does" | "do" | "did" | "can"
-            | "should" | "explain" | "define" | "compare"
+        "what"
+            | "whats"
+            | "who"
+            | "whos"
+            | "when"
+            | "where"
+            | "wheres"
+            | "why"
+            | "which"
+            | "how"
+            | "hows"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "does"
+            | "do"
+            | "did"
+            | "can"
+            | "should"
+            | "explain"
+            | "define"
+            | "compare"
     ) || body.starts_with("tell me about ")
         || body.starts_with("tell me the difference ")
         || matches!(words.next(), Some("vs" | "versus"));
@@ -174,20 +231,54 @@ fn needs_tools(body: &str) -> bool {
         || body.starts_with("how can i ")
         || body.starts_with("how to ");
     let mut previous = "";
+    let mut inventory = false;
+    let mut count_or_state = false;
     for word in body.split_whitespace() {
+        // A device noun alone may be a definition or a how-to. Counts and
+        // connection state require an observation, even with an article or
+        // modifier between the question and the device ("a second monitor").
+        if matches!(
+            word,
+            "app"
+                | "apps"
+                | "application"
+                | "applications"
+                | "screen"
+                | "screens"
+                | "monitor"
+                | "monitors"
+                | "display"
+                | "displays"
+                | "device"
+                | "devices"
+        ) {
+            inventory = true;
+            if !how_to && matches!(previous, "which" | "what" | "the") {
+                return true;
+            }
+        }
         match (previous, word) {
             ("do", "that" | "it" | "something" | "a")
             | ("can" | "could" | "would", "you")
             | ("go", "to")
-            | ("in" | "on", "chrome" | "brave" | "firefox" | "spotify" | "edge")
+            | ("in" | "on", "chrome" | "brave" | "firefox" | "safari" | "spotify" | "edge")
+            | (_, "frontmost" | "focused" | "foreground" | "muted" | "paused")
+            | ("in" | "has", "focus")
+            | ("i", "using" | "viewing" | "looking")
             | (_, "my" | "this" | "these" | "here" | "current" | "active" | "selected" | "then")
             | (_, "running" | "installed" | "playing" | "clipboard" | "localhost" | "compi") => {
                 return true;
             }
+            ("how", "many") | (_, "connected" | "attached" | "plugged" | "visible") => {
+                count_or_state = true;
+            }
             // “What is a browser?” and “How do I open …?” don't ask us to act.
             ("a" | "an", _) => {}
             ("i" | "to", _) if how_to => {}
-            (_, "screen" | "desktop" | "window" | "windows" | "tab" | "tabs" | "page" | "browser")
+            (
+                _,
+                "screen" | "desktop" | "window" | "windows" | "tab" | "tabs" | "page" | "browser",
+            )
             | (_, "console" | "logs" | "terminal" | "editor" | "screenshot" | "open" | "launch")
             | (_, "start" | "close" | "switch" | "reopen" | "restore" | "set" | "play" | "stop")
             | (_, "turn" | "fix" | "move" | "minimize" | "maximize" | "refresh" | "reload")
@@ -198,7 +289,7 @@ fn needs_tools(body: &str) -> bool {
         }
         previous = word;
     }
-    false
+    inventory && count_or_state
 }
 
 #[cfg(test)]
@@ -218,7 +309,7 @@ mod tests {
             "Can you please open…?",
         ] {
             let (intent, _) = classify(text, false);
-            assert!(matches!(intent, Intent::Local(PillState::Reply { .. })), "{text}");
+            assert!(matches!(intent, Intent::Local(Local::Reply(_))), "{text}");
         }
         for text in [
             "What can you do?",
@@ -226,10 +317,10 @@ mod tests {
             "Hey Haste, could you help me please?",
         ] {
             let (intent, _) = classify(text, false);
-            assert!(matches!(intent, Intent::Local(PillState::Discover)), "{text}");
+            assert!(matches!(intent, Intent::Local(Local::Discover)), "{text}");
         }
         let (intent, _) = classify("Never mind.", true);
-        assert!(matches!(intent, Intent::Local(PillState::Idle)));
+        assert!(matches!(intent, Intent::Local(Local::Idle)));
         for text in ["Are you working?", "What are you doing?"] {
             assert!(matches!(classify(text, false).0, Intent::Status), "{text}");
         }
@@ -239,7 +330,7 @@ mod tests {
     fn microphone_echo_preserves_the_words_heard() {
         for heard in ["Testing one two three", "Testing, 1, 2, 3", "testing 123"] {
             let (intent, _) = classify(&format!("Hey Haste, {heard}!"), false);
-            assert!(matches!(intent, Intent::Local(PillState::Reply { text }) if text.contains(heard)));
+            assert!(matches!(intent, Intent::Local(Local::Reply(text)) if text.contains(heard)));
         }
     }
 
@@ -247,7 +338,10 @@ mod tests {
     fn strips_only_a_leading_salutation_from_commands() {
         for (input, expected) in [
             ("Hi, open Spotify", "open Spotify"),
-            ("Hey Haste! Copy to clipboard: Hi, Zoë?!", "Copy to clipboard: Hi, Zoë?!"),
+            (
+                "Hey Haste! Copy to clipboard: Hi, Zoë?!",
+                "Copy to clipboard: Hi, Zoë?!",
+            ),
             ("  Copy to clipboard: Hi!  ", "  Copy to clipboard: Hi!  "),
             ("hi-fi mode", "hi-fi mode"),
             ("hi.example.com", "hi.example.com"),
@@ -265,10 +359,16 @@ mod tests {
             "Rust vs. Go",
             "Can you explain ownership?",
             "What is a browser?",
+            "What is a monitor?",
+            "How do displays work?",
+            "What is the volume of a sphere?",
             "How do I open a tab?",
             "Can you tell me why the sky is blue?",
         ] {
-            assert!(matches!(classify(text, false).0, Intent::Question), "{text}");
+            assert!(
+                matches!(classify(text, false).0, Intent::Question),
+                "{text}"
+            );
         }
         for text in [
             "Why?",
@@ -279,7 +379,7 @@ mod tests {
         ] {
             assert!(matches!(classify(text, true).0, Intent::Question), "{text}");
             let (intent, _) = classify(text, false);
-            assert!(matches!(intent, Intent::Local(PillState::Reply { .. })), "{text}");
+            assert!(matches!(intent, Intent::Local(Local::Reply(_))), "{text}");
         }
     }
 
@@ -288,6 +388,15 @@ mod tests {
         for text in [
             "Can you open Spotify?",
             "What tabs are open?",
+            "How many displays?",
+            "Hey Haste, how many displays are connected?",
+            "Could you tell me how many external monitors are attached?",
+            "Is a second monitor connected?",
+            "Which app has focus?",
+            "What apps are in the foreground?",
+            "Which app is frontmost?",
+            "What's in Safari?",
+            "Are the speakers muted?",
             "What's on my clipboard?",
             "Explain this page",
             "Are there any console errors?",

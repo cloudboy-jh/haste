@@ -298,12 +298,6 @@ impl AgentRun {
             return RunOutcome::Error { message };
         }
         self.wait_running().await;
-        if self.direct.is_none() && !self.settings.local_model.trim().is_empty() && !self.isolated {
-            self.direct =
-                crate::brain::local::route(&self.transcript, &self.settings, &self.artifacts)
-                    .await
-                    .map(Plan::Steps);
-        }
         if let Some(plan) = self.direct.take() {
             let commands = match plan {
                 Plan::Steps(commands) => commands,
@@ -1009,6 +1003,50 @@ mod tests {
             assert_eq!(report.attempts.len(), 1);
             assert_eq!(report.attempts[0].action, action);
             assert_eq!(report.attempts[0].completed, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn arranging_haste_itself_asks_for_an_app_before_any_window_action() {
+        for text in ["Split window right", "Center this window"] {
+            let (_tx, steer) = mpsc::unbounded_channel();
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let run = AgentRun::new(
+                None,
+                Arc::new(ToolRegistry::empty()),
+                Arc::new(AllowAll),
+                Arc::new(SilentOverlay),
+                RunConfig::default(),
+                text.into(),
+                WindowContext {
+                    pid: std::process::id(),
+                    window_id: 42,
+                    process_name: "haste".into(),
+                    ..WindowContext::unknown()
+                },
+                RunChannels {
+                    steer,
+                    events,
+                    cancel: Default::default(),
+                },
+            );
+            let artifacts = run.artifacts.clone();
+            let outcome = run.run().await;
+            assert!(
+                outcome.summary_text().contains("Name the app"),
+                "{text}: {outcome:?}"
+            );
+            assert!(matches!(
+                rx.recv().await,
+                Some(RunEvent::Finished {
+                    first_action: None,
+                    ..
+                })
+            ));
+            let report = &artifacts.lock().unwrap().report;
+            assert_eq!(report.model_calls, 0);
+            assert_eq!(report.attempts[0].strategy, "policy");
+            assert_eq!(report.attempts[0].code, "blocked");
         }
     }
 

@@ -7,6 +7,8 @@ use crate::storage::Settings;
 #[cfg(target_os = "macos")]
 #[path = "media/mac.rs"]
 mod platform;
+#[cfg(target_os = "macos")]
+pub(crate) use platform::verified;
 #[cfg(windows)]
 #[path = "media/windows.rs"]
 mod platform;

@@ -47,7 +47,9 @@ tools/package-macos.sh                 # builds and ad-hoc signs target/Haste.ap
 open target/Haste.app
 ```
 
-Grant **Accessibility** in System Settings → Privacy & Security → Accessibility (Input Monitoring is not required). Onboarding and General show a draggable app icon and an **Open Settings** button that triggers the macOS prompt and opens the right pane. Grant **Haste** for the installed app, or **Haste Dev** for `cargo dev` (the dev runner launches a stable `target/haste-dev/Haste Dev.app` bundle so the grant survives rebuilds); if the list has a **+** button, click it and drag the icon into the window that opens. **Screen Recording** is optional for window titles and agent screenshots. Hold **Left Option** to talk and release to send (double-tap to lock; **Ctrl+Alt+K** cancels). Haste Tabs pairing writes Chrome/Brave native-messaging manifests and stores pairings in Haste's data folder; run `haste extension-install --id <id> --browser <browser>` after loading the unpacked extension. `haste doctor` reports microphone, model, permissions, Cua Driver, Compi, and hotkey status. Release builds with a Developer ID need `CODESIGN_IDENTITY=... tools/package-macos.sh --release` plus notarization.
+Allow **Microphone** and **Accessibility** in onboarding or General. Click **Open Settings** and follow the guide beside System Settings. Drag **Haste** (or **Haste Dev** for `cargo dev`) into the list where supported, use **+** on protected lists, or switch on an existing entry. The guide closes when Haste detects access. If access is revoked, click the pill to fix it. Input Monitoring isn't required. **Screen Recording** is optional for window titles and agent screenshots.
+
+Hold **Left Option** to talk and release to send (double-tap to lock; **Ctrl+Alt+K** cancels). Haste Tabs pairing writes Chrome/Brave native-messaging manifests and stores pairings in Haste's data folder; run `haste extension-install --id <id> --browser <browser>` after loading the unpacked extension. `haste doctor` reports microphone, model, permissions, Cua Driver, Compi, and hotkey status. Release builds with a Developer ID need `CODESIGN_IDENTITY=... tools/package-macos.sh --release` plus notarization.
 
 ## Quick start (Windows)
 
@@ -70,6 +72,8 @@ First run starts with local voice setup. Connecting a provider is optional. Afte
 
 ### Use the pill
 
+Open Haste for **Home**: voice status, running tasks, recent activity, microphone and paired devices. Closing the window keeps shortcuts and tasks running. Click the hare in the menu bar or notification area for microphone selection, Voice Isolation, permission help and Settings. **Pause Haste** stops voice input until you resume or restart; running tasks continue. **Quit Haste** exits.
+
 Haste hides when idle by default. Turn on **Always show pill** in Appearance or the tray to keep a small black capsule with a holographic hare on screen.
 
 - **Hover** to see which way the menu will open. **Click** the capsule for Settings or Auto-hide. Click again, click outside or press Escape to close it.
@@ -91,14 +95,27 @@ Alternatively, enable remote debugging in your browser and choose **Connect**. O
 
 With usage statistics enabled, **Profile → My system → Show details** reports median and p95 latency for the current session. **Copy diagnostics** includes these timings without audio or transcripts.
 
+### Try Haste for iPhone (development)
+
+1. Run `cargo dev --settings` on your Mac. For window layout, grant **Haste Dev** Accessibility. For background Brave tabs, [pair Haste Tabs](#pair-a-browser) in one Brave profile and keep one normal window open.
+2. In **Settings → Devices**, enable **Share this Mac** and choose **Pair iPhone**. Haste Dev remembers the pairing, but sharing stops on restart so rebuilds won't prompt for Keychain access. Turn sharing back on when you need it.
+3. Open `ios/Haste.xcodeproj` in Xcode with the iOS 27.1 SDK or later. Run **Haste** on a standard iPhone or iPhone Duo Simulator. For a physical phone, choose a signing team and connect to the same Wi-Fi.
+4. Tap **Pair a Mac**, allow Local Network access and choose **Haste Dev (Simulator)** in Simulator or the Mac’s name on a real phone. Confirm the matching codes on both devices. A physical phone needs incoming connections to Haste allowed by the Mac firewall.
+5. Tap the Mercury pill to start and stop, or hold it and say **“What can you do?”** Release to send the final text. To check the words first, turn on **Review before sending** in the phone’s voice settings. Audio stays on the iPhone. If Simulator can’t load Apple’s speech model, [set up local Simulator voice](docs/haste-remote-ios.md#using-the-remote) or type instead.
+6. Choose what the paired phone can do in **Settings → Devices** on the Mac. **Remote controls** shares apps, displays and task status, and allows background layout and playback. **Desktop intelligence** uses your Mac’s provider for questions and lets you request desktop tasks. Approve those tasks on the Mac before they start.
+
+See [iPhone controls and privacy](docs/haste-remote-ios.md). Turn off sharing to disconnect, or choose **Forget iPhone** to revoke access.
+
 ## Development
 
 | Command | Purpose |
 | --- | --- |
 | `cargo dev` | Live companion on your leftmost display, isolated dev data, auto-rebuild. |
-| `cargo dev --settings` | Launch with the Settings window open. |
-| `cargo dev --preview` | UI-only preview (`p` pill, `c` cursor, `o` onboarding, `s` settings, `r` restart, `q` quit). |
+| `cargo dev --settings` | Open Settings instead of Home. Use `--settings=false` to start in the tray after setup. |
+| `cargo dev --preview` | UI-only preview (`home` Home, `t` tray, `x` close window, `p` pill, `c` cursor, `o` onboarding, `s` settings, `r` restart, `q` quit). |
 | `cargo run -p haste-cli -- doctor` | Check mics, Parakeet model, Cua MCP, Compi, hotkeys, and auth. |
+| `cargo run -p haste-cli -- replay "Slide that app over to the right" "Give me three fresh tabs in Brave"` | Preview what Haste understands and how long it takes, without speaking, looking up windows, or running actions. |
+| `HASTE_DATA_DIR=target/haste-dev/data cargo run -p haste-cli -- --json replay --failed` | Recheck unsuccessful commands from dev History without changing it. Omit `HASTE_DATA_DIR` for installed History. |
 | `cargo run -p haste-cli -- snap` | Render headless GPU PNGs of every UI state. |
 
 ## Next steps
@@ -108,6 +125,6 @@ With usage statistics enabled, **Profile → My system → Show details** report
 - **Workflow skills & learning:** Promote repeated local commands into one-phrase skills from Profile/Skills and surface strategy win-rates automatically.
 - **Multi-step agent reliability:** Expand structured UIA + Cua recovery for complex cross-app tasks outside the direct fast path.
 - **macOS validation & signing:** Verify real-hardware dictation, focus capture, tray, and browser extension flows across apps; add Developer ID signing, notarization, and `v*` release builds.
-- **Haste Remote (iOS):** LAN pairing to a Mac or PC hub, device list entry, and a thin Swift client for Compi inbox and approvals ([docs/haste-remote-ios.md](docs/haste-remote-ios.md)).
+- **[Haste for iPhone](docs/haste-remote-ios.md):** Add Windows, multiple computers and actions for running tasks.
 
 See [spec.md](spec.md), [docs/control-layer-plan.md](docs/control-layer-plan.md), [docs/decision-triage-queue.md](docs/decision-triage-queue.md), [docs/haste-remote-ios.md](docs/haste-remote-ios.md), [docs/release-runbook.md](docs/release-runbook.md), and [AGENTS.md](AGENTS.md).

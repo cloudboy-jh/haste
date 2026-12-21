@@ -1,6 +1,8 @@
-//! Local command execution. Media, layouts and settings are voice-only.
+//! Local command execution. Media, layouts and settings never go to a planner.
 pub(crate) mod launch;
 mod media;
+#[cfg(target_os = "macos")]
+pub(crate) use media::verified as verified_media;
 
 use crate::brain::{Layout, Media};
 use crate::error::{Error, Result};
@@ -46,13 +48,28 @@ impl Local {
                     .filter(|p| *p != 0);
                 let window = args["window_id"].as_u64().filter(|id| *id != 0);
                 let (Some(pid), Some(window)) = (pid, window) else {
-                    return Err(Error::new("Select a window to arrange."));
+                    return Err(Error::new("invalid: Select a window to arrange."));
                 };
-                tokio::task::spawn_blocking(move || {
+                let appkit = (cfg!(target_os = "macos") && pid == std::process::id())
+                    .then(std::time::Instant::now);
+                let result = tokio::task::spawn_blocking(move || {
                     workspace::arrange(pid, window, layout, destination)
                 })
                 .await
-                .map_err(|_| Error::new("Could not verify window placement."))?
+                .map_err(|_| Error::new("unverified: Check the window's position before retrying."))?;
+                if let Some(start) = appkit {
+                    crate::control::attempt(
+                        "appkit",
+                        1,
+                        u32::from(result.is_ok()),
+                        start.elapsed().as_millis() as u64,
+                        result
+                            .as_ref()
+                            .err()
+                            .map_or("ok", |e| crate::control::code(&e.message)),
+                    );
+                }
+                result
             }
             Self::Media(command) => tokio::task::spawn_blocking(move || {
                 media::execute(command, args["player"].as_str(), &Settings::load())

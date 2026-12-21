@@ -4,6 +4,17 @@
 
 [Control behavior](control-layer-plan.md) · [Release runbook](release-runbook.md) · [Product spec](../spec.md)
 
+## iPhone remote
+
+[Haste for iPhone](haste-remote-ios.md) controls one Mac. Haste Tabs is only needed for the Brave command.
+
+- [x] Build Home and the voice/text composer in SwiftUI with the iOS 27.1 SDK or later. Check standard iPhone, Duo closed and Duo open in Simulator from the first build.
+- [ ] Pair with one Mac running Haste Dev. In Simulator, choose **Haste Dev (Simulator)**. Show the phone in Devices, reconnect and revoke access.
+- [ ] Send “Open one new tab in Brave” from Simulator. Verify one inactive tab, unchanged focus and the matching result. Fold mid-request and reconnect without a second tab.
+- [ ] Check Remote controls on and off, app exclusions, display changes and active task status. Verify playback and window layout against the actual Mac without changing focus.
+- [ ] On a signed-in Mac, compare “What is a mutex?” and “Explain that further” on both microphones. Check that phone questions do not include desktop conversations. Approve and decline separate phone tasks on the Mac.
+- [ ] Check blocked requests and lost connections. Verify local speech, permission denial and Wi-Fi pairing on a physical iPhone.
+
 ## 1. Check Compi chat dictation
 
 - [ ] In a test chat, focus the composer, hold the configured **Dictation** shortcut, say “Review the changes” and release. Record whether Haste starts listening, produces a transcript, identifies an editable field and inserts text. Compare with a plain text field on the same Mac. Do not submit the message.

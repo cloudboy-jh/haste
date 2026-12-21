@@ -16,6 +16,8 @@ pub mod integrations;
 pub mod overlay;
 pub mod platform;
 pub mod projects;
+#[cfg(target_os = "macos")]
+pub mod remote;
 pub mod safety;
 pub mod session;
 pub mod skills;

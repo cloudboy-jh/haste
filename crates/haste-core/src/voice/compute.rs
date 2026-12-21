@@ -46,11 +46,14 @@ impl Cache {
         self.0.try_lock().is_ok_and(|slot| slot.is_some())
     }
 
-    pub async fn prepare(&self, path: Option<PathBuf>) -> Result<(Arc<Decoder>, bool)> {
+    pub async fn prepare(&self, path: Option<PathBuf>) -> Result<(Arc<Decoder>, bool, bool)> {
         let cache = self.0.clone();
         tokio::task::spawn_blocking(move || {
             let settings = Settings::load();
             let request = Request::parse(&settings.speech_device)?;
+            if settings.voice_isolation {
+                super::isolation::warm_up()?;
+            }
             // Hold through native load/drop even if a caller abandons its start
             // future. Never have two copies of the model resident on a mode change.
             let mut slot = cache
@@ -62,7 +65,11 @@ impl Cache {
             let resolved = model::resolve(path);
             if let (Some(decoder), Ok((key, _))) = (slot.as_ref(), &resolved) {
                 if decoder.request == request && decoder.key == *key {
-                    return Ok((decoder.clone(), settings.avoid_bluetooth));
+                    return Ok((
+                        decoder.clone(),
+                        settings.avoid_bluetooth,
+                        settings.voice_isolation,
+                    ));
                 }
             }
             *slot = None;
@@ -70,7 +77,7 @@ impl Cache {
             let (key, _file) = resolved?;
             let decoder = Arc::new(load(key, request)?);
             *slot = Some(decoder.clone());
-            Ok((decoder, settings.avoid_bluetooth))
+            Ok((decoder, settings.avoid_bluetooth, settings.voice_isolation))
         })
         .await
         .map_err(|e| Error::new(format!("speech model loader failed: {e}")))?

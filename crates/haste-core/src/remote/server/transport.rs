@@ -1,0 +1,282 @@
+use super::{store::Identity, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use socket2::{Domain, Socket, TcpKeepalive, Type};
+use std::ffi::{c_char, c_void, CStr};
+use std::ptr::{null, null_mut};
+use std::time::Duration;
+use tokio::io::{unix::AsyncFd, Interest};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::{rustls, server::TlsStream, TlsAcceptor};
+
+const LIMIT: usize = 8192;
+const VERSION: u32 = 1;
+const LISTEN_ERROR: &str = "Could not listen for iPhones on the local network.";
+const TLS_ERROR: &str = "Could not start a secure connection for iPhone.";
+
+#[derive(Deserialize)]
+struct Frame {
+    version: u32,
+    #[serde(flatten)]
+    request: Request,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub(super) enum Request {
+    Pair {
+        name: String,
+        model: String,
+        nonce: String,
+    },
+    Confirm,
+    Auth {
+        token: String,
+    },
+    Command {
+        id: String,
+        text: String,
+    },
+    Lookup {
+        id: String,
+    },
+    Snapshot,
+    Forget,
+}
+
+pub(super) struct Endpoint {
+    pub listener: AsyncFd<Socket>,
+    pub tls: TlsAcceptor,
+    cert: Sha256,
+    _network: Option<Registration>,
+    _simulator: Option<Registration>,
+}
+
+impl Endpoint {
+    pub fn new(identity: Identity, socket: Socket) -> Result<Self> {
+        let listener = AsyncFd::new(socket).map_err(|_| LISTEN_ERROR)?;
+        let cert = Sha256::new().chain_update(&identity.cert);
+        let config = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| TLS_ERROR)?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![identity.cert.into()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key).into(),
+        )
+        .map_err(|_| TLS_ERROR)?;
+        Ok(Self {
+            listener,
+            tls: TlsAcceptor::from(std::sync::Arc::new(config)),
+            cert,
+            _network: None,
+            _simulator: None,
+        })
+    }
+
+    pub fn publish(identity: Identity, simulator: Option<&CStr>) -> Result<Self> {
+        let listen = || -> std::io::Result<Socket> {
+            let socket = Socket::new(Domain::IPV6, Type::STREAM, None)?;
+            socket.set_only_v6(false)?;
+            socket.set_nonblocking(true)?;
+            socket.set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(30)))?;
+            socket.bind(&std::net::SocketAddr::from(([0u16; 8], 0)).into())?;
+            socket.listen(32)?;
+            Ok(socket)
+        };
+        let listener = listen().map_err(|_| LISTEN_ERROR)?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| LISTEN_ERROR)?
+            .as_socket()
+            .ok_or(LISTEN_ERROR)?
+            .port();
+        let mut endpoint = Self::new(identity, listener)?;
+        endpoint._network = Some(Registration::new(port, None)?);
+        // Simulator shares the Mac's loopback interface. Give it a local-only
+        // Bonjour entry even when the firewall blocks incoming LAN connections.
+        if let Some(name) = simulator {
+            endpoint._simulator = Some(Registration::new(port, Some(name))?);
+        }
+        Ok(endpoint)
+    }
+
+    // macOS can supply a non-IP peer address for local Network.framework
+    // connections. Keep the accepted socket; authenticate by TLS and token,
+    // not by converting the address to a Rust IP SocketAddr.
+    pub async fn accept(&mut self) -> std::io::Result<TcpStream> {
+        let (socket, _) = self
+            .listener
+            .async_io(Interest::READABLE, Socket::accept)
+            .await?;
+        socket.set_nonblocking(true)?;
+        TcpStream::from_std(socket.into())
+    }
+
+    pub fn code(&self, nonce: &str) -> String {
+        let digest = self.cert.clone().chain_update(nonce.as_bytes()).finalize();
+        format!(
+            "{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+        )
+    }
+}
+
+pub(super) struct Peer {
+    stream: BufReader<TlsStream<TcpStream>>,
+    line: Vec<u8>,
+}
+
+impl Peer {
+    // Never let an idle TCP connection monopolize the pairing window or a
+    // connected phone. Only completed TLS handshakes reach the server actor.
+    pub async fn hello(tls: TlsAcceptor, stream: TcpStream) -> Option<(Self, Request)> {
+        timeout(Duration::from_secs(10), async {
+            let stream = BufReader::new(tls.accept(stream).await.ok()?);
+            let mut peer = Self {
+                stream,
+                line: Vec::new(),
+            };
+            let request = peer.read().await?;
+            Some((peer, request))
+        })
+        .await
+        .ok()?
+    }
+
+    // read_until preserves a partial frame across select! cancellation. Never
+    // accept EOF as a delimiter, even if the preceding bytes are valid JSON.
+    pub async fn read(&mut self) -> Option<Request> {
+        let remaining = LIMIT + 1 - self.line.len();
+        let n = (&mut self.stream)
+            .take(remaining as u64)
+            .read_until(b'\n', &mut self.line)
+            .await
+            .ok()?;
+        if n == 0 || self.line.last() != Some(&b'\n') {
+            return None;
+        }
+        let frame = serde_json::from_slice::<Frame>(&self.line);
+        self.line.clear();
+        match frame {
+            Ok(Frame {
+                version: VERSION,
+                request,
+            }) => Some(request),
+            _ => {
+                self.reject("Invalid request or unsupported Haste version.")
+                    .await;
+                None
+            }
+        }
+    }
+
+    pub async fn reply(&mut self, mut frame: Value) -> bool {
+        frame["version"] = VERSION.into();
+        let Ok(mut bytes) = serde_json::to_vec(&frame) else {
+            return false;
+        };
+        // Incoming commands stay limited to 8 KiB. A desktop inventory can
+        // include many visible windows and needs a larger reply budget.
+        if bytes.len() > 64 * 1024 {
+            // Escaping control characters can expand even a bounded answer.
+            // Don't force a reconnect loop looking up the same oversized result.
+            if frame["type"] != "result" {
+                return false;
+            }
+            bytes = json!({"version":VERSION, "type":"result", "id":frame["id"],
+                "status":"unknown", "message":"The response is too long to display. Check your Mac."})
+                .to_string().into_bytes();
+        }
+        bytes.push(b'\n');
+        let stream = self.stream.get_mut();
+        let write = async {
+            stream.write_all(&bytes).await?;
+            stream.flush().await
+        };
+        matches!(timeout(Duration::from_secs(2), write).await, Ok(Ok(())))
+    }
+
+    pub async fn reject(&mut self, message: &str) {
+        self.reply(json!({"type":"error", "message":message})).await;
+    }
+}
+
+// DNS-SD owns the registration until deallocation. A null name uses the Mac’s
+// computer name, with conflict handling by Bonjour; publish only in local.
+#[link(name = "System")]
+extern "C" {
+    fn DNSServiceRegister(
+        service: *mut *mut c_void,
+        flags: u32,
+        interface: u32,
+        name: *const c_char,
+        kind: *const c_char,
+        domain: *const c_char,
+        host: *const c_char,
+        port: u16,
+        len: u16,
+        txt: *const c_void,
+        callback: Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                u32,
+                i32,
+                *const c_char,
+                *const c_char,
+                *const c_char,
+                *mut c_void,
+            ),
+        >,
+        context: *mut c_void,
+    ) -> i32;
+    fn DNSServiceRefDeallocate(service: *mut c_void);
+}
+
+struct Registration(*mut c_void);
+
+// There are no callbacks or shared references; the sole owner can deregister
+// on a different runtime thread from the one that registered the service.
+unsafe impl Send for Registration {}
+
+impl Registration {
+    fn new(port: u16, simulator: Option<&CStr>) -> Result<Self> {
+        let mut service = null_mut();
+        const LOCAL_ONLY: u32 = u32::MAX; // kDNSServiceInterfaceIndexLocalOnly
+        let (interface, name, host) = match simulator {
+            Some(name) => (LOCAL_ONLY, name.as_ptr(), c"localhost.".as_ptr()),
+            None => (0, null(), null()),
+        };
+        let err = unsafe {
+            DNSServiceRegister(
+                &mut service,
+                0,
+                interface,
+                name,
+                c"_haste._tcp".as_ptr(),
+                c"local.".as_ptr(),
+                host,
+                port.to_be(),
+                0,
+                null(),
+                None,
+                null_mut(),
+            )
+        };
+        if err != 0 {
+            return Err("Could not advertise Haste. Allow Local Network access on this Mac.");
+        }
+        Ok(Self(service))
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        unsafe { DNSServiceRefDeallocate(self.0) };
+    }
+}

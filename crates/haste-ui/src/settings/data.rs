@@ -14,7 +14,7 @@ pub(super) enum Erase {
 }
 
 impl Erase {
-    fn button(self, s: &SettingsState, p: Paint, label: &str) -> El {
+    pub(super) fn button(self, s: &SettingsState, p: Paint, label: &str) -> El {
         if s.confirm != Some(self) {
             return p.button(label, move |s| s.confirm = Some(self));
         }
@@ -25,6 +25,7 @@ impl Erase {
                 s.confirm = None;
                 let result = match self {
                     Self::Statistics => events::clear().map(|_| {
+                        s.dictations.clear();
                         if s.tab == Tab::Profile {
                             // Discard a pending refresh without scanning the PC again.
                             s.system.loading = false;

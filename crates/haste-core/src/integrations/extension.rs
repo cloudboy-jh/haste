@@ -281,6 +281,60 @@ pub(super) async fn status(_: &str) -> &'static str {
     "not available on this platform"
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) enum BlankResult {
+    Verified,
+    Blocked(String),
+    Unknown,
+}
+
+#[cfg(target_os = "macos")]
+fn blank_result(bytes: &[u8], id: &str, args: &Value) -> BlankResult {
+    let Ok(reply) = serde_json::from_slice::<Reply>(bytes) else {
+        return BlankResult::Unknown;
+    };
+    if !reply.matches(id, args, 1) {
+        return BlankResult::Unknown;
+    }
+    // The worker reports ok only after observing a new inactive about:blank
+    // ID in the original window with unchanged selection and focus.
+    match (reply.code.as_str(), reply.completed) {
+        ("ok", 1) => BlankResult::Verified,
+        ("ambiguous", 0) => BlankResult::Blocked("Keep just one visible Brave window open.".into()),
+        ("not_found", 0) => BlankResult::Blocked("Open a normal Brave window first.".into()),
+        ("invalid", 0) => BlankResult::Blocked("Update and reload Haste Tabs in Brave.".into()),
+        ("blocked" | "stale", 0) => BlankResult::Blocked("Cannot safely target this Brave window.".into()),
+        _ => BlankResult::Unknown,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn remote_blank() -> BlankResult {
+    let mut stop = match super::browser::extension_access("brave") {
+        Ok(stop) => stop,
+        Err(e) => return BlankResult::Blocked(e.message),
+    };
+    let args = serde_json::json!({"browser":"brave", "op":"remote_blank", "count":1});
+    let Ok(id) = request_id() else {
+        return BlankResult::Blocked("Could not start the tab request.".into());
+    };
+    let Ok(bytes) = envelope(&id, &args) else {
+        return BlankResult::Blocked("Could not prepare the tab request.".into());
+    };
+    let response = tokio::select! {
+        biased;
+        _ = stop.changed() => return BlankResult::Unknown,
+        response = exchange("brave", &bytes) => response,
+    };
+    match response {
+        Ok(bytes) => blank_result(&bytes, &id, &args),
+        Err(e) if e.message.starts_with("unavailable:") || e.message.starts_with("blocked:") => {
+            BlankResult::Blocked(e.message)
+        }
+        Err(_) => BlankResult::Unknown,
+    }
+}
+
 pub async fn execute(args: &Value) -> Result<String> {
     let start = Instant::now();
     let count = args.get("count").map_or(1, |value| {
@@ -373,6 +427,30 @@ mod tests {
         ] {
             assert!(!valid_id(id));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remote_blank_requires_correlated_tab_and_window_evidence() {
+        let args = json!({"browser":"brave", "op":"remote_blank", "count":1});
+        let classify = |reply: &Value| blank_result(&serde_json::to_vec(reply).unwrap(), "current", &args);
+        let reply = json!({"id":"current", "code":"ok", "requested":1,
+            "completed":1, "ids":[42], "window_id":7});
+        assert!(matches!(classify(&reply), BlankResult::Verified));
+        for (key, invalid) in [
+            ("id", json!("old")), ("window_id", Value::Null), ("window_id", json!(0)),
+            ("ids", json!([])), ("ids", json!([42, 43])), ("ids", json!([0])),
+            ("code", json!("unverified")), ("completed", json!(0)),
+        ] {
+            let mut bad = reply.clone();
+            bad[key] = invalid;
+            assert!(matches!(classify(&bad), BlankResult::Unknown));
+        }
+        let mut refusal = json!({"id":"current", "code":"ambiguous", "requested":1,
+            "completed":0, "ids":[]});
+        assert!(matches!(classify(&refusal), BlankResult::Blocked(_)));
+        refusal["code"] = json!("uncertain");
+        assert!(matches!(classify(&refusal), BlankResult::Unknown));
     }
 
     #[test]

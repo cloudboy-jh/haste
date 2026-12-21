@@ -200,15 +200,37 @@ enum Event<'a> {
     },
 }
 
-pub fn dictation(words: usize, ms: u64) {
+pub(crate) fn dictation(words: usize, ms: u64) -> bool {
     let settings = Settings::load();
-    let _ = Store::new(data_dir()).append(
-        &settings,
-        Event::Dictation {
-            words: words as u64,
-            ms,
-        },
-    );
+    Store::new(data_dir())
+        .append(
+            &settings,
+            Event::Dictation {
+                words: words as u64,
+                ms,
+            },
+        )
+        .is_ok()
+        && settings.statistics
+        && settings.retention_days != 0
+}
+
+/// Newest first. Home never reads dictated text, only retained word counts.
+pub fn recent_dictations(settings: &Settings) -> Vec<(u64, u64)> {
+    if !settings.statistics {
+        return Vec::new();
+    }
+    Store::new(data_dir())
+        .load(settings)
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .filter_map(|entry| match entry.event {
+            Event::Dictation { words, .. } => Some((entry.at_ms, words)),
+            Event::Task { .. } => None,
+        })
+        .take(5)
+        .collect()
 }
 
 pub fn record(app: &str, ok: bool, report: &Report, settings: &Settings) -> Result<()> {

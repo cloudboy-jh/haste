@@ -48,8 +48,20 @@ fn app_support(browser: &str) -> Result<PathBuf> {
     })
 }
 
+fn staged_data(exe: &std::path::Path) -> Option<PathBuf> {
+    let bin = exe.parent()?;
+    bin.ends_with("haste-dev/bin").then(|| bin.with_file_name("data"))
+}
+
 fn pairing_file() -> PathBuf {
-    crate::storage::data_dir().join("tabs_pairing.json")
+    // Brave starts the native host directly from its manifest, without
+    // cargo dev's environment. Resolve the staged binary's own checkout.
+    let data = if std::env::var_os("HASTE_DATA_DIR").is_none() {
+        std::env::current_exe().ok().and_then(|exe| staged_data(&exe))
+    } else {
+        None
+    };
+    data.unwrap_or_else(crate::storage::data_dir).join("tabs_pairing.json")
 }
 
 fn pairings() -> Result<BTreeMap<String, String>> {
@@ -169,12 +181,12 @@ fn tabs_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn socket_path(browser: &str, id: &str) -> Result<PathBuf> {
+fn socket_prefix(browser: &str, id: &str) -> Result<String> {
     if !valid_browser(browser) || !valid_id(id) {
         return Err(Error::new("invalid Haste tab bridge pairing"));
     }
     let prefix = if browser == "brave" { 'b' } else { 'c' };
-    Ok(tabs_dir()?.join(format!("{prefix}-{id}.sock")))
+    Ok(format!("{prefix}-{id}.sock"))
 }
 
 fn parent_pid(pid: u32) -> Option<u32> {
@@ -289,6 +301,11 @@ async fn serve(
                 if read_id(browser)?.as_deref() != Some(extension_id) {
                     return Err(Error::new("The Haste Tabs pairing changed."));
                 }
+                // A queued client may already have timed out or revoked
+                // access while another action held the native port.
+                if !matches!(stream.try_read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                    continue;
+                }
                 send_native(&request).map_err(|_| Error::new("native tab port disconnected"))?;
                 // One command at a time. On timeout end the port so a late
                 // reply can never be attributed to the next request.
@@ -318,19 +335,54 @@ pub(super) fn host() -> Result<()> {
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(&expected)) {
         return Err(Error::new("unregistered extension origin"));
     }
-    let path = socket_path(browser, &id)?;
+    // Two profiles can load the same unpacked extension ID. Never unlink
+    // another live host's socket or let the last profile silently win.
+    let prefix = socket_prefix(browser, &id)?;
+    let path = tabs_dir()?.join(format!("{prefix}.{}", std::process::id()));
     let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)
-        .map_err(|e| Error::new(format!("could not bind the tab bridge socket: {e}")))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| Error::new(format!("could not protect the tab bridge socket: {e}")))?;
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| Error::new(format!("could not start the tab bridge: {e}")))?
-        .block_on(serve(listener, browser, &id));
+        .block_on(async {
+            let listener = UnixListener::bind(&path)
+                .map_err(|e| Error::new(format!("could not bind the tab bridge socket: {e}")))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| Error::new(format!("could not protect the tab bridge socket: {e}")))?;
+            serve(listener, browser, &id).await
+        });
     let _ = std::fs::remove_file(&path);
     result
+}
+
+// Probe connections only; no command bytes leave until the profile is unique.
+// Include the original unsuffixed socket during upgrades.
+async fn profile(dir: &std::path::Path, prefix: &str) -> Result<Option<UnixStream>> {
+    let unavailable = |_| Error::new("unavailable: cannot identify the Haste Tabs profile");
+    let mut selected = None;
+    for entry in std::fs::read_dir(dir).map_err(unavailable)? {
+        let entry = entry.map_err(unavailable)?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(prefix)) else {
+            continue;
+        };
+        if !suffix.is_empty() && !suffix.strip_prefix('.').is_some_and(|pid| pid.parse::<u32>().is_ok()) {
+            continue;
+        }
+        match UnixStream::connect(entry.path()).await {
+            Ok(stream) if selected.is_none() => selected = Some(stream),
+            Ok(_) => return Err(Error::new("blocked: enable Haste Tabs in only one browser profile.")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                // Stale socket left behind by a terminated native host.
+                if !suffix.is_empty() {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+            Err(e) => return Err(unavailable(e)),
+        }
+    }
+    Ok(selected)
 }
 
 pub(super) async fn exchange(browser: &str, request: &[u8]) -> Result<Vec<u8>> {
@@ -338,20 +390,14 @@ pub(super) async fn exchange(browser: &str, request: &[u8]) -> Result<Vec<u8>> {
         return Err(Error::new("tab request too large"));
     }
     let id = paired(browser)?;
-    let path = socket_path(browser, &id)?;
+    let prefix = socket_prefix(browser, &id)?;
+    let dir = tabs_dir()?;
     let until = Instant::now() + Duration::from_millis(500);
     let mut stream = loop {
-        match UnixStream::connect(&path).await {
-            Ok(stream) => break stream,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                ) && Instant::now() < until =>
-            {
-                sleep(Duration::from_millis(10)).await;
-            }
-            Err(_) => {
+        match profile(&dir, &prefix).await? {
+            Some(stream) => break stream,
+            None if Instant::now() < until => sleep(Duration::from_millis(10)).await,
+            None => {
                 return Err(Error::with_fix(
                     format!("unavailable: reload Haste Tabs in your paired {browser} profile"),
                     "Only one profile per browser can be connected.",
@@ -375,6 +421,29 @@ pub(super) async fn exchange(browser: &str, request: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_launched_host_reads_only_its_staged_checkout() {
+        assert_eq!(
+            staged_data(std::path::Path::new("/checkout/target/haste-dev/bin/haste")),
+            Some(PathBuf::from("/checkout/target/haste-dev/data"))
+        );
+        assert_eq!(staged_data(std::path::Path::new("/Applications/Haste.app/Contents/MacOS/haste")), None);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_profiles_receive_no_request_bytes() {
+        let dir = PathBuf::from(format!("/tmp/haste-test-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let a = UnixListener::bind(dir.join("brave.sock.1")).unwrap();
+        let b = UnixListener::bind(dir.join("brave.sock.2")).unwrap();
+        assert!(profile(&dir, "brave.sock").await.is_err());
+        for listener in [a, b] {
+            let (mut client, _) = timeout(CLIENT_IO, listener.accept()).await.unwrap().unwrap();
+            assert_eq!(client.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn malformed_native_frames_are_not_delivered() {

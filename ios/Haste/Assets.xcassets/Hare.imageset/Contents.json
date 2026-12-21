@@ -1,0 +1,9 @@
+{
+  "images": [
+    { "idiom": "universal", "filename": "hare.png" }
+  ],
+  "info": { "author": "xcode", "version": 1 },
+  "properties": {
+    "template-rendering-intent": "original"
+  }
+}

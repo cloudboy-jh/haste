@@ -1,0 +1,575 @@
+//! A single owner serializes authorization, revocation and request admission.
+//! Handshakes can run concurrently, but no socket task can dispatch a command.
+mod store;
+mod transport;
+
+use super::desktop::{Access, Desktop};
+use super::{snapshot, Control, Device, Outcome, Status};
+use crate::session::PhoneConversation;
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use store::{Identity, Store};
+use subtle::ConstantTimeEq;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::{sleep_until, Instant};
+use transport::{Endpoint, Peer, Request};
+use uuid::Uuid;
+
+const PAIRING_WINDOW: Duration = Duration::from_secs(120);
+const MAX_HANDSHAKES: usize = 12;
+type Result<T, E = &'static str> = std::result::Result<T, E>;
+
+struct Running {
+    id: Uuid,
+    approval: watch::Receiver<bool>,
+    execution: BoxFuture<'static, (Outcome, PhoneConversation)>,
+}
+
+pub(super) async fn run(
+    controls: mpsc::UnboundedReceiver<Control>,
+    state: watch::Sender<Status>,
+    desktop: Desktop,
+) {
+    if std::env::var_os("HASTE_PREVIEW").is_some() {
+        return;
+    }
+    match Store::open().and_then(|store| Server::new(store, desktop)) {
+        Ok(server) => server.serve(controls, state).await,
+        Err(error) => state.send_modify(|s| s.error = Some(error.into())),
+    }
+}
+
+struct Candidate {
+    device: Device,
+    mac_confirmed: bool,
+    phone_confirmed: bool,
+}
+
+struct Server {
+    store: Store,
+    status: Status,
+    publish: fn(Identity) -> Result<Endpoint>,
+    endpoint: Option<Endpoint>,
+    handshakes: JoinSet<Option<(Peer, Request)>>,
+    peer: Option<Peer>,
+    deadline: Option<Instant>,
+    candidate: Option<Candidate>,
+    trust: Option<[u8; 32]>,
+    desktop: Arc<Desktop>,
+    conversation: PhoneConversation,
+    inventory: Option<tokio::task::JoinHandle<Value>>,
+    next_capture: Instant,
+    running: Option<Running>,
+    latest: Option<(Uuid, Outcome)>,
+}
+
+impl Server {
+    fn new(store: Store, desktop: Desktop) -> Result<Self> {
+        Ok(Self {
+            status: store.load()?,
+            store,
+            publish: |identity| {
+                let simulator =
+                    std::env::var_os("HASTE_INSTANCE").map(|_| c"Haste Dev (Simulator)");
+                Endpoint::publish(identity, simulator)
+            },
+            endpoint: None,
+            handshakes: JoinSet::new(),
+            peer: None,
+            deadline: None,
+            candidate: None,
+            trust: None,
+            desktop: Arc::new(desktop),
+            conversation: PhoneConversation::default(),
+            inventory: None,
+            next_capture: Instant::now(),
+            running: None,
+            latest: None,
+        })
+    }
+
+    async fn serve(
+        mut self,
+        mut controls: mpsc::UnboundedReceiver<Control>,
+        state: watch::Sender<Status>,
+    ) {
+        if self.status.enabled && self.endpoint.is_none() {
+            self.status.enabled = false;
+            if let Err(message) = self.enable().await {
+                self.status.error = Some(message.into());
+            }
+        }
+        loop {
+            if *state.borrow() != self.status {
+                state.send_replace(self.status.clone());
+            }
+            // Controls take precedence over queued network input. An ordinary
+            // disconnect drops the peer, not the execution or its result.
+            let expires = self.conversation.expires();
+            let result = tokio::select! {
+                biased;
+                control = controls.recv() => {
+                    let Some(control) = control else { return };
+                    self.control(control).await
+                }
+                _ = async { sleep_until(self.deadline.unwrap()).await }, if self.deadline.is_some() => {
+                    self.cancel_pairing();
+                    Err("Pairing expired. Start pairing again on the Mac.")
+                }
+                _ = async { sleep_until(expires.unwrap().into()).await }, if expires.is_some() => {
+                    self.conversation = PhoneConversation::default();
+                    if matches!(self.latest, Some((_, Outcome::Answer(_)))) {
+                        self.latest = None;
+                    }
+                    Ok(())
+                }
+                (outcome, conversation) = async { self.running.as_mut().unwrap().execution.as_mut().await }, if self.running.is_some() => {
+                    let running = self.running.take().unwrap();
+                    self.conversation = conversation;
+                    self.latest = Some((running.id, outcome));
+                    Ok(())
+                }
+                reply = async { self.inventory.as_mut().unwrap().await }, if self.inventory.is_some() => {
+                    self.inventory = None;
+                    let reply = reply.unwrap_or_else(|_| json!({"type":"snapshot","message":"Could not read the Mac."}));
+                    if self.peer.as_mut().unwrap().reply(reply).await {
+                        Ok(())
+                    } else {
+                        self.disconnect()
+                    }
+                }
+                request = async { self.peer.as_mut().unwrap().read().await }, if self.peer.is_some() => {
+                    match request {
+                        Some(request) => self.request(request).await,
+                        None => self.disconnect(),
+                    }
+                }
+                hello = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
+                    if let Some(Ok(Some((peer, request)))) = hello {
+                        self.hello(peer, request).await
+                    } else { Ok(()) }
+                }
+                connection = async { self.endpoint.as_mut().unwrap().accept().await },
+                    if self.endpoint.is_some() && self.handshakes.len() < MAX_HANDSHAKES => {
+                    match connection {
+                        Ok(stream) => {
+                            let tls = self.endpoint.as_ref().unwrap().tls.clone();
+                            self.handshakes.spawn(Peer::hello(tls, stream));
+                            Ok(())
+                        }
+                        // Network.framework can abandon a racing IPv4 or IPv6
+                        // connection before accept. The listener is still usable.
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted) => Ok(()),
+                        Err(e) => {
+                            eprintln!("Haste: iPhone listener: {e}");
+                            self.disable().and(Err("Could not accept iPhone connections. Enable sharing again."))
+                        }
+                    }
+                }
+            };
+            if let Err(error) = result {
+                self.status.error = Some(error.into());
+            }
+        }
+    }
+
+    async fn control(&mut self, control: Control) -> Result<()> {
+        self.status.error = None;
+        match control {
+            Control::Enable => self.enable().await?,
+            Control::Disable => self.disable()?,
+            Control::StartPairing => {
+                if self.status.device.is_some() {
+                    return Err("Forget the paired iPhone before pairing another.");
+                }
+                self.enable().await?;
+                self.cancel_pairing();
+                self.handshakes = JoinSet::new();
+                self.status.pairing = true;
+                self.deadline = Some(Instant::now() + PAIRING_WINDOW);
+            }
+            Control::CancelPairing => self.cancel_pairing(),
+            Control::Confirm(code) => {
+                if self.status.code.as_ref() == Some(&code) {
+                    if let Some(candidate) = &mut self.candidate {
+                        candidate.mac_confirmed = true;
+                        self.finish_pairing().await?;
+                    }
+                }
+            }
+            Control::SetAccess(grant) | Control::SetIntelligence(grant) => {
+                let Some(device) = &mut self.status.device else {
+                    return Ok(());
+                };
+                let mut next = device.clone();
+                if matches!(control, Control::SetAccess(_)) {
+                    next.expanded = grant;
+                } else {
+                    next.intelligence = grant;
+                }
+                if next != *device {
+                    self.store.remember(&next)?;
+                    *device = next;
+                    self.clear_requests();
+                    self.disconnect()?;
+                }
+            }
+            Control::Revoke => self.revoke().await?,
+        }
+        Ok(())
+    }
+
+    async fn enable(&mut self) -> Result<()> {
+        if self.endpoint.is_none() {
+            let identity = self.store.identity().await?;
+            self.status.device = self.store.load()?.device;
+            self.trust = if self.status.device.is_some() {
+                Some(self.store.trust().await?)
+            } else {
+                None
+            };
+            let endpoint = (self.publish)(identity)?;
+            self.store.enable(true)?;
+            self.endpoint = Some(endpoint);
+            self.status.enabled = true;
+        }
+        Ok(())
+    }
+
+    fn clear_requests(&mut self) {
+        self.running = None;
+        self.latest = None;
+        self.conversation = PhoneConversation::default();
+    }
+
+    fn disable(&mut self) -> Result<()> {
+        self.endpoint = None;
+        self.trust = None;
+        self.handshakes = JoinSet::new();
+        self.clear_requests();
+        self.status.enabled = false;
+        self.cancel_pairing();
+        let disconnected = self.disconnect();
+        self.store.enable(false)?;
+        disconnected
+    }
+
+    async fn revoke(&mut self) -> Result<()> {
+        self.drop_inventory();
+        self.trust = None;
+        self.peer = None;
+        self.handshakes = JoinSet::new();
+        self.clear_requests();
+        self.cancel_pairing();
+        if let Some(device) = &mut self.status.device {
+            device.connected = false;
+        }
+        if let Err(error) = self.store.forget().await {
+            let _ = self.disable();
+            return Err(error);
+        }
+        self.status.device = None;
+        Ok(())
+    }
+
+    fn cancel_pairing(&mut self) {
+        if self.candidate.take().is_some() {
+            self.peer = None;
+        }
+        self.status.pairing = false;
+        self.status.code = None;
+        self.deadline = None;
+    }
+
+    fn disconnect(&mut self) -> Result<()> {
+        self.drop_inventory();
+        self.peer = None;
+        if self.candidate.is_some() {
+            self.cancel_pairing();
+            return Err("The iPhone disconnected before pairing finished.");
+        }
+        if let Some(device) = &mut self.status.device {
+            if device.connected {
+                device.connected = false;
+                device.last_seen = now();
+                self.store.remember(device)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn hello(&mut self, mut peer: Peer, request: Request) -> Result<()> {
+        match request {
+            Request::Pair { name, model, nonce } => {
+                if !self.status.pairing || self.candidate.is_some() || self.status.device.is_some()
+                {
+                    peer.reject("Start pairing in Haste Settings → Devices on the Mac.")
+                        .await;
+                    return Ok(());
+                }
+                if !valid_label(&name)
+                    || !valid_label(&model)
+                    || nonce.len() != 64
+                    || !nonce
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    peer.reject("Invalid iPhone pairing details.").await;
+                    return Ok(());
+                }
+                if peer.reply(json!({"type":"compare"})).await {
+                    self.status.code = Some(self.endpoint.as_ref().unwrap().code(&nonce));
+                    self.candidate = Some(Candidate {
+                        device: Device {
+                            name,
+                            model,
+                            ..Device::default()
+                        },
+                        mac_confirmed: false,
+                        phone_confirmed: false,
+                    });
+                    self.peer = Some(peer);
+                }
+            }
+            Request::Auth { token } => {
+                let digest = Sha256::digest(token.as_bytes());
+                if !self
+                    .trust
+                    .is_some_and(|hash| bool::from(hash.ct_eq(digest.as_slice())))
+                {
+                    peer.reply(json!({"type":"error", "code":"unauthorized",
+                        "message":"This iPhone is no longer paired. Pair again on the Mac."}))
+                        .await;
+                    return Ok(());
+                }
+                let access = self.access();
+                if peer
+                    .reply(json!({"type":"ready","expanded":access.expanded,"intelligence":access.intelligence}))
+                    .await
+                {
+                    self.drop_inventory();
+                    self.peer = Some(peer);
+                    let device = self.status.device.as_mut().unwrap();
+                    device.connected = true;
+                    device.last_seen = now();
+                    self.store.remember(device)?;
+                }
+            }
+            _ => peer.reject("Pair or authenticate first.").await,
+        }
+        Ok(())
+    }
+
+    async fn finish_pairing(&mut self) -> Result<()> {
+        let Some(candidate) = &self.candidate else {
+            return Ok(());
+        };
+        if !candidate.mac_confirmed || !candidate.phone_confirmed {
+            return Ok(());
+        }
+        if self.deadline.is_none_or(|end| Instant::now() >= end) {
+            self.cancel_pairing();
+            return Err("Pairing expired. Start pairing again on the Mac.");
+        }
+        let mut device = self.candidate.take().unwrap().device;
+        self.cancel_pairing();
+        let mut peer = self.peer.take().unwrap();
+        let mut random = [0; 32];
+        getrandom::fill(&mut random).map_err(|_| "Could not create a secure pairing.")?;
+        use std::fmt::Write;
+        let mut token = String::with_capacity(64);
+        for byte in random {
+            write!(token, "{byte:02x}").unwrap();
+        }
+        let digest = Sha256::digest(token.as_bytes()).into();
+        device.last_seen = now();
+        if let Err(error) = self.store.pair(&digest, &device).await {
+            peer.reject(error).await;
+            return Err(error);
+        }
+        self.trust = Some(digest);
+        device.connected = peer
+            .reply(json!({"type":"paired", "token":token,"expanded":false,"intelligence":false}))
+            .await;
+        if device.connected {
+            self.peer = Some(peer);
+        }
+        self.status.device = Some(device);
+        Ok(())
+    }
+
+    fn access(&self) -> Access {
+        self.status
+            .device
+            .as_ref()
+            .map_or_else(Access::default, |device| Access {
+                expanded: device.expanded,
+                intelligence: device.intelligence,
+            })
+    }
+
+    fn drop_inventory(&mut self) {
+        if let Some(capture) = self.inventory.take() {
+            capture.abort();
+        }
+    }
+
+    async fn request(&mut self, request: Request) -> Result<()> {
+        if let Some(candidate) = &mut self.candidate {
+            if matches!(request, Request::Confirm) {
+                candidate.phone_confirmed = true;
+                return self.finish_pairing().await;
+            }
+            self.peer
+                .as_mut()
+                .unwrap()
+                .reject("Confirm pairing first.")
+                .await;
+            return self.disconnect();
+        }
+        if matches!(request, Request::Forget) {
+            let mut peer = self.peer.take().unwrap();
+            if let Err(error) = self.revoke().await {
+                peer.reject(error).await;
+                return Err(error);
+            }
+            peer.reply(json!({"type":"forgotten"})).await;
+            return Ok(());
+        }
+        let reply = match request {
+            Request::Command { id, text } => self.answer(&id, Some(text)),
+            Request::Lookup { id } => self.answer(&id, None),
+            Request::Snapshot if self.access().expanded => {
+                if self.inventory.is_none() {
+                    let tasks = self.desktop.tasks.clone();
+                    let earliest = self.next_capture;
+                    self.next_capture = Instant::now().max(earliest) + Duration::from_secs(1);
+                    self.inventory = Some(tokio::spawn(async move {
+                        sleep_until(earliest).await;
+                        let tasks = tasks.borrow().clone();
+                        tokio::task::spawn_blocking(move || match snapshot::capture(tasks) {
+                            Ok(data) => json!({"type":"snapshot","snapshot":data}),
+                            Err(message) => json!({"type":"snapshot","message":message}),
+                        })
+                        .await
+                        .unwrap_or_else(
+                            |_| json!({"type":"snapshot","message":"Could not read the Mac."}),
+                        )
+                    }));
+                }
+                return Ok(());
+            }
+            Request::Snapshot => {
+                Some(json!({"type":"snapshot","message":"Enable Remote controls on the Mac."}))
+            }
+            _ => None,
+        };
+        let peer = self.peer.as_mut().unwrap();
+        let Some(reply) = reply else {
+            peer.reject("Invalid request.").await;
+            return self.disconnect();
+        };
+        if !peer.reply(reply).await {
+            self.disconnect()?;
+        }
+        Ok(())
+    }
+
+    fn answer(&mut self, raw: &str, text: Option<String>) -> Option<Value> {
+        let id = Uuid::parse_str(raw).ok()?;
+        let result = |status: &str, message: &str| {
+            Some(json!({"type":"result", "id":raw, "status":status, "message":message}))
+        };
+        if let Some((last, outcome)) = &self.latest {
+            if *last == id {
+                return match outcome {
+                    // Additive fields keep v1 clients able to show the plain response.
+                    Outcome::Reply(message) | Outcome::Answer(message) => {
+                        let mut frame = result("verified", message)?;
+                        frame["kind"] = if matches!(outcome, Outcome::Reply(_)) {
+                            "reply"
+                        } else {
+                            "answer"
+                        }
+                        .into();
+                        Some(frame)
+                    }
+                    Outcome::Discover(examples) => {
+                        let mut frame = result("verified", "Try one of these on your Mac.")?;
+                        frame["kind"] = "discover".into();
+                        frame["examples"] = json!(examples);
+                        Some(frame)
+                    }
+                    Outcome::Verified(message) => result("verified", message),
+                    Outcome::Blocked(message) => result("blocked", message),
+                    Outcome::Unknown(message) => result("unknown", message),
+                };
+            }
+        }
+        if let Some(active) = self.running.as_ref().filter(|active| active.id == id) {
+            return result(
+                "pending",
+                if *active.approval.borrow() {
+                    "Approve or decline this task on your Mac."
+                } else {
+                    "Working on your Mac…"
+                },
+            );
+        }
+        if let Some(text) = text {
+            match self.store.reserve(id) {
+                Ok(true) if self.running.is_none() => {
+                    let (notify, approval) = watch::channel(false);
+                    let mut conversation = std::mem::take(&mut self.conversation);
+                    let desktop = self.desktop.clone();
+                    let access = self.access();
+                    let execution = Box::pin(async move {
+                        let outcome = tokio::time::timeout(
+                            Duration::from_secs(300),
+                            desktop.respond(&mut conversation, text, access, notify),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            Outcome::Unknown(
+                                "Request timed out. Check your Mac before trying again.".into(),
+                            )
+                        });
+                        (outcome, conversation)
+                    });
+                    self.running = Some(Running {
+                        id,
+                        approval,
+                        execution,
+                    });
+                    return result("pending", "Working on your Mac…");
+                }
+                Ok(true) => return result("blocked", "Another request is running."),
+                Ok(false) => (),
+                Err(error) => return result("blocked", error),
+            }
+        }
+        result(
+            "unknown",
+            "The Mac could not recover this result. Check your Mac before trying again.",
+        )
+    }
+}
+
+fn valid_label(label: &str) -> bool {
+    !label.trim().is_empty() && label.len() <= 256 && !label.contains(char::is_control)
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[cfg(test)]
+mod tests;

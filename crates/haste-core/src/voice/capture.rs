@@ -1,7 +1,7 @@
 //! CPAL only publishes raw packets. The mic thread converts them, independently
 //! of the (occasionally much slower) native decoder on the STT thread.
 
-use super::{VoiceLevel, VoiceUpdate, START_TIMEOUT, TARGET_SAMPLE_RATE};
+use super::{isolation, VoiceLevel, VoiceUpdate, START_TIMEOUT, TARGET_SAMPLE_RATE};
 use crate::error::{Error, Result};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{ErrorKind, SampleFormat};
@@ -13,10 +13,12 @@ use tokio::sync::{mpsc, oneshot};
 use transcribe_cpp::CancelToken;
 
 mod activity;
+mod preview;
+pub use preview::preview_microphone;
 mod spectrum;
 pub(super) use activity::SpeechActivity;
 
-const CHUNK: usize = TARGET_SAMPLE_RATE as usize * 80 / 1000;
+const CHUNK: usize = isolation::BLOCK;
 const PACKETS: usize = 128;
 const PACKET_SAMPLES: usize = 2048;
 const POLL: Duration = Duration::from_millis(5);
@@ -24,34 +26,6 @@ const POLL: Duration = Duration::from_millis(5);
 // deadline for device resolution, stream teardown and a named startup error.
 const FIRST_PACKET: Duration = Duration::from_secs(4);
 const STALE: Duration = Duration::from_secs(2);
-const PREVIEW: Duration = Duration::from_secs(10);
-
-/// Run a level-only test on the caller's worker. The callback runs there,
-/// never on the audio thread. Dropping the stop sender also closes the mic.
-pub fn preview_microphone(
-    preferred: Option<String>,
-    avoid_bluetooth: bool,
-    level: impl FnMut(VoiceLevel) + Send,
-    stop: std_mpsc::Receiver<()>,
-) -> Result<()> {
-    let deadline = Instant::now() + PREVIEW;
-    let stopped = || !matches!(stop.try_recv(), Err(std_mpsc::TryRecvError::Empty));
-    if stopped() {
-        return Ok(());
-    }
-    let mic = Microphone::resolve(preferred.as_deref(), avoid_bluetooth)?;
-    if stopped() || Instant::now() >= deadline {
-        return Ok(());
-    }
-    let (input, errors, mut audio) = Audio::new(
-        mic.config.channels as usize,
-        mic.format,
-        mic.config.sample_rate,
-    );
-    let _stream = mic.open(input, errors, &mut audio)?;
-    audio.last_packet = Instant::now();
-    audio.preview(level, &stop, deadline)
-}
 
 struct Microphone {
     device: cpal::Device,
@@ -148,6 +122,7 @@ fn mic_error(action: &str, error: cpal::Error) -> Error {
 pub(super) type Samples = std_mpsc::SyncSender<Vec<f32>>;
 
 pub(super) struct Recorder {
+    pub isolate: bool,
     pub ready: oneshot::Sender<()>,
     pub stop: std_mpsc::Receiver<()>,
     pub cancel: CancelToken,
@@ -246,6 +221,13 @@ impl Recorder {
         audio.check_errors()?;
         if self.ready.send(()).is_err() {
             return Ok(0);
+        }
+        if self.isolate {
+            resampler.filter = Some(Box::new(Filter {
+                stream: isolation::Stream::new()?,
+                meter: spectrum::Spectrum::new(TARGET_SAMPLE_RATE),
+                updates: self.updates.clone(),
+            }));
         }
         while !self.cancel.is_cancelled() {
             match self.stop.recv_timeout(POLL) {
@@ -501,7 +483,9 @@ impl Audio {
                     "reconnect it or select another input in Settings",
                 ));
             }
-            self.spectrum.push(&self.mono, &mut on_level);
+            if resampler.as_ref().is_none_or(|r| r.filter.is_none()) {
+                self.spectrum.push(&self.mono, &mut on_level);
+            }
             if let Some(resampler) = &mut resampler {
                 resampler.push(&self.mono)?;
             }
@@ -510,12 +494,19 @@ impl Audio {
     }
 }
 
+struct Filter {
+    stream: isolation::Stream,
+    meter: spectrum::Spectrum,
+    updates: mpsc::UnboundedSender<VoiceUpdate>,
+}
+
 struct Resampler<'a> {
     rate: u32,
     phase: u32,
     previous: Option<f32>,
     chunk: Vec<f32>,
     samples: &'a Samples,
+    filter: Option<Box<Filter>>,
 }
 
 impl<'a> Resampler<'a> {
@@ -526,6 +517,7 @@ impl<'a> Resampler<'a> {
             previous: None,
             chunk: Vec::with_capacity(CHUNK),
             samples,
+            filter: None,
         }
     }
 
@@ -556,23 +548,40 @@ impl<'a> Resampler<'a> {
     fn emit(&mut self, value: f32) -> Result<()> {
         self.chunk.push(value);
         if self.chunk.len() == CHUNK {
-            self.send()?;
-            self.chunk = Vec::with_capacity(CHUNK);
+            if let Some(filter) = &mut self.filter {
+                let Filter {
+                    stream,
+                    meter,
+                    updates,
+                } = &mut **filter;
+                let samples = self.samples;
+                stream.push(
+                    &self.chunk,
+                    &mut |_, pcm| Self::send(samples, pcm.to_vec()),
+                    |pcm| {
+                        meter.push(pcm, |v| {
+                            let _ = updates.send(VoiceUpdate::Level(v));
+                        });
+                    },
+                )?;
+                self.chunk.clear();
+            } else {
+                Self::send(self.samples, std::mem::take(&mut self.chunk))?;
+                self.chunk = Vec::with_capacity(CHUNK);
+            }
         }
         Ok(())
     }
 
-    fn send(&mut self) -> Result<()> {
-        self.samples
-            .try_send(std::mem::take(&mut self.chunk))
-            .map_err(|e| match e {
-                std_mpsc::TrySendError::Full(_) => {
-                    Error::new("speech recognition fell behind; please repeat")
-                }
-                std_mpsc::TrySendError::Disconnected(_) => {
-                    Error::new("speech recognition worker stopped")
-                }
-            })
+    fn send(samples: &Samples, pcm: Vec<f32>) -> Result<()> {
+        samples.try_send(pcm).map_err(|e| match e {
+            std_mpsc::TrySendError::Full(_) => {
+                Error::new("speech recognition fell behind; please repeat")
+            }
+            std_mpsc::TrySendError::Disconnected(_) => {
+                Error::new("speech recognition worker stopped")
+            }
+        })
     }
 
     fn end_segment(&mut self) -> Result<()> {
@@ -587,8 +596,12 @@ impl<'a> Resampler<'a> {
 
     fn finish(mut self) -> Result<()> {
         self.end_segment()?;
-        if !self.chunk.is_empty() {
-            self.send()?;
+        if let Some(mut filter) = self.filter {
+            filter.stream.finish(&self.chunk, &mut |_, pcm| {
+                Self::send(self.samples, pcm.to_vec())
+            })?;
+        } else if !self.chunk.is_empty() {
+            Self::send(self.samples, self.chunk)?;
         }
         Ok(())
     }

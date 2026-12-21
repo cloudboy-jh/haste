@@ -84,7 +84,7 @@ impl Frame {
             }
             if start.elapsed() >= Duration::from_secs(1) {
                 return Err(Error::new(
-                    "Couldn't verify the requested window position and size.",
+                    "unverified: I couldn't confirm the window's position and size. Check it before retrying.",
                 ));
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -126,7 +126,9 @@ impl Plan {
         let prior = saved.iter().find(|s| s.key == key);
         let restoring = matches!(layout, Layout::Restore);
         if restoring && prior.is_none() && !native_restore {
-            return Err(Error::new("No saved layout to restore for that window."));
+            return Err(Error::new(
+                "unavailable: No saved layout for this window. Arrange it with Haste before asking to restore it.",
+            ));
         }
         let original = prior.map_or(current, |s| s.original);
         let display = destination.unwrap_or(if restoring { original.0 } else { current.0 });

@@ -3,8 +3,8 @@ use haste_core::auth::{chatgpt::MANAGE_USAGE_URL, open_browser};
 use haste_core::hotkey::shortcut_label;
 use haste_core::storage::{ApprovalPolicy, ListeningStyle, ProviderKind};
 #[cfg(target_os = "macos")]
-use rune::Cursor;
-use rune::{Color, ScrollSpec};
+use haste_core::platform::macos::{self, MicrophoneStatus};
+use rune::ScrollSpec;
 use rune_kit::{Button, ButtonVariant, SegmentedControl, Select, SelectOption};
 
 fn shortcut_hint(cfg: &Settings) -> String {
@@ -21,57 +21,172 @@ fn shortcut_hint(cfg: &Settings) -> String {
     }
 }
 
-pub(super) fn general(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
+enum Voice<'a> {
+    Paused,
+    Active(&'static str),
+    Preview,
+    Permissions,
+    Shortcut(&'a str),
+    Checking,
+    Unavailable(&'a str),
+    Setup,
+    Ready,
+}
+
+impl Voice<'_> {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Paused => "Paused",
+            Self::Active(activity) => activity,
+            Self::Preview => "Preview mode",
+            Self::Permissions => "Permissions needed",
+            Self::Shortcut(_) => "Shortcut unavailable",
+            Self::Checking => "Checking voice…",
+            Self::Unavailable(_) => "Voice unavailable",
+            Self::Setup => "Set up voice",
+            Self::Ready => "Ready",
+        }
+    }
+}
+
+impl SettingsState {
+    pub(crate) fn needs_permissions(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            !self.preview && !self.grants().ready()
+        }
+        #[cfg(windows)]
+        {
+            !self.preview && self.desktop.as_ref().is_some_and(|d| d.microphone_denied)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            false
+        }
+    }
+
+    fn voice(&self) -> Voice<'_> {
+        if self.paused {
+            Voice::Paused
+        } else if !self.activity.is_empty() {
+            Voice::Active(self.activity)
+        } else if self.preview {
+            Voice::Preview
+        } else if self.needs_permissions() {
+            Voice::Permissions
+        } else if let Some(error) = &self.hotkey_error {
+            Voice::Shortcut(error)
+        } else if self.speech_checking {
+            Voice::Checking
+        } else if let Some(error) = &self.speech_error {
+            Voice::Unavailable(error)
+        } else if !self.speech_model.installed {
+            Voice::Setup
+        } else {
+            Voice::Ready
+        }
+    }
+
+    pub(crate) fn voice_status(&self) -> &'static str {
+        self.voice().label()
+    }
+}
+
+pub(super) fn voice_card(s: &SettingsState, p: Paint) -> El {
     let k = p.k;
+    let home = s.tab == Tab::Home;
+    let voice = s.voice();
+    let mut status = voice.label();
     let hint;
-    let (status, message, action, color) = if s.preview {
-        (
-            "Preview mode",
+    let (message, action, color) = match voice {
+        Voice::Paused => (
+            "Voice shortcuts are off. Existing tasks can keep running.",
+            p.button("Resume Haste", |s| s.pause_voice(false)),
+            k.c.text_muted,
+        ),
+        Voice::Active(_) => ("Haste Voice", el(), k.c.text_accent),
+        Voice::Preview => (
             "Try the pill and cursor without recording or running a task.",
             p.button("Appearance", |s| s.navigate(Tab::Appearance)),
             k.c.text_accent,
-        )
-    } else if let Some(error) = &s.hotkey_error {
-        ("Shortcut unavailable", error.as_str(), el(), k.c.danger.fg)
-    } else if s.speech_checking {
-        (
-            "Haste Voice",
-            "Checking local speech models…",
-            el(),
-            k.c.text_muted,
-        )
-    } else if let Some(error) = &s.speech_error {
-        (
-            "Haste Voice unavailable",
-            error.as_str(),
+        ),
+        #[cfg(windows)]
+        Voice::Permissions => (
+            "Allow microphone access for desktop apps in Windows Settings.",
+            p.button("Review", |_| crate::tray::windows::open_microphone_settings()),
+            k.c.text_accent,
+        ),
+        #[cfg(not(windows))]
+        Voice::Permissions => (
+            "Allow shortcuts and microphone access to talk to Haste.",
+            review_shortcuts(p, home),
+            k.c.text_accent,
+        ),
+        Voice::Shortcut(error) => (error, review_shortcuts(p, home), k.c.danger.fg),
+        Voice::Checking => {
+            let detail = if let Some(progress) = s.download_progress {
+                hint = format!("Downloading speech model · {:.0}%", progress * 100.0);
+                hint.as_str()
+            } else {
+                "Checking local speech models…"
+            };
+            (detail, el(), k.c.text_muted)
+        }
+        Voice::Unavailable(error) => (
+            error,
             p.button("Review", |s| s.navigate(Tab::Dictation)),
             k.c.danger.fg,
-        )
-    } else if !s.signed_in() && !s.openrouter_configured && s.speech_model.installed {
-        (
-            "Local commands ready",
-            "Connect a model for tasks that need reasoning.",
-            p.button("Connect", |s| s.navigate(Tab::Model)),
-            k.c.text_muted,
-        )
-    } else if !s.speech_model.installed {
-        (
-            "Set up Haste Voice",
+        ),
+        Voice::Setup => (
             "Locate an existing model or download one for offline use.",
             p.button("Set up voice", |s| s.navigate(Tab::Dictation)),
-            k.c.text_muted,
-        )
-    } else {
-        hint = shortcut_hint(&s.settings);
-        ("Ready", hint.as_str(), el(), Color::srgb(0x75cc98))
+            k.c.text_accent,
+        ),
+        Voice::Ready if !home && !s.signed_in() && !s.openrouter_configured => {
+            status = "Local commands ready";
+            (
+                "Connect a model for tasks that need reasoning.",
+                p.button("Connect", |s| s.navigate(Tab::Model)),
+                k.c.text_muted,
+            )
+        }
+        Voice::Ready => {
+            hint = shortcut_hint(&s.settings);
+            let action = if home {
+                p.button("Pause Haste", |s| s.pause_voice(true))
+            } else {
+                el()
+            };
+            (hint.as_str(), action, p.success())
+        }
     };
-    let dot = el().w(8.0).h(8.0).radius(4.0).fill(color);
-    let status = p
-        .row(dot, status, message, action)
+    let lead = if home {
+        el().size(42.0, 42.0)
+            .radius(12.0)
+            .fill(color.alpha(0.12))
+            .center()
+            .child(icon(&SPEECH, 24.0).color(color))
+    } else {
+        el().size(8.0, 8.0).radius(4.0).fill(color)
+    };
+    p.row(lead.a11y_hidden(), status, message, action)
         .key("status")
         .role("status")
+        .min_h(if home { 84.0 } else { 68.0 })
         .fill(k.c.layer_02)
-        .radius(12.0);
+        .radius(12.0)
+}
+
+fn review_shortcuts(p: Paint, home: bool) -> El {
+    if home {
+        p.button("Review", |s| s.navigate(Tab::General))
+    } else {
+        el()
+    }
+}
+
+pub(super) fn general(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
+    let k = p.k;
     let mode = SegmentedControl::new(&["Hold", "Tap"], Some(usize::from(s.settings.tap_to_talk)))
         .label("Shortcut mode")
         .width(Some(136.0))
@@ -152,22 +267,13 @@ pub(super) fn general(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
             )],
         )
     };
-    let page = p
-        .page("general")
-        .child(status)
-        .child(p.section("Shortcuts", activation))
+    let page = p.page("general").child(voice_card(s, p));
+    #[cfg(target_os = "macos")]
+    let page = if s.preview { page } else { page.child(mac_permissions(s, p)) };
+    page.child(p.section("Shortcuts", activation))
         .child(updates::section(s, p))
         .child(p.section("Startup", desktop))
-        .child(data::diagnostics(p));
-    #[cfg(target_os = "macos")]
-    let page = {
-        if !haste_core::platform::macos::accessibility_trusted() {
-            page.child(p.section("macOS permissions", mac_permissions(s, p)))
-        } else {
-            page
-        }
-    };
-    page
+        .child(data::diagnostics(p))
 }
 
 pub(super) fn dictation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
@@ -204,7 +310,7 @@ pub(super) fn dictation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El 
         p.switch(&SPEECH, "Use another mic instead of Bluetooth",
             "Automatic uses the only verified wired or built-in mic if the default isn’t safe. Turn this off to use a Bluetooth mic.",
             s.settings.avoid_bluetooth, |cfg| cfg.avoid_bluetooth ^= true),
-        microphone_test(s, p),
+        microphone::level(s, p),
         p.item(&icons::CUBE, "Speech device", "Automatic can fall back to CPU. GPU requires a supported build and graphics device.", device),
     ]);
     let mode = p.select(
@@ -230,32 +336,15 @@ pub(super) fn dictation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El 
     };
     p.page("dictation")
         .child(p.section("Haste Voice", speech(s, p)))
-        .child(p.section("Voice input", audio))
+        .child(p.section(
+            "Voice input",
+            col().gap(12.0).child(audio).child(microphone::isolation(s, p)),
+        ))
         .child(p.section(
             "Text insertion",
             p.group("insert", [p.item(&BOOK, "Dictation style", detail, mode)]),
         ))
         .child(data::vocabulary(s, p))
-}
-
-fn microphone_test(s: &SettingsState, p: Paint) -> El {
-    let control = if s.preview {
-        p.value("Unavailable in preview")
-    } else if s.mic_testing {
-        p.button("Stop test", |s| s.stop_preview())
-    } else {
-        p.button("Test microphone", |s| {
-            s.mic_testing = true;
-            s.notice = None;
-            s.emit(UiAction::TestMicrophone(true));
-        })
-    };
-    p.item(
-        &MIC,
-        "Live pill preview",
-        "Speak for up to 10 seconds. Only the input level is used. Nothing is transcribed or saved.",
-        control,
-    )
 }
 
 fn speech(s: &SettingsState, p: Paint) -> El {
@@ -625,7 +714,7 @@ pub(super) fn appearance(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El
                     "Show your voice as dots, live words, or both.",
                     style,
                 ),
-                microphone_test(s, p),
+                microphone::level(s, p),
             ],
         ),
     ));
@@ -785,7 +874,7 @@ pub(super) fn models(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
     rows.push(p.item(
         &icons::CUBE,
         "Local model",
-        "Installed Ollama model for punctuation and ambiguous tab commands. Leave blank to disable.",
+        "Optional Ollama model for dictation cleanup. Voice commands use Haste’s built-in model.",
         local,
     ));
     let limits = &cfg.limits;
@@ -913,6 +1002,15 @@ fn apps(s: &SettingsState, p: Paint, excluded: bool) -> El {
     p.section(title, group)
 }
 
+// Activation and routing errors intentionally carry no transcript.
+pub(super) fn history_title(e: &HistoryEntry) -> &str {
+    if e.transcript.is_empty() {
+        &e.summary
+    } else {
+        &e.transcript
+    }
+}
+
 pub(super) fn history(s: &SettingsState, p: Paint) -> El {
     let k = p.k;
     let query = s.search.text.trim().to_lowercase();
@@ -925,14 +1023,6 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
             stick_bottom: false,
         });
     let mut selected = None;
-    // Activation and routing errors intentionally carry no transcript.
-    fn title(e: &HistoryEntry) -> &str {
-        if e.transcript.is_empty() {
-            &e.summary
-        } else {
-            &e.transcript
-        }
-    }
     let matches = |e: &&HistoryEntry| {
         query.is_empty()
             || [&e.transcript, &e.summary, &e.target_window]
@@ -959,7 +1049,7 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
                 .padding(10.0)
                 .radius(k.radius.md)
                 .role("button")
-                .label(title(e))
+                .label(history_title(e))
                 .focusable(true)
                 .focus_ring(1.5, -1.0, k.c.border_focus)
                 .hover(k.c.hover)
@@ -968,7 +1058,7 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
                     s.selected_history_id = Some(id.clone())
                 })
                 .child(
-                    text(title(e))
+                    text(history_title(e))
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .truncate(),
@@ -1051,7 +1141,7 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
                     })),
             )
             .child(
-                text(title(e))
+                text(history_title(e))
                     .font(k.ty.body_medium)
                     .color(k.c.text_base)
                     .wrap(),
@@ -1116,114 +1206,109 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+pub(super) struct Grants {
+    accessibility: bool,
+    microphone: MicrophoneStatus,
+    screen: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl Grants {
+    fn ready(self) -> bool {
+        self.accessibility && self.microphone == MicrophoneStatus::Authorized
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn permission_guide_does_not_require_screen_recording_for_voice() {
+    let ready = Grants {
+        accessibility: true,
+        microphone: MicrophoneStatus::Authorized,
+        screen: false,
+    };
+    assert!(ready.ready());
+    assert!(!Grants { accessibility: false, ..ready }.ready());
+    assert!(!Grants { microphone: MicrophoneStatus::Denied, screen: true, ..ready }.ready());
+}
+
+#[cfg(target_os = "macos")]
+impl SettingsState {
+    // Recheck on the permission watcher's signal, not every animation frame.
+    fn grants(&self) -> Grants {
+        if let Some((rev, grants)) = self.permissions.get() {
+            if rev == self.permission_rev {
+                return grants;
+            }
+        }
+        let grants = Grants {
+            accessibility: macos::accessibility_trusted(),
+            microphone: macos::microphone_status(),
+            screen: macos::screen_recording_trusted(),
+        };
+        self.permissions.set(Some((self.permission_rev, grants)));
+        grants
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn mac_permissions(s: &SettingsState, p: Paint) -> El {
-    let k = p.k;
-    let _ = s.permission_rev;
-    let mut list = col().gap(8.0);
-    if let Some(target) = &s.permission_drag {
-        let name = target.name.clone();
-        let path = target.path.clone();
-        let hase = target.name.starts_with("Haste");
-        let icon = if hase || !target.is_bundle {
-            s.app_icon.clone()
-        } else {
-            s.permission_icon
-                .clone()
-                .unwrap_or_else(|| s.app_icon.clone())
-        };
-        let drag_tile = el()
-            .size(56.0, 56.0)
-            .radius(12.0)
-            .pixels(&icon)
-            .cursor(Cursor::Grab)
-            .focusable(true)
-            .role("button")
-            .label(format!("Drag {name} into System Settings"))
-            .drag_out(move |_: &SettingsState| {
-                Some(rune::DragItem::new().file(path.clone()))
-            })
-            .on_press(|_: &mut SettingsState| {
-                haste_core::platform::macos::request_permission("accessibility");
-            });
-        list = list.child(
-            row()
-                .gap(12.0)
-                .center_y()
-                .px(14.0)
-                .py(12.0)
-                .radius(12.0)
-                .fill(k.c.layer_02)
-                .child(drag_tile)
-                .child(
-                    col()
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .gap(3.0)
-                        .child(
-                            text(format!("Drag {name} into System Settings"))
-                                .font(TextStyle::new(14.0, 500.0))
-                                .color(k.c.text_base)
-                                .wrap(),
-                        )
-                        .child(
-                            text(target.note.as_str())
-                                .font(k.ty.ui)
-                                .color(k.c.text_muted)
-                                .wrap(),
-                        ),
-                ),
-        );
-    }
-    let accessibility = haste_core::platform::macos::accessibility_trusted();
-    list = list.child(
-        text(if accessibility {
-            "Accessibility is granted. Screen Recording is optional: it adds window titles and agent screenshots."
-        } else {
-            "Grant Accessibility only; Haste watches and edits focused fields through it. Screen Recording is optional for window titles and agent screenshots."
+    let grants = s.grants();
+    let grant = |anchor: &'static str, label: &str| {
+        p.button(label, move |s| {
+            if !s.preview {
+                macos::request_permission(anchor);
+            }
         })
-        .font(k.ty.ui)
-        .color(k.c.text_muted)
-        .wrap(),
-    );
-    for (name, granted, setting) in haste_core::platform::macos::permissions() {
-        let anchor = match name {
-            "Accessibility" => "accessibility",
-            _ => "screen",
-        };
-        let optional = name == "Screen Recording";
-        let dot = el()
-            .w(8.0)
-            .h(8.0)
-            .radius(4.0)
-            .fill(if granted {
-                Color::srgb(0x75cc98)
-            } else if optional {
-                k.c.text_muted
-            } else {
-                k.c.danger.fg
-            });
-        let detail = if granted {
-            format!("Granted · {setting}")
-        } else if optional {
-            format!("Optional · {setting}")
+    };
+    let control = |anchor, granted| {
+        if granted {
+            p.value("Granted")
         } else {
-            format!("Required · {setting}")
-        };
-        list = list.child(p.row(
-            dot,
-            name,
-            &detail,
-            p.button("Open Settings", move |_: &mut SettingsState| {
-                haste_core::platform::macos::request_permission(anchor);
-            }),
-        ));
-    }
-    list
+            grant(anchor, "Open Settings")
+        }
+    };
+    let microphone = match grants.microphone {
+        MicrophoneStatus::NotDetermined => grant("microphone", "Allow microphone"),
+        MicrophoneStatus::Restricted => p.value("Restricted"),
+        status => control("microphone", status == MicrophoneStatus::Authorized),
+    };
+    p.section(
+        "macOS permissions",
+        p.group(
+            "mac-permissions",
+            [
+                p.item(
+                    &HAND,
+                    "Accessibility",
+                    "Use global shortcuts, dictate into fields and control apps.",
+                    control("accessibility", grants.accessibility),
+                ),
+                p.item(
+                    &MIC,
+                    "Microphone",
+                    match grants.microphone {
+                        MicrophoneStatus::Denied => "Access denied. Switch it on to use voice commands and dictation.",
+                        MicrophoneStatus::Restricted => "Check Screen Time or ask your administrator to allow microphone access.",
+                        _ => "Transcribe your speech on this Mac.",
+                    },
+                    microphone,
+                ),
+                p.item(
+                    &icons::SHIELD,
+                    "Screen Recording",
+                    "Optional. Read window titles and take screenshots for tasks.",
+                    control("screen", grants.screen),
+                ),
+            ],
+        ),
+    )
 }
 
 pub(super) fn onboarding(s: &SettingsState, p: Paint) -> El {
     let k = p.k;
-    let ready = s.speech_model.installed && s.speech_error.is_none();
+    let ready = s.speech_model.installed && s.speech_error.is_none() && !s.needs_permissions();
     let heading = if ready { "Your voice is ready" } else { "Set up your voice" };
     let content = col().w_full().max_w(640.0).px(24.0).gap(24.0).py(32.0)
         .child(wordmark(s, k, 32.0))
@@ -1238,7 +1323,13 @@ pub(super) fn onboarding(s: &SettingsState, p: Paint) -> El {
             .child(speech(s, p))
             .child(text(shortcut_hint(&s.settings)).font(k.ty.ui).color(k.c.text_accent).wrap()));
     #[cfg(target_os = "macos")]
-    let content = content.child(p.section("macOS permissions", mac_permissions(s, p)));
+    let content = if s.preview { content } else { content.child(mac_permissions(s, p)) };
+    #[cfg(windows)]
+    let content = if s.needs_permissions() {
+        content.child(voice_card(s, p))
+    } else {
+        content
+    };
     let mut content = content.child(
         col().gap(10.0)
             .child(text("Connect a provider (optional)").role("heading")
@@ -1259,8 +1350,8 @@ pub(super) fn onboarding(s: &SettingsState, p: Paint) -> El {
             .variant(ButtonVariant::Contrast)
             .on_press(|s: &mut SettingsState| {
                 s.settings.first_run_complete = true;
-                s.navigate(Tab::General);
                 s.save();
+                s.navigate(Tab::Home);
             })
             .build(k),
         ),

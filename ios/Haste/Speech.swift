@@ -1,0 +1,292 @@
+import AVFAudio
+import Combine
+import os
+import Speech
+
+/// Each capture owns its permission callbacks, audio tap and recognition task.
+@MainActor
+final class Speech: ObservableObject {
+    struct Transcription {
+        let text: String
+        let send: Bool
+    }
+
+    // Final text is an event, not a value to replay on a layout or scene change.
+    let completed = PassthroughSubject<Transcription, Never>()
+    @Published private(set) var sendOnStop = false
+    @Published private(set) var listening = false
+    @Published private(set) var finalizing = false
+    @Published private(set) var transcript = ""
+    @Published private(set) var level = 0.0
+    @Published private(set) var error: String?
+    private(set) var bands = SIMD32<Float>.zero
+
+    private lazy var recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en_US"))
+    private(set) var meteringOnly = false
+    private var heardInput = false
+    private var microphone: Microphone?
+    #if targetEnvironment(simulator) && canImport(HasteVoice)
+    private var localVoice: SimulatorVoice?
+    #endif
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var recognition: SFSpeechRecognitionTask?
+    private var interruption: AnyCancellable?
+    private var timeout: Task<Void, Never>?
+    private var deadline: ContinuousClock.Instant?
+    private var generation = 0
+    private let endedInput = OSAllocatedUnfairLock(initialState: 0)
+
+    private var localSpeechAvailable: Bool {
+        guard let recognizer else { return false }
+        return recognizer.supportsOnDeviceRecognition && recognizer.isAvailable
+    }
+
+    // A system sheet can interrupt a touch. Ask after the first tap instead
+    // of showing a sheet between touch-down and release.
+    func needsPermission(test: Bool) -> Bool {
+        if AVAudioApplication.shared.recordPermission != .granted { return true }
+        #if targetEnvironment(simulator) && canImport(HasteVoice)
+        return false
+        #else
+        return !test && SFSpeechRecognizer.authorizationStatus() != .authorized
+        #endif
+    }
+
+    func start(test: Bool, prepareOnly: Bool = false, sendOnStop: Bool = false) {
+        guard !listening, !finalizing else { return }
+        generation += 1
+        let id = generation
+        self.sendOnStop = sendOnStop && !test && !prepareOnly
+        error = nil
+        transcript = ""
+        heardInput = false
+        meteringOnly = test
+        listening = true
+        Task {
+            let microphone = await AVAudioApplication.requestRecordPermission()
+            guard id == generation else { return }
+            guard microphone else {
+                finish("Allow microphone access for Haste in Settings → Privacy & Security → Microphone.")
+                return
+            }
+            #if !(targetEnvironment(simulator) && canImport(HasteVoice))
+            if !test {
+                if localSpeechAvailable {
+                    let permission = await withCheckedContinuation { continuation in
+                        SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+                    }
+                    guard id == generation else { return }
+                    guard permission == .authorized else {
+                        finish("Allow speech recognition in Settings, or type your command.")
+                        return
+                    }
+                } else {
+                    #if targetEnvironment(simulator)
+                    meteringOnly = true
+                    requireReview()
+                    error = Self.meterNotice
+                    #else
+                    finish("On-device English speech is unavailable. Type your command instead.")
+                    return
+                    #endif
+                }
+            }
+            #endif
+            guard !prepareOnly else {
+                finish("Microphone ready. Tap or hold the pill to start.")
+                return
+            }
+            record(id: id)
+        }
+    }
+
+    #if targetEnvironment(simulator)
+    private static let meterNotice = "Microphone only. Local speech is unavailable in Simulator. Type to send a command."
+    #endif
+
+    private func record(id: Int) {
+        let microphone = Microphone()
+        self.microphone = microphone
+        interruption = NotificationCenter.default.publisher(for: AVAudioSession.didBecomeInactiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self, id == self.generation,
+                      let context = notification.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext,
+                      context.source == .system else { return }
+                self.finish("Recording interrupted. Please try again.")
+            }
+        let consume: (AVAudioPCMBuffer) -> Void
+        #if targetEnvironment(simulator) && canImport(HasteVoice)
+        let voice = meteringOnly ? nil : SimulatorVoice()
+        localVoice = voice
+        consume = { voice?.append($0) }
+        limit(id: id, seconds: SimulatorVoice.seconds)
+        #else
+        if !meteringOnly, let recognizer {
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.requiresOnDeviceRecognition = true
+            request.shouldReportPartialResults = true
+            request.contextualStrings = ["Brave", "Spotify", "Apple Music"]
+            self.request = request
+            recognize(request, using: recognizer, id: id)
+        } else {
+            limit(id: id)
+        }
+        consume = { [weak request] in request?.append($0) }
+        #endif
+        microphone.start(consume: consume, meter: { [weak self] reading in
+            guard let self, id == self.generation, self.listening else { return }
+            self.bands = reading.bands
+            self.level = Double(reading.amplitude)
+            if reading.amplitude > 0.01 { self.heardInput = true }
+        }, failed: { [weak self] message in
+            guard let self, id == self.generation else { return }
+            self.finish(message)
+        })
+    }
+
+    // A capture can lose permission to send, but never regain it on reconnect.
+    func requireReview() {
+        if sendOnStop { sendOnStop = false }
+    }
+
+    func interrupt() {
+        // A permission sheet can deactivate the scene before audio starts.
+        if microphone != nil || finalizing { cancel() } else { requireReview() }
+    }
+
+    private var expired: Bool { deadline.map { ContinuousClock.now >= $0 } ?? false }
+
+    private func limit(id: Int, seconds: Int = 30) {
+        timeout?.cancel()
+        let until = ContinuousClock.now.advanced(by: .seconds(seconds))
+        deadline = until
+        timeout = Task { [weak self] in
+            do { try await Task.sleep(until: until, clock: .continuous) } catch { return }
+            guard let self, !Task.isCancelled, id == self.generation else { return }
+            if self.finalizing {
+                self.finish("Speech recognition timed out. Try again or type.")
+            } else {
+                self.requireReview()
+                self.stop()
+            }
+        }
+    }
+
+    private func recognize(_ request: SFSpeechAudioBufferRecognitionRequest,
+                           using recognizer: SFSpeechRecognizer, id: Int) {
+        recognition = recognizer.recognitionTask(with: request) { [weak self, endedInput] result, failure in
+            let words = result?.bestTranscription.formattedString
+            let done = result?.isFinal == true
+            // Check at callback time: an unsolicited final queued before release
+            // must not turn into a user-requested final on the main actor.
+            let requested = done && endedInput.withLock { $0 == id }
+            Task { @MainActor in
+                guard let self, id == self.generation, !self.meteringOnly else { return }
+                if let words { self.transcript = words }
+                #if targetEnvironment(simulator)
+                // Some runtimes report an installed model but fail to load it.
+                // The recognition service doesn't own the microphone.
+                if self.listening, self.transcript.isEmpty, failure != nil || done {
+                    self.meteringOnly = true
+                    self.recognition = nil
+                    self.request = nil
+                    self.error = Self.meterNotice
+                    self.requireReview()
+                    self.limit(id: id)
+                    return
+                }
+                #endif
+                if failure != nil {
+                    self.finish("Couldn’t finish recognizing speech. Try again or type.")
+                } else if done, let words {
+                    self.complete(words, requested: requested)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        guard listening else { return }
+        guard microphone != nil else { return finish() }
+        if meteringOnly {
+            #if targetEnvironment(simulator)
+            let silence = "No sound detected. In Simulator, choose Device → Sound → Sound Input → System."
+            #else
+            let silence = "No sound detected. Check your microphone input."
+            #endif
+            let result = heardInput ? "Microphone input detected." : silence
+            return finish(error.map { "\(result) \($0)" } ?? result)
+        }
+        if expired { requireReview() }
+        finalizing = true
+        listening = false
+        let id = generation
+        #if targetEnvironment(simulator) && canImport(HasteVoice)
+        guard let voice = localVoice, heardInput else { return finish("No sound detected. Check Simulator’s Sound Input.") }
+        limit(id: id)
+        endAudio { [weak self] in
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let text = try? voice.transcribe()
+                await self?.completeLocal(text, id: id)
+            }
+        }
+        #else
+        endAudio()
+        limit(id: id, seconds: 3)
+        #endif
+    }
+
+    #if targetEnvironment(simulator) && canImport(HasteVoice)
+    private func completeLocal(_ text: String?, id: Int) {
+        guard id == generation else { return }
+        guard let text else { return finish("Couldn’t run Haste Voice. Check the Simulator model.") }
+        complete(text, requested: true)
+    }
+    #endif
+
+    private func complete(_ text: String, requested: Bool) {
+        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard heardInput, !words.isEmpty else { return finish("No speech recognized. Try again or type.") }
+        let send = requested && finalizing && sendOnStop && !expired
+        finish()
+        completed.send(Transcription(text: words, send: send))
+    }
+
+    func cancel() {
+        finish()
+    }
+
+    private func endAudio(then completion: @escaping () -> Void = {}) {
+        microphone?.stop { [request, endedInput, generation] in
+            if let request {
+                endedInput.withLock { $0 = generation }
+                request.endAudio()
+            }
+            completion()
+        }
+        microphone = nil
+        request = nil
+        #if targetEnvironment(simulator) && canImport(HasteVoice)
+        localVoice = nil
+        #endif
+        bands = .zero
+        level = 0
+    }
+
+    private func finish(_ message: String? = nil) {
+        generation += 1
+        timeout?.cancel()
+        timeout = nil
+        deadline = nil
+        interruption = nil
+        requireReview()
+        endAudio()
+        recognition?.cancel()
+        recognition = nil
+        error = message
+        listening = false
+        finalizing = false
+        transcript = ""
+    }
+}

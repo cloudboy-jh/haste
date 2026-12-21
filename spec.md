@@ -46,10 +46,20 @@ Coding agents work in your repository and terminal. Haste handles the work aroun
 
 ## Why separate from Compi
 
-- **Form factor.** Compi is a multi-pane developer workspace. Haste is a tiny tray app plus a floating pill and a dedicated settings window.
+- **Form factor.** Compi is a multi-pane developer workspace. Haste runs in the background with a floating pill, quick tray controls and a desktop window.
 - **No Compi bloat.** Voice, global hotkeys and overlay chrome stay out of Compi's daemon, protocol and installer.
 - **Fast Rune app.** Built cleanly on Rune without rewriting Compi.
 - **Separate process, Compi as a target.** Haste is its own app and process, not a mode inside Compi. It controls Compi as one of its dev surfaces through Compi's daemon rather than by clicking Compi's UI, and it can send task results and artifacts directly to a Compi session.
+
+## Haste for iPhone (development)
+
+The phone is another way to use Haste across apps, not a Compi client or a switch for the desktop microphone. The user chooses a computer, speaks or types and sees the response. The desktop owns execution, permissions and approvals.
+
+[Haste for iPhone](docs/haste-remote-ios.md) pairs one iPhone with one Mac. Test the microphone before pairing. Tap or hold the Mercury pill to reveal the voice matrix. Stopping sends the final transcript unless review is enabled or a draft is open. Typed requests and examples always require Send. Unfold Duo to see the computer sidebar.
+
+The paired phone uses desktop Haste’s greetings, microphone checks and Discover without sign-in. It can request a background tab in an authorized Brave window. **Remote controls** adds running apps, window layout, displays, Haste task status and playback. **Desktop intelligence** separately enables questions through the Mac’s provider and new desktop tasks. Phone follow-ups have their own three-exchange, three-minute memory. General questions receive no desktop context or tools. Broader tasks require explicit approval on the Mac before accessing context, planning or acting, in addition to normal desktop permissions.
+
+Build with the **iOS 27.1 SDK or later**. Standard iPhone and both iPhone Duo layouts are required from Phase 1. Folding must preserve the draft and request without repeating the action. Test primarily in Simulator against a real desktop, then verify voice and pairing on hardware.
 
 ## User experience
 
@@ -73,7 +83,7 @@ The goal is very low friction: install once, sign in once, then hold and talk.
    - Starts local microphone capture and streaming recognition. Each column lights up with a band of speech frequencies. Show partial words only when selected in Appearance.
 4. You let go (or, after a double-tap lock, press again).
 5. Command first (default) skips editor inspection, even when typing. Dictation only inserts into a verified editable field. Optional Smart mode checks the field to choose between dictation and a command. Silence closes the pill without taking action.
-6. Haste handles app requests, window placement, explicit playback and speaker controls, its own Settings, navigation and tab lookup locally. Ambiguous commands ask for clarification. Complex tasks can use the model with the transcript and available context. A launch that may take focus is refused before starting the app.
+6. Haste handles app requests, window placement, explicit playback and speaker controls, its own Settings, navigation and tab lookup locally. Familiar commands run directly. Haste interprets paraphrases on-device without a sign-in. “This window” and “that app” refer to the window at shortcut press, never a window behind Haste. “Other monitor” is relative to the window being moved. Ambiguous commands ask for clarification. Complex tasks can use the model with the transcript and available context. A launch that may take focus is refused before starting the app.
 7. The agent calls the model and runs actions until verified complete, preferring direct control (browser via CDP, Compi via Compi's daemon) and falling back to Cua Driver background tools.
    - When the task ends, History keeps the attempted steps, timing, and available artifacts, even on cancellation. Copy or send results to Compi from History.
    - Simple actions and dictation confirm briefly. While tasks run, the pill stays visible with a task count. The list opens on the roomier side. Dictation can run alongside tasks.
@@ -101,7 +111,7 @@ Some loop ideas below are borrowed from [Freefall](https://github.com/walidboula
 ## Hard constraints
 
 - **Never take the user's real mouse, keyboard or focus.** All GUI automation goes through background tools (`cua-driver mcp`, CDP, Compi daemon). Never use `SendInput`, `SendKeys`, `SetCursorPos`, `SetForegroundWindow`, or Cua Driver foreground delivery.
-- **On-device speech only.** Mic audio never leaves the machine; local transcription via `cpal` + `transcribe-cpp` (no cloud audio uploads, no Hex requirement).
+- **On-device speech only.** Audio stays on the recording device. Desktop uses `cpal` + `transcribe-cpp` without Hex. The iPhone app transcribes locally and sends only submitted text to the paired computer. No cloud audio uploads.
 - **Don't rebuild Compi.** No terminal multiplexer, worktree manager, git/diff viewer, or agent login/updater matrix.
 - **Stay a separate app from Compi.** Separate process; Compi is a target surface via its daemon.
 
@@ -194,15 +204,15 @@ The original holographic hare in `assets/app-icon/` is Haste's application artwo
 
 ### 3. System tray icon & menu
 
-- Use the original hare artwork in the Windows title bar, taskbar, executable and tray. On macOS, the menu bar uses the monochrome hare template and opens a dropdown on click.
-- Quick menu: current status, **Open Settings**, **History & Artifacts**, **Always show pill**, and **Quit Haste**. On macOS the top item is the full-color app icon + **Open Haste…**, which opens Settings.
+- The full-color hare identifies Haste in the Dock, taskbar and app switcher. The menu bar and notification area use a monochrome hare that follows the system theme.
+- Click the hare to see voice and task status, fix permissions, choose a microphone, switch Voice Isolation and Always show pill, pause or resume voice, open recent activity or Settings, or quit. Click the header to open Home. Escape, another click on the hare or a click outside closes the panel.
 
-### 4. Dedicated Settings window
+### 4. Desktop window
 
-Two-column window with the hare and Haste wordmark above navigation, grouped settings rows, and Quit and Version in the footer.
+Opening Haste shows Home after setup. Home shows voice readiness, current tasks, recent commands, retained dictation word counts, microphone and connected devices where available. History and Settings are in the sidebar. Closing the window leaves shortcuts and tasks running. Pause Haste stops voice input without cancelling tasks; Quit ends the app.
 
 1. **General** — status, shortcuts, Command first or Smart behavior, Hold or Tap activation and launch at login.
-2. **Dictation and Sound** — Haste Voice, model location, microphone selection, text style, vocabulary and cues.
+2. **Dictation and Sound** — Haste Voice, model location, microphone selection, text style, vocabulary and cues. Voice Isolation is on by default. It favors foreground speech and adapts to room noise on the device. The pill and live transcription use the filtered audio without waiting to identify a speaker. Equally loud voices can still mix. Compare records four seconds and plays the original, then the filtered version. Neither recording is saved.
 3. **Appearance** — preview microphone response, choose voice matrix, matrix with live text or live text alone, pin or reset the pill, toggle the pointer, holographic effects and reduced motion.
 4. **Intelligence, Automation and Skills** — optional providers, Haste Tabs pairing, debugging connection, projects and saved commands.
 5. **Privacy & Safety, History and Profile** — approval policy, exclusions, tasks, artifacts and local diagnostics.
@@ -211,6 +221,7 @@ Two-column window with the hare and Haste wordmark above navigation, grouped set
 
 The main Rune window opens with the same hare and Haste wordmark as Settings.
 1. Haste Voice shows the local model source or offers Download model and Locate model. Audio stays on-device. Show the configured shortcuts and macOS permissions where applicable.
+   - Guide macOS permissions beside System Settings. Offer the responsible app for drag-and-drop where supported. Dismiss on grant. Offer repair from the idle pill if access is missing. Losing shortcut access discards unsent speech, not running tasks.
 2. Optional provider sign-in explains what may leave the device. Offer ChatGPT or OpenRouter, including API key entry. The browser directs users back to Haste for connection status or retry; receiving a code alone does not prove sign-in.
 3. Continue when ready or finish setup later.
 

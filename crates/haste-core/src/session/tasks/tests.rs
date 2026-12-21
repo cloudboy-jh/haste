@@ -31,6 +31,8 @@ fn attach(tasks: &mut Tasks, transcript: &str) -> Worker {
         cancel: cancel.clone(),
         events: rx,
         approval: None,
+        #[cfg(target_os = "macos")]
+        phone: None,
         state: PillState::Thinking,
     });
     tasks.selected = Some(id);
@@ -47,6 +49,284 @@ fn prompt(tasks: &mut Tasks, run: u64, action: &str) -> (u64, oneshot::Receiver<
     tasks.ask(run, action.into(), respond);
     let id = tasks.live.iter().find(|t| t.run == run).unwrap().id;
     (id, decision)
+}
+
+#[cfg(target_os = "macos")]
+mod iphone {
+    use super::*;
+    use futures_util::FutureExt;
+
+    struct Client {
+        cancel: CancellationToken,
+        approval: watch::Receiver<bool>,
+        result: oneshot::Receiver<Result<String, String>>,
+    }
+
+    fn request(text: &str) -> (RemoteTask, Client) {
+        let (approval, pending) = watch::channel(false);
+        let (result, reply) = oneshot::channel();
+        let cancel = CancellationToken::new();
+        (
+            RemoteTask {
+                text: text.into(),
+                cancel: cancel.clone(),
+                approval,
+                result,
+            },
+            Client {
+                cancel,
+                approval: pending,
+                result: reply,
+            },
+        )
+    }
+
+    fn desktop() -> (Session, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("{}.jsonl", HistoryEntry::new_id()));
+        let session = session(Arc::new(Display::default()), HistoryStore::at(&path));
+        (session, path)
+    }
+
+    async fn next(s: &mut Session) -> Option<PillState> {
+        let (run, event) = tokio::time::timeout(Duration::from_secs(3), s.tasks.next(&s.deps))
+            .await
+            .unwrap();
+        s.tasks.event(run, event, &s.deps)
+    }
+
+    #[test]
+    fn both_microphones_give_the_same_local_responses() {
+        let overlay = Arc::new(Display::default());
+        let mut s = session(overlay.clone(), HistoryStore::default_store());
+        let mut phone = PhoneConversation::default();
+        for spoken in [
+            "Hello.",
+            "Can you hear me?",
+            "Who are you?",
+            "What can you do?",
+        ] {
+            assert!(s.route_speech(spoken.into()).is_none());
+            let intent = phone.classify(spoken, &s.deps.model);
+            let states = overlay.states.lock().unwrap();
+            match (states.last(), intent) {
+                (Some(PillState::Reply { text }), PhoneIntent::Reply(reply)) => {
+                    assert_eq!(text, &reply)
+                }
+                (Some(PillState::Discover), PhoneIntent::Discover) => {}
+                other => panic!("different responses to {spoken}: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_phone_cannot_answer_an_armed_prompt_or_bypass_the_task_limit() {
+        let (mut s, path) = desktop();
+        let worker = attach(&mut s.tasks, "local");
+        let (id, mut decision) = prompt(&mut s.tasks, 1, "Publish?");
+        s.command(SteerTask(id));
+        s.deps.settings.write().unwrap().max_tasks = 2;
+        let (task, client) = request("yes");
+        s.command(Remote(task));
+        assert!(*client.approval.borrow());
+        assert!(s.tasks.views()[0].selected);
+        assert_eq!(
+            s.tasks.take_reply(),
+            Some(Reply {
+                id,
+                answering: true,
+            })
+        );
+        assert!(matches!(
+            decision.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let (extra, rejected) = request("stop");
+        s.command(Remote(extra));
+        assert!(rejected.result.await.unwrap().is_err());
+        assert!(!*rejected.approval.borrow());
+        client.cancel.cancel();
+        assert!(next(&mut s).await.is_none());
+        assert!(client.result.await.unwrap().is_err());
+        assert!(!*client.approval.borrow());
+        assert!(!worker.cancel.is_cancelled());
+        s.command(Decide(id, true));
+        assert_eq!(decision.await, Ok(true));
+        let history = s.deps.history.list();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, "cancelled");
+        assert!(history[0].model.is_empty() && history[0].target_window.is_empty());
+    }
+
+    #[tokio::test]
+    async fn approval_is_per_request_and_never_substitutes_for_tool_approval() {
+        let (mut s, path) = desktop();
+        let text = "Close the last two tabs in Brave";
+        let (request, client) = request(text);
+        s.tasks.remote(&s.deps, &s.updates, request, |_| {
+            Ok(WindowContext::unknown())
+        });
+        let view = s.tasks.views().pop().unwrap();
+        let prompt = view.approval.unwrap();
+        assert!(prompt.contains("iPhone") && prompt.contains(text));
+        s.command(Approve(true));
+        assert!(s.tasks.next(&s.deps).now_or_never().is_none());
+        assert!(*client.approval.borrow());
+        s.command(Decide(view.id, true));
+        assert!(!*client.approval.borrow());
+        assert!(next(&mut s).await.is_none());
+        let tool = s.tasks.views().pop().unwrap();
+        assert_ne!(view.id, tool.id);
+        assert!(tool.approval.unwrap().contains("last 2 tabs"));
+        s.command(Decide(view.id, true));
+        assert!(*client.approval.borrow());
+        client.cancel.cancel();
+        assert!(matches!(next(&mut s).await, Some(PillState::Cancelled)));
+        assert!(!*client.approval.borrow());
+        assert!(client.result.await.unwrap().is_err());
+        let history = s.deps.history.list();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(history[0].model, "Haste Direct");
+        assert!(history[0].first_action_ms.is_none());
+    }
+
+    #[tokio::test]
+    async fn revocation_interrupts_an_active_planner_without_stopping_the_mac_task() {
+        use crate::agent::model::{ChatMessage, ChatStream, ToolSpec};
+        use futures_util::future::BoxFuture;
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct Waiting(Notify);
+        impl ModelClient for Waiting {
+            fn model_id(&self) -> &str {
+                "waiting"
+            }
+
+            fn chat_stream(
+                &self,
+                messages: Vec<ChatMessage>,
+                tools: Vec<ToolSpec>,
+            ) -> BoxFuture<'_, Result<ChatStream>> {
+                assert!(!tools.is_empty());
+                assert!(messages[1]
+                    .content
+                    .as_deref()
+                    .unwrap()
+                    .contains("publish changes"));
+                self.0.notify_one();
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let (mut s, path) = desktop();
+        let worker = attach(&mut s.tasks, "local");
+        let model = Arc::new(Waiting::default());
+        *s.deps.model.write().unwrap() = Some(model.clone());
+        let (task, client) = request("publish changes");
+        s.tasks
+            .remote(&s.deps, &s.updates, task, |_| Ok(WindowContext::unknown()));
+        let id = s.tasks.views()[1].id;
+        s.command(Decide(id, true));
+        let event = tokio::time::timeout(Duration::from_secs(3), async {
+            let (event, _) = tokio::join!(s.tasks.next(&s.deps), async {
+                model.0.notified().await;
+                client.cancel.cancel();
+            });
+            event
+        })
+        .await
+        .unwrap();
+        let (run, event) = event;
+        assert!(matches!(
+            event,
+            RunEvent::Finished {
+                outcome: RunOutcome::Cancelled,
+                ..
+            }
+        ));
+        s.tasks.event(run, event, &s.deps);
+        assert!(client.result.await.unwrap().is_err());
+        assert!(!worker.cancel.is_cancelled());
+        let history = s.deps.history.list();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(history[0].model, "waiting");
+        assert_eq!(history[0].status, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn denial_skips_context_and_approval_checks_current_exclusions_before_planning() {
+        let (mut s, path) = desktop();
+        for yes in [false, true] {
+            let (task, client) = request("Review the report");
+            s.tasks.remote(&s.deps, &s.updates, task, |excluded| {
+                assert!(excluded.iter().any(|a| a == "private-app"));
+                Err(Error::new("secret window name"))
+            });
+            let id = s.tasks.views()[0].id;
+            if yes {
+                s.deps.settings.write().unwrap().excluded_apps = vec!["private-app".into()];
+            }
+            s.command(Decide(id, yes));
+            let terminal = next(&mut s).await;
+            if yes {
+                assert!(matches!(
+                    terminal,
+                    Some(PillState::Error { message }) if message.contains("allowed app")
+                ));
+            } else {
+                assert!(matches!(terminal, Some(PillState::Cancelled)));
+            }
+            assert!(!client.result.await.unwrap().unwrap_err().contains("secret"));
+            assert!(!*client.approval.borrow());
+        }
+        let history = s.deps.history.list();
+        std::fs::remove_file(path).unwrap();
+        assert!(history
+            .iter()
+            .all(|entry| entry.model.is_empty() && entry.target_window.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn completion_never_forwards_clipboard_model_output_or_partial_failure_details() {
+        for text in ["Read my clipboard", "Review the report"] {
+            for success in [false, true] {
+                let (mut s, path) = desktop();
+                let (task, client) = request(text);
+                s.command(Remote(task));
+                let run = s.tasks.live[0].run;
+                let outcome = if success {
+                    RunOutcome::Done {
+                        summary: "private desktop text".into(),
+                        artifacts: DevArtifacts::default(),
+                    }
+                } else {
+                    RunOutcome::Error {
+                        message: "secret file path".into(),
+                    }
+                };
+                s.tasks.event(
+                    run,
+                    RunEvent::Finished {
+                        outcome,
+                        steps: vec!["private step".into()],
+                        first_action: Some(Instant::now()),
+                    },
+                    &s.deps,
+                );
+                std::fs::remove_file(path).unwrap();
+                if success {
+                    assert_eq!(
+                        client.result.await.unwrap().unwrap(),
+                        "Completed on your Mac."
+                    );
+                } else {
+                    assert!(client.result.await.is_err());
+                }
+                assert!(!*client.approval.borrow());
+            }
+        }
+    }
 }
 
 #[test]
@@ -168,11 +448,17 @@ fn pause_and_stop_are_individual_but_kill_denies_all_waiting_approvals() {
 }
 
 #[derive(Default)]
-struct Display(Mutex<Vec<PillState>>);
+struct Display {
+    states: Mutex<Vec<PillState>>,
+    history_changes: Mutex<usize>,
+}
 
 impl Overlay for Display {
     fn set(&self, state: PillState) {
-        self.0.lock().unwrap().push(state);
+        self.states.lock().unwrap().push(state);
+    }
+    fn history_changed(&self) {
+        *self.history_changes.lock().unwrap() += 1;
     }
     fn cursor_to(&self, _: i64, _: i64) {
         panic!("background cursor escaped");
@@ -194,6 +480,8 @@ fn session(overlay: Arc<Display>, history: HistoryStore) -> Session {
     Session {
         deps,
         mic: mic::Mic::default(),
+        voice_paused: false,
+        preview: None,
         tasks: Tasks::default(),
         answers: Default::default(),
         updates: mpsc::unbounded_channel().0,
@@ -202,28 +490,156 @@ fn session(overlay: Arc<Display>, history: HistoryStore) -> Session {
 }
 
 #[test]
+fn voice_setup_cannot_take_the_microphone_from_a_pending_approval() {
+    let overlay = Arc::new(Display::default());
+    let mut s = session(overlay.clone(), HistoryStore::default_store());
+    let worker = attach(&mut s.tasks, "Review");
+    let (_, mut answer) = prompt(&mut s.tasks, 1, "Post?");
+    for mode in [MicrophoneMode::Level, MicrophoneMode::Compare] {
+        let (done, mut result) = oneshot::channel();
+        s.command(TestMicrophone(mode, done));
+        assert!(result.try_recv().unwrap().is_err());
+    }
+    assert!(overlay.states.lock().unwrap().is_empty());
+    assert!(!worker.cancel.is_cancelled());
+    assert!(matches!(
+        answer.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+}
+
+#[test]
+fn pausing_stops_preview_and_refuses_both_microphone_tests() {
+    let overlay = Arc::new(Display::default());
+    let mut s = session(overlay.clone(), HistoryStore::default_store());
+    let (stop, stopped) = std::sync::mpsc::channel();
+    s.preview = Some(mic_test::MicTest {
+        levels: mpsc::channel(2).1,
+        _stop: stop,
+    });
+    s.command(PauseVoice(true));
+    assert_eq!(
+        stopped.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+    for mode in [MicrophoneMode::Level, MicrophoneMode::Compare] {
+        let (done, mut result) = oneshot::channel();
+        s.command(TestMicrophone(mode, done));
+        assert!(result
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .message
+            .contains("Resume Haste"));
+    }
+    assert!(matches!(
+        overlay.states.lock().unwrap().as_slice(),
+        [PillState::Idle]
+    ));
+}
+
+#[test]
+fn pause_drops_hands_free_speech_but_keeps_approvals_controls_and_kill() {
+    let path = std::env::temp_dir().join(format!("{}.jsonl", HistoryEntry::new_id()));
+    let overlay = Arc::new(Display::default());
+    let mut s = session(overlay.clone(), HistoryStore::at(&path));
+    s.deps.settings.write().unwrap().tap_to_talk = true;
+    let worker = attach(&mut s.tasks, "Review");
+    let (id, mut decision) = prompt(&mut s.tasks, 1, "Post?");
+    s.command(SteerTask(id));
+    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+    // A normal chord discard here would keep the hands-free recording alive.
+    s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    assert!(s.mic.listening());
+    s.command(PauseVoice(true));
+    assert!(!s.mic.owns_pill());
+    assert!(s.mic.deadline().is_none());
+    assert!(matches!(
+        overlay.states.lock().unwrap().last(),
+        Some(PillState::NeedsApproval { .. })
+    ));
+    for key in [Talk::Smart, Talk::Agent, Talk::Dictation] {
+        s.hotkey(HotkeyEvent::Down(key), None);
+        s.hotkey(HotkeyEvent::Up(key), None);
+        s.hotkey(HotkeyEvent::SoloDown(key), None);
+        assert!(!s.mic.owns_pill());
+    }
+    s.hotkey(HotkeyEvent::PasteLast, None);
+    assert!(!s.mic.owns_pill() && !path.exists());
+    assert!(!worker.cancel.is_cancelled());
+    s.command(Decide(id, true));
+    assert_eq!(decision.try_recv(), Ok(true));
+    let (_, mut next) = prompt(&mut s.tasks, 1, "Send?");
+    s.hotkey(HotkeyEvent::Kill, None);
+    assert!(worker.cancel.is_cancelled());
+    assert_eq!(next.try_recv(), Ok(false));
+}
+
+#[test]
+fn pause_preserves_submitted_voice_and_resume_accepts_a_fresh_press() {
+    let mut s = session(Arc::new(Display::default()), HistoryStore::default_store());
+    s.deps.settings.write().unwrap().tap_to_talk = false;
+    let _worker = attach(&mut s.tasks, "Review");
+    let (id, mut decision) = prompt(&mut s.tasks, 1, "Post?");
+    s.command(SteerTask(id));
+    let reply = s.tasks.armed.unwrap();
+    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+    s.command(PauseVoice(true));
+    assert!(s.mic.owns_pill() && !s.mic.listening());
+    s.input(mic::Input::Final(Ok((
+        mic::Route::Reply(reply),
+        StopOutcome::Transcript("yes".into()),
+    ))));
+    assert_eq!(decision.try_recv(), Ok(true));
+    s.command(SteerTask(id));
+    s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    s.command(PauseVoice(false));
+    s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+    assert!(!s.mic.busy());
+    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    assert!(s.mic.listening());
+}
+
+#[test]
 fn casual_speech_needs_neither_provider_nor_task_slot() {
     let overlay = Arc::new(Display::default());
     let mut s = session(overlay.clone(), HistoryStore::default_store());
     for phrase in ["Hi!", "Testing.", "What can you do?"] {
-        s.start(phrase.into(), WindowContext::unknown(), Instant::now(), None);
+        s.start(
+            phrase.into(),
+            WindowContext::unknown(),
+            Instant::now(),
+            None,
+        );
     }
     assert!(s.tasks.is_empty() && !s.answers.busy());
     assert!(matches!(
-        overlay.0.lock().unwrap().as_slice(),
-        [PillState::Reply { .. }, PillState::Reply { .. }, PillState::Discover]
+        overlay.states.lock().unwrap().as_slice(),
+        [
+            PillState::Reply { .. },
+            PillState::Reply { .. },
+            PillState::Discover
+        ]
     ));
 
     let worker = attach(&mut s.tasks, "Review page");
     let (_, mut decision) = prompt(&mut s.tasks, 1, "Send?");
     s.route_speech("What are you doing?".into());
     assert!(matches!(
-        overlay.0.lock().unwrap().last(),
+        overlay.states.lock().unwrap().last(),
         Some(PillState::Answer { text }) if text.contains("Review page") && text.contains("approval")
     ));
-    assert!(matches!(decision.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    assert!(matches!(
+        decision.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
     assert!(!worker.cancel.is_cancelled());
-    assert_eq!(s.route_speech("Hi, open Spotify".into()).as_deref(), Some("open Spotify"));
+    assert_eq!(
+        s.route_speech("Hi, open Spotify".into()).as_deref(),
+        Some("open Spotify")
+    );
 }
 
 #[tokio::test]
@@ -267,14 +683,17 @@ async fn follow_ups_share_answers_but_not_tools_window_context_or_other_provider
         let state = s.answers.finish(turn, &s.deps);
         s.respond(state);
         assert!(matches!(
-            overlay.0.lock().unwrap().last(),
+            overlay.states.lock().unwrap().last(),
             Some(PillState::Answer { text }) if text == "Rust checks ownership."
         ));
     }
     {
         let calls = first.0.lock().unwrap();
         let history: Vec<_> = calls[1][1..].iter().map(|m| m.content.as_deref()).collect();
-        assert_eq!(history, [Some(question), Some("Rust checks ownership."), Some("Why?")]);
+        assert_eq!(
+            history,
+            [Some(question), Some("Rust checks ownership."), Some("Why?")]
+        );
     }
     let second = Arc::new(Provider::default());
     *s.deps.model.write().unwrap() = Some(second.clone());
@@ -307,11 +726,11 @@ fn an_active_mic_owns_the_pill_across_selection_task_end_and_new_approval() {
     session.refresh(Some(PillState::Cancelled));
     session.hotkey(HotkeyEvent::Up(Talk::Smart), None);
     assert!(
-        matches!(overlay.0.lock().unwrap().last(), Some(PillState::Listening { partial, .. }) if partial == "still talking")
+        matches!(overlay.states.lock().unwrap().last(), Some(PillState::Listening { partial, .. }) if partial == "still talking")
     );
     session.hotkey(HotkeyEvent::Discard(Talk::Agent), None);
     assert!(
-        matches!(overlay.0.lock().unwrap().last(), Some(PillState::NeedsApproval { action }) if action == "Post?")
+        matches!(overlay.states.lock().unwrap().last(), Some(PillState::NeedsApproval { action }) if action == "Post?")
     );
     assert!(matches!(
         decision.try_recv(),
@@ -338,6 +757,40 @@ fn an_active_mic_owns_the_pill_across_selection_task_end_and_new_approval() {
     assert!(session.tasks.armed.is_none());
     session.kill();
     assert_eq!(decision.try_recv(), Ok(false));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn listener_loss_discards_pending_speech_but_not_work_or_submitted_speech() {
+    for (tap, released) in [(false, false), (true, true), (false, true)] {
+        let overlay = Arc::new(Display::default());
+        let mut s = session(overlay.clone(), HistoryStore::default_store());
+        s.deps.settings.write().unwrap().tap_to_talk = tap;
+        let worker = attach(&mut s.tasks, "Review");
+        let (id, mut answer) = prompt(&mut s.tasks, 1, "Post?");
+        s.command(SteerTask(id));
+        s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+        if released {
+            s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+        }
+        s.hotkey(HotkeyEvent::Unavailable, None);
+        assert!(!worker.cancel.is_cancelled());
+        assert!(matches!(
+            answer.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let states = overlay.states.lock().unwrap();
+        if released && !tap {
+            assert!(matches!(states.last(), Some(PillState::Thinking)));
+            assert!(s.mic.owns_pill());
+        } else {
+            assert!(matches!(
+                states.last(),
+                Some(PillState::NeedsApproval { .. })
+            ));
+            assert!(!s.mic.owns_pill());
+        }
+    }
 }
 
 #[test]
@@ -373,12 +826,13 @@ fn voice_failures_save_only_the_stage_and_advice_even_after_recognition() {
         StopOutcome::Transcript("secret speech".into()),
     ))));
     assert!(matches!(
-        overlay.0.lock().unwrap().last(),
+        overlay.states.lock().unwrap().last(),
         Some(PillState::Error { message }) if message.contains("stop a task")
     ));
     let entries = session.deps.history.list();
     std::fs::remove_file(path).unwrap();
     assert_eq!(entries.len(), 5);
+    assert_eq!(*overlay.history_changes.lock().unwrap(), 5);
     assert!(entries[0].summary.contains("Task limit"));
     assert!(entries[1].summary.contains("Transcription"));
     assert!(entries[2].summary.contains("text box"));
@@ -390,6 +844,15 @@ fn voice_failures_save_only_the_stage_and_advice_even_after_recognition() {
         assert!(entry.first_action_ms.is_none());
         assert!(!serde_json::to_string(&entry).unwrap().contains("secret"));
     }
+}
+
+#[test]
+fn failed_history_write_does_not_notify_home() {
+    let overlay = Arc::new(Display::default());
+    // A directory cannot be opened as an append-only history file.
+    let mut s = session(overlay.clone(), HistoryStore::at(std::env::temp_dir()));
+    s.error(Failure::NothingToPaste, Instant::now());
+    assert_eq!(*overlay.history_changes.lock().unwrap(), 0);
 }
 
 #[tokio::test]
@@ -463,16 +926,19 @@ async fn interrupted_runs_keep_their_own_steps_and_artifacts_even_if_a_worker_ex
         std::process::id(),
         now_unix_ms()
     ));
-    let history = HistoryStore::at(&path);
-    let (id, event) = tasks.next().await;
-    assert!(tasks.event(id, event, &history).is_none());
+    let overlay = Arc::new(Display::default());
+    let deps = session(overlay.clone(), HistoryStore::at(&path)).deps;
+    let (id, event) = tasks.next(&deps).await;
+    assert!(tasks.event(id, event, &deps).is_none());
+    assert_eq!(*overlay.history_changes.lock().unwrap(), 1);
     drop(one);
-    let (id, event) = tasks.next().await;
+    let (id, event) = tasks.next(&deps).await;
     assert!(matches!(
-        tasks.event(id, event, &history),
+        tasks.event(id, event, &deps),
         Some(PillState::Error { message }) if message.contains("launcher") && message.contains("denied")
     ));
-    let entries = history.list();
+    assert_eq!(*overlay.history_changes.lock().unwrap(), 2);
+    let entries = deps.history.list();
     std::fs::remove_file(path).unwrap();
     assert_eq!(entries.len(), 2);
     assert_ne!(entries[0].id, entries[1].id);

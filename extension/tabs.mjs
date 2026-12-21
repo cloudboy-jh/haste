@@ -23,6 +23,12 @@ function validate(args) {
     requireThat(Object.keys(args).every(key => fields.has(key) &&
         (args[key] !== null || key === "display" || key === "displays")), "invalid");
     requireThat(browser === "brave" || browser === "chrome", "invalid");
+    // Separate operation: an older worker must reject this rather than open
+    // the profile's custom new-tab page or ignore a safety constraint.
+    if (op === "remote_blank") {
+        requireThat(browser === "brave" && count === 1 && Object.keys(args).length === 3, "invalid");
+        return;
+    }
     requireThat(["list", "localhost", "create", "reopen", "switch", "close", "navigate", "reload", "back", "forward"].includes(op), "invalid");
     requireThat(validId(count) && count <= 20 && (count === 1 || ["create", "close", "reopen"].includes(op)), "invalid");
     requireThat(window_id == null || validId(window_id), "invalid");
@@ -141,7 +147,8 @@ async function create(api, win, args, read, signal) {
         signal?.throwIfAborted();
         let tab;
         try {
-            tab = await api.tabs.create({ windowId: win.id, active: false, ...(url && { url }) });
+            const destination = args.op === "remote_blank" ? "about:blank" : url;
+            tab = await api.tabs.create({ windowId: win.id, active: false, ...(destination && { url: destination }) });
         } catch {
             break; // Inspect the delta, never repeat a possibly delivered request.
         }
@@ -169,7 +176,7 @@ async function create(api, win, args, read, signal) {
         if (!verified.has(tab.id) || tab.active) return false;
         const url = created.get(tab.id);
         if (url) return !tab.pendingUrl && tab.url === url;
-        return !tab.pendingUrl && newTabPage(tab.url);
+        return !tab.pendingUrl && (args.op === "remote_blank" ? tab.url === "about:blank" : newTabPage(tab.url));
     }).map(tab => tab.id);
     const exact = after.tabs.length === original.size + ids.length &&
         after.tabs.every(tab => original.has(tab.id) || verified.has(tab.id));
@@ -254,7 +261,15 @@ export async function execute(api, { id, protocol, command }, signal) {
         const read = () => snapshot(api, win.id, matches);
         result.window_id = win.id;
         const { op, direction, index, count } = args;
-        if (op === "create" || op === "reopen" || (op === "navigate" && index == null)) {
+        if (op === "remote_blank") {
+            // After entering create even a stale/blocked snapshot can mean a
+            // tab was created. Only pre-dispatch refusals are definite.
+            try {
+                Object.assign(result, await create(api, win, args, read, signal));
+            } catch {
+                result.code = "uncertain";
+            }
+        } else if (op === "create" || op === "reopen" || (op === "navigate" && index == null)) {
             Object.assign(result, await create(api, win, args, read, signal));
         } else {
             const n = win.tabs.length;

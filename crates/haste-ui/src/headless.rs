@@ -7,13 +7,14 @@
 
 use crate::cursor::{CursorPainter, CursorUniforms};
 use crate::holo_painter::HoloPainter;
-use crate::pill::{pill_view, PillCallbacks, PillOverlayState, HOLO_EFFECT_MARK};
+use crate::pill::{pill_view, Permission, PillCallbacks, PillOverlayState, HOLO_EFFECT_MARK};
 use crate::preview::example_level;
 use crate::settings::{view as settings_view, SettingsState, Tab, UiActions, WINDOW_SIZE};
 use haste_core::auth::chatgpt::{ChatGptSession, MANAGE_USAGE_URL, PLAN_SCOPE};
 use haste_core::error::{Error, Result};
 use haste_core::overlay::{PillState, TaskView};
 use haste_core::storage::{DevArtifacts, HistoryEntry, ListeningStyle, Settings};
+use haste_core::voice::MicrophoneMode;
 use rune::render::{write_png, Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
 use rune::text::TextSystem;
 use rune::{Env, Runtime};
@@ -35,7 +36,10 @@ fn render_pill_png(
     env: Env,
 ) -> Result<()> {
     state.settle_geometry();
-    if matches!(state.state, PillState::Listening { .. } | PillState::Thinking) {
+    if matches!(
+        state.state,
+        PillState::Listening { .. } | PillState::Thinking
+    ) {
         // Same elapsed time for every level, using the live response curve.
         state.advance(1.65, false);
     }
@@ -128,15 +132,32 @@ fn render_settings_png(
     path: &Path,
     state: SettingsState,
 ) -> Result<()> {
-    let (w, h) = (WINDOW_SIZE.0 as u32, WINDOW_SIZE.1 as u32);
-    let target = Offscreen::with_format(&gpu.device, w, h, format());
-    let mut rt = Runtime::with_text(
+    render_view(
+        gpu,
+        renderer,
+        path,
         state,
         settings_view,
         WINDOW_SIZE,
         Env::default(),
-        new_text_system(),
+    )
+}
+
+fn render_view<S: 'static>(
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    path: &Path,
+    state: S,
+    view: fn(&S, &mut rune::Cx<S>) -> rune::El,
+    size: (f32, f32),
+    env: Env,
+) -> Result<()> {
+    let (w, h) = (
+        (size.0 * env.scale).round() as u32,
+        (size.1 * env.scale).round() as u32,
     );
+    let target = Offscreen::with_format(&gpu.device, w, h, format());
+    let mut rt = Runtime::with_text(state, view, size, env, new_text_system());
     rt.set_srgb_blend(true);
     rt.settle_all();
     rt.frame(0.0);
@@ -216,9 +237,25 @@ fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
         },
     );
     st.tab = tab;
+    st.preview = false;
     st.speech_checking = false;
     if tab == Tab::Automation {
         st.settings.browser_access = true;
+    }
+    #[cfg(target_os = "macos")]
+    if tab == Tab::Devices {
+        st.set_remote(haste_core::remote::Status {
+            enabled: true,
+            device: Some(haste_core::remote::Device {
+                name: "iPhone".into(),
+                model: "iPhone Duo".into(),
+                connected: true,
+                last_seen: 1_800_000_000,
+                expanded: true,
+                intelligence: false,
+            }),
+            ..Default::default()
+        });
     }
     if tab == Tab::Profile {
         st.snapshot_profile(
@@ -355,6 +392,17 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         written.push(path);
     }
 
+    for (file, permission) in [
+        ("pill-accessibility.png", Permission::Accessibility),
+        ("pill-microphone.png", Permission::Microphone),
+    ] {
+        let mut st = PillOverlayState::new(false, PillCallbacks::default());
+        st.set_permission(Some(permission));
+        let path = out_dir.join(file);
+        render_pill_png(&gpu, &mut renderer, &holo, &path, st, desktop)?;
+        written.push(path);
+    }
+
     for (file, scale, dark, hover, menu) in [
         ("pill-idle-125.png", 1.25, true, false, false),
         ("pill-idle-150.png", 1.5, false, false, false),
@@ -383,9 +431,14 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
             true,
         ),
         ("pill-discover.png", PillState::Discover, true),
-        ("pill-error-details.png", PillState::Error {
-            message: "Could not reach Chrome.\nCheck the Haste Tabs connection in Automation.".into(),
-        }, true),
+        (
+            "pill-error-details.png",
+            PillState::Error {
+                message: "Could not reach Chrome.\nCheck the Haste Tabs connection in Automation."
+                    .into(),
+            },
+            true,
+        ),
     ] {
         let mut st = PillOverlayState::new(false, PillCallbacks::default());
         st.set_pill_state(state);
@@ -571,12 +624,61 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         written.push(path);
     }
 
+    use crate::tray::panel;
+    for (name, dark, scale, picking) in [
+        ("tray-dark.png", true, 2.0, false),
+        ("tray-light.png", false, 1.25, false),
+        ("tray-microphones.png", true, 1.5, true),
+    ] {
+        let path = out_dir.join(name);
+        render_view(
+            &gpu,
+            &mut renderer,
+            &path,
+            panel::Panel::snapshot(picking),
+            panel::view,
+            panel::SIZE,
+            Env::new(dark, scale),
+        )?;
+        written.push(path);
+    }
+    for (name, dark, size) in [
+        ("home.png", true, WINDOW_SIZE),
+        ("home-light.png", false, crate::settings::WINDOW_MIN_SIZE),
+    ] {
+        let path = out_dir.join(name);
+        let mut home = demo_settings_state(Tab::Home, false);
+        home.speech_model.installed = true;
+        home.dictations
+            .push((home.history[0].timestamp_unix_ms + 100, 32));
+        home.tasks.push(TaskView {
+            id: 1,
+            title: "Check the checkout page".into(),
+            activity: "Reading console errors".into(),
+            approval: None,
+            paused: false,
+            selected: true,
+        });
+        render_view(
+            &gpu,
+            &mut renderer,
+            &path,
+            home,
+            settings_view,
+            size,
+            Env::new(dark, 1.0),
+        )?;
+        written.push(path);
+    }
+
     // 3. Settings tabs + First-Run onboarding
     let window_cases = [
         ("settings-general.png", Tab::General, false),
         ("settings-dictation.png", Tab::Dictation, false),
         ("settings-sound.png", Tab::Sound, false),
         ("settings-automation.png", Tab::Automation, false),
+        #[cfg(target_os = "macos")]
+        ("settings-devices.png", Tab::Devices, false),
         ("settings-skills.png", Tab::Skills, false),
         ("settings-profile.png", Tab::Profile, false),
         ("settings-appearance.png", Tab::Appearance, false),
@@ -595,6 +697,12 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         )?;
         written.push(path);
     }
+
+    let path = out_dir.join("settings-dictation-compare.png");
+    let mut state = demo_settings_state(Tab::Dictation, false);
+    state.mic.mode = Some(MicrophoneMode::Compare);
+    render_settings_png(&gpu, &mut renderer, &path, state)?;
+    written.push(path);
 
     let mut ready = demo_settings_state(Tab::General, true);
     ready.speech_model.installed = true;
@@ -657,10 +765,16 @@ fn speech_lights_both_halves_of_the_matrix_without_touching_the_hare_or_shell() 
         }
         let x = (i % w as usize) as i32 - w as i32 / 2;
         let y = (i / w as usize) as i32 - h as i32 / 2;
-        assert!((-40..68).contains(&x) && (-14..14).contains(&y), "spill at {x},{y}");
+        assert!(
+            (-40..68).contains(&x) && (-14..14).contains(&y),
+            "spill at {x},{y}"
+        );
         if !(-2..2).contains(&y) && b[1] > a[1].saturating_add(40) {
             lit[usize::from(y >= 0)] += 1;
         }
     }
-    assert!(lit.iter().all(|&n| n > 60), "missing voice response: {lit:?}");
+    assert!(
+        lit.iter().all(|&n| n > 60),
+        "missing voice response: {lit:?}"
+    );
 }

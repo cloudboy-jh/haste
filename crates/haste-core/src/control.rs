@@ -103,6 +103,8 @@ pub fn attempt(strategy: &str, requested: u32, completed: u32, ms: u64, code: &s
 pub(crate) fn code(message: &str) -> &'static str {
     match message.split(':').next().unwrap_or_default() {
         "unavailable" => "unavailable",
+        "invalid" => "invalid",
+        "disconnected" => "disconnected",
         "partial" => "partial",
         "uncertain" => "uncertain",
         "ambiguous" => "ambiguous",
@@ -152,7 +154,9 @@ pub(crate) async fn trace<T>(
                 if trace.recorded.get() {
                     return;
                 }
-                let via = if matches!(self.code, "blocked" | "denied") {
+                // User refusals record a policy attempt at the approval prompt.
+                // A platform denial belongs to the driver that required access.
+                let via = if self.code == "blocked" {
                     "policy"
                 } else {
                     strategy(&trace.action)
@@ -205,6 +209,26 @@ mod tests {
         drop(held);
         assert!(waiting.await.is_some());
         drop(other);
+    }
+
+    #[tokio::test]
+    async fn missing_window_access_is_not_a_policy_refusal_or_execution_failure() {
+        let artifacts = Arc::new(Mutex::new(DevArtifacts::default()));
+        let result = trace(
+            artifacts.clone(),
+            "arrange_window",
+            1,
+            async { crate::platform::workspace::check_window_access(false) },
+            |result| result.as_ref().err().map_or("ok", |e| code(&e.message)),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(error.message.contains("Privacy & Security → Accessibility"));
+        let data = artifacts.lock().unwrap();
+        let receipt = &data.report.attempts[0];
+        assert_eq!(receipt.code, "denied");
+        assert_ne!(receipt.strategy, "policy");
+        assert_eq!(receipt.completed, 0);
     }
 
     #[tokio::test]

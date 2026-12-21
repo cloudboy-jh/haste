@@ -1,8 +1,6 @@
 //! The application artwork and the two separate pill glyphs.
 
-use rune::Pixels;
-#[cfg(not(target_os = "macos"))]
-use rune::TrayIcon;
+use rune::{Pixels, TrayIcon};
 use std::sync::LazyLock;
 
 fn pixels(png: &[u8], tint: Option<[u8; 3]>) -> Pixels {
@@ -46,27 +44,42 @@ pub fn hare_pearl_pixels() -> Pixels {
     PEARL.clone()
 }
 
-/// Windows keeps the cropped full-color shell frames, where Rune picks the
-/// size matching its small-icon metrics at the current DPI. macOS uses the
-/// native menu-bar tray in `macos_tray`.
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn tray_icon() -> TrayIcon {
+/// AppKit tints the template itself. Other hosts receive straight RGBA at
+/// each small-icon scale so the ear gap and eye survive fractional DPI.
+pub(crate) fn tray_icon(dark_background: bool) -> TrayIcon {
+    #[cfg(target_os = "macos")]
     const FRAMES: &[&[u8]] = &[
-        include_bytes!("../../../assets/app-icon/shell-16.png"),
-        include_bytes!("../../../assets/app-icon/shell-20.png"),
-        include_bytes!("../../../assets/app-icon/shell-24.png"),
-        include_bytes!("../../../assets/app-icon/shell-28.png"),
-        include_bytes!("../../../assets/app-icon/shell-32.png"),
-        include_bytes!("../../../assets/app-icon/shell-36.png"),
-        include_bytes!("../../../assets/app-icon/shell-40.png"),
-        include_bytes!("../../../assets/app-icon/shell-48.png"),
-        include_bytes!("../../../assets/app-icon/shell-56.png"),
-        include_bytes!("../../../assets/app-icon/shell-64.png"),
+        include_bytes!("../../../assets/tray/status-18.png"),
+        include_bytes!("../../../assets/tray/status-36.png"),
     ];
+    #[cfg(not(target_os = "macos"))]
+    const FRAMES: &[&[u8]] = &[
+        include_bytes!("../../../assets/tray/status-16.png"),
+        include_bytes!("../../../assets/tray/status-20.png"),
+        include_bytes!("../../../assets/tray/status-24.png"),
+        include_bytes!("../../../assets/tray/status-28.png"),
+        include_bytes!("../../../assets/tray/status-32.png"),
+        include_bytes!("../../../assets/tray/status-36.png"),
+        include_bytes!("../../../assets/tray/status-40.png"),
+        include_bytes!("../../../assets/tray/status-48.png"),
+        include_bytes!("../../../assets/tray/status-56.png"),
+        include_bytes!("../../../assets/tray/status-64.png"),
+    ];
+    let template = cfg!(target_os = "macos");
+    let side = if template { 18.0 } else { 16.0 };
     FRAMES
         .iter()
-        .map(|png| TrayIcon::from_png(png).expect("valid embedded tray icon"))
+        .map(|png| {
+            let mut image = rune::image::png_rgba8(png).expect("valid embedded tray icon");
+            if !template && dark_background {
+                for pixel in image.pixels_mut() {
+                    pixel.0[..3].fill(255);
+                }
+            }
+            TrayIcon::rgba(image.width(), image.height(), image.into_raw())
+        })
         .reduce(TrayIcon::with_representation)
         .unwrap()
-        .point_size(16.0, 16.0)
+        .point_size(side, side)
+        .template(template)
 }
