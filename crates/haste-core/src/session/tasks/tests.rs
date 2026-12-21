@@ -539,6 +539,48 @@ fn pausing_stops_preview_and_refuses_both_microphone_tests() {
 }
 
 #[test]
+fn pill_clicks_lock_and_submit_without_changing_the_shortcut_gesture() {
+    for tap in [false, true] {
+        let overlay = Arc::new(Display::default());
+        let mut s = session(overlay.clone(), HistoryStore::default_store());
+        s.deps.settings.write().unwrap().tap_to_talk = tap;
+        s.command(PauseVoice(true));
+        s.start_from_pill(None);
+        assert!(!s.mic.owns_pill());
+        s.command(PauseVoice(false));
+        s.start_from_pill(None);
+        s.start_from_pill(None);
+        s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+        assert!(s.mic.listening() && s.mic.deadline().is_none());
+        assert!(matches!(
+            overlay.states.lock().unwrap().last(),
+            Some(PillState::Listening { locked: true, .. })
+        ));
+        s.command(StopListening);
+        s.command(StopListening);
+        assert!(!s.mic.listening());
+        assert!(matches!(overlay.states.lock().unwrap().last(), Some(PillState::Thinking)));
+        assert_eq!(s.deps.settings.read().unwrap().tap_to_talk, tap);
+    }
+}
+
+#[test]
+fn click_uses_the_smart_shortcut_and_does_not_submit_held_speech() {
+    let mut s = session(Arc::new(Display::default()), HistoryStore::default_store());
+    s.deps.settings.write().unwrap().activation_behavior = crate::storage::ActivationBehavior::Smart;
+    s.start_from_pill(None);
+    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    assert!(s.mic.listening());
+    s.hotkey(HotkeyEvent::Down(Talk::Smart), None);
+    assert!(!s.mic.listening());
+
+    let mut held = session(Arc::new(Display::default()), HistoryStore::default_store());
+    held.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    held.command(StopListening);
+    assert!(held.mic.listening());
+}
+
+#[test]
 fn pause_drops_hands_free_speech_but_keeps_approvals_controls_and_kill() {
     let path = std::env::temp_dir().join(format!("{}.jsonl", HistoryEntry::new_id()));
     let overlay = Arc::new(Display::default());

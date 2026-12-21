@@ -83,6 +83,11 @@ fn private_apps_and_their_windows_do_not_leak_even_when_frontmost() {
     );
     assert_eq!(value["displays"][1]["id"], 2);
     assert_eq!(value["displays"][1]["primary"], true);
+    assert!(value["displays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|d| d["active"] == false));
     assert_eq!(value["truncated"], false);
 }
 
@@ -112,6 +117,30 @@ fn oversized_names_are_omitted_whole_with_their_windows() {
     assert_eq!(snapshot.apps[0].pid, 1);
     assert!(snapshot.apps[0].frontmost);
     assert_eq!(snapshot.apps[1].name, "B");
+}
+
+#[test]
+fn active_screen_tracks_the_front_window_in_mixed_scale_coordinates() {
+    let snapshot = project(
+        vec![Running::new(1, "Editor".into(), None, &[])],
+        Some(1),
+        vec![
+            workspace::Display {
+                x: -2560,
+                y: -80,
+                ..screen(false)
+            },
+            workspace::Display {
+                scale: 1.0,
+                ..screen(true)
+            },
+        ],
+        vec![window(5, 1, "Editor", 0), window(6, 1, "Editor", 1)],
+        vec![],
+    );
+    let left = &snapshot.displays[0];
+    assert_eq!((left.x, left.y), (-1280, -40));
+    assert!(left.active && !snapshot.displays[1].active);
 }
 
 #[test]

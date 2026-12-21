@@ -10,12 +10,15 @@ mod projects;
 mod skills;
 mod updates;
 
-use crate::icons::app_icon_pixels;
+use crate::icons::hare_active_pixels;
 use haste_core::auth::chatgpt::ChatGptSession;
 use haste_core::overlay::SettingsPage;
-use haste_core::storage::{ActivationBehavior, HistoryEntry, Settings};
+use haste_core::storage::{ActivationBehavior, HistoryEntry, Settings, Theme};
 use haste_core::voice::{MicrophoneMode, ModelStatus};
-use rune::{col, el, icon, row, spacer, text, Cx, El, Icon, Pixels, TextEdit, TextStyle, Tx};
+use rune::{
+    col, el, icon, row, spacer, text, Anim, Color, Curve, Cx, Easing, El, Icon, TextEdit,
+    TextStyle, Tx,
+};
 use rune_kit::{Kit, ShortcutRecorderState};
 use rune_theme_opencode::icons;
 use std::sync::Arc;
@@ -175,7 +178,7 @@ pub struct SettingsState {
     pub permission_rev: u64,
     #[cfg(target_os = "macos")]
     permissions: std::cell::Cell<Option<(u64, pages::Grants)>>,
-    app_icon: Pixels,
+    wordmark_hovered: bool,
     actions: UiActions,
     shortcuts: [ShortcutRecorderState; Binding::ALL.len()],
     solo_pending: Option<&'static str>,
@@ -255,7 +258,7 @@ impl SettingsState {
             notice: None,
             menu: None,
             clear_pending: false,
-            app_icon: app_icon_pixels(),
+            wordmark_hovered: false,
         }
     }
 
@@ -355,11 +358,12 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     if s.settings.pill.reduce_motion {
         cx.reduced_motion(true);
     }
-    let p = Paint::new(cx.env());
+    let p = Paint::new(cx.env(), s.settings.theme);
     let k = p.k;
     let mut layer = Vec::new();
+    let brand = wordmark(s, k, cx.is_reduced_motion());
     if !s.settings.first_run_complete {
-        return rune_kit::root(pages::onboarding(s, p), layer);
+        return rune_kit::root(pages::onboarding(s, p, brand), layer);
     }
     let title = s.tab.presentation().0;
     let mut header = row().key("header").h(76.0).px(32.0).center_y().child(
@@ -372,6 +376,12 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         header = header
             .child(spacer())
             .child(p.button("Settings", |s| s.navigate(Tab::General)));
+    } else if s.tab == Tab::Appearance {
+        header = header
+            .child(spacer())
+            .gap(12.0)
+            .child(text("Theme").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(pages::theme_picker(s, p));
     }
     let mut panel = col()
         .key("panel")
@@ -402,38 +412,79 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         .w_full()
         .h_full()
         .fill(k.c.bg_deep)
-        .child(sidebar(s, k, cx.window_size().1 < 650.0))
+        .child(sidebar(s, k, cx, brand))
         .child(panel.child(body));
     rune_kit::root(window, layer)
 }
 
-fn wordmark(s: &SettingsState, k: &Kit, size: f32) -> El {
-    let icon = size * 1.6;
-    row()
+fn wordmark(s: &SettingsState, k: &Kit, reduced: bool) -> El {
+    let letters = crate::icons::wordmark_pixels();
+    let (w, h) = letters.size();
+    let width = if s.settings.first_run_complete { 116.0 } else { 152.0 };
+    let height = width * h as f32 / w as f32;
+    let side = if s.settings.first_run_complete { 35.2 } else { 51.2 };
+    let mut typeface = el().size(width, height).pixels(letters).a11y_hidden();
+    if !reduced {
+        // Equal and opposite offsets keep the letters still as the soft clip passes.
+        let band = width * 0.32;
+        let x = if s.wordmark_hovered { width } else { -band };
+        let sweep = if s.wordmark_hovered {
+            Anim::from(Curve::tween(0.85, Easing::EASE_IN_OUT))
+        } else {
+            Anim::INSTANT
+        };
+        typeface = typeface.child(
+            el().key("wordmark-sweep")
+                .pin(Some(0.0), Some(0.0), None, None)
+                .size(band, height)
+                .clip_fade_x(band * 0.5)
+                .offset(x, 0.0)
+                .offset_motion(sweep)
+                .child(
+                    el().key("wordmark-highlight")
+                        .pin(Some(0.0), Some(0.0), None, None)
+                        .size(width, height)
+                        .pixels(letters)
+                        .pixels_tint(Color::WHITE.alpha(if k.dark { 0.72 } else { 0.35 }))
+                        .offset(-x, 0.0)
+                        .offset_motion(sweep),
+                ),
+        );
+    }
+    row().key("wordmark")
+        .role("img")
+        .label("Haste")
+        .w_fit()
         .center_y()
-        .gap(size * 0.22)
-        .child(el().size(icon, icon).pixels(&s.app_icon).a11y_hidden())
-        .child(
-            text("Haste")
-                .font(TextStyle::new(size, 700.0).tracking(-size * 0.055))
-                .color(k.c.text_base),
-        )
+        .gap(height * 0.25)
+        .on_hover_change(|s: &mut SettingsState, inside, tx| {
+            s.wordmark_hovered = inside;
+            if inside {
+                tx.animated();
+            }
+        })
+        .child(el().size(side, side).pixels(&hare_active_pixels()).a11y_hidden())
+        .child(typeface)
 }
 
-fn sidebar(s: &SettingsState, k: &Kit, compact: bool) -> El {
+fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El {
+    let compact = cx.window_size().1 < 650.0;
+    // Balance the mark between the macOS window buttons and Home.
+    let (top, below) = match (cx.titlebar_inset() > 0.0, compact) {
+        (true, false) => (34.0, 7.0),
+        (true, true) => (28.0, 4.0),
+        (false, false) => (20.0, 21.0),
+        (false, true) => (12.0, 10.0),
+    };
     let mut side = col()
         .key("sidebar")
         .w(206.0)
         .h_full()
         .px(14.0)
-        .pt(if compact { 12.0 } else { 20.0 })
+        .pt(top)
         .pb(if compact { 12.0 } else { 16.0 })
         .gap(if compact { 2.0 } else { 4.0 })
-        .child(
-            wordmark(s, k, 22.0)
-                .px(4.0)
-                .pb(if compact { 10.0 } else { 21.0 }),
-        );
+        .child(row().px(4.0).pb(below).child(brand));
     for &tab in Tab::ALL {
         if tab == Tab::General {
             side = side.child(

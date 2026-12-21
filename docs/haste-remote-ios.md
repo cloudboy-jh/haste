@@ -20,14 +20,14 @@ Pairing alone lets you request **“Open one new tab in Brave”**. This require
 
 For more, turn on **Settings → Devices → Remote controls** for this iPhone on your Mac. This grants access to:
 
-- **Apps and displays.** See running apps and where their visible windows are. Ask “What’s running?” or “How many displays?” No screenshots or window titles.
+- **Apps and displays.** Ask “What’s running?” for app icons and window counts. Tap a group to see windows and available actions. Copies with the same name share one tile. “How many displays?” shows the arrangement, resolutions and the display with the front app’s top visible window. No screenshots or window titles.
 - **Window layout.** Select an app or say “Center Calendar” or “Split Calendar left”. Use the name shown in Apps. The window must be unambiguous, visible and in the background. Window placement requires Accessibility on the Mac.
-- **Playback and speakers.** Try “Pause Spotify”, “Resume Apple Music” or “Mute speakers”. The player must already be open. Speaker commands change system output, not the microphone.
+- **Playback and speakers.** Ask “What’s playing?” or expand Spotify or Music in Apps. An open player can share the current track and cover while its card is visible if Haste already has Mac Automation access. Apple Music artwork comes from the Mac; Spotify covers load from Spotify’s image service on iPhone. Try “Pause Spotify”, “Resume Apple Music” or “Mute speakers”. Speaker commands change system output, not the microphone.
 - **Tasks.** See whether a Haste task is running, paused or waiting for approval. Task text and approval details stay on the computer. Respond on the Mac.
 
 **Settings → Devices → Desktop intelligence** is independent of Remote controls and starts off. It adds:
 
-- **Questions.** Ask “What is a mutex?” then “Explain that further.” Haste uses the provider signed in on the Mac. No phone login, desktop context, tools or History entry. Follow-ups use only this phone’s last three exchanges for up to three minutes. A command clears that context.
+- **Questions.** Ask “What is a mutex?” then speak a follow-up or tap **Tell me more** to review it. Expand, collapse or copy the answer under the pill. Haste uses the provider signed in on the Mac. No phone login, desktop context, tools or History entry. Follow-ups use only this phone’s last three exchanges for up to three minutes. A command clears that context.
 - **Desktop tasks.** Request an app, browser or agent task. The Mac shows the request for approval before checking desktop context or starting work. Its usual task limits, app exclusions and action approvals still apply. The phone shows when approval is needed and receives a completion notice, not private task details. It cannot approve, dictate into a Mac field or steer another task.
 
 A blocked or failed control never retries through an agent. A lost reply is not proof of failure. Check the result before trying again.

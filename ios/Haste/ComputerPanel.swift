@@ -18,7 +18,7 @@ enum RemoteSection: String, CaseIterable, Identifiable {
     fileprivate func count(in snapshot: MacSnapshot) -> Int? {
         switch self {
         case .remote: nil
-        case .apps: snapshot.apps.count
+        case .apps: snapshot.appCount
         case .displays: snapshot.displays.count
         case .tasks: snapshot.tasks.count
         }
@@ -39,12 +39,13 @@ struct ComputerSidebar: View {
         GeometryReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 10) {
-                        Image("Hare").resizable().scaledToFit().frame(width: 38, height: 38)
+                    HStack(spacing: 7) {
+                        Image("Hare").resizable().scaledToFit().frame(width: 50, height: 50)
                             .accessibilityHidden(true)
-                        Text("Haste").font(.title2.bold()).tracking(-0.8)
+                        Wordmark(connected: remote.connected).frame(maxWidth: 116)
                     }
-                    .padding(.horizontal, 14).padding(.vertical, 18)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
                     ForEach(RemoteSection.allCases) { item in
                         let selected = item == section
                         Button {
@@ -61,13 +62,23 @@ struct ComputerSidebar: View {
                                 if !typeSize.isAccessibilitySize, let snapshot, !snapshot.truncated,
                                    let count = item.count(in: snapshot) {
                                     Text(count, format: .number)
-                                        .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                                        .font(.footnote.monospacedDigit().weight(.medium))
+                                        .foregroundStyle(selected ? Color.porcelain : .secondary)
+                                        .frame(minWidth: 24, minHeight: 24)
+                                        .background(.white.opacity(0.065), in: .capsule)
                                 }
                             }
                             .font(.body.weight(selected ? .semibold : .regular))
                             .padding(.horizontal, 14).padding(.vertical, 12)
                             .frame(minHeight: 48)
-                            .background(Color.mercury.opacity(selected ? 0.17 : 0), in: .rect(cornerRadius: 18))
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 17)
+                                        .fill(.linearGradient(colors: [.mercury.opacity(0.29), .indigo.opacity(0.12)],
+                                                              startPoint: .topLeading, endPoint: .bottomTrailing))
+                                        .overlay(RoundedRectangle(cornerRadius: 17).strokeBorder(.white.opacity(0.09)))
+                                }
+                            }
                             .contentShape(.rect)
                         }
                         .buttonStyle(.plain)
@@ -89,10 +100,12 @@ struct ComputerSidebar: View {
                         }
                         if let front = snapshot.apps.first(where: \.frontmost) {
                             Button { section = .apps } label: {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Label("In front", systemImage: "macwindow")
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                    Text(front.name).font(.subheadline.weight(.medium)).lineLimit(2)
+                                HStack(spacing: 9) {
+                                    AppIcon(app: front, size: 35)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("In front").font(.caption).foregroundStyle(.secondary)
+                                        Text(front.name).font(.subheadline.weight(.medium)).lineLimit(2)
+                                    }
                                 }
                                 .multilineTextAlignment(.leading)
                                 .padding(14).contentShape(.rect)
@@ -101,10 +114,11 @@ struct ComputerSidebar: View {
                             .privacySensitive()
                         }
                     }
-                    if let snapshot, let display = snapshot.displays.first(where: \.primary) {
+                    if let snapshot, let display = snapshot.displays.first(where: { $0.active == true })
+                        ?? snapshot.displays.first(where: \.primary) {
                         Button { section = .displays } label: {
                             VStack(alignment: .leading, spacing: 6) {
-                                Label("Main display", systemImage: "display")
+                                Label(display.active == true ? "Active display" : "Main display", systemImage: "display")
                                     .font(.footnote).foregroundStyle(.secondary)
                                 Text("\(String(display.width)) × \(String(display.height))")
                                     .font(.subheadline.monospacedDigit().weight(.medium))
@@ -126,11 +140,10 @@ struct ComputerSidebar: View {
 
 struct ComputerPanel: View {
     @EnvironmentObject var remote: Remote
+    @Environment(\.accessibilityReduceMotion) private var reduced
     let wide: Bool
     @Binding var section: RemoteSection
     let compose: (String) -> Void
-    @State private var expandedApp: Int?
-    @State private var topApp: Int?
     @State private var refreshCount = 0
 
     var body: some View {
@@ -142,7 +155,7 @@ struct ComputerPanel: View {
                 if remote.connected && remote.expanded {
                     Button {
                         remote.refresh()
-                        refreshCount += 1
+                        if !reduced { refreshCount += 1 }
                     } label: {
                         Label("Refresh \(section.title)", systemImage: "arrow.clockwise")
                             .labelStyle(.iconOnly).symbolEffect(.rotate, value: refreshCount)
@@ -170,310 +183,207 @@ struct ComputerPanel: View {
                 ContentUnavailableView("Mac unavailable", systemImage: "exclamationmark.triangle",
                                        description: Text(error))
             } else if let snapshot = remote.snapshot {
-                if snapshot.truncated {
-                    Label("Partial list from your Mac. Window controls are unavailable.", systemImage: "info.circle")
-                        .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 16)
-                }
-                details(snapshot).privacySensitive()
+                InventoryCard(section: section, snapshot: snapshot, wide: wide, compose: compose, panel: $section)
             } else {
                 ProgressView("Checking Mac…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
-
-    @ViewBuilder private func details(_ snapshot: MacSnapshot) -> some View {
-        switch section {
-        case .apps:
-            if snapshot.apps.isEmpty {
-                ContentUnavailableView("No apps shared", systemImage: section.symbol)
-            } else {
-                let windows = Dictionary(grouping: snapshot.windows, by: \.pid)
-                let names = snapshot.apps.reduce(into: [String: Int]()) {
-                    $0[$1.name.lowercased(), default: 0] += 1
-                }
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(snapshot.apps) { app in
-                            AppRow(app: app, windows: windows[app.pid] ?? [],
-                                   unique: names[app.name.lowercased()] == 1,
-                                   truncated: snapshot.truncated, expanded: expandedApp == app.id,
-                                   toggle: {
-                                       expandedApp = expandedApp == app.id ? nil : app.id
-                                       if let expandedApp { topApp = expandedApp }
-                                   }, compose: compose)
-                        }
-                    }
-                    .scrollTargetLayout()
-                    .padding(16)
-                }
-                .scrollPosition(id: $topApp, anchor: .top)
-            }
-        case .displays:
-            Displays(snapshot: snapshot) { pid in
-                expandedApp = pid
-                topApp = pid
-                section = .apps
-            }
-        case .tasks:
-            if snapshot.tasks.isEmpty {
-                ContentUnavailableView(snapshot.truncated ? "No tasks shared" : "No active tasks",
-                                       systemImage: section.symbol)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(snapshot.tasks) { task in
-                            TaskRow(task: task)
-                        }
-                    }
-                    .padding(16)
-                }
-            }
-        case .remote:
-            EmptyView() // Home owns the microphone and command review.
-        }
-    }
 }
 
-private let braveCommand = "Open one new tab in Brave"
-
-private func reviewButton(_ title: String, symbol: String, command: String,
-                          compose: @escaping (String) -> Void) -> some View {
-    Button { compose(command) } label: {
-        Label(title, systemImage: symbol)
-    }
-    .accessibilityLabel(command)
-    .accessibilityHint("Review before sending")
-    .accessibilityIdentifier("review-\(command)")
-}
-
-private struct AppRow: View {
-    @Environment(\.dynamicTypeSize) private var typeSize
-    let app: MacSnapshot.App
-    let windows: [MacSnapshot.Window]
-    let unique: Bool
-    let truncated: Bool
-    let expanded: Bool
-    let toggle: () -> Void
-    let compose: (String) -> Void
-
-    private var summary: String {
-        let count = windows.count == 1 ? "1 window" : "\(windows.count) windows"
-        let description = app.frontmost ? "In front · \(count)" : count
-        return unique ? description : "\(description) · PID \(app.pid)"
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Button(action: toggle) {
-                HStack(spacing: 12) {
-                    if !typeSize.isAccessibilitySize {
-                        Text(app.name.prefix(1)).font(.title3.weight(.medium))
-                            .frame(width: 40, height: 40)
-                            .background(.white.opacity(0.08), in: .rect(cornerRadius: 12))
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(app.name).font(.headline)
-                        Text(summary).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-                }
-                .frame(minHeight: 44)
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(app.name)
-            .accessibilityValue("\(summary), \(expanded ? "Expanded" : "Collapsed")")
-            .accessibilityHint(expanded ? "Hide controls" : "Show windows and controls")
-            .accessibilityIdentifier("app-\(app.pid)")
-
-            if expanded {
-                Divider()
-                ForEach(windows) { window in
-                    Label("\(window.label) · \(window.location)", systemImage: "macwindow")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-                if unique {
-                    appControls
-                }
-                if !unique {
-                    Text("Multiple apps share this name.")
-                } else if windows.isEmpty {
-                    Text("No visible windows.")
-                } else if windows.count != 1 || windows[0].minimized {
-                    Text("Window controls need one visible window.")
-                } else if app.frontmost {
-                    Text("Only background windows can be arranged.")
-                } else if !truncated {
-                    windowControls
-                }
-            }
-        }
-        .font(.footnote)
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.white.opacity(expanded ? 0.085 : 0.05), in: .rect(cornerRadius: 22))
-    }
-
-    @ViewBuilder private var appControls: some View {
-        switch app.name.lowercased() {
-        case "brave", "brave browser":
-            reviewButton("New tab", symbol: "plus.rectangle", command: braveCommand, compose: compose)
-                .buttonStyle(.glass).controlSize(.large)
-        case "spotify", "music", "apple music":
-            let player = app.name.lowercased() == "spotify" ? "Spotify" : "Apple Music"
-            HStack {
-                reviewButton("Pause", symbol: "pause.fill", command: "Pause \(player)", compose: compose)
-                reviewButton("Resume", symbol: "play.fill", command: "Resume \(player)", compose: compose)
-                reviewButton("Next", symbol: "forward.end.fill", command: "Next track in \(player)", compose: compose)
-            }
-            .labelStyle(.iconOnly).buttonStyle(.glass).controlSize(.large)
-        default:
-            EmptyView()
-        }
-    }
-
-    private var windowControls: some View {
-        GlassEffectContainer(spacing: 4) {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: typeSize.isAccessibilitySize ? 156 : 94))], spacing: 8) {
-                layout("Left", "rectangle.lefthalf.filled", "Split \(app.name) left")
-                layout("Right", "rectangle.righthalf.filled", "Split \(app.name) right")
-                layout("Center", "rectangle.center.inset.filled", "Center \(app.name)")
-                layout("Maximize", "arrow.up.left.and.arrow.down.right", "Maximize \(app.name)")
-                layout("Restore", "arrow.uturn.backward", "Restore \(app.name)")
-            }
-        }
-    }
-
-    private func layout(_ title: String, _ symbol: String, _ command: String) -> some View {
-        reviewButton(title, symbol: symbol, command: command, compose: compose)
-            .labelStyle(VerticalControl()).buttonStyle(.plain)
-    }
-}
-
-private struct VerticalControl: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        VStack(spacing: 6) {
-            configuration.icon.font(.title3)
-            configuration.title.font(.caption.weight(.medium))
-        }
-        .frame(maxWidth: .infinity, minHeight: 68)
-        .contentShape(.rect)
-        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
-    }
-}
-
-private extension MacSnapshot.Window {
-    var label: String { "Window \(id)" }
-
-    var location: String {
-        let screen = display == 0 ? "Unknown display" : "Display \(display)"
-        return minimized ? "\(screen) · Minimized" : screen
-    }
-}
-
-private struct Displays: View {
+// Inline results inherit their scrolling and margins from LatestOutcome. The
+// panel adds navigation and keeps each section’s scroll target across visits.
+struct InventoryCard: View {
+    let section: RemoteSection
     let snapshot: MacSnapshot
-    let openApp: (Int) -> Void
+    let wide: Bool
+    let compose: (String) -> Void
+    var panel: Binding<RemoteSection>? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .subheadline) private var tileWidth: CGFloat = 126
+    @State private var columns = 1
+    @State private var expandedApp: String?
+    @State private var topApp: String?
+    @State private var displayPosition: String?
+    @State private var taskPosition: UInt64?
+
+    private var inline: Bool { panel == nil }
 
     var body: some View {
-        let apps = Dictionary(uniqueKeysWithValues: snapshot.apps.lazy.map { ($0.pid, $0) })
-        let windows = Dictionary(grouping: snapshot.windows, by: \.display)
-        if snapshot.displays.isEmpty && windows.isEmpty {
-            ContentUnavailableView("No displays shared", systemImage: "display")
+        Group {
+            switch section {
+            case .apps:
+                apps
+            case .displays:
+                page(position: $displayPosition) {
+                    InventoryDisplays(snapshot: snapshot, inline: inline, wide: wide, compose: compose) { key in
+                        expandedApp = key
+                        topApp = key
+                        panel?.wrappedValue = .apps
+                    }
+                }
+            case .tasks:
+                page(position: $taskPosition) {
+                    if snapshot.tasks.isEmpty {
+                        InventoryEmpty(title: snapshot.truncated ? "No tasks shared" : "No active tasks", section: section)
+                    } else {
+                        let size = GridItem(.adaptive(minimum: tileWidth * (inline ? 1.3 : 1.8)), spacing: 10)
+                        LazyVGrid(columns: [size], spacing: 10) {
+                            ForEach(snapshot.tasks) { task in
+                                TaskRow(task: task, inline: inline)
+                            }
+                        }
+                        .scrollTargetLayout()
+                    }
+                }
+            case .remote:
+                EmptyView()
+            }
+        }
+        .foregroundStyle(Color.porcelain)
+        .multilineTextAlignment(.leading)
+        .privacySensitive()
+    }
+
+    @ViewBuilder private func page<ID: Hashable, Content: View>(
+        position: Binding<ID?>, @ViewBuilder content: () -> Content
+    ) -> some View {
+        let page = VStack(alignment: .leading, spacing: 10) {
+            if snapshot.truncated {
+                Label(section == .tasks ? "Partial list from your Mac." :
+                        "Partial list from your Mac. Window controls are unavailable.", systemImage: "info.circle")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        if inline {
+            page
         } else {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    ForEach(snapshot.displays) { display in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 14) {
-                                RoundedRectangle(cornerRadius: 5)
-                                    .strokeBorder(.secondary, lineWidth: 2)
-                                    .aspectRatio(CGFloat(display.width) / CGFloat(display.height), contentMode: .fit)
-                                    .frame(width: 58, height: 48)
-                                    .overlay(Text(display.id, format: .number).font(.headline))
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(display.primary ? "Display \(display.id) · Main" : "Display \(display.id)")
-                                        .font(.headline)
-                                    Text(verbatim: "\(display.width) × \(display.height)")
-                                        .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                                }
-                            }
-                            .accessibilityElement(children: .combine)
-                            .accessibilityAddTraits(.isHeader)
-                            .accessibilityIdentifier("display-\(display.id)")
-                            windowList(windows[display.id] ?? [], apps: apps)
-                        }
-                    }
-                    if let unknown = windows[0] {
-                        Text("Unknown display").font(.headline).accessibilityAddTraits(.isHeader)
-                        windowList(unknown, apps: apps)
-                    }
-                }
-                .padding(16)
+                page.padding(.horizontal, wide ? 24 : 16).padding(.vertical, 12)
             }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollPosition(id: position, anchor: .top)
         }
     }
 
-    @ViewBuilder private func windowList(_ windows: [MacSnapshot.Window], apps: [Int: MacSnapshot.App]) -> some View {
-        if windows.isEmpty {
-            Text("No shared windows").font(.subheadline).foregroundStyle(.secondary)
-        } else {
-            ForEach(windows) { window in
-                if let app = apps[window.pid] {
-                    Button { openApp(app.pid) } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "macwindow").foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(app.name)
-                                Text(window.minimized ? "\(window.label) · Minimized" : window.label)
-                                    .font(.footnote).foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
-                        }
-                        .frame(minHeight: 44).padding(.vertical, 6).padding(.horizontal, 14)
-                        .background(.white.opacity(0.06), in: .rect(cornerRadius: 16))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHint("Show app controls")
-                    .accessibilityIdentifier("window-\(window.id)")
+    private var apps: some View {
+        let groups = snapshot.appGroups
+        let rowWidth = columns
+        let minimum = tileWidth * (inline ? 1 : 1.55)
+        let maximum = typeSize.isAccessibilitySize ? 1 : (wide ? 4 : 3)
+        // Scroll targets are rows. Resolve an app to its current row after a
+        // fold, a text size change, or the Mac reordering the frontmost app.
+        let position = Binding<String?> {
+            guard let topApp, let index = groups.firstIndex(where: { $0.id == topApp }) else { return nil }
+            return groups[index - index % rowWidth].id
+        } set: { topApp = $0 }
+        return page(position: position) {
+            if groups.isEmpty {
+                InventoryEmpty(title: "No apps shared", section: section)
+            } else {
+                let rows = stride(from: 0, to: groups.count, by: rowWidth).map { start in
+                    (id: groups[start].id, apps: groups[start..<min(start + rowWidth, groups.count)])
                 }
+                LazyVStack(spacing: 8) {
+                    ForEach(rows, id: \.id) { row in
+                        VStack(spacing: 8) {
+                            HStack(spacing: 8) {
+                                ForEach(row.apps) { group in
+                                    AppTile(group: group, inline: inline, expanded: expandedApp == group.id) {
+                                        withAnimation(reduced ? nil : .snappy(duration: 0.25)) {
+                                            expandedApp = expandedApp == group.id ? nil : group.id
+                                            if let expandedApp { topApp = expandedApp }
+                                        }
+                                    }
+                                }
+                                ForEach(0..<(rowWidth - row.apps.count), id: \.self) { _ in
+                                    Color.clear.frame(maxWidth: .infinity).accessibilityHidden(true)
+                                }
+                            }
+                            if let expandedApp, let group = row.apps.first(where: { $0.id == expandedApp }) {
+                                AppDetails(group: group, truncated: snapshot.truncated, compose: compose)
+                            }
+                        }
+                    }
+                }
+                .scrollTargetLayout()
+                .onGeometryChange(for: Int.self) { geometry in
+                    let count = Int((geometry.size.width + 8) / (minimum + 8))
+                    return max(1, min(count, maximum))
+                } action: { columns = $0 }
             }
         }
+    }
+}
+
+struct InventoryEmpty: View {
+    let title: String
+    let section: RemoteSection
+
+    var body: some View {
+        Label(title, systemImage: section.symbol)
+            .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, minHeight: 72)
     }
 }
 
 private struct TaskRow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.dynamicTypeSize) private var typeSize
     let task: MacSnapshot.TaskInfo
+    let inline: Bool
 
     private var status: (title: String, symbol: String, color: Color) {
         switch task.state {
         case "approval": ("Awaiting approval on Mac", "hand.raised.fill", .orange)
-        case "paused": ("Paused", "pause.circle.fill", .gray)
-        case "running": ("Running", "waveform.path", .mint)
-        default: (task.state, "circle", .gray)
+        case "paused": ("Paused", "pause.circle", .porcelain.opacity(0.72))
+        case "running": ("Running", "waveform.path", .mercury)
+        default: (task.state, "circle", .porcelain.opacity(0.72))
         }
     }
 
     var body: some View {
-        HStack(spacing: 14) {
-            Image(systemName: status.symbol).font(.title2).foregroundStyle(status.color)
-                .frame(width: 28).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: "Task \(task.id)").font(.headline.monospacedDigit())
-                Text(status.title).font(.subheadline).foregroundStyle(.secondary)
-                if task.selected {
-                    Text("Selected on Mac").font(.footnote).foregroundStyle(.secondary)
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: inline ? 10 : 14))
+        layout {
+            Group {
+                if task.state == "running", !reduced {
+                    ProgressView().tint(status.color)
+                } else {
+                    Image(systemName: status.symbol).font(.title3).foregroundStyle(status.color)
                 }
             }
+            .frame(minWidth: 26, minHeight: 26).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: "Task \(task.id)").font(inline ? .subheadline.bold() : .headline)
+                Text(status.title).font(inline ? .caption : .subheadline).foregroundStyle(status.color)
+                if task.selected {
+                    Text("Selected on Mac").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
-        .background(.white.opacity(0.06), in: .rect(cornerRadius: 20))
+        .padding(inline ? 10 : 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .inventoryTile(highlight: task.selected)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("task-\(task.id)")
+    }
+}
+
+extension View {
+    func inventoryTile(highlight: Bool = false) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let accent = highlight ? Color.mercury : .porcelain
+        return background(accent.opacity(highlight ? 0.14 : 0.055), in: shape)
+            .overlay(shape.strokeBorder(
+                .linearGradient(colors: [accent.opacity(highlight ? 0.56 : 0.14), accent.opacity(0.035)],
+                                startPoint: .topLeading, endPoint: .bottomTrailing)))
     }
 }

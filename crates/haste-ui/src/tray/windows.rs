@@ -61,7 +61,7 @@ pub(crate) fn open_microphone_settings() {
     }
 }
 
-pub(super) async fn watch(app: rune::AppHandle<SettingsState>) {
+pub(crate) async fn watch(app: rune::AppHandle<SettingsState>) {
     let mut last = None;
     loop {
         let current = (dark_taskbar(), denied());

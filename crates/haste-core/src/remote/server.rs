@@ -61,7 +61,8 @@ struct Server {
     trust: Option<[u8; 32]>,
     desktop: Arc<Desktop>,
     conversation: PhoneConversation,
-    inventory: Option<tokio::task::JoinHandle<Value>>,
+    inventory: Option<tokio::task::JoinHandle<Result<Vec<Value>, String>>>,
+    attachments: std::vec::IntoIter<Value>,
     next_capture: Instant,
     running: Option<Running>,
     latest: Option<(Uuid, Outcome)>,
@@ -86,6 +87,7 @@ impl Server {
             desktop: Arc::new(desktop),
             conversation: PhoneConversation::default(),
             inventory: None,
+            attachments: Default::default(),
             next_capture: Instant::now(),
             running: None,
             latest: None,
@@ -135,8 +137,16 @@ impl Server {
                 }
                 reply = async { self.inventory.as_mut().unwrap().await }, if self.inventory.is_some() => {
                     self.inventory = None;
-                    let reply = reply.unwrap_or_else(|_| json!({"type":"snapshot","message":"Could not read the Mac."}));
-                    if self.peer.as_mut().unwrap().reply(reply).await {
+                    self.attachments = reply
+                        .unwrap_or_else(|_| Err("Could not read the Mac.".into()))
+                        .unwrap_or_else(|message| vec![json!({"type":"snapshot","message":message})])
+                        .into_iter();
+                    Ok(())
+                }
+                // Yield to revocation between attachments, not only after the batch.
+                _ = std::future::ready(()), if self.attachments.len() > 0 => {
+                    let frame = self.attachments.next().unwrap();
+                    if self.peer.as_mut().unwrap().reply(frame).await {
                         Ok(())
                     } else {
                         self.disconnect()
@@ -414,6 +424,7 @@ impl Server {
     }
 
     fn drop_inventory(&mut self) {
+        self.attachments = Default::default();
         if let Some(capture) = self.inventory.take() {
             capture.abort();
         }
@@ -444,7 +455,7 @@ impl Server {
         let reply = match request {
             Request::Command { id, text } => self.answer(&id, Some(text)),
             Request::Lookup { id } => self.answer(&id, None),
-            Request::Snapshot if self.access().expanded => {
+            Request::Snapshot { icons, players } if self.access().expanded => {
                 if self.inventory.is_none() {
                     let tasks = self.desktop.tasks.clone();
                     let earliest = self.next_capture;
@@ -452,19 +463,14 @@ impl Server {
                     self.inventory = Some(tokio::spawn(async move {
                         sleep_until(earliest).await;
                         let tasks = tasks.borrow().clone();
-                        tokio::task::spawn_blocking(move || match snapshot::capture(tasks) {
-                            Ok(data) => json!({"type":"snapshot","snapshot":data}),
-                            Err(message) => json!({"type":"snapshot","message":message}),
-                        })
-                        .await
-                        .unwrap_or_else(
-                            |_| json!({"type":"snapshot","message":"Could not read the Mac."}),
-                        )
+                        tokio::task::spawn_blocking(move || snapshot::frames(tasks, icons, players))
+                            .await
+                            .unwrap_or_else(|_| Err("Could not read the Mac.".into()))
                     }));
                 }
                 return Ok(());
             }
-            Request::Snapshot => {
+            Request::Snapshot { .. } => {
                 Some(json!({"type":"snapshot","message":"Enable Remote controls on the Mac."}))
             }
             _ => None,
@@ -502,7 +508,14 @@ impl Server {
                     Outcome::Discover(examples) => {
                         let mut frame = result("verified", "Try one of these on your Mac.")?;
                         frame["kind"] = "discover".into();
-                        frame["examples"] = json!(examples);
+                        frame["examples"] =
+                            examples.iter().map(|item| json!(item.phrase)).collect();
+                        frame["groups"] = examples.iter().map(|item| json!(item.group)).collect();
+                        Some(frame)
+                    }
+                    Outcome::Card(message, card) => {
+                        let mut frame = result("verified", message)?;
+                        frame["card"] = json!(card);
                         Some(frame)
                     }
                     Outcome::Verified(message) => result("verified", message),

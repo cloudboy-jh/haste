@@ -124,12 +124,11 @@ impl HoloPainter {
     fn bind(&self, queue: &wgpu::Queue) -> wgpu::BindGroup {
         use wgpu::util::DeviceExt;
 
-        let hare = rune::image::png_rgba8(include_bytes!("../../../assets/tray/hareTemplate@2x.png"))
-            .expect("valid embedded hare mask");
+        let hare = rune::image::png_rgba8(crate::icons::PILL_HARE).expect("valid embedded hare");
         let texture = self.device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
-                label: Some("haste-hare-mask"),
+                label: Some("haste-pill-hare"),
                 size: wgpu::Extent3d {
                     width: hare.width(),
                     height: hare.height(),

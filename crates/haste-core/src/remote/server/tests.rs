@@ -278,16 +278,21 @@ async fn tls_pairing_needs_current_mac_approval_and_phone_can_forget() {
     assert!(examples.contains(&json!("Can you hear me?")));
     assert!(!examples.contains(&json!("Open Safari")));
     assert!(!examples.contains(&json!("How many displays?")));
+    assert!(!examples.contains(&json!("What’s playing?")));
+    assert_eq!(discover["groups"][0], "Voice");
     for text in [
         "Open Safari",
         "How many displays?",
         "What is a mutex?",
         "What are you doing?",
+        "What's playing?",
     ] {
         assert_eq!(phone.ask(text).await["status"], "blocked", "{text}");
     }
     assert!(mac.commands.try_recv().is_err());
-    phone.send(json!({"type":"snapshot"})).await;
+    phone
+        .send(json!({"type":"snapshot","icons":[],"players":{"Spotify":""}}))
+        .await;
     let denied = phone.receive().await;
     assert!(denied.get("snapshot").is_none());
     assert!(denied["message"]
@@ -302,6 +307,10 @@ async fn tls_pairing_needs_current_mac_approval_and_phone_can_forget() {
     phone.send(auth.clone()).await;
     assert_eq!(phone.receive().await["expanded"], true);
     let discover = phone.ask("What can I say?").await;
+    assert!(discover["examples"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("What’s playing?")));
     assert!(discover["examples"]
         .as_array()
         .unwrap()
@@ -342,6 +351,26 @@ async fn tls_rejects_bad_frames_and_commands_before_authentication() {
         .send(json!({"type":"auth", "token":"x".repeat(8192)}))
         .await;
     phone.ended().await;
+}
+
+#[test]
+fn card_lookup_keeps_the_original_plain_result_and_action_state() {
+    let mut mac = Server::new(Store::ephemeral(), Desktop::test().0).unwrap();
+    mac.latest = Some((
+        Uuid::parse_str(ID).unwrap(),
+        Outcome::Card(
+            "System output muted.".into(),
+            super::super::Card::Speakers { muted: true },
+        ),
+    ));
+    let reply = mac.answer(ID, None).unwrap();
+    assert_eq!(reply["status"], "verified");
+    assert_eq!(reply["message"], "System output muted.");
+    assert_eq!(reply["card"], json!({"type":"speakers","muted":true}));
+    assert_eq!(
+        mac.answer(ID, Some("Unmute speakers".into())).unwrap(),
+        reply
+    );
 }
 
 #[test]

@@ -21,6 +21,9 @@ struct MacSnapshot: Codable, Equatable {
     struct Display: Codable, Equatable, Identifiable {
         let id, width, height: Int
         let primary: Bool
+        var x, y: Int?
+        var scale: Double?
+        var active: Bool?
     }
 
     struct TaskInfo: Codable, Equatable, Identifiable {
@@ -34,6 +37,20 @@ struct MacSnapshot: Codable, Equatable {
     let displays: [Display]
     let tasks: [TaskInfo]
     let truncated: Bool
+}
+
+struct ResultCard: Codable {
+    let type: String
+    var target: String?
+    var muted: Bool?
+}
+
+struct Track: Codable, Equatable {
+    let player, title, artist: String
+    let playing: Bool
+    let artID: String?
+    var artwork: Data?
+    let artworkURL: String?
 }
 
 @MainActor
@@ -53,6 +70,15 @@ final class Remote: ObservableObject {
     @Published private(set) var expanded = false
     @Published private(set) var intelligence = false
     @Published private(set) var examples: [String] = []
+    @Published private(set) var groups: [String] = []
+    @Published private(set) var card: ResultCard?
+    @Published private(set) var tracks: [String: Track] = [:]
+    @Published private(set) var icons: [Int: UIImage] = [:]
+    private var stagedIcons: [Int: UIImage] = [:]
+    private var stagedTracks: [String: Track] = [:]
+    // During a layout transition SwiftUI can show two cards for the same player.
+    private var visiblePlayers: [String: Int] = [:]
+    private var discardRefresh = false
     @Published private(set) var snapshot: MacSnapshot?
     @Published private(set) var snapshotError: String?
 
@@ -95,8 +121,29 @@ final class Remote: ObservableObject {
             refresh()
         } else {
             refreshTimer?.cancel()
-            snapshot = nil
-            snapshotError = nil
+            discardRefresh = refreshing
+            clearInventory()
+        }
+    }
+
+    private func clearInventory() {
+        snapshot = nil
+        snapshotError = nil
+        icons.removeAll()
+        stagedIcons.removeAll()
+        tracks.removeAll()
+        stagedTracks.removeAll()
+    }
+
+    func showPlayer(_ player: String, visible: Bool) {
+        if visible {
+            visiblePlayers[player, default: 0] += 1
+            if visiblePlayers[player] == 1 { refresh() }
+        } else if let count = visiblePlayers[player], count > 1 {
+            visiblePlayers[player] = count - 1
+        } else {
+            visiblePlayers[player] = nil
+            tracks[player] = nil
         }
     }
 
@@ -105,7 +152,11 @@ final class Remote: ObservableObject {
     func refresh() {
         guard active, connected, expanded else { return }
         refreshTimer?.cancel()
-        if !refreshing, let line = Frame(type: "snapshot").line {
+        if !refreshing {
+            var query = Frame(type: "snapshot")
+            query.icons = Array(icons.keys)
+            query.players = Dictionary(uniqueKeysWithValues: visiblePlayers.keys.lazy.map { ($0, self.tracks[$0]?.artID ?? "") })
+            guard let line = query.line else { return }
             refreshing = true
             sendLine(line, timeout: nil)
         }
@@ -118,11 +169,35 @@ final class Remote: ObservableObject {
     private func receivedSnapshot(_ frame: Frame) {
         refreshing = false
         refreshTimer?.cancel()
+        if discardRefresh {
+            discardRefresh = false
+            refresh()
+            return
+        }
         guard active else { return }
-        if snapshot != frame.snapshot { snapshot = frame.snapshot }
+        let filledBatch = stagedIcons.count == 8
+        if let next = frame.snapshot {
+            // Drop icons when a process exits or its PID is reused. Never
+            // apply an attachment to an earlier inventory or another Mac.
+            if !stagedIcons.isEmpty || snapshot?.apps != next.apps {
+                var updated = stagedIcons
+                let names = Dictionary(uniqueKeysWithValues: next.apps.lazy.map { ($0.pid, $0.name) })
+                for app in snapshot?.apps ?? [] where names[app.pid] == app.name {
+                    if let image = icons[app.pid] { updated[app.pid] = image }
+                }
+                if icons != updated { icons = updated }
+            }
+            let current = stagedTracks.filter { visiblePlayers[$0.key] != nil }
+            if tracks != current { tracks = current }
+            stagedTracks.removeAll()
+            stagedIcons.removeAll()
+            if snapshot != next { snapshot = next }
+        } else {
+            clearInventory()
+        }
         if snapshotError != frame.message { snapshotError = frame.message }
         refreshTimer = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            do { try await Task.sleep(for: .seconds(filledBatch ? 1 : 3)) } catch { return }
             self?.refresh()
         }
     }
@@ -249,6 +324,8 @@ final class Remote: ObservableObject {
         notice = nil
         request = text
         examples = []
+        groups = []
+        card = nil
         status = "pending"
         result = "Waiting for the Mac…"
         busy = true
@@ -396,6 +473,18 @@ final class Remote: ObservableObject {
             authenticated(frame)
         case "ready" where paired && !connected:
             authenticated(frame)
+        case "icon" where connected && expanded && refreshing:
+            if active, !discardRefresh, stagedIcons.count < 8, let pid = frame.pid,
+               let data = frame.image, let image = thumbnail(data, size: 96) {
+                stagedIcons[pid] = image
+            }
+        case "track" where connected && expanded && refreshing:
+            if active, !discardRefresh, var track = frame.track, visiblePlayers[track.player] != nil {
+                if track.artwork == nil, let id = track.artID, tracks[track.player]?.artID == id {
+                    track.artwork = tracks[track.player]?.artwork
+                }
+                stagedTracks[track.player] = track
+            }
         case "snapshot" where connected && expanded && refreshing:
             receivedSnapshot(frame)
         case "result" where connected:
@@ -409,6 +498,8 @@ final class Remote: ObservableObject {
             self.status = kind ?? status
             result = message
             examples = kind == "discover" ? frame.examples ?? [] : []
+            groups = kind == "discover" ? frame.groups ?? [] : []
+            card = status == "verified" ? frame.card : nil
             // Keep checking through the Mac's five-minute approval and execution deadline.
             if status == "pending" && polls < 310 {
                 polls += 1
@@ -508,8 +599,11 @@ final class Remote: ObservableObject {
         expanded = false
         intelligence = false
         examples = []
-        snapshot = nil
-        snapshotError = nil
+        groups = []
+        card = nil
+        discardRefresh = false
+        visiblePlayers.removeAll()
+        clearInventory()
     }
 
     private func close() {
@@ -555,6 +649,13 @@ private struct Frame: Codable {
     var intelligence: Bool?
     var kind: String?
     var examples: [String]?
+    var groups: [String]?
+    var card: ResultCard?
+    var icons: [Int]?
+    var players: [String: String]?
+    var pid: Int?
+    var image: Data?
+    var track: Track?
     var snapshot: MacSnapshot?
 
     var line: Data? {

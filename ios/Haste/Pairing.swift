@@ -22,8 +22,7 @@ struct Pairing: View {
                         }
                     }
                     if wide || !showingDiscovery {
-                        Text("Haste")
-                            .font(.system(.largeTitle, design: .rounded, weight: .bold)).tracking(-1)
+                        Wordmark(connected: showingDiscovery).frame(width: 152)
                         Text("Your voice remote for Mac")
                             .font(.title3).foregroundStyle(.secondary)
                     }

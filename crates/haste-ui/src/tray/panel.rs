@@ -12,6 +12,7 @@ pub(crate) const SIZE: (f32, f32) = (318.0, 356.0);
 #[derive(Default)]
 pub(super) struct Data {
     status: Status,
+    theme: haste_core::storage::Theme,
     microphone: Option<String>,
     devices: Vec<String>,
     isolation: bool,
@@ -23,6 +24,7 @@ impl Data {
     pub(super) fn read(s: &SettingsState, status: Status) -> Self {
         Self {
             status,
+            theme: s.settings.theme,
             microphone: s.settings.microphone.clone(),
             devices: s.microphones.clone(),
             isolation: s.settings.voice_isolation,
@@ -61,6 +63,7 @@ impl Panel {
                 running: 2,
                 ..Default::default()
             },
+            theme: Default::default(),
             microphone: Some("Studio Display Microphone".into()),
             devices: vec![
                 "Built-in Microphone".into(),
@@ -200,7 +203,7 @@ fn picker(p: Paint, data: &Data) -> El {
 }
 
 pub(crate) fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
-    let p = Paint::new(cx.env());
+    let p = Paint::new(cx.env(), s.data.theme);
     let k = p.k;
     let data = &s.data;
     let shell = col()

@@ -77,6 +77,8 @@ pub enum Act {
 #[derive(Debug)]
 pub enum SessionCommand {
     Cancel,
+    StartListening,
+    StopListening,
     /// Suspend global voice shortcuts for this session, not submitted work.
     PauseVoice(bool),
     TestMicrophone(MicrophoneMode, oneshot::Sender<Result<f32>>),
@@ -406,7 +408,7 @@ struct Session {
     notice: Option<Instant>,
 }
 
-/// Run the session until the hotkey channel closes or Ctrl+C.
+/// Run until both desktop input channels close or Ctrl+C.
 pub async fn run(
     deps: SessionDeps,
     mut hotkeys: mpsc::UnboundedReceiver<HotkeyEvent>,
@@ -426,6 +428,7 @@ pub async fn run(
         activity.is_some()
     };
     let mut activity = None;
+    let mut hotkeys_open = true;
     crate::timing::enable(deps.settings.read().unwrap().statistics);
     let (updates, mut activity_rx) = mpsc::unbounded_channel();
     let mut session = Session {
@@ -447,7 +450,7 @@ pub async fn run(
         tokio::select! {
             // Queued releases, kill and a second tap precede the tap timer.
             biased;
-            ev = hotkeys.recv() => match ev {
+            ev = hotkeys.recv(), if hotkeys_open => match ev {
                 #[cfg(target_os = "macos")]
                 Some(HotkeyEvent::Unavailable) => session.hotkey(HotkeyEvent::Unavailable, None),
                 Some(ev) => {
@@ -455,7 +458,11 @@ pub async fn run(
                     session.stop_preview();
                     session.hotkey(ev, activity.clone());
                 }
-                None => break,
+                None if commands.is_none() => break,
+                None => {
+                    hotkeys_open = false;
+                    session.discard_unsubmitted();
+                }
             },
             cmd = async {
                 match commands.as_mut() {
@@ -465,7 +472,12 @@ pub async fn run(
             } => {
                 if let Some(cmd) = cmd {
                     if !acquire(&mut activity) { break; }
-                    session.command(cmd);
+                    match cmd {
+                        SessionCommand::StartListening => session.start_from_pill(activity.clone()),
+                        other => session.command(other),
+                    }
+                } else if !hotkeys_open {
+                    break;
                 } else {
                     commands = None;
                     session.stop_preview();
@@ -562,6 +574,7 @@ impl Session {
         match command {
             SessionCommand::TestMicrophone(mode, done) => mic_test::start(self, mode, done),
             SessionCommand::StopMicrophoneTest => self.stop_preview(),
+            SessionCommand::StopListening => self.mic.stop_from_pill(&self.deps),
             #[cfg(target_os = "macos")]
             SessionCommand::Remote(request) => {
                 if self

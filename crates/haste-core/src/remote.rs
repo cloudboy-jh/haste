@@ -47,10 +47,29 @@ pub enum Control {
 enum Outcome {
     Reply(String),
     Answer(String),
-    Discover(Vec<&'static str>),
+    Discover(Vec<Example>),
+    Card(String, Card),
     Verified(String),
     Blocked(String),
     Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Card {
+    Apps,
+    Displays,
+    Tasks,
+    Media { target: Option<String> },
+    Window { target: String },
+    Browser,
+    Speakers { muted: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Example {
+    group: &'static str,
+    phrase: &'static str,
 }
 
 /// Strip titles, approval text and activity descriptions before crossing

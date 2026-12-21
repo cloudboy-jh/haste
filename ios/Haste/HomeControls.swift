@@ -11,8 +11,9 @@ struct DeviceHeader<Actions: View>: View {
         HStack(spacing: 10) {
             Image(systemName: "laptopcomputer")
                 .font(.title3.weight(.medium))
+                .foregroundStyle(remote.connected ? Color.mercury : .secondary)
                 .frame(width: 44, height: 44)
-                .background(.white.opacity(0.06), in: .circle)
+                .background(Color.mercury.opacity(0.1), in: .rect(cornerRadius: 15))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(remote.computer ?? "Mac")
@@ -103,7 +104,7 @@ private struct VoiceSettings: View {
                 Section("What you can ask") {
                     Label("Pairing includes greetings, microphone checks, Discover and requesting a new Brave tab.",
                           systemImage: "waveform")
-                    Label("With Remote controls, view apps, displays and task status, arrange windows and control playback.",
+                    Label("With Remote controls, see app icons, windows, displays and tasks. Open a player to see the track and control playback. Spotify covers load from Spotify.",
                           systemImage: "macwindow")
                     Label("Desktop intelligence lets you ask questions and start desktop tasks. Review sensitive actions on your Mac.",
                           systemImage: "sparkles")
@@ -116,145 +117,6 @@ private struct VoiceSettings: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 Button("Done") { dismiss() }.accessibilityIdentifier("doneVoiceSettings")
-            }
-        }
-    }
-}
-
-struct LatestOutcome: View {
-    @EnvironmentObject private var remote: Remote
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var collapsed = false
-    @State private var copied = false
-    let request: String
-    let wide: Bool
-    let readingHeight: CGFloat
-    let compose: (String) -> Void
-    let dismiss: () -> Void
-
-    private var reading: Bool { remote.status == "answer" || remote.status == "discover" }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Rectangle().fill(.linearGradient(colors: [.mercury.opacity(0.6), .white.opacity(0.1)],
-                                             startPoint: .top, endPoint: .bottom))
-                .frame(width: 1, height: 18)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Group {
-                        switch remote.status {
-                        case "verified": Image(systemName: "checkmark.circle.fill").foregroundStyle(.mint)
-                        case "reply": Image(systemName: "waveform").foregroundStyle(Color.mercury)
-                        case "answer": Image(systemName: "text.quote").foregroundStyle(Color.mercury)
-                        case "discover": Image(systemName: "sparkles").foregroundStyle(Color.mercury)
-                        case "blocked": Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
-                        case "pending": ProgressView().controlSize(.small)
-                        default: Image(systemName: "questionmark.circle.fill").foregroundStyle(.orange)
-                        }
-                    }
-                    .accessibilityHidden(true)
-                    Text(remote.status?.capitalized ?? "Unknown")
-                        .font(.subheadline.weight(.medium)).accessibilityIdentifier("status")
-                    Spacer(minLength: 0)
-                    if !remote.busy {
-                        if remote.status == "blocked" {
-                            Button("Edit", systemImage: "pencil") { compose(request) }
-                                .frame(minHeight: 44)
-                                .accessibilityIdentifier("editRequest")
-                        }
-                        if remote.status == "answer", let result = remote.result {
-                            Button {
-                                UIPasteboard.general.setItems([["public.utf8-plain-text": result]], options: [.localOnly: true])
-                                copied = true
-                            } label: {
-                                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                                    .frame(width: 44, height: 44).contentShape(.circle)
-                            }
-                            .accessibilityLabel(copied ? "Copied" : "Copy answer")
-                            .accessibilityIdentifier("copyAnswer")
-                        }
-                        if reading {
-                            Button { collapsed.toggle() } label: {
-                                Image(systemName: collapsed ? "chevron.down" : "chevron.up")
-                                    .frame(width: 44, height: 44).contentShape(.circle)
-                            }
-                            .accessibilityLabel(collapsed ? "Expand" : "Collapse")
-                            .accessibilityIdentifier("collapseResult")
-                        }
-                        Button(action: dismiss) {
-                            Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(.circle)
-                        }
-                        .accessibilityLabel("Dismiss result")
-                        .accessibilityIdentifier("dismissResult")
-                    }
-                }
-                .buttonStyle(.plain).font(.footnote.weight(.medium))
-                .foregroundStyle(.secondary)
-                .frame(minHeight: 44)
-                if reading && !collapsed {
-                    ViewThatFits(in: .vertical) {
-                        contents.fixedSize(horizontal: false, vertical: true)
-                        ScrollView { contents }.scrollBounceBehavior(.basedOnSize)
-                    }
-                    .frame(maxHeight: readingHeight, alignment: .top)
-                    .transition(reduced ? .identity : .scale(scale: 0.9, anchor: .top).combined(with: .opacity))
-                } else {
-                    contents
-                }
-            }
-            .multilineTextAlignment(.leading)
-            .padding(.leading, 20).padding(.trailing, 12).padding(.top, 6).padding(.bottom, 20)
-            .background(.white.opacity(0.055), in: .rect(cornerRadius: 26))
-            .overlay(RoundedRectangle(cornerRadius: 26).strokeBorder(
-                .linearGradient(colors: [.mercury.opacity(0.45), .white.opacity(0.08)],
-                                startPoint: .top, endPoint: .bottom)))
-            .animation(reduced ? nil : .smooth(duration: 0.46), value: remote.result)
-            .animation(reduced ? nil : .smooth(duration: 0.32), value: collapsed)
-        }
-        .padding(.top, 8)
-    }
-
-    private var contents: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(request)
-                .font(.subheadline).foregroundStyle(.secondary)
-                .lineLimit(collapsed ? 1 : nil)
-                .accessibilityIdentifier("request").privacySensitive()
-            if let result = remote.result {
-                Text(result)
-                    .font(remote.status == "answer" ? .body : .headline)
-                    .lineLimit(collapsed ? 2 : nil)
-                    .contentTransition(.opacity)
-                    .accessibilityIdentifier("result").privacySensitive()
-            }
-            if !collapsed && remote.status == "discover" {
-                examples
-            }
-        }
-        .padding(.trailing, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var examples: some View {
-        let columns = wide && !typeSize.isAccessibilitySize ? 2 : 1
-        return LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: columns), spacing: 8) {
-            ForEach(remote.examples.enumerated(), id: \.offset) { index, phrase in
-                Button { compose(phrase) } label: {
-                    HStack {
-                        Text(phrase).font(.subheadline.weight(.medium))
-                        Spacer(minLength: 2)
-                        Image(systemName: "arrow.up.left").font(.caption).foregroundStyle(Color.mercury)
-                            .accessibilityHidden(true)
-                    }
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .frame(minHeight: 48)
-                    .background(.white.opacity(0.06), in: .rect(cornerRadius: 14))
-                    .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint("Review before sending")
-                .accessibilityIdentifier("example-\(index)")
             }
         }
     }
@@ -276,8 +138,8 @@ struct ComputerOverview: View {
                 let front = snapshot.apps.first(where: \.frontmost)
                 let approval = snapshot.tasks.contains { $0.state == "approval" }
                 HStack(spacing: wide ? 10 : 4) {
-                    item(.apps, "macwindow", front?.name ?? "\(prefix)\(snapshot.apps.count) apps",
-                         title: front == nil ? "Running" : "In front", id: "activeApp")
+                    item(.apps, "macwindow", front?.name ?? "\(prefix)\(snapshot.appCount) apps",
+                         title: front == nil ? "Running" : "In front", id: "activeApp", app: front)
                     if wide {
                         item(.apps, "rectangle.on.rectangle", "\(prefix)\(snapshot.windows.count)",
                              title: "Windows", id: "activeWindows")
@@ -297,7 +159,7 @@ struct ComputerOverview: View {
     }
 
     private func item(_ destination: RemoteSection, _ symbol: String, _ value: String,
-                      title: String, id: String) -> some View {
+                      title: String, id: String, app: MacSnapshot.App? = nil) -> some View {
         Button { section = destination } label: {
             VStack(alignment: .leading, spacing: 7) {
                 if wide {
@@ -305,7 +167,8 @@ struct ComputerOverview: View {
                         .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 }
                 HStack(spacing: 6) {
-                    if !wide { Image(systemName: symbol).foregroundStyle(.secondary) }
+                    if let app { AppIcon(app: app, size: wide ? 24 : 28) }
+                    else if !wide { Image(systemName: symbol).foregroundStyle(.secondary) }
                     Text(value).truncationMode(.middle)
                 }
                 .font(wide ? .headline : .subheadline.weight(.medium))
@@ -330,7 +193,7 @@ struct Shortcuts: View {
 
     var body: some View {
         Group {
-            Button { compose("Open one new tab in Brave") } label: {
+            Button { compose(braveCommand) } label: {
                 if typeSize > .large {
                     Image(systemName: "plus.rectangle.on.rectangle")
                 } else {
@@ -369,6 +232,7 @@ struct Shortcuts: View {
         Menu {
             if !wide || typeSize > .large { listApps }
             Button("How many displays?", systemImage: "display") { compose("How many displays?") }
+            Button("What’s playing?", systemImage: "music.note") { compose("What’s playing?") }
             if let snapshot = remote.snapshot, remote.snapshotError == nil {
                 if snapshot.apps.contains(where: { $0.name == "Spotify" }) { playback("Spotify") }
                 if snapshot.apps.contains(where: { $0.name == "Music" || $0.name == "Apple Music" }) {

@@ -2,7 +2,7 @@
 pub(crate) mod launch;
 mod media;
 #[cfg(target_os = "macos")]
-pub(crate) use media::verified as verified_media;
+pub(crate) use media::{now_playing, verified as verified_media};
 
 use crate::brain::{Layout, Media};
 use crate::error::{Error, Result};

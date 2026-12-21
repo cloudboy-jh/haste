@@ -84,6 +84,10 @@ impl PillOverlayState {
         if self.expanded && self.handle.is_some() {
             self.work_area =
                 WorkArea::for_overlay(self.handle.as_ref(), self.work_area.map(|a| a.origin));
+            #[cfg(target_os = "macos")]
+            {
+                self.work_area = self.work_area.map(|area| area.for_drop(self.drag_offset.1));
+            }
         }
         #[cfg(any(windows, target_os = "macos"))]
         {
@@ -957,7 +961,9 @@ mod tests {
         for (offset, above) in [(0.0, true), (-610.0, false)] {
             let mut s = PillOverlayState::new(true, PillCallbacks::default());
             s.work_area = Some(WorkArea {
-                left: 0.0, top: 0.0, width: 1080.0, height: 720.0, inset: 6.0,
+                left: 0.0, top: 0.0, width: 1080.0, height: 720.0, inset: 6.0, dock: None,
+                #[cfg(target_os = "macos")]
+                screen_height: 720.0,
                 contain_host: false, origin: (0, 0), scale: 1.0,
             });
             s.drag_offset.1 = offset;
@@ -1101,7 +1107,9 @@ mod tests {
         for (y, direction) in [(0.0, -1.0), (-610.0, 1.0)] {
             let mut s = PillOverlayState::new(true, PillCallbacks::default());
             s.work_area = Some(WorkArea {
-                left: 0.0, top: 0.0, width: 1080.0, height: 720.0, inset: 6.0,
+                left: 0.0, top: 0.0, width: 1080.0, height: 720.0, inset: 6.0, dock: None,
+                #[cfg(target_os = "macos")]
+                screen_height: 720.0,
                 contain_host: false, origin: (0, 0), scale: 1.25,
             });
             s.drag_offset.1 = y;
@@ -1129,6 +1137,9 @@ mod tests {
             width: 1280.0,
             height: 240.0,
             inset: 6.0,
+            dock: None,
+            #[cfg(target_os = "macos")]
+            screen_height: 240.0,
             contain_host: false,
             origin: (0, 0),
             scale: 1.0,
@@ -1178,6 +1189,9 @@ mod tests {
             width: 800.0,
             height: 360.0,
             inset: 16.0,
+            dock: None,
+            #[cfg(target_os = "macos")]
+            screen_height: 360.0,
             contain_host: true,
             origin: (-1200, 0),
             scale: 1.5,

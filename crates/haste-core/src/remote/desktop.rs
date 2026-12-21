@@ -1,6 +1,6 @@
 //! The Mac owns interpretation. A phone gets its own short answer memory, never
 //! the Mac microphone's armed reply, dictation target, or previous questions.
-use super::{command, ModelClient, Outcome, SessionCommand, Settings, TaskInfo};
+use super::{command, Card, Example, ModelClient, Outcome, SessionCommand, Settings, TaskInfo};
 use crate::integrations::browser;
 use crate::platform::workspace;
 use crate::session::{PhoneConversation, PhoneIntent, RemoteTask};
@@ -62,26 +62,27 @@ impl Desktop {
     }
 
     fn discover(&self, access: Access) -> Outcome {
-        let mut examples = vec!["Can you hear me?", "Who are you?"];
+        let mut examples = Vec::new();
+        let mut add = |group, phrase| examples.push(Example { group, phrase });
+        add("Voice", "Can you hear me?");
+        add("Voice", "Who are you?");
         if access.expanded {
-            examples.extend([
-                "What’s running?",
-                "How many displays?",
-                "What are you doing?",
-            ]);
+            add("On your Mac", "What’s running?");
+            add("On your Mac", "How many displays?");
+            add("On your Mac", "What are you doing?");
+            add("Sound", "What’s playing?");
+            add("Sound", "Mute speakers");
         }
         let can_answer = access.intelligence && self.model.read().unwrap().is_some();
         let settings = self.settings.read().unwrap();
         if browser::check_access("brave", &settings).is_ok() {
-            examples.push("Open one new tab in Brave");
+            add("Browser", "Open one new tab in Brave");
         }
-        if access.intelligence {
-            if can_answer {
-                examples.push("What is a mutex?");
-            }
-            if !settings.is_excluded("Safari") {
-                examples.push("Open Safari");
-            }
+        if can_answer {
+            add("Questions", "What is a mutex?");
+        }
+        if access.intelligence && !settings.is_excluded("Safari") {
+            add("With Mac approval", "Open Safari");
         }
         Outcome::Discover(examples)
     }
@@ -92,7 +93,7 @@ impl Desktop {
         }
         let tasks = self.tasks.borrow();
         if tasks.is_empty() {
-            return Outcome::Reply("No tasks running.".into());
+            return Outcome::Card("No tasks running.".into(), Card::Tasks);
         }
         let lines = tasks
             .iter()
@@ -105,7 +106,7 @@ impl Desktop {
                 format!("Task {}: {state}", task.id)
             })
             .collect::<Vec<_>>();
-        Outcome::Answer(lines.join("\n"))
+        Outcome::Card(lines.join("\n"), Card::Tasks)
     }
 
     async fn submit(&self, text: String, approval: watch::Sender<bool>) -> Outcome {
