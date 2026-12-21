@@ -13,10 +13,10 @@ Planned native iOS companion for driving Haste and Compi from an iPhone on the s
 Haste is the common denominator, not the host OS. A Haste install on **macOS** or **Windows** advertises itself on the local network so clients can discover and connect to it.
 
 - **Advertisement:** Bonjour/mDNS (or equivalent) service record keyed to this checkout's Haste identity; optional manual pairing by host name and one-time code when discovery is blocked.
-- **Transport:** TLS on the LAN after pairing; mutual trust via a pairing token stored in the OS keychain on each side.
+- **Transport:** Use TLS from the first pairing request. Confirm the pairing code on both devices before trusting the hub or issuing a per-device credential. Store trust records in the platform keychains. Discovery alone grants no access.
 - **Authority:** Only the desktop Haste process runs Parakeet, issues agent tasks, talks to CDP, Compi daemon, Cua Driver, and enforces gates. Remote clients send intents and render state; they do not execute desktop tools locally.
 
-Voice audio for remote activation stays on the phone for v1 UI capture; transcription for commands still runs on the desktop hub unless a later revision defines an encrypted audio relay with the same on-device policy as `spec.md`.
+In v1 the phone controls the **desktop microphone**. Speak near the Mac or PC. The iPhone sends start and stop requests, not audio. Away from the desktop, use typed Compi prompts and approvals.
 
 ## 2. Device list integration
 
@@ -28,7 +28,9 @@ When connected through Haste Remote, the iPhone appears in **Settings → Device
 
 ## 3. Swift iOS thin client (Liquid Glass)
 
-Native SwiftUI app using Apple's Liquid Glass styling. It implements:
+Keep the native SwiftUI app in `ios/` in this repository, with its own Xcode project and release process outside the Rust workspace. Update the shared protocol and the desktop and iOS compatibility tests in the same pull request. A desktop update must not require a simultaneous App Store release.
+
+The app uses Apple's Liquid Glass styling. It implements:
 
 - Discovery and pairing UI.
 - Session chrome: connection status, active hub (which Mac or PC), and Steer/task picker surfaced from the hub.
@@ -41,7 +43,8 @@ The iOS app does **not** ship Parakeet, CDP, UIA, or Cua Driver. It speaks Haste
 
 **v1:** Button-first remote activation only.
 
-- Hold-to-talk or tap-to-talk control on the phone sends a **start/stop capture** signal to the hub; the hub runs the same command vs dictation routing as local hotkeys (`spec.md`, `docs/control-layer-plan.md`).
+- Label the control with the active desktop microphone. Hold or tap to start and stop capture. The hub uses the same command vs dictation routing as local hotkeys (`spec.md`, `docs/control-layer-plan.md`).
+- Require explicit desktop permission for remote microphone activation. Show the listening state on both devices. On disconnect or revocation, stop remote capture and discard unfinished speech without dispatching it.
 - Double-tap or an on-screen control maps to the same semantics as hands-free lock where the hub supports it.
 - **Ctrl+Alt+K** equivalent: prominent cancel in the remote UI that asks the hub to cancel the active task.
 
@@ -80,7 +83,8 @@ Normative behavior stays in `spec.md` and the control layer doc. Expected messag
 ## Verification (when implemented)
 
 - Pair phone to macOS and Windows hubs; device appears in both device lists; revoke from phone and desktop.
-- Remote hold-to-talk triggers a hub command with zero foreground focus change on an authorized Brave tab test (`docs/control-layer-plan.md` release criteria).
+- Remote hold-to-talk uses only the desktop microphone and triggers a hub command without changing focus on an authorized Brave tab (`docs/control-layer-plan.md` release criteria).
+- Disconnect or revoke the phone mid-recording. Verify the microphone stops and no command or dictation is sent.
 - Approval on phone matches desktop gate behavior; denial ends dispatch without duplicate side effects.
 - `haste doctor` on the hub reports remote listener health and paired device count (future CLI work).
 
