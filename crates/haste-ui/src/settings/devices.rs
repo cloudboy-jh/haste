@@ -72,7 +72,7 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
         scope = scope.child(p.action_switch(
             &ROUTE,
             "Remote controls",
-            "Share apps, windows, displays and task status. Allow background window layout, playback and speaker controls.",
+            "Share app icons, windows, displays, task status and playing tracks. Allow background window layout, playback and speaker controls.",
             device.expanded,
             |s| {
                 if let Some(phone) = &s.remote.device {

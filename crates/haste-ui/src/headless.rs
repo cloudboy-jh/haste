@@ -158,6 +158,8 @@ fn render_view<S: 'static>(
     );
     let target = Offscreen::with_format(&gpu.device, w, h, format());
     let mut rt = Runtime::with_text(state, view, size, env, new_text_system());
+    #[cfg(target_os = "macos")]
+    rt.set_titlebar_inset(rune::Chrome::DEFAULT.titlebar_inset());
     rt.set_srgb_blend(true);
     rt.settle_all();
     rt.frame(0.0);

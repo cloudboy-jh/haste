@@ -356,6 +356,13 @@ impl Settings {
         }
     }
 
+    pub(crate) fn primary_talk(&self) -> Talk {
+        match self.activation_behavior {
+            ActivationBehavior::CommandFirst => Talk::Agent,
+            ActivationBehavior::Smart => Talk::Smart,
+        }
+    }
+
     /// The command key to show for steering, including when Smart owns the primary.
     pub fn command_hotkey(&self) -> &str {
         if self.activation_behavior == ActivationBehavior::CommandFirst {
@@ -397,10 +404,7 @@ fn configured(
     settings: &Settings,
     bind: impl FnOnce(&[(Role, &Chord)]) -> Result<()>,
 ) -> Result<()> {
-    let primary = match settings.activation_behavior {
-        ActivationBehavior::CommandFirst => Talk::Agent,
-        ActivationBehavior::Smart => Talk::Smart,
-    };
+    let primary = settings.primary_talk();
     let talk = (Role::Voice(primary), &parse_chord(&settings.talk_hotkey)?);
     let dictate = (
         Role::Voice(Talk::Dictation),

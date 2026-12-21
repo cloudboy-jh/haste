@@ -76,8 +76,8 @@ Open Haste for **Home**: voice status, running tasks, recent activity, microphon
 
 Haste hides when idle by default. Turn on **Always show pill** in Appearance or the tray to keep a small black capsule with a holographic hare on screen.
 
-- **Hover** to see which way the menu will open. **Click** the capsule for Settings or Auto-hide. Click again, click outside or press Escape to close it.
-- **Drag** to move the pill. Haste remembers the position. Reset it in Appearance to follow the pointer’s monitor again.
+- **Click** the idle pill to start listening. Click again to send, even if your shortcut uses Hold. **Right-click** for Settings or Auto-hide. Click outside or press Escape to close the menu.
+- **Drag** to move the pill. On Mac, with Accessibility enabled, you can drop it on either side of the bottom Dock if there’s room. Haste remembers the position. Reset it in Appearance to follow the pointer’s monitor again.
 - **Talk** to start recording immediately. The hare slides left as the voice matrix lights up. Listening stays inside the pill. Choose **Appearance → While listening** to add live words or use text alone.
 - **Read or act** in the attached panel. Answers, examples, tasks and error details open above or below the pill, wherever there’s more room. To answer a particular task, choose **Steer** and use the command shortcut shown in General.
 

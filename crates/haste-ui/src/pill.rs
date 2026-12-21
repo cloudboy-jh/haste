@@ -152,8 +152,44 @@ struct WorkArea {
     height: f32,
     inset: f32,
     contain_host: bool,
+    dock: Option<Dock>,
+    #[cfg(target_os = "macos")]
+    screen_height: f32,
     origin: (i32, i32),
     scale: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Dock {
+    left: f32,
+    right: f32,
+    depth: f32,
+}
+
+#[cfg(target_os = "macos")]
+impl Dock {
+    fn bottom(area: WorkArea) -> Option<Self> {
+        let work_bottom = area.top + area.height;
+        let depth = area.screen_height - work_bottom;
+        if depth < 2.0 {
+            return None;
+        }
+        let (left, right, bottom) = haste_core::platform::macos::dock_tile_span()?;
+        let x = area.origin.0 as f32 / area.scale;
+        let y = area.origin.1 as f32 / area.scale;
+        let bottom = bottom as f32 - y;
+        if (left as f32) < x || right as f32 > x + area.width
+            || bottom <= work_bottom || bottom > area.screen_height
+        {
+            return None;
+        }
+        // The Dock background extends beyond its outermost tiles.
+        Some(Self {
+            left: left as f32 - x - 12.0,
+            right: right as f32 - x + 12.0,
+            depth,
+        })
+    }
 }
 
 impl WorkArea {
@@ -201,7 +237,18 @@ impl WorkArea {
             scale,
             inset: if preview { 16.0 } else { 6.0 },
             contain_host: preview,
+            #[cfg(target_os = "macos")]
+            screen_height: display.size.1 as f32 / scale,
+            dock: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn for_drop(mut self, y: f32) -> Self {
+        if y > 0.0 {
+            self.dock = Dock::bottom(self);
+        }
+        self
     }
 
     fn offset_at(self, (x, y): (i32, i32), grip: [f32; 2]) -> (f32, f32) {
@@ -217,10 +264,13 @@ impl WorkArea {
         let dx = ((self.width - size.0) * 0.5 - self.inset).max(0.0);
         let dy = ((self.height - size.1) * 0.5 - self.inset).max(0.0);
         let middle = (PILL_SURFACE.1 - self.height) * 0.5;
-        (
-            offset.0.clamp(-dx, dx),
-            offset.1.clamp(middle - dy, middle + dy),
-        )
+        let x = offset.0.clamp(-dx, dx);
+        let center = self.left + self.width * 0.5 + x;
+        let radius = size.0 * 0.5 + self.inset;
+        let extra = self.dock
+            .filter(|dock| center + radius <= dock.left || center - radius >= dock.right)
+            .map_or(0.0, |dock| dock.depth);
+        (x, offset.1.clamp(middle - dy, middle + dy + extra))
     }
 
     fn placement(self, offset: (f32, f32), height: f32) -> OverlayPlacement {
@@ -234,6 +284,7 @@ impl WorkArea {
 }
 
 struct PillDrag {
+    voice_click: Option<bool>,
     displays: Vec<rune::Display>,
     original: Option<WorkArea>,
     start: (f32, f32),
@@ -528,7 +579,10 @@ impl PillOverlayState {
         if let Some((display, offset)) =
             Anchor::resolve(self.anchor, &displays, pointer_position(), preview)
         {
-            self.work_area = Some(WorkArea::select(self.handle.as_ref(), display));
+            let area = WorkArea::select(self.handle.as_ref(), display);
+            #[cfg(target_os = "macos")]
+            let area = area.for_drop(offset.1);
+            self.work_area = Some(area);
             self.drag_offset = offset;
             self.place();
         }
@@ -893,7 +947,8 @@ impl PillOverlayState {
         } else {
             area.clamp(offset, (self.width, self.height))
         };
-        if area.contain_host {
+        // Beside the Dock the transparent host may extend offscreen even in dev.
+        if area.contain_host && !(area.dock.is_some() && adjusted.1 > 0.0) {
             // Keep the entire resting host on its chosen dev display.
             let dx = ((area.width - PILL_SURFACE.0) * 0.5).max(0.0);
             let height = if drawer { self.surface_size().1 } else { PILL_SURFACE.1 };
@@ -935,9 +990,22 @@ impl PillOverlayState {
         tx.live_only();
     }
 
+    // Remember the intended action at pointer-down. A recording ending under
+    // the pointer must not turn a stop click into a new microphone request.
+    fn voice_click(&self) -> Option<bool> {
+        if self.idle_capsule() && self.permission.is_none() && !self.expanded {
+            Some(true)
+        } else if self.pinned && matches!(self.state, PillState::Listening { locked: true, .. }) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     fn drag(&mut self, drag: &mut Drag, _tx: &mut Tx) {
         if drag.phase == Phase::Down {
             let displays = rune::displays();
+            let original = self.work_area;
             if let Some(display) = WorkArea::preferred(
                 &displays,
                 self.work_area.map(|a| a.origin),
@@ -948,8 +1016,9 @@ impl PillOverlayState {
             let start = self.drag_offset;
             let [px, py] = drag.window_point();
             self.dragging = Some(PillDrag {
+                voice_click: self.voice_click(),
                 displays,
-                original: self.work_area,
+                original,
                 start,
                 moved: false,
                 grip: [
@@ -973,7 +1042,8 @@ impl PillOverlayState {
                 .original
                 .and_then(|area| session.displays.iter().find(|d| d.position == area.origin))
             {
-                self.work_area = Some(WorkArea::select(self.handle.as_ref(), display));
+                WorkArea::select(self.handle.as_ref(), display);
+                self.work_area = session.original;
             }
         } else if !drag.cancelled()
             && (drag.phase != Phase::Up || !session.moved)
@@ -999,9 +1069,17 @@ impl PillOverlayState {
         }
         if drag.phase == Phase::Up {
             let moved = session.moved && !drag.escaped();
+            let voice = session.voice_click;
+            if !moved && session.original.is_some() {
+                self.work_area = session.original;
+            }
             self.dragging = None;
             self.reset_deadline();
             if moved {
+                #[cfg(target_os = "macos")]
+                {
+                    self.work_area = self.work_area.map(|area| area.for_drop(self.drag_offset.1));
+                }
                 self.drag_offset = self.clamped_for(self.drag_offset, false);
                 self.anchor = Some(Anchor {
                     offset: self.drag_offset,
@@ -1012,11 +1090,20 @@ impl PillOverlayState {
                     self.drag_offset.1,
                     self.work_area.map(|a| a.origin),
                 );
-            } else if !drag.cancelled()
-                && (self.idle_capsule() || self.has_reading()
-                    || !self.tasks.is_empty() || self.problem().is_some())
-            {
-                self.expand(!self.expanded);
+            } else if !drag.cancelled() && !drag.escaped() {
+                if let Some(start) = voice {
+                    if self.voice_click() == Some(start) {
+                        (self.callbacks.on_command)(if start {
+                            SessionCommand::StartListening
+                        } else {
+                            SessionCommand::StopListening
+                        });
+                    }
+                } else if (self.idle_capsule() && self.expanded) || self.has_reading()
+                    || !self.tasks.is_empty() || self.problem().is_some()
+                {
+                    self.expand(!self.expanded);
+                }
             }
         }
         self.place();
@@ -1246,10 +1333,11 @@ fn listening(s: &PillOverlayState, locked: bool, partial: &str) -> El {
     let speaking = matches!(s.display_state(), PillState::Listening { .. });
     let words = speaking && s.listening != ListeningStyle::Matrix;
     let mut content = line()
-        .gap(8.0)
-        .pl(10.0)
+        // Center the hare in the end cap without moving the matrix.
+        .gap(7.0)
+        .pl(7.0)
         .pr(if words || !matrix { 16.0 } else { 10.0 })
-        .child(el().key("hare").size(20.0, 20.0).pixels(&s.hare_pearl));
+        .child(el().key("hare").size(24.0, 24.0).pixels(&s.hare_pearl));
     if matrix {
         content = content.child(
             el().key("voice-matrix")
@@ -1299,9 +1387,10 @@ fn live_words(partial: &str) -> El {
 
 fn working(s: &PillOverlayState, label: &str) -> El {
     let content = line()
+        .pl(10.0)
         .child(
             el().key("hare")
-                .size(18.0, 18.0)
+                .size(24.0, 24.0)
                 .pixels(&s.hare_active)
                 .pixels_tint(VIOLET),
         )
@@ -1397,8 +1486,8 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
         PillState::Idle => match s.permission {
             Some(permission) => permission_repair(permission),
             None => row().center()
-                .label("Haste menu")
-                .child(el().key("hare").size(26.0, 26.0)),
+                .label("Click to talk, right-click for the Haste menu")
+                .child(el().key("hare").size(37.0, 37.0)),
         },
         PillState::Listening { locked, .. } if s.mercury_target().is_some() => {
             let mut voice = row().child(
@@ -1494,6 +1583,9 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
         .on_drag(PillOverlayState::drag);
     if s.idle_capsule() {
         capsule = capsule
+            .on_secondary_press(|s: &mut PillOverlayState, _, _| {
+                s.expand(!s.expanded);
+            })
             .on_hover_change(|s: &mut PillOverlayState, inside, tx| {
                 s.hovered = inside;
                 tx.live_only();
@@ -1732,7 +1824,11 @@ mod tests {
 
     #[test]
     fn mercury_tracks_the_pointer_without_opening_or_keeping_idle_frames_alive() {
-        let mut s = PillOverlayState::new(true, PillCallbacks::default());
+        let (send, commands) = std::sync::mpsc::channel();
+        let mut s = PillOverlayState::new(true, PillCallbacks {
+            on_command: Arc::new(move |cmd| send.send(cmd).unwrap()),
+            ..Default::default()
+        });
         s.sync_visibility();
         s.settle_geometry();
         let mut rt = rune::Runtime::with_text(
@@ -1755,10 +1851,20 @@ mod tests {
         rt.pointer_up(x + 12.0, y);
         rt.frame(0.02);
         assert!(!rt.state.expanded && rt.state.anchor.is_some());
-        rt.click("hare");
+        let (x, y) = rt.find("hare").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
         assert!(rt.state.expanded && rt.state.panel == Panel::Menu);
-        rt.state.set_pill_state(PillState::Listening { locked: false, partial: String::new() });
+        rt.click("hare");
+        assert!(!rt.state.expanded && commands.try_recv().is_err());
+        rt.click("hare");
+        assert!(matches!(commands.try_recv(), Ok(SessionCommand::StartListening)));
         assert!(!rt.state.expanded);
+        rt.state.set_pill_state(PillState::Listening { locked: true, partial: String::new() });
+        rt.frame(0.02);
+        rt.click("pill-drag-box");
+        assert!(matches!(commands.try_recv(), Ok(SessionCommand::StopListening)));
     }
 
     #[test]
@@ -1894,9 +2000,31 @@ mod tests {
     }
 
     #[test]
+    fn pill_can_rest_on_either_side_but_not_over_the_dock() {
+        let area = WorkArea {
+            left: 0.0, top: 32.0, width: 1440.0, height: 800.0, inset: 6.0,
+            origin: (-2880, 0), scale: 2.0, contain_host: false,
+            dock: Some(Dock { left: 320.0, right: 1120.0, depth: 68.0 }),
+            #[cfg(target_os = "macos")]
+            screen_height: 900.0,
+        };
+        for x in [220, 1220] {
+            let offset = area.offset_at((-2880 + 2 * x, 1732), [0.0; 2]);
+            assert_eq!(area.clamp(offset, IDLE_SIZE), offset);
+            assert_eq!(area.clamp(offset, MATRIX_SIZE), offset);
+            assert_eq!(area.clamp((offset.0, 200.0), IDLE_SIZE).1, 105.0);
+            assert_eq!(area.clamp(offset, (300.0, 38.0)).1, 37.0);
+        }
+        assert_eq!(area.clamp((0.0, 100.0), IDLE_SIZE).1, 37.0);
+        let plain = WorkArea { dock: None, ..area };
+        assert_eq!(plain.clamp((500.0, 100.0), IDLE_SIZE).1, 37.0);
+    }
+
+    #[test]
     fn drag_preserves_the_grab_point_between_negative_and_scaled_displays() {
         use haste_core::storage::Settings;
         let drag = PillDrag {
+            voice_click: None,
             displays: vec![
                 rune::Display {
                     id: None,

@@ -8,7 +8,7 @@ use crate::storage::Settings;
 #[path = "media/mac.rs"]
 mod platform;
 #[cfg(target_os = "macos")]
-pub(crate) use platform::verified;
+pub(crate) use platform::{now_playing, verified};
 #[cfg(windows)]
 #[path = "media/windows.rs"]
 mod platform;
@@ -113,6 +113,21 @@ mod tests {
         assert!(player_named("Zoom", &settings).is_err());
         assert!(execute(Media::Mute, Some("Teams"), &settings).is_err());
         assert!(execute(Media::Volume(101), None, &settings).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn player_exclusions_cover_aliases_and_bundle_ids() {
+        let mut settings = Settings::default();
+        for excluded in ["Apple Music", "AppleMusic", "Music.app", "com.apple.Music"] {
+            settings.excluded_apps = vec![excluded.into()];
+            assert!(player_named("Music", &settings).is_err());
+            assert!(player_named("Apple Music", &settings).is_err());
+            assert!(player_named("Spotify", &settings).is_ok());
+        }
+        settings.excluded_apps = vec!["com.spotify.client".into()];
+        assert!(player_named("Spotify", &settings).is_err());
+        assert_eq!(player_named("Music", &settings).unwrap().label, "Apple Music");
     }
 
     #[test]

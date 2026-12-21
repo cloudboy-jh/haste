@@ -1,5 +1,5 @@
 //! Narrow, pre-authorized controls. A failed action never falls through to an agent.
-use super::{snapshot, Outcome};
+use super::{snapshot, Card, Outcome};
 use crate::actions::{self, Local};
 use crate::brain::Direct;
 use crate::control;
@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) enum Request {
     Apps,
     Displays,
+    NowPlaying,
     Brave(Value),
     Local(&'static str, Value),
 }
@@ -64,6 +65,9 @@ pub(super) fn parse(text: &str) -> Option<Request> {
             .then_some(Request::Brave(args));
     }
     match phrase {
+        "what's playing" | "what’s playing" | "what is playing" | "now playing" => {
+            return Some(Request::NowPlaying)
+        }
         "what's running" | "what’s running" | "what is running" | "list apps" => {
             return Some(Request::Apps)
         }
@@ -193,11 +197,21 @@ fn local(request: Request, cancelled: CancellationToken) -> Result<Outcome> {
     let settings = snapshot::settings().map_err(Error::new)?;
     let front = foreground(&settings)?;
     let Request::Local(tool, mut args) = request else {
-        let message = status(request)?;
+        let card = match request {
+            Request::Apps => Card::Apps,
+            Request::Displays => Card::Displays,
+            Request::NowPlaying => Card::Media { target: None },
+            _ => unreachable!(),
+        };
+        let message = if request == Request::NowPlaying {
+            "Check playback in Spotify or Apple Music.".into()
+        } else {
+            status(request)?
+        };
         if !focus_unchanged(front) {
             return Err(Error::new("Mac focus changed during the request."));
         }
-        return Ok(Outcome::Verified(message));
+        return Ok(Outcome::Card(message, card));
     };
     let action = Local::bind(tool, &args, None)?;
     let target = if let Some(name) = args["application"].as_str() {
@@ -235,7 +249,22 @@ fn local(request: Request, cancelled: CancellationToken) -> Result<Outcome> {
         _ => return Err(Error::new("Unsupported remote command.")),
     };
     match result {
-        Ok(message) if focus_unchanged(front) => Ok(Outcome::Verified(message)),
+        Ok(message) if focus_unchanged(front) => {
+            let card = if let Some(name) = args["application"].as_str() {
+                Card::Window {
+                    target: name.into(),
+                }
+            } else if let Some(player) = args["player"].as_str() {
+                Card::Media {
+                    target: Some(player.into()),
+                }
+            } else {
+                Card::Speakers {
+                    muted: args["op"] == "mute",
+                }
+            };
+            Ok(Outcome::Card(message, card))
+        }
         Ok(_) => Ok(Outcome::Unknown(
             "Could not verify that Mac focus stayed unchanged.".into(),
         )),
@@ -258,7 +287,7 @@ async fn brave(args: Value) -> Result<Outcome> {
     let front = foreground(&settings)?;
     Ok(match extension::remote_blank().await {
         BlankResult::Verified if focus_unchanged(front) => {
-            Outcome::Verified("Opened one inactive tab in Brave.".into())
+            Outcome::Card("Opened one inactive tab in Brave.".into(), Card::Browser)
         }
         BlankResult::Verified => {
             Outcome::Unknown("The tab opened, but Mac focus could not be verified.".into())
@@ -363,6 +392,8 @@ mod tests {
             ("What’s running?", Request::Apps),
             ("What's running?", Request::Apps),
             ("List apps", Request::Apps),
+            ("What’s playing?", Request::NowPlaying),
+            ("What's playing?", Request::NowPlaying),
             ("How many displays?", Request::Displays),
             ("How many displays are connected?", Request::Displays),
         ] {

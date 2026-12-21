@@ -24,6 +24,12 @@ glyph!(
     APPEARANCE,
     "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18Zm0 0v18m3-16v14m3-12v10"
 );
+glyph!(MONITOR, "M4 4h16q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM12 17v4m-4 0h8");
+glyph!(
+    SUN,
+    "M17 12a5 5 0 1 1-10 0a5 5 0 1 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4L19 5"
+);
+glyph!(MOON, "M21 13.2A9 9 0 0 1 10.8 3A9.1 9.1 0 1 0 21 13.2Z");
 glyph!(
     HOME,
     "M3 10l9-7 9 7v10a1 1 0 0 1-1 1h-5v-8H9v8H4a1 1 0 0 1-1-1Z"
@@ -115,12 +121,17 @@ pub(crate) struct Paint {
 }
 
 impl Paint {
-    pub fn new(env: rune::Env) -> Self {
+    pub fn new(env: rune::Env, theme: Theme) -> Self {
         static KITS: [OnceLock<Kit>; 4] = [const { OnceLock::new() }; 4];
-        let index = 2 * env.system_dark as usize + rune::theme::blends_srgb() as usize;
+        let dark = match theme {
+            Theme::System => env.system_dark,
+            Theme::Light => false,
+            Theme::Dark => true,
+        };
+        let index = 2 * dark as usize + rune::theme::blends_srgb() as usize;
         let k = KITS[index].get_or_init(|| {
-            let mut k = rune_theme_opencode::kit(env.system_dark).clone();
-            if env.system_dark {
+            let mut k = rune_theme_opencode::kit(dark).clone();
+            if dark {
                 k.c.bg_deep = Color::srgb(0x111115);
                 k.c.bg_base = Color::srgb(0x18181d);
                 k.c.layer_01 = Color::srgb(0x202026);

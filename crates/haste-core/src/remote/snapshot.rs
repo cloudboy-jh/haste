@@ -2,12 +2,15 @@
 //! content. The placement inventory contains on-screen windows; processes with
 //! no visible windows (including hidden and minimized apps) still appear.
 
+mod icons;
+
 use super::TaskInfo;
 use crate::platform::{macos, workspace};
 use crate::safety;
 use crate::storage::Settings;
 use objc2::{class, msg_send, rc::autoreleasepool, runtime::AnyObject};
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::CStr;
 
@@ -38,6 +41,10 @@ struct Window {
 #[derive(Serialize)]
 pub(super) struct Display {
     id: usize,
+    x: i32,
+    y: i32,
+    scale: f64,
+    active: bool,
     width: u32,
     height: u32,
     primary: bool,
@@ -190,18 +197,59 @@ pub(super) fn unique_app(name: &str) -> Result<u32, String> {
     Ok(pid)
 }
 
-pub(super) fn capture(tasks: Vec<TaskInfo>) -> Result<Snapshot, String> {
-    let excluded = settings()?.excluded_apps;
-    let apps = running_apps(&excluded)?;
-    let snapshot = project(
+fn inventory(tasks: Vec<TaskInfo>, settings: &Settings) -> Result<Snapshot, String> {
+    let apps = running_apps(&settings.excluded_apps)?;
+    let mut screens = Vec::new();
+    let windows = workspace::window_snapshot(None, Some(&mut screens));
+    Ok(project(
         apps,
         macos::frontmost_pid(),
-        workspace::displays(),
-        workspace::windows(),
+        screens,
+        windows,
         tasks,
-    );
-    revalidate(&excluded)?;
+    ))
+}
+
+pub(super) fn capture(tasks: Vec<TaskInfo>) -> Result<Snapshot, String> {
+    let policy = settings()?;
+    let snapshot = inventory(tasks, &policy)?;
+    revalidate(&policy.excluded_apps)?;
     Ok(snapshot)
+}
+
+// A legacy snapshot request never receives extra frames. New clients stage
+// bounded attachments until the final snapshot commits their identities.
+pub(super) fn frames(
+    tasks: Vec<TaskInfo>,
+    known: Option<Vec<u32>>,
+    players: HashMap<String, String>,
+) -> Result<Vec<Value>, String> {
+    let policy = settings()?;
+    let data = inventory(tasks, &policy)?;
+    let mut frames = Vec::new();
+    if let Some(known) = known {
+        for (pid, png) in icons::icons(&data.apps, &known) {
+            frames.push(json!({"type":"icon","pid":pid,"image":png}));
+        }
+        for player in ["Spotify", "Apple Music"] {
+            let Some(art) = players.get(player) else {
+                continue;
+            };
+            if !data
+                .apps
+                .iter()
+                .any(|app| app.name == player || (player == "Apple Music" && app.name == "Music"))
+            {
+                continue;
+            }
+            if let Some(track) = crate::actions::now_playing(player, &policy, Some(art)) {
+                frames.push(json!({"type":"track","track":track}));
+            }
+        }
+    }
+    revalidate(&policy.excluded_apps)?;
+    frames.push(json!({"type":"snapshot","snapshot":data}));
+    Ok(frames)
 }
 
 fn project(
@@ -213,12 +261,16 @@ fn project(
 ) -> Snapshot {
     let mut truncated = screens.len() > MAX_DISPLAYS || tasks.len() > MAX_TASKS;
     tasks.truncate(MAX_TASKS);
-    let displays: Vec<_> = screens
+    let mut displays: Vec<_> = screens
         .into_iter()
         .take(MAX_DISPLAYS)
         .enumerate()
         .map(|(index, screen)| Display {
             id: index + 1,
+            x: (screen.x as f64 / screen.scale).round() as i32,
+            y: (screen.y as f64 / screen.scale).round() as i32,
+            scale: screen.scale,
+            active: false,
             width: screen.width,
             height: screen.height,
             primary: screen.primary,
@@ -258,7 +310,7 @@ fn project(
     let mut eligible = visible
         .into_iter()
         .filter(|w| owners.get(&w.pid).copied() == Some(w.process_name.as_str()));
-    let windows = eligible
+    let windows: Vec<_> = eligible
         .by_ref()
         .take(MAX_WINDOWS)
         .map(|w| Window {
@@ -273,6 +325,16 @@ fn project(
         })
         .collect();
     truncated |= eligible.next().is_some();
+    // CG lists windows front to back. Never infer the active screen from
+    // an excluded process, a minimized window or the primary screen flag.
+    if let Some(window) = windows
+        .iter()
+        .find(|w| Some(w.pid) == frontmost && !w.minimized)
+    {
+        if window.display != 0 {
+            displays[window.display - 1].active = true;
+        }
+    }
     Snapshot {
         apps,
         windows,

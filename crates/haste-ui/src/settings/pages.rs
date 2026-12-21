@@ -619,6 +619,23 @@ pub(super) fn automation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El
         ))
 }
 
+pub(super) fn theme_picker(s: &SettingsState, p: Paint) -> El {
+    const THEMES: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
+    SegmentedControl::new(
+        &["System", "Light", "Dark"],
+        THEMES.iter().position(|&theme| theme == s.settings.theme),
+    )
+    .label("Theme")
+    .icons(&[Some(&MONITOR), Some(&SUN), Some(&MOON)])
+    .icon_size(15.0)
+    .width(Some(282.0))
+    .on_pick(|s: &mut SettingsState, index, _| {
+        s.settings.theme = THEMES[index];
+        s.save();
+    })
+    .build(p.k)
+}
+
 pub(super) fn appearance(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
     let cfg = &s.settings.pill;
     let style = p.select(
@@ -652,7 +669,7 @@ pub(super) fn appearance(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El
             p.switch(
                 &PIN,
                 "Always show pill",
-                "Keep a compact pill visible when Haste is idle.",
+                "Click to start or stop listening. Right-click for Settings or Auto-hide.",
                 cfg.pinned,
                 |c| c.pill.pinned ^= true,
             ),
@@ -1306,12 +1323,12 @@ fn mac_permissions(s: &SettingsState, p: Paint) -> El {
     )
 }
 
-pub(super) fn onboarding(s: &SettingsState, p: Paint) -> El {
+pub(super) fn onboarding(s: &SettingsState, p: Paint, brand: El) -> El {
     let k = p.k;
     let ready = s.speech_model.installed && s.speech_error.is_none() && !s.needs_permissions();
     let heading = if ready { "Your voice is ready" } else { "Set up your voice" };
     let content = col().w_full().max_w(640.0).px(24.0).gap(24.0).py(32.0)
-        .child(wordmark(s, k, 32.0))
+        .child(brand)
         .child(
             col().gap(6.0)
                 .child(text(heading).role("heading")

@@ -43,7 +43,11 @@ pub(super) enum Request {
     Lookup {
         id: String,
     },
-    Snapshot,
+    Snapshot {
+        icons: Option<Vec<u32>>,
+        #[serde(default)]
+        players: std::collections::HashMap<String, String>,
+    },
     Forget,
 }
 

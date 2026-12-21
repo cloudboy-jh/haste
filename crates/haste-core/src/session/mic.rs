@@ -285,13 +285,14 @@ impl Mic {
         &mut self,
         key: Talk,
         event: Ev,
+        tap_to_talk: bool,
         deps: &SessionDeps,
         reply: Option<tasks::Reply>,
         activity: Option<mpsc::Sender<()>>,
     ) {
         let started_at = Instant::now();
         let mut machine = Machine::new();
-        machine.tap_to_talk = deps.settings.read().unwrap().tap_to_talk;
+        machine.tap_to_talk = tap_to_talk;
         let destination = route(key, &deps.settings, reply, activity);
         machine.on(
             event,
@@ -350,6 +351,15 @@ impl Mic {
         timing::listening_started(started_at, warm);
         deps.overlay.set(capture.listening());
         self.capture = Some(capture);
+    }
+
+    pub(super) fn stop_from_pill(&mut self, deps: &SessionDeps) {
+        // A late click must never submit a fresh hold-to-talk gesture.
+        if self.capture.as_ref().is_some_and(|c| {
+            c.submit.is_some() && (c.machine.tap_to_talk || c.machine.mode == Mode::Locked)
+        }) {
+            self.edge(Ev::Down, deps);
+        }
     }
 
     fn edge(&mut self, event: Ev, deps: &SessionDeps) {
@@ -496,6 +506,15 @@ impl Session {
         }
     }
 
+    pub(super) fn start_from_pill(&mut self, activity: Option<mpsc::Sender<()>>) {
+        if self.voice_paused || self.mic.busy() || !self.tasks.is_empty() || self.answers.busy() {
+            return;
+        }
+        let key = self.deps.settings.read().unwrap().primary_talk();
+        self.stop_preview();
+        self.mic.begin(key, Ev::Down, true, &self.deps, None, activity);
+    }
+
     pub(super) fn hotkey(&mut self, hotkey: HotkeyEvent, activity: Option<mpsc::Sender<()>>) {
         let (key, edge) = match hotkey {
             HotkeyEvent::Kill => return self.kill(),
@@ -531,7 +550,8 @@ impl Session {
             } else {
                 None
             };
-            self.mic.begin(key, edge, &self.deps, reply, activity);
+            let tap = self.deps.settings.read().unwrap().tap_to_talk;
+            self.mic.begin(key, edge, tap, &self.deps, reply, activity);
             if reply.is_some() {
                 self.refresh(None);
             }

@@ -350,6 +350,11 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
                     tokio::spawn(async move {
                         while let Some(command) = session_cmd_rx.recv().await {
                             overlay.set(match command {
+                                SessionCommand::StartListening => PillState::Listening {
+                                    locked: true,
+                                    partial: String::new(),
+                                },
+                                SessionCommand::StopListening => PillState::Idle,
                                 SessionCommand::Example(phrase) => PillState::Reply {
                                     text: format!("Preview: {phrase}"),
                                 },

@@ -97,6 +97,15 @@ pub enum ActivationBehavior {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ListeningStyle {
     #[default]
     #[serde(rename = "holofilm")]
@@ -195,6 +204,7 @@ pub struct Settings {
     pub kill_hotkey: String,
     pub tap_to_talk: bool,
     pub launch_at_startup: bool,
+    pub theme: Theme,
     pub pill: PillConfig,
     pub microphone: Option<String>,
     pub speech_model: String,
@@ -241,6 +251,7 @@ impl Default for Settings {
             kill_hotkey: "ctrl+alt+k".to_string(),
             tap_to_talk: false,
             launch_at_startup: false,
+            theme: Theme::default(),
             pill: PillConfig::default(),
             microphone: None,
             speech_model: "parakeet-unified-en".to_string(),
@@ -550,6 +561,7 @@ mod tests {
         let mut s = Settings::default();
         s.pill.pinned = true;
         s.pill.custom_x = Some(120.0);
+        s.theme = Theme::Light;
         s.pill.custom_display = Some((-3440, 0));
         s.pill.reduce_motion = true;
         s.talk_hotkey = "ctrl+alt+space".into();
@@ -558,6 +570,7 @@ mod tests {
 
         let loaded = Settings::load_from(&path);
         assert_eq!(loaded.pill, s.pill);
+        assert_eq!(loaded.theme, Theme::Light);
         assert_eq!(loaded.talk_hotkey, "ctrl+alt+space");
         assert!(loaded.tap_to_talk);
         assert!(loaded.is_allowlisted("Chrome.exe"));
@@ -571,6 +584,7 @@ mod tests {
         assert_eq!(Settings::load_from(&path).talk_hotkey, "leftalt");
         std::fs::write(&path, r#"{"talk_hotkey":"f9"}"#).unwrap();
         assert_eq!(Settings::load_from(&path).talk_hotkey, "f9");
+        assert_eq!(Settings::load_from(&path).theme, Theme::System);
         std::fs::write(&path, r#"{"approval_policy":"always_ask"}"#).unwrap();
         assert_eq!(
             Settings::load_from(&path).approval_policy,

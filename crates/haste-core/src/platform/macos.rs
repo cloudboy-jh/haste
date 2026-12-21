@@ -35,6 +35,7 @@ extern "C" {}
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXUIElementCreateApplication(pid: libc::pid_t) -> CFTypeRef;
+    fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
     fn AXUIElementCopyAttributeValue(
         element: CFTypeRef,
         attribute: CFStringRef,
@@ -776,6 +777,48 @@ pub(crate) fn ax_settable(element: &Ax, attribute: &str) -> bool {
 pub(crate) fn ax_application(pid: u32) -> Option<Ax> {
     let ptr = unsafe { AXUIElementCreateApplication(pid as libc::pid_t) };
     Ax::from_owned(ptr)
+}
+
+/// Outer edges of the first and last Dock tiles in global screen points.
+/// The Dock's compositing window spans the entire screen, not its visible strip.
+pub fn dock_tile_span() -> Option<(f64, f64, f64)> {
+    if !accessibility_trusted() {
+        return None;
+    }
+    let pid = autoreleasepool(|_| unsafe {
+        let bundle = cf_string("com.apple.dock");
+        let apps: *mut AnyObject = msg_send![class!(NSRunningApplication),
+            runningApplicationsWithBundleIdentifier: bundle.as_concrete_TypeRef() as *const AnyObject];
+        let app: *mut AnyObject = msg_send![apps, firstObject];
+        (!app.is_null()).then(|| -> libc::pid_t { msg_send![app, processIdentifier] })
+    })?;
+    let app = ax_application(pid as u32)?;
+    let children = |element: &Ax| {
+        unsafe { AXUIElementSetMessagingTimeout(element.0, 0.05) };
+        ax_copy(element, "AXChildren")
+    };
+    let at = |array: &Cf, index: isize| {
+        let ptr = unsafe { CFArrayGetValueAtIndex(array.0 as CFArrayRef, index) };
+        Ax::from_owned(unsafe { core_foundation_sys::base::CFRetain(ptr) })
+    };
+    let lists = children(&app)?;
+    if unsafe { CFArrayGetCount(lists.0 as CFArrayRef) } == 0 {
+        return None;
+    }
+    let tiles = children(&at(&lists, 0)?)?;
+    let count = unsafe { CFArrayGetCount(tiles.0 as CFArrayRef) };
+    if count < 2 {
+        return None;
+    }
+    let tile = |item: &Ax| {
+        unsafe { AXUIElementSetMessagingTimeout(item.0, 0.05) };
+        let (x, y) = ax_position(item)?;
+        let (w, h) = ax_size(item)?;
+        (w > 0.0 && h > 0.0).then_some((x, x + w, y + h))
+    };
+    let a = tile(&at(&tiles, 0)?)?;
+    let b = tile(&at(&tiles, count - 1)?)?;
+    Some((a.0.min(b.0), a.1.max(b.1), a.2.max(b.2)))
 }
 
 pub(crate) fn ax_pid(element: &Ax) -> Option<u32> {

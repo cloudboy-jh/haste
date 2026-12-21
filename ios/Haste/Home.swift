@@ -94,7 +94,7 @@ struct Home: View {
         HStack(spacing: 0) {
             if wide {
                 ComputerSidebar(section: $section)
-                    .frame(width: 212)
+                    .frame(width: 224)
                     .padding(.leading, 12).padding(.vertical, 10)
                     .disabled(reviewing || capturing)
             }
@@ -176,18 +176,20 @@ struct Home: View {
                             }
                     }
                     VoicePill(speech: speech, status: showOutcome ? remote.status : nil, test: false,
-                              width: width, compact: compact, sendOnStop: automatic) {
+                              width: width, compact: compact || showOutcome, sendOnStop: automatic) {
                         editing = false
                         selection = nil
                     }
                     .disabled(remote.busy && !capturing)
                     .id("mic").zIndex(1)
                     if showOutcome, let request = remote.request {
-                        LatestOutcome(request: request, wide: wide, readingHeight: max(180, height - 300),
+                        LatestOutcome(request: request, wide: wide, readingHeight: max(160, height - 242),
                                       compose: compose, dismiss: { dismissedResult = true })
-                            .frame(maxWidth: wide ? 568 : 420)
+                            .frame(maxWidth: wide ? 576 : 430)
                             .id("request")
-                            .transition(reduced ? .identity : .scale(scale: 0.8, anchor: .top).combined(with: .opacity))
+                            .transition(reduced ? .identity : .asymmetric(
+                                insertion: .scale(scale: 0.72, anchor: .top).combined(with: .offset(y: -28)).combined(with: .opacity),
+                                removal: .opacity))
                     }
                     Spacer(minLength: 12)
                     if !wide && !reviewing && !showOutcome {
