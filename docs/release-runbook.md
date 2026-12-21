@@ -80,7 +80,7 @@ git tag -a "$tag" -m "Haste $tag"
 git push origin "refs/tags/$tag"
 ```
 
-Watch **Actions → Release** through the publish job. Manual workflow dispatch also publishes and can overwrite assets. Never rebuild a published version to deliver a fix; use a new version. A release with a missing asset or wrong checksum is not ready for the updater.
+Watch **Actions → Release** through the publish job. For a Windows rehearsal, run the workflow manually on the candidate branch with the matching version tag and **Rehearse Windows packaging** checked. Download `release-windows` from the run. No tag or release is created. Unchecking that option publishes from an existing tag and can overwrite assets. Never rebuild a published version to deliver a fix; use a new version. A release with a missing asset or wrong checksum is not ready for the updater.
 
 ## 4. Verify what users download
 

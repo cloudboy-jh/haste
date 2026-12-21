@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
 description = "Voice-driven dev companion: holographic Rune pill, embedded Parakeet STT, direct CDP/Compi control, and Cua Driver fallback"
