@@ -107,5 +107,6 @@ With usage statistics enabled, **Profile → My system → Show details** report
 - **Workflow skills & learning:** Promote repeated local commands into one-phrase skills from Profile/Skills and surface strategy win-rates automatically.
 - **Multi-step agent reliability:** Expand structured UIA + Cua recovery for complex cross-app tasks outside the direct fast path.
 - **macOS validation & signing:** Verify real-hardware dictation, focus capture, tray, and browser extension flows across apps; add Developer ID signing, notarization, and `v*` release builds.
+- **Haste Remote (iOS):** LAN pairing to a Mac or PC hub, device list entry, and a thin Swift client for Compi inbox and approvals ([docs/haste-remote-ios.md](docs/haste-remote-ios.md)).
 
-See [spec.md](spec.md), [docs/control-layer-plan.md](docs/control-layer-plan.md), [docs/release-runbook.md](docs/release-runbook.md), and [AGENTS.md](AGENTS.md).
+See [spec.md](spec.md), [docs/control-layer-plan.md](docs/control-layer-plan.md), [docs/haste-remote-ios.md](docs/haste-remote-ios.md), [docs/release-runbook.md](docs/release-runbook.md), and [AGENTS.md](AGENTS.md).

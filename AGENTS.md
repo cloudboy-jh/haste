@@ -35,6 +35,13 @@ Rust workspace (`crates/haste-core`, `crates/haste-ui`, `crates/haste-cli`, `too
 - `crates/haste-cli`: `haste` binary (`app`, `snap`, `run`, `auth`, `model`, `context`, `doctor`).
 - `tools/haste-dev`: `cargo dev` isolated preview runner.
 
+## Docs
+
+- `spec.md` — product source of truth.
+- `docs/control-layer-plan.md` — background-only control contract.
+- `docs/haste-remote-ios.md` — Haste Remote (iOS): LAN hub, device list, thin Swift client, Compi driving (planned).
+- `docs/release-runbook.md` — local `v*` release process.
+
 ## Verify
 
 - `cargo test --workspace` (unit tests).
