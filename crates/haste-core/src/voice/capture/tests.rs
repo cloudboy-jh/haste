@@ -3,6 +3,7 @@ use crate::voice::{ActiveCapture, LocalVoiceEngine, StopOutcome, VoiceEngine};
 
 #[cfg(windows)]
 mod synthetic;
+mod room;
 
 fn resample(rate: u32, data: &[f32], packet: usize) -> Vec<Vec<f32>> {
     let (tx, rx) = std_mpsc::sync_channel(16);
@@ -156,7 +157,7 @@ fn preview_only_emits_levels_until_stopped_or_disconnected() {
                     }
                 },
                 &stop,
-                Instant::now() + PREVIEW,
+                Instant::now() + Duration::from_secs(10),
             )
             .unwrap();
         assert!(peak > 0.0 && peak <= 1.0);

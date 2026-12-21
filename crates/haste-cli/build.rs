@@ -7,12 +7,12 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
-    // Share the optically scaled tray frames. Rune loads the 32 and 128 px
-    // resources directly, so keep those as bitmaps and compress only Explorer's 256.
+    // Use the full-color Windows artwork, independent of the tray and Dock.
+    // Rune loads the 32 and 128 px resources directly, so keep those as
+    // bitmaps and compress only Explorer's 256.
     let mut icon = IconDir::new(ResourceType::Icon);
     for size in [16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 128, 256] {
-        let stem = if size <= 64 { "shell" } else { "icon" };
-        let path = format!("../../assets/app-icon/{stem}-{size}.png");
+        let path = format!("../../assets/app-icon/shell-{size}.png");
         println!("cargo:rerun-if-changed={path}");
         let image = IconImage::read_png(io::BufReader::new(File::open(path)?))?;
         icon.add_entry(if size == 256 {

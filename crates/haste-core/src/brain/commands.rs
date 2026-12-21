@@ -1,5 +1,5 @@
 //! Local commands are interpreted before looking up an app, PID or screen.
-use super::desktop::{application_name, clean_app_label, launch_target, monitor_suffix};
+use super::desktop::{launch_target, monitor_suffix, window_label};
 use crate::overlay::SettingsPage;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -157,6 +157,7 @@ fn playback(text: &str) -> Option<Command> {
                     "music on ",
                     "playback on ",
                     "track on ",
+                    "track in ",
                     "song on ",
                     "on ",
                     "in ",
@@ -235,11 +236,7 @@ fn arrange(text: &str) -> Option<Command> {
         }
         _ => return None,
     };
-    let application = match clean_app_label(target) {
-        "" | "window" | "this" | "current" | "active" | "it" => None,
-        name if name == "copy" || application_name(name) => Some(name.to_owned()),
-        _ => return None,
-    };
+    let application = window_label(target)?.map(str::to_owned);
     Some(Command::Arrange {
         layout,
         application,

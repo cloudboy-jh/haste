@@ -24,6 +24,8 @@ url = { workspace = true }
 keyring = { workspace = true }
 arboard = { workspace = true }
 cpal = { workspace = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "api-31"] }
+realfft = "3.5"
 transcribe-cpp = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -69,9 +71,21 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+cc = "1"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 objc2 = "0.6"
+dispatch2 = { version = "0.3", features = ["objc2"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSWindow", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString"] }
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
 core-graphics = "0.24"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rusqlite = "0.37"
+socket2 = "0.6"
+subtle = "2.6"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+uuid = "1"

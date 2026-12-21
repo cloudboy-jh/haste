@@ -7,7 +7,6 @@
 
 
 use core_foundation::boolean::CFBoolean;
-use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::CFString;
 use core_foundation::base::TCFType;
 use core_foundation_sys::array::CFArrayRef;
@@ -20,7 +19,7 @@ use objc2::rc::autoreleasepool;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send, Encode, Encoding};
 use sha2::{Digest, Sha256};
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::ptr::null;
 
@@ -56,7 +55,6 @@ extern "C" {
     fn AXValueCreate(kind: u32, value: *const std::ffi::c_void) -> CFTypeRef;
     fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut std::ffi::c_void) -> bool;
     fn AXIsProcessTrusted() -> bool;
-    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -83,9 +81,6 @@ extern "C" {
     fn CGEventCreate(source: *const std::ffi::c_void) -> CFTypeRef;
     fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
     fn CGPreflightListenEventAccess() -> bool;
-    fn CGRequestListenEventAccess() -> bool;
-    fn CGPreflightScreenCaptureAccess() -> bool;
-    fn CGRequestScreenCaptureAccess() -> bool;
     fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
 }
 
@@ -522,18 +517,6 @@ fn bundle_of_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The app bundle a user should drag into System Settings to grant macOS
-/// permissions to this process.
-#[derive(Clone, Debug)]
-pub struct PermissionDragTarget {
-    pub name: String,
-    pub path: PathBuf,
-    pub is_bundle: bool,
-    /// One-line explanation specific to this process (installed app vs a dev
-    /// build running inside its terminal or editor).
-    pub note: String,
-}
-
 /// The process TCC holds responsible for this one (Terminal, Compi, Haste.app,
 /// or itself when launched by LaunchServices).
 fn responsible_pid() -> u32 {
@@ -548,105 +531,21 @@ fn responsible_pid() -> u32 {
     pid as u32
 }
 
-fn bundle_target(bundle: PathBuf, dev: bool) -> PermissionDragTarget {
-    let name = bundle
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("this app")
-        .to_string();
-    let note = if dev {
-        format!(
-            "Dev build: macOS attributes Accessibility to {name}, the app running cargo dev. Drag {name} into the Accessibility list (or click + and choose {name}); one grant lasts across Haste rebuilds."
-        )
-    } else {
-        format!(
-            "Open System Settings → Privacy & Security → Accessibility and drag {name} into the list. If the list has a + button, click + and drag {name} into the window that opens."
-        )
-    };
-    PermissionDragTarget {
-        note,
-        name,
-        path: bundle,
-        is_bundle: true,
-    }
-}
-
-/// Installed Haste drags its own `.app`. A dev server drags the app bundle TCC
-/// holds responsible for it (Compi, Terminal, iTerm, VS Code, ...), so the
-/// grant survives rebuilds; a bare binary falls back to the staged executable.
-pub fn permission_drag_target() -> Option<PermissionDragTarget> {
-    let exe = std::env::current_exe().ok()?;
-    if let Some(bundle) = bundle_of_path(&exe) {
-        return Some(bundle_target(bundle, false));
-    }
-    let responsible = responsible_pid();
-    if responsible != std::process::id() {
-        if let Some(path) = executable_path(responsible) {
-            if let Some(bundle) = bundle_of_path(Path::new(&path)) {
-                return Some(bundle_target(bundle, true));
-            }
-        }
-    }
-    let mut pid = std::process::id();
-    for _ in 0..8 {
-        let Some(parent) = parent_pid(pid) else {
-            break;
-        };
-        pid = parent;
-        let Some(path) = executable_path(pid) else {
-            continue;
-        };
-        if let Some(bundle) = bundle_of_path(Path::new(&path)) {
-            return Some(bundle_target(bundle, true));
-        }
-    }
-    Some(PermissionDragTarget {
-        note: "Dev build: open System Settings → Privacy & Security → Accessibility and drag this binary in (or drag the terminal app running cargo dev). Re-drag after rebuilding, or run tools/package-macos.sh for a stable Haste.app.".into(),
-        name: "Haste (dev)".into(),
-        path: exe,
-        is_bundle: false,
+// `cargo dev` runs a staged binary as a child of the stable Haste Dev.app
+// launcher. Never offer a raw binary or guess an unrelated parent app.
+fn permission_bundle() -> Option<PathBuf> {
+    permission_bundle_for(std::env::current_exe().ok().as_deref(), || {
+        executable_path(responsible_pid())
     })
 }
 
-/// PNG bytes for a file's Finder icon (an app bundle shows its app icon).
-pub fn permission_icon_png(path: &Path) -> Option<Vec<u8>> {
-    let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
-    autoreleasepool(|_| unsafe {
-        let ns_path: *mut AnyObject =
-            msg_send![class!(NSString), stringWithUTF8String: c_path.as_ptr()];
-        if ns_path.is_null() {
-            return None;
-        }
-        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-        if workspace.is_null() {
-            return None;
-        }
-        let image: *mut AnyObject = msg_send![workspace, iconForFile: ns_path];
-        if image.is_null() {
-            return None;
-        }
-        let tiff: *mut AnyObject = msg_send![image, TIFFRepresentation];
-        if tiff.is_null() {
-            return None;
-        }
-        let rep: *mut AnyObject =
-            msg_send![class!(NSBitmapImageRep), imageRepWithData: tiff];
-        if rep.is_null() {
-            return None;
-        }
-        let props: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
-        let png: *mut AnyObject =
-            msg_send![rep, representationUsingType: 4usize, properties: props];
-        if png.is_null() {
-            return None;
-        }
-        let len: usize = msg_send![png, length];
-        let bytes: *mut std::ffi::c_void = msg_send![png, bytes];
-        if bytes.is_null() || len == 0 || len > 8 * 1024 * 1024 {
-            return None;
-        }
-        Some(std::slice::from_raw_parts(bytes.cast::<u8>(), len).to_vec())
-    })
+fn permission_bundle_for(
+    executable: Option<&Path>,
+    responsible: impl FnOnce() -> Option<String>,
+) -> Option<PathBuf> {
+    executable
+        .and_then(bundle_of_path)
+        .or_else(|| bundle_of_path(Path::new(&responsible()?)))
 }
 
 #[cfg(test)]
@@ -675,6 +574,22 @@ mod tests {
         let work = visible_bounds(&screen, frame, visible);
         assert_eq!((work.origin.x, work.origin.y), (-340.0, -875.0));
         assert_eq!((work.size.width, work.size.height), (1380.0, 875.0));
+    }
+
+    #[test]
+    fn permission_guide_targets_the_dev_launcher_but_not_the_installed_apps_parent() {
+        let stage = Path::new("/tmp/haste-dev/bin/haste");
+        let launcher = || Some("/tmp/haste-dev/Haste Dev.app/Contents/MacOS/launcher".into());
+        assert_eq!(
+            permission_bundle_for(Some(stage), launcher).as_deref(),
+            Some(Path::new("/tmp/haste-dev/Haste Dev.app"))
+        );
+        let installed = Path::new("/Applications/Haste.app/Contents/MacOS/haste");
+        assert_eq!(
+            permission_bundle_for(Some(installed), launcher).as_deref(),
+            Some(Path::new("/Applications/Haste.app"))
+        );
+        assert_eq!(permission_bundle_for(Some(stage), || None), None);
     }
 
     #[test]
@@ -1172,78 +1087,10 @@ pub fn input_monitoring_trusted() -> bool {
     unsafe { CGPreflightListenEventAccess() }
 }
 
-pub fn screen_recording_trusted() -> bool {
-    unsafe { CGPreflightScreenCaptureAccess() }
-}
-
-pub fn request_accessibility() -> bool {
-    let key = cf_string("AXTrustedCheckOptionPrompt");
-    let dict = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
-    unsafe { AXIsProcessTrustedWithOptions(dict.as_concrete_TypeRef().cast()) }
-}
-
-pub fn request_input_monitoring() -> bool {
-    unsafe { CGRequestListenEventAccess() }
-}
-
-pub fn request_screen_recording() -> bool {
-    unsafe { CGRequestScreenCaptureAccess() }
-}
-
-pub fn request_permissions() {
-    if !accessibility_trusted() {
-        let _ = request_accessibility();
-    }
-}
-
-/// Rows for onboarding, Settings, and `haste doctor`. Accessibility covers
-/// global hotkeys and Accessibility control; Input Monitoring is not required
-/// when Accessibility is granted. Screen Recording is optional for basic use.
-pub fn permissions() -> Vec<(&'static str, bool, &'static str)> {
-    vec![
-        (
-            "Accessibility",
-            accessibility_trusted(),
-            "System Settings → Privacy & Security → Accessibility",
-        ),
-        (
-            "Screen Recording",
-            screen_recording_trusted(),
-            "System Settings → Privacy & Security → Screen Recording",
-        ),
-    ]
-}
-
-pub fn open_privacy_pane(anchor: &str) {
-    let pane = match anchor {
-        "accessibility" => "Privacy_Accessibility",
-        "input" => "Privacy_ListenEvent",
-        "screen" => "Privacy_ScreenCapture",
-        _ => "Privacy_Accessibility",
-    };
-    // ExtensionKit URL used by macOS 13+ (same one Hex opens).
-    let url = format!("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?{pane}");
-    if let Err(error) = crate::auth::open_browser(&url) {
-        eprintln!("haste: {}", error.message);
-    }
-}
-
-/// Trigger the system consent dialog (which registers this app in the list),
-/// then open the right Privacy pane.
-pub fn request_permission(anchor: &str) {
-    match anchor {
-        "accessibility" => {
-            let _ = request_accessibility();
-        }
-        "screen" => {
-            let _ = request_screen_recording();
-        }
-        "input" => {
-            let _ = request_input_monitoring();
-        }
-        _ => {}
-    }
-    open_privacy_pane(anchor);
-}
+mod guide;
+pub use guide::{
+    microphone_status, permissions, request_permission, screen_recording_trusted,
+    MicrophoneStatus,
+};
 
 

@@ -187,7 +187,10 @@ impl Snapshot<'_> {
     }
 }
 
-pub(super) fn windows() -> Vec<Window> {
+pub(super) fn windows(
+    only: Option<(u32, u64)>,
+    displays: Option<&mut Vec<Display>>,
+) -> Vec<Window> {
     unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> i32 {
         // The enumerator never retains this reference outside EnumWindows.
         let snapshot = unsafe { &mut *(data as *mut Snapshot<'_>) };
@@ -206,6 +209,9 @@ pub(super) fn windows() -> Vec<Window> {
     if monitors.is_empty() {
         return Vec::new();
     }
+    if let Some(displays) = displays {
+        displays.extend(monitors.iter().map(|m| m.display));
+    }
     let settings = Settings::load();
     let mut snapshot = Snapshot {
         monitors: &monitors,
@@ -213,6 +219,13 @@ pub(super) fn windows() -> Vec<Window> {
         shell: unsafe { GetShellWindow() },
         windows: Vec::new(),
     };
+    if let Some((pid, id)) = only {
+        return snapshot
+            .window(id as HWND)
+            .filter(|w| w.pid == pid && w.window_id == id)
+            .into_iter()
+            .collect();
+    }
     if unsafe { EnumWindows(Some(visit), (&mut snapshot as *mut _) as LPARAM) } == 0 {
         return Vec::new();
     }

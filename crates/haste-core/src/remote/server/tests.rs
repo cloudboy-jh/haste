@@ -1,0 +1,362 @@
+use super::*;
+use crate::session::SessionCommand;
+use std::net::SocketAddr;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::{client::TlsStream, rustls, TlsConnector};
+
+const ID: &str = "F1EBAA79-767B-4526-97AA-C6258B5C6931";
+const NONCE: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+const WAIT: Duration = Duration::from_secs(3);
+
+struct Mac {
+    address: SocketAddr,
+    connector: TlsConnector,
+    controls: mpsc::UnboundedSender<Control>,
+    status: watch::Receiver<Status>,
+    code: String,
+    commands: mpsc::UnboundedReceiver<SessionCommand>,
+}
+
+struct Phone(BufReader<TlsStream<TcpStream>>);
+
+impl Mac {
+    async fn launch() -> Self {
+        let (desktop, commands) = Desktop::test();
+        let mut server = Server::new(Store::ephemeral(), desktop).unwrap();
+        server.publish = |identity| {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            Endpoint::new(identity, socket.into())
+        };
+        let cert = server.store.identity().await.unwrap().cert;
+        let mut hash = Sha256::new();
+        hash.update(&cert);
+        hash.update(NONCE.as_bytes());
+        let digest = hash.finalize();
+        let code = digest[..6]
+            .chunks_exact(2)
+            .map(|b| format!("{:04x}", u16::from_be_bytes([b[0], b[1]])))
+            .collect::<Vec<_>>()
+            .join("-");
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.into()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(config));
+        server.enable().await.unwrap();
+        let address = server
+            .endpoint
+            .as_ref()
+            .unwrap()
+            .listener
+            .get_ref()
+            .local_addr()
+            .unwrap()
+            .as_socket()
+            .unwrap();
+        let (controls, rx) = mpsc::unbounded_channel();
+        let (state, status) = watch::channel(Status::default());
+        tokio::spawn(server.serve(rx, state));
+        Self {
+            commands,
+            address,
+            connector,
+            controls,
+            status,
+            code,
+        }
+    }
+
+    async fn wait(&mut self, condition: impl Fn(&Status) -> bool) {
+        timeout(WAIT, self.status.wait_for(condition))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn phone(&self) -> Phone {
+        let tcp = TcpStream::connect(self.address).await.unwrap();
+        let stream = timeout(
+            WAIT,
+            self.connector.connect("localhost".try_into().unwrap(), tcp),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        Phone(BufReader::new(stream))
+    }
+
+    async fn compare(&mut self) -> Phone {
+        self.controls.send(Control::StartPairing).unwrap();
+        self.wait(|s| s.pairing && s.code.is_none()).await;
+        let mut phone = self.phone().await;
+        phone.send(pair()).await;
+        assert_eq!(phone.receive().await["type"], "compare");
+        self.wait(|s| s.code.is_some()).await;
+        assert_eq!(self.status.borrow().code.as_ref(), Some(&self.code));
+        phone
+    }
+}
+
+fn pair() -> Value {
+    json!({"type":"pair", "name":"Test Phone", "model":"iPhone", "nonce":NONCE})
+}
+
+impl Phone {
+    async fn ask(&mut self, text: &str) -> Value {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = Uuid::from_u128(NEXT.fetch_add(1, Ordering::Relaxed) as u128).to_string();
+        self.send(json!({"type":"command","id":id,"text":text}))
+            .await;
+        assert_eq!(self.receive().await["status"], "pending");
+        self.send(json!({"type":"lookup","id":id})).await;
+        let reply = self.receive().await;
+        assert_eq!(reply["id"], id);
+        reply
+    }
+
+    async fn send(&mut self, mut value: Value) {
+        if value.get("version").is_none() {
+            value["version"] = 1.into();
+        }
+        let stream = self.0.get_mut();
+        stream
+            .write_all(format!("{value}\n").as_bytes())
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn receive(&mut self) -> Value {
+        let mut line = String::new();
+        timeout(WAIT, self.0.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["version"], 1);
+        value
+    }
+
+    async fn ended(&mut self) {
+        let mut line = String::new();
+        let read = timeout(WAIT, self.0.read_line(&mut line)).await.unwrap();
+        assert!(matches!(read, Ok(0) | Err(_)));
+    }
+}
+
+#[tokio::test]
+async fn tls_disconnect_keeps_execution_and_revoke_ends_access() {
+    let mut mac = Mac::launch().await;
+    let mut phone = mac.compare().await;
+    phone.send(json!({"type":"confirm"})).await;
+    mac.controls
+        .send(Control::Confirm(mac.code.clone()))
+        .unwrap();
+    let paired = phone.receive().await;
+    assert_eq!(paired["type"], "paired");
+    let auth = json!({"type":"auth", "token":paired["token"]});
+    mac.controls.send(Control::SetIntelligence(true)).unwrap();
+    phone.ended().await;
+    let mut phone = mac.phone().await;
+    phone.send(auth.clone()).await;
+    let ready = phone.receive().await;
+    assert_eq!(ready["intelligence"], true);
+    assert_eq!(ready["expanded"], false);
+    let missing = phone.ask("What is a mutex?").await;
+    assert_eq!(missing["status"], "blocked");
+    assert!(missing["message"].as_str().unwrap().contains("Sign in"));
+    assert_eq!(
+        phone.ask("How many displays are connected?").await["status"],
+        "blocked"
+    );
+    assert!(mac.commands.try_recv().is_err());
+    phone
+        .send(json!({"type":"command", "id":ID, "text":"Hello, open Safari"}))
+        .await;
+    assert_eq!(phone.receive().await["status"], "pending");
+    let Some(SessionCommand::Remote(task)) = timeout(WAIT, mac.commands.recv()).await.unwrap()
+    else {
+        panic!("missing Mac task");
+    };
+    assert_eq!(task.text, "open Safari");
+    task.approval.send_replace(true);
+    drop(phone);
+    mac.wait(|s| s.device.as_ref().is_some_and(|d| !d.connected))
+        .await;
+
+    let mut phone = mac.phone().await;
+    phone.send(auth.clone()).await;
+    assert_eq!(phone.receive().await["type"], "ready");
+    phone
+        .send(json!({"type":"command", "id":ID.to_ascii_lowercase(), "text":"one"}))
+        .await;
+    let pending = phone.receive().await;
+    assert_eq!(pending["status"], "pending");
+    assert!(pending["message"].as_str().unwrap().contains("Approve"));
+    assert!(!task.cancel.is_cancelled());
+    task.result
+        .send(Ok("Completed on your Mac.".into()))
+        .unwrap();
+    phone.send(json!({"type":"lookup", "id":ID})).await;
+    let result = phone.receive().await;
+    assert_eq!(result["id"], ID);
+    assert_eq!(result["status"], "verified");
+    phone
+        .send(json!({"type":"command", "id":ID, "text":"one"}))
+        .await;
+    assert_eq!(phone.receive().await, result);
+    assert!(mac.commands.try_recv().is_err());
+
+    phone
+        .send(json!({"type":"command","id":Uuid::nil().to_string(),"text":"Open Calendar"}))
+        .await;
+    assert_eq!(phone.receive().await["status"], "pending");
+    let Some(SessionCommand::Remote(next)) = timeout(WAIT, mac.commands.recv()).await.unwrap()
+    else {
+        panic!("missing second Mac task");
+    };
+    mac.controls.send(Control::Revoke).unwrap();
+    timeout(WAIT, next.cancel.cancelled()).await.unwrap();
+    mac.wait(|s| s.device.is_none()).await;
+    phone.ended().await;
+    let mut other = mac.phone().await;
+    other.send(auth).await;
+    assert_eq!(other.receive().await["code"], "unauthorized");
+    mac.controls.send(Control::Disable).unwrap();
+    mac.wait(|s| !s.enabled).await;
+    assert!(TcpStream::connect(mac.address).await.is_err());
+}
+
+#[tokio::test]
+async fn tls_pairing_needs_current_mac_approval_and_phone_can_forget() {
+    let mut mac = Mac::launch().await;
+    let mut phone = mac.phone().await;
+    phone.send(pair()).await;
+    assert_eq!(phone.receive().await["type"], "error");
+    let mut phone = mac.compare().await;
+    mac.controls
+        .send(Control::Confirm("stale code".into()))
+        .unwrap();
+    phone.send(json!({"type":"confirm"})).await;
+    phone
+        .send(json!({"type":"command", "id":ID, "text":"no"}))
+        .await;
+    assert_eq!(phone.receive().await["type"], "error");
+    mac.wait(|s| !s.pairing && s.code.is_none()).await;
+    assert!(mac.status.borrow().device.is_none());
+
+    let mut phone = mac.compare().await;
+    mac.controls
+        .send(Control::Confirm(mac.code.clone()))
+        .unwrap();
+    phone.send(json!({"type":"confirm"})).await;
+    let paired = phone.receive().await;
+    assert_eq!(paired["type"], "paired");
+    assert_eq!(paired["expanded"], false);
+    assert_eq!(paired["intelligence"], false);
+    for (text, reply) in [
+        ("Hello", "Hey. What can I help with?"),
+        ("Can you hear me?", "Loud and clear."),
+        ("Who are you?", "I'm Haste, your voice companion."),
+    ] {
+        let result = phone.ask(text).await;
+        assert_eq!(result["kind"], "reply");
+        assert_eq!(result["message"], reply);
+    }
+    let discover = phone.ask("What can you do?").await;
+    assert_eq!(discover["kind"], "discover");
+    let examples = discover["examples"].as_array().unwrap();
+    assert!(examples.contains(&json!("Can you hear me?")));
+    assert!(!examples.contains(&json!("Open Safari")));
+    assert!(!examples.contains(&json!("How many displays?")));
+    for text in [
+        "Open Safari",
+        "How many displays?",
+        "What is a mutex?",
+        "What are you doing?",
+    ] {
+        assert_eq!(phone.ask(text).await["status"], "blocked", "{text}");
+    }
+    assert!(mac.commands.try_recv().is_err());
+    phone.send(json!({"type":"snapshot"})).await;
+    let denied = phone.receive().await;
+    assert!(denied.get("snapshot").is_none());
+    assert!(denied["message"]
+        .as_str()
+        .unwrap()
+        .contains("Remote controls"));
+
+    mac.controls.send(Control::SetAccess(true)).unwrap();
+    phone.ended().await;
+    let mut phone = mac.phone().await;
+    let auth = json!({"type":"auth","token":paired["token"]});
+    phone.send(auth.clone()).await;
+    assert_eq!(phone.receive().await["expanded"], true);
+    let discover = phone.ask("What can I say?").await;
+    assert!(discover["examples"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("How many displays?")));
+    assert_eq!(phone.ask("What is a mutex?").await["status"], "blocked");
+    assert_eq!(phone.ask("Open Safari").await["status"], "blocked");
+    assert!(mac.commands.try_recv().is_err());
+    mac.controls.send(Control::SetAccess(false)).unwrap();
+    phone.ended().await;
+    let mut phone = mac.phone().await;
+    phone.send(auth).await;
+    assert_eq!(phone.receive().await["expanded"], false);
+    phone.send(json!({"type":"forget"})).await;
+    assert_eq!(phone.receive().await["type"], "forgotten");
+    mac.wait(|s| s.device.is_none()).await;
+    let mut other = mac.phone().await;
+    other
+        .send(json!({"type":"auth", "token":paired["token"]}))
+        .await;
+    assert_eq!(other.receive().await["code"], "unauthorized");
+}
+
+#[tokio::test]
+async fn tls_rejects_bad_frames_and_commands_before_authentication() {
+    let mac = Mac::launch().await;
+    for message in [
+        json!({"type":"auth", "version":2, "token":"wrong"}),
+        json!({"type":"snapshot"}),
+        json!({"type":"command", "id":ID, "text":"no"}),
+    ] {
+        let mut phone = mac.phone().await;
+        phone.send(message).await;
+        assert_eq!(phone.receive().await["type"], "error");
+        phone.ended().await;
+    }
+    let mut phone = mac.phone().await;
+    phone
+        .send(json!({"type":"auth", "token":"x".repeat(8192)}))
+        .await;
+    phone.ended().await;
+}
+
+#[test]
+fn interrupted_command_is_not_replayed_after_restart() {
+    let mut first = Server::new(Store::ephemeral(), Desktop::test().0).unwrap();
+    assert_eq!(
+        first.answer(ID, Some("one".into())).unwrap()["status"],
+        "pending"
+    );
+    let mut restarted = Server::new(first.store, Desktop::test().0).unwrap();
+    assert_eq!(restarted.answer(ID, None).unwrap()["status"], "unknown");
+    assert_eq!(
+        restarted
+            .answer(&ID.to_ascii_lowercase(), Some("one".into()))
+            .unwrap()["status"],
+        "unknown"
+    );
+}

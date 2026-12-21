@@ -14,7 +14,8 @@ mod shell;
 mod win;
 #[cfg(target_os = "macos")]
 pub(crate) use mac::{
-    arrange, command_press, display_for, interactive, move_window, pointer_display, voice_press,
+    arrange, arrange_checked, command_press, display_for, interactive, move_window, pointer_display,
+    voice_press,
 };
 #[cfg(windows)]
 pub(crate) use shell::{command_press, interactive, voice_press};
@@ -28,13 +29,13 @@ pub(crate) fn arrange(
     _: crate::brain::Layout,
     _: Option<Display>,
 ) -> Result<String> {
-    Err(Error::new("Window layouts require macOS or Windows."))
+    Err(Error::new("unsupported: window layouts require macOS or Windows."))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn move_window(_: u32, _: u64, _: Display) -> Result<String> {
     Err(Error::new(
-        "unsupported: window placement requires this platform.",
+        "unsupported: window placement requires macOS or Windows.",
     ))
 }
 
@@ -67,28 +68,64 @@ pub fn displays() -> Vec<Display> {
 }
 
 pub fn windows() -> Vec<Window> {
+    window_snapshot(None, None)
+}
+
+// Window display indices are meaningful only against the monitor list used
+// during enumeration. Don't enumerate a second time to resolve a destination.
+pub(crate) fn window_snapshot(
+    only: Option<(u32, u64)>,
+    displays: Option<&mut Vec<Display>>,
+) -> Vec<Window> {
     #[cfg(windows)]
-    return win::windows();
+    return win::windows(only, displays);
     #[cfg(target_os = "macos")]
-    return mac::windows();
+    return mac::windows(only, displays);
     #[cfg(not(any(windows, target_os = "macos")))]
-    Vec::new()
+    {
+        let _ = (only, displays);
+        Vec::new()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn check_window_access(trusted: bool) -> Result<()> {
+    if !trusted {
+        return Err(Error::new(
+            "denied: Enable Accessibility for Haste in System Settings → Privacy & Security → Accessibility, then try again.",
+        ));
+    }
+    Ok(())
 }
 
 pub fn resolve_display(selector: &str, current: Option<usize>) -> Result<Display> {
     resolve(&displays(), selector, current)
 }
 
-fn resolve(displays: &[Display], selector: &str, current: Option<usize>) -> Result<Display> {
-    let missing =
-        || Error::new("No display matches that selection. Choose a connected display by number.");
-    let ambiguous = || Error::new("More than one display matches. Choose a display by number.");
-    let here = || {
-        current
-            .and_then(|index| displays.get(index))
-            .ok_or_else(|| {
-                Error::new("The current display is unknown. Choose a display by number.")
-            })
+pub(crate) fn resolve(
+    displays: &[Display],
+    selector: &str,
+    current: Option<usize>,
+) -> Result<Display> {
+    resolve_destination(displays, selector, current, current)
+}
+
+pub(crate) fn resolve_destination(
+    displays: &[Display],
+    selector: &str,
+    current: Option<usize>,
+    source: Option<usize>,
+) -> Result<Display> {
+    let missing = || {
+        Error::new("unavailable: No display matches. Choose a connected display by number.")
+    };
+    let ambiguous = || {
+        Error::new("ambiguous: More than one display matches. Which display number should I use?")
+    };
+    let reference = |index: Option<usize>| {
+        index.and_then(|i| displays.get(i)).ok_or_else(|| {
+            Error::new("unavailable: I couldn't verify the reference display. Choose a display by number.")
+        })
     };
     let text = selector.trim().to_ascii_lowercase();
     let mut name = text.strip_prefix("the ").unwrap_or(&text);
@@ -112,9 +149,9 @@ fn resolve(displays: &[Display], selector: &str, current: Option<usize>) -> Resu
     };
     match name {
         "primary" | "main" => unique(&|d| d.primary),
-        "this" | "current" | "here" => here().copied(),
+        "this" | "current" | "here" => reference(current).copied(),
         "other" => {
-            let source = here()?;
+            let source = reference(source)?;
             unique(&|d| !std::ptr::eq(d, source))
         }
         "left" | "leftmost" | "right" | "rightmost" | "top" | "topmost" | "upper" | "bottom"
@@ -131,7 +168,7 @@ fn resolve(displays: &[Display], selector: &str, current: Option<usize>) -> Resu
             })
         }
         "to the left" | "left of this" | "to the right" | "right of this" | "above" | "below" => {
-            let source = here()?;
+            let source = reference(current)?;
             unique(&|d| on_side(d, source, name))
         }
         _ => {
@@ -212,6 +249,35 @@ mod tests {
         assert_eq!(resolve(&screens, "display #2", None).unwrap(), MAIN);
         assert_eq!(resolve(&screens, "display two", Some(0)).unwrap(), MAIN);
         assert_eq!(resolve(&screens, "here", Some(0)).unwrap(), LEFT);
+    }
+
+    #[test]
+    fn other_uses_the_source_window_not_the_pointer_and_never_guesses() {
+        let pair = [LEFT, MAIN];
+        for selector in ["other", "the other monitor", "other screen", "display other"] {
+            assert_eq!(
+                resolve_destination(&pair, selector, Some(1), Some(0)).unwrap(),
+                MAIN
+            );
+            assert_eq!(
+                resolve_destination(&pair, selector, None, Some(1)).unwrap(),
+                LEFT
+            );
+        }
+        assert_eq!(
+            resolve_destination(&pair, "here", Some(1), Some(0)).unwrap(),
+            MAIN
+        );
+        for (displays, source, code) in [
+            (&pair[..], None, "unavailable"),
+            (&pair[..], Some(2), "unavailable"),
+            (&[MAIN][..], Some(0), "unavailable"),
+            (&[LEFT, MAIN, ABOVE][..], Some(1), "ambiguous"),
+        ] {
+            let error = resolve_destination(displays, "other", Some(0), source).unwrap_err();
+            assert_eq!(crate::control::code(&error.message), code);
+            assert!(error.message.contains("number"));
+        }
     }
 
     #[test]

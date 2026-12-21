@@ -45,6 +45,50 @@ function fixture() {
     return { api, calls, win, run, add };
 }
 
+test("remote blank uses one explicit about:blank without changing selection or focus", async () => {
+    const { win, run, calls } = fixture();
+    win.focused = false;
+    assert.deepEqual(await run({ op: "remote_blank" }), {
+        id, requested: 1, completed: 1, code: "ok", ids: [103], window_id: 7,
+    });
+    assert.deepEqual(calls, [{ windowId: 7, active: false, url: "about:blank" }]);
+    assert.equal(win.focused, false);
+    assert.deepEqual(win.tabs.filter(tab => tab.active).map(tab => tab.id), [31]);
+});
+
+test("remote blank cannot target an address, selector, different browser or ambiguous window", async () => {
+    const { win, api, run, calls } = fixture();
+    for (const override of [{ url: "https://example.org" }, { browser: "chrome" }, { window_id: 7 }, { count: 2 }]) {
+        assert.equal((await run({ op: "remote_blank", ...override })).code, "invalid");
+    }
+    api.windows.getAll = async () => [win, { ...win, id: 8 }];
+    assert.equal((await run({ op: "remote_blank" })).code, "ambiguous");
+    assert.deepEqual(calls, []);
+});
+
+test("remote blank never retries or confirms a changed, lost or redirected tab", async () => {
+    for (const change of [
+        (win, tab) => { tab.id = 31; },
+        (win, tab) => { tab.windowId = 8; },
+        win => { win.tabs.at(-1).url = "brave://newtab/"; },
+        win => { win.tabs[0].active = false; win.tabs.at(-1).active = true; },
+        win => { win.focused = false; },
+        win => { win.incognito = true; },
+        () => { throw new Error("lost reply"); },
+    ]) {
+        const { win, api, run, calls } = fixture();
+        const create = api.tabs.create;
+        api.tabs.create = async options => {
+            const tab = await create(options);
+            change(win, tab);
+            return tab;
+        };
+        const result = await run({ op: "remote_blank" });
+        assert.ok(["uncertain", "unverified"].includes(result.code));
+        assert.equal(calls.length, 1);
+    }
+});
+
 test("creates exactly three inactive tabs in the specified existing window", async () => {
     const { api, win, calls, run } = fixture();
     api.windows.getAll = () => { throw new Error("must not guess another window"); };

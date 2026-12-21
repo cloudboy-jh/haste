@@ -42,8 +42,8 @@ pub(crate) fn watch(
 // One vowel-shaped spectrum for the UI-only preview and reference renders.
 pub(crate) fn example_level(amplitude: f32) -> VoiceLevel {
     let bands = [
-        28, 46, 71, 135, 216, 168, 96, 63, 86, 136, 189, 255, 216, 138, 82, 51, 76, 120,
-        166, 194, 130, 83, 65, 92, 72, 53, 27,
+        28, 46, 71, 135, 216, 168, 96, 63, 86, 136, 189, 255, 216, 138, 82, 51, 76, 120, 166, 194,
+        130, 83, 65, 92, 72, 53, 27,
     ];
     VoiceLevel {
         amplitude,
@@ -150,10 +150,21 @@ pub(crate) fn start(
                         overlay.set_level(example_level(level));
                     }
                     "c" => cursor::preview(&cursor),
-                    command @ ("s" | "o") => {
-                        let settings = command == "s";
-                        app.update(move |s, _| s.settings.first_run_complete = settings);
-                        app.open();
+                    "t" => app.update(|s, _| s.toggle_tray()),
+                    "x" => app.close(),
+                    command @ ("s" | "o" | "home") => {
+                        let complete = command != "o";
+                        let home = command == "home";
+                        app.update(move |s, _| {
+                            s.settings.first_run_complete = complete;
+                            s.navigate(if home {
+                                crate::settings::Tab::Home
+                            } else {
+                                crate::settings::Tab::General
+                            });
+                        });
+                        app.set_dock_icon(true);
+                        app.show();
                     }
                     "q" => break,
                     _ => {}

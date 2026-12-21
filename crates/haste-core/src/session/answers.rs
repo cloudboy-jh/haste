@@ -1,34 +1,65 @@
 //! Questions never get a task, desktop context, tool registry or History entry.
-use super::conversation::{classify, Intent};
+use super::conversation::{classify, Intent, Local};
 use super::*;
 use crate::agent::model::{ChatMessage, StreamEvent};
 use futures_util::{future::BoxFuture, StreamExt};
+use std::future::Future;
 use std::sync::Weak;
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests;
 
 const INSTRUCTIONS: &str = "You are Haste, a developer's voice companion. Answer the spoken question directly in concise plain text, usually under 100 words. Ask a short clarification if needed. You have no tools, screen access or ability to perform actions in this conversation. Never claim to have performed or verified an action. No status prefixes.";
 const MEMORY: Duration = Duration::from_secs(180);
 const TURN_LIMIT: usize = 3;
 
+type Provider = Arc<RwLock<Option<Arc<dyn ModelClient>>>>;
+type Turn = (String, String);
+
 #[derive(Default)]
-pub(super) struct Answers {
-    pending: Option<BoxFuture<'static, Option<(String, String)>>>,
+struct AnswerMemory {
     provider: Option<Weak<dyn ModelClient>>,
-    turns: Vec<(String, String)>,
+    turns: Vec<Turn>,
     expires: Option<Instant>,
 }
 
-impl Answers {
-    pub(super) fn busy(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    fn current(&self, deps: &SessionDeps) -> bool {
-        let model = deps.model.read().unwrap();
-        matches!((&self.provider, &*model), (Some(previous), Some(model))
+impl AnswerMemory {
+    fn current(&self, model: Option<&Arc<dyn ModelClient>>) -> bool {
+        matches!((&self.provider, model), (Some(previous), Some(model))
             if previous.ptr_eq(&Arc::downgrade(model)))
     }
 
-    fn ask(&mut self, model: Arc<dyn ModelClient>, question: String) {
+    fn expire(&mut self, model: Option<&Arc<dyn ModelClient>>) {
+        if self
+            .expires
+            .is_some_and(|at| at <= Instant::now() || !self.current(model))
+        {
+            *self = Self::default();
+        }
+    }
+
+    fn classify<'a>(&mut self, text: &'a str, model: &Provider) -> (Intent, &'a str) {
+        if self.expires.is_some() {
+            self.expire(model.read().unwrap().as_ref());
+        }
+        let (intent, spoken) = classify(text, !self.turns.is_empty());
+        if matches!(intent, Intent::Command) {
+            // Never use the last answer as context for a later action or repeat.
+            *self = Self::default();
+        }
+        (intent, spoken)
+    }
+
+    fn request(
+        &mut self,
+        question: String,
+        model: &Provider,
+    ) -> Option<impl Future<Output = Option<Turn>> + Send + 'static> {
+        let model = model.read().unwrap().clone();
+        // Authorization can separate classification from dispatch. Check against
+        // the exact client receiving the messages, not just the one seen earlier.
+        self.expire(model.as_ref());
+        let model = model?;
         self.provider = Some(Arc::downgrade(&model));
         let mut messages = Vec::with_capacity(2 + self.turns.len() * 2);
         messages.push(ChatMessage::system(INSTRUCTIONS));
@@ -37,42 +68,112 @@ impl Answers {
             messages.push(ChatMessage::assistant(Some(a.clone()), None));
         }
         messages.push(ChatMessage::user(&question));
-        // The actor polls this future directly. Dropping it on interruption also
-        // drops the provider stream, so a late answer cannot overwrite new input.
-        self.pending = Some(Box::pin(async move {
+        // The caller owns the future. Interrupting either microphone drops the
+        // provider stream, and only a completed turn can reach memory.
+        Some(async move {
             let text = tokio::time::timeout(Duration::from_secs(45), answer(&*model, messages))
                 .await
                 .ok()??;
             Some((question, text))
-        }));
+        })
     }
 
-    pub(super) async fn next(&mut self) -> Option<(String, String)> {
+    fn finish(
+        &mut self,
+        turn: Option<Turn>,
+        model: &Provider,
+    ) -> std::result::Result<String, &'static str> {
+        if !self.current(model.read().unwrap().as_ref()) {
+            *self = Self::default();
+            return Err("Your provider changed. Ask again.");
+        }
+        let (question, text) =
+            turn.ok_or("I couldn't get an answer. Check your provider in Intelligence.")?;
+        if self.turns.len() == TURN_LIMIT {
+            self.turns.remove(0);
+        }
+        self.turns.push((question, text.clone()));
+        self.expires = Some(Instant::now() + MEMORY);
+        Ok(text)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Answers {
+    pending: Option<BoxFuture<'static, Option<Turn>>>,
+    memory: AnswerMemory,
+}
+
+impl Answers {
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) async fn next(&mut self) -> Option<Turn> {
         if let Some(request) = &mut self.pending {
             return request.await;
         }
-        if let Some(deadline) = self.expires {
+        if let Some(deadline) = self.memory.expires {
             tokio::time::sleep_until(deadline.into()).await;
             *self = Self::default();
         }
         std::future::pending().await
     }
 
-    pub(super) fn finish(&mut self, turn: Option<(String, String)>, deps: &SessionDeps) -> PillState {
+    pub(super) fn finish(&mut self, turn: Option<Turn>, deps: &SessionDeps) -> PillState {
         self.pending = None;
-        if !self.current(deps) {
-            *self = Self::default();
-            return reply("Your provider changed. Ask again.");
+        match self.memory.finish(turn, &deps.model) {
+            Ok(text) => PillState::Answer { text },
+            Err(message) => reply(message),
         }
-        let Some((question, text)) = turn else {
-            return reply("I couldn't get an answer. Check your provider in Intelligence.");
-        };
-        if self.turns.len() == TURN_LIMIT {
-            self.turns.remove(0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub(crate) struct PhoneConversation {
+    memory: AnswerMemory,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PhoneIntent {
+    Reply(String),
+    Discover,
+    Status,
+    Question(String),
+    Command(String),
+}
+
+#[cfg(target_os = "macos")]
+impl PhoneConversation {
+    pub(crate) fn expires(&self) -> Option<Instant> {
+        self.memory.expires
+    }
+
+    pub(crate) fn classify(&mut self, text: &str, model: &Provider) -> PhoneIntent {
+        let (intent, spoken) = self.memory.classify(text, model);
+        match intent {
+            Intent::Local(Local::Reply(text)) => PhoneIntent::Reply(text),
+            Intent::Local(Local::Discover) => PhoneIntent::Discover,
+            Intent::Local(Local::Idle) => PhoneIntent::Reply("Okay.".into()),
+            Intent::Status => PhoneIntent::Status,
+            Intent::Question => PhoneIntent::Question(spoken.into()),
+            Intent::Command => PhoneIntent::Command(spoken.into()),
         }
-        self.turns.push((question, text.clone()));
-        self.expires = Some(Instant::now() + MEMORY);
-        PillState::Answer { text }
+    }
+
+    pub(crate) async fn ask(
+        &mut self,
+        question: String,
+        model: &Provider,
+    ) -> std::result::Result<String, String> {
+        let request = self.memory.request(question, model).ok_or(
+            "Sign in to a provider on your Mac in Haste Settings → Intelligence to ask questions.",
+        )?;
+        self.memory
+            .finish(request.await, model)
+            .map_err(str::to_owned)
     }
 }
 
@@ -116,19 +217,14 @@ impl Session {
 
     // Only reached after dictation, armed steering and approvals have branched off.
     pub(super) fn route_speech(&mut self, mut text: String) -> Option<String> {
-        if self
-            .answers
-            .expires
-            .is_some_and(|at| at <= Instant::now() || !self.answers.current(&self.deps))
-        {
-            self.answers = Answers::default();
-        }
-        let (intent, spoken) = classify(&text, !self.answers.turns.is_empty());
+        let (intent, spoken) = self.answers.memory.classify(&text, &self.deps.model);
         if spoken.len() != text.len() {
             text = spoken.to_owned();
         }
         let state = match intent {
-            Intent::Local(state) => state,
+            Intent::Local(Local::Reply(text)) => PillState::Reply { text },
+            Intent::Local(Local::Discover) => PillState::Discover,
+            Intent::Local(Local::Idle) => PillState::Idle,
             Intent::Status => {
                 let views = self.tasks.views();
                 if views.is_empty() {
@@ -138,21 +234,21 @@ impl Session {
                         .into_iter()
                         .map(|task| format!("{}: {}", task.title, task.activity))
                         .collect();
-                    PillState::Answer { text: lines.join("\n") }
+                    PillState::Answer {
+                        text: lines.join("\n"),
+                    }
                 }
             }
             Intent::Question => {
-                let model = self.deps.model.read().unwrap().clone();
-                if let Some(model) = model {
-                    self.answers.ask(model, text);
+                if let Some(request) = self.answers.memory.request(text, &self.deps.model) {
+                    self.answers.pending = Some(Box::pin(request));
                     PillState::Thinking
                 } else {
                     reply("Connect a provider in Settings → Intelligence to ask questions.")
                 }
             }
             Intent::Command => {
-                // Never use the last answer as context for a later action or repeat.
-                self.answers = Answers::default();
+                self.answers.pending = None;
                 return Some(text);
             }
         };

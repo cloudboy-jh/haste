@@ -113,6 +113,9 @@ pub enum HotkeyEvent {
     Up(Talk),
     PasteLast,
     Kill,
+    /// A detached listener can no longer deliver the end of a gesture.
+    #[cfg(target_os = "macos")]
+    Unavailable,
 }
 
 /// Bare letters steal typing everywhere. Only F-keys and the two

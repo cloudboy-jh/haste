@@ -1,8 +1,7 @@
 //! Haste Voice: on-device speech recognition powered by NVIDIA Parakeet.
 //!
 //! - Captures microphone audio directly via `cpal`, resamples to 16 kHz mono
-//!   `f32`, and emits smoothed live RMS amplitude (~30 Hz) to drive the pill's
-//!   moving holographic shimmer.
+//!   `f32`, and uses the same isolated signal for recognition and the live pill.
 //! - Streams chunks into `transcribe-cpp`'s Parakeet Unified English model so
 //!   live partial words appear on the pill while you speak, and the final
 //!   transcript is ready the moment you release the hotkey.
@@ -11,6 +10,7 @@
 mod capture;
 mod compute;
 mod input;
+mod isolation;
 mod model;
 
 pub use capture::preview_microphone;
@@ -44,6 +44,12 @@ pub const MODEL_DOWNLOAD_URL: &str = "https://huggingface.co/handy-computer/para
 pub enum StopOutcome {
     Transcript(String),
     NoSpeech,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicrophoneMode {
+    Level,
+    Compare,
 }
 
 pub const VOICE_BANDS: usize = 27;
@@ -118,6 +124,7 @@ impl ActiveCapture {
         let (result, done) = oneshot::channel();
         let cancel = CancelToken::new();
         let recorder = Recorder {
+            isolate: false,
             ready,
             stop: stop_rx,
             cancel: cancel.clone(),
@@ -205,9 +212,10 @@ impl LocalVoiceEngine {
         if active.is_some() {
             return Ok(());
         }
-        let (decoder, avoid_bluetooth) = self.model.prepare(self.model_path.clone()).await?;
+        let (decoder, avoid_bluetooth, isolate) = self.model.prepare(self.model_path.clone()).await?;
         *active = Some(
-            ActiveCapture::begin(updates, move |recorder| {
+            ActiveCapture::begin(updates, move |mut recorder| {
+                recorder.isolate = isolate;
                 stt_worker(decoder, recorder, move |recorder, samples| {
                     source(recorder, samples, avoid_bluetooth)
                 })
@@ -285,13 +293,20 @@ fn stt_worker(
         .map_err(|e| Error::new(format!("STT stream failed: {e}")))?;
     let updates = recorder.updates.clone();
     let mut last_partial = String::new();
-    let mut speech = capture::SpeechActivity::default();
+    // Isolation only forwards confirmed speech (including its buffered onset).
+    // The pitch-only detector is for unprocessed input; it rejects whispers.
+    let isolate = recorder.isolate;
+    let mut activity = capture::SpeechActivity::default();
+    let mut speech = false;
     recorder.feed(source, |chunk| {
-        speech.observe(chunk);
+        if !isolate {
+            activity.observe(chunk);
+        }
+        speech = isolate || activity.detected();
         let update = stream
             .feed(chunk)
             .map_err(|e| Error::new(format!("STT feed failed: {e}")))?;
-        if update.result_changed && speech.detected() && !cancel.is_cancelled() {
+        if update.result_changed && speech && !cancel.is_cancelled() {
             let text = stream.text();
             let full = text.full.trim();
             if !full.is_empty() && full != last_partial {
@@ -302,7 +317,7 @@ fn stt_worker(
         }
         Ok(())
     })?;
-    if cancel.is_cancelled() || !speech.detected() {
+    if cancel.is_cancelled() || !speech {
         return Ok(StopOutcome::NoSpeech);
     }
     stream

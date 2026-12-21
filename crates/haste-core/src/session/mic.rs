@@ -445,6 +445,7 @@ impl Mic {
         started_at: Instant,
     ) {
         let settings = deps.settings.read().unwrap().clone();
+        let statistics = (speech.is_some() && settings.statistics).then(|| deps.overlay.clone());
         let cancel = CancellationToken::new();
         let token = cancel.clone();
         let job = tokio::spawn(async move {
@@ -454,7 +455,9 @@ impl Mic {
                 route = destination => route?,
             };
             let result = match route {
-                Route::Dictate(target, _reservation) => target.insert(&text, &settings, token).await,
+                Route::Dictate(target, _reservation) => {
+                    target.insert(&text, &settings, token).await
+                }
                 Route::Recover(error) => Err(error),
                 Route::Reply(_) | Route::Task(_) => unreachable!(),
             };
@@ -462,11 +465,13 @@ impl Mic {
                 let inserted =
                     result.map_err(|e| Failure::Delivery(dictation::retry(e, &settings)))?;
                 timing::record_voice(Metric::Insertion, speech.sent_at.elapsed(), speech.warm);
-                if settings.statistics {
-                    crate::storage::events::dictation(
+                if let Some(overlay) = statistics {
+                    if crate::storage::events::dictation(
                         inserted.split_whitespace().count(),
                         speech.duration_ms,
-                    );
+                    ) {
+                        overlay.history_changed();
+                    }
                 }
             } else {
                 result.map_err(Failure::Delivery)?;
@@ -482,9 +487,21 @@ impl Mic {
 }
 
 impl Session {
+    // Unlike a modifier chord, losing the listener or pausing ends even a
+    // locked recording. Once submitted, recognition and delivery continue.
+    pub(super) fn discard_unsubmitted(&mut self) {
+        if self.mic.capture.as_ref().is_some_and(|c| c.submit.is_some()) {
+            self.mic.discard(&self.deps);
+            self.project(None);
+        }
+    }
+
     pub(super) fn hotkey(&mut self, hotkey: HotkeyEvent, activity: Option<mpsc::Sender<()>>) {
         let (key, edge) = match hotkey {
             HotkeyEvent::Kill => return self.kill(),
+            #[cfg(target_os = "macos")]
+            HotkeyEvent::Unavailable => return self.discard_unsubmitted(),
+            _ if self.voice_paused => return,
             HotkeyEvent::PasteLast => {
                 self.interrupt_answer();
                 let started_at = Instant::now();
@@ -602,13 +619,8 @@ impl Session {
                                 .as_millis() as u64,
                             warm: capture.warm,
                         };
-                        self.mic.deliver(
-                            &self.deps,
-                            ready(Ok(route)),
-                            text,
-                            Some(speech),
-                            sent_at,
-                        );
+                        self.mic
+                            .deliver(&self.deps, ready(Ok(route)), text, Some(speech), sent_at);
                     }
                     Route::Task(context) => self.start(text, context, sent_at, Some(capture.warm)),
                     Route::Reply(reply) => self.direct(reply, text, sent_at),

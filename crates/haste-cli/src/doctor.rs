@@ -1,12 +1,12 @@
 //! `haste doctor`: checks standalone voice (microphones + Parakeet model),
 //! Cua Driver MCP, Compi daemon IPC, hotkey availability, and OS keychain auth.
 
-use haste_core::integrations::cua::{driver_version, resolve_driver, CuaClient};
 use haste_core::auth::chatgpt::ChatGptSession;
 use haste_core::auth::keychain;
-use haste_core::integrations::compi::CompiClient;
 use haste_core::error::{Error, Result};
 use haste_core::hotkey::Hotkeys;
+use haste_core::integrations::compi::CompiClient;
+use haste_core::integrations::cua::{driver_version, resolve_driver, CuaClient};
 use haste_core::storage::Settings;
 use haste_core::voice::{
     list_microphones, model_status, selected_microphone, ENGINE_NAME, ENGINE_VERSION,
@@ -66,11 +66,15 @@ pub async fn run(json_output: bool) -> Result<()> {
 #[cfg(target_os = "macos")]
 fn check_permissions() -> Check {
     let rows = haste_core::platform::macos::permissions();
-    let ok = haste_core::platform::macos::accessibility_trusted();
+    let [(_, accessibility, _), (_, microphone, _), (_, screen, _)] = &rows;
+    let ok = *accessibility && *microphone;
     let line = rows
         .iter()
         .map(|(name, granted, setting)| {
-            format!("{name}: {} ({setting})", if *granted { "ok" } else { "missing" })
+            format!(
+                "{name}: {} ({setting})",
+                if *granted { "ok" } else { "missing" }
+            )
         })
         .collect::<Vec<_>>()
         .join(" · ");
@@ -79,9 +83,10 @@ fn check_permissions() -> Check {
         ok,
         line,
         value: json!({
-            "accessibility": haste_core::platform::macos::accessibility_trusted(),
+            "accessibility": accessibility,
+            "microphone": microphone,
             "input_monitoring": haste_core::platform::macos::input_monitoring_trusted(),
-            "screen_recording": haste_core::platform::macos::screen_recording_trusted(),
+            "screen_recording": screen,
         }),
     }
 }

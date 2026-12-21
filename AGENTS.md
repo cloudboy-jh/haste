@@ -39,12 +39,13 @@ Rust workspace (`crates/haste-core`, `crates/haste-ui`, `crates/haste-cli`, `too
 
 - `spec.md` — product source of truth.
 - `docs/control-layer-plan.md` — background-only control contract.
-- `docs/haste-remote-ios.md` — Haste Remote (iOS): LAN hub, device list, thin Swift client, Compi driving (planned).
+- `docs/haste-remote-ios.md` — Haste for iPhone (`ios/Haste.xcodeproj`, SwiftUI + Metal, iOS 27.1 SDK or later). Pair one Mac. Remote controls are opt-in per phone; speech stays on the phone. No agent or Compi required.
 - `docs/release-runbook.md` — local `v*` release process.
 
 ## Verify
 
 - `cargo test --workspace` (unit tests).
+- iPhone: `xcodebuild test -project ios/Haste.xcodeproj -scheme Haste -destination 'platform=iOS Simulator,name=iPhone Duo'`. Check standard iPhone and Duo closed/open against Haste Dev, including folding during a request. Confirm microphone and local network behavior on hardware. See `docs/haste-remote-ios.md`.
 - `cargo run -p haste-cli -- snap --out target/haste-snaps` (GPU PNGs of every UI state).
 - First run: compare `onboarding.png` and `onboarding-local.png` with `settings-general.png` for the shared wordmark, model actions and configured shortcuts.
 - Browser sign-in: `cargo test -p haste-core --lib auth::` covers the loopback response. The page may acknowledge a callback, but only Haste can confirm connection after provider verification.

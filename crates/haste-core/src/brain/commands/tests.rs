@@ -24,6 +24,10 @@ fn logged_transcripts_keep_the_window_slot_separate_from_the_layout() {
         assert_eq!(args["application"], target);
         assert!(args["monitor"].is_null());
     }
+    let (name, args) = command("Split window right");
+    assert_eq!(name, "arrange_window");
+    assert_eq!(args["layout"], "right");
+    assert!(args["application"].is_null());
     let (name, args) = command("Move Compi to the left monitor");
     assert_eq!(name, "native_action");
     assert_eq!(args["monitor"], "left");
@@ -85,6 +89,10 @@ fn explicit_playback_does_not_turn_into_app_launch_or_mic_controls() {
     );
     assert_eq!(command("Resume Apple Music").1["player"], "apple music");
     assert_eq!(command("Skip track on Spotify").1["op"], "next");
+    assert_eq!(
+        command("Next track in Apple Music"),
+        ("media_control", json!({"op":"next", "player":"apple music"}))
+    );
     assert_eq!(command("Previous track").1["op"], "previous");
     for (text, volume) in [
         ("Set volume to 40 percent", 40),

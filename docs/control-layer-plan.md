@@ -10,6 +10,14 @@ Haste interprets speech before choosing how to act. **Finding an app, starting i
 - Respect excluded apps even for reads. Do not enter passwords or use an approval for another task. A browser profile, an isolated browser and an external service are separate targets.
 - Only an explicit local media command may change playback or speaker output. Do not change meeting controls, microphones, audio routing or per-app volume. Do not expose these controls to the planner.
 
+## iPhone requests
+
+[Haste for iPhone](haste-remote-ios.md) accepts submitted text, not audio, keystrokes or tool calls. Authenticate the phone and check the request ID before acting. Pairing enables local conversation, Discover and one inactive blank tab in an authorized Brave profile. **Remote controls** adds desktop status, named background windows, playback and speaker output. Never send window titles, task text or approval details.
+
+**Desktop intelligence** is a separate opt-in. General questions use the Mac’s provider without tools or desktop context. Other commands can start a new desktop task only after task-specific confirmation on the Mac. Never interpret phone text as dictation, steering or approval. A refused or failed control must not fall through to an agent.
+
+Apply desktop exclusions, permissions and [browser verification](#browser). Report only verified outcomes. Changing access ends the connection, cancels outstanding requests and clears phone conversation memory. Reconnecting can retrieve a result, never repeat a mutation. If verification was interrupted, report an unknown outcome rather than retrying.
+
 ## Where the app starts
 
 [CLI `main`](../crates/haste-cli/src/main.rs) starts the desktop app through [UI `run_desktop_app`](../crates/haste-ui/src/lib.rs). The UI starts [`session::run`](../crates/haste-core/src/session.rs) for voice input. [`haste-core/src/lib.rs`](../crates/haste-core/src/lib.rs) is the library root, not an executable. [`AgentRun`](../crates/haste-core/src/agent/run.rs) handles individual tasks, not dictation.

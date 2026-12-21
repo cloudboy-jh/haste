@@ -12,6 +12,10 @@ browser (CDP), Compi (daemon IPC), or native apps
 Runs on-device Parakeet STT directly (`cpal` + `transcribe-cpp`) — no Hex
 dependency.
 
+[Haste for iPhone](docs/haste-remote-ios.md) is a separate SwiftUI
+project in `ios/` using the iOS 27.1 SDK or later. Test primarily in Xcode
+Simulator, including both Duo displays. The commands below are for desktop Haste.
+
 ## Commands
 
 ```sh

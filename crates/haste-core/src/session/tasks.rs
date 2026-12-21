@@ -50,6 +50,16 @@ pub(super) struct Reply {
     pub(super) answering: bool,
 }
 
+/// The worker half of a reserved task slot. An iPhone submission holds it
+/// without opening the desktop or constructing a planner until authorized.
+pub(super) struct Launch {
+    transcript: String,
+    channels: RunChannels,
+    paused: watch::Receiver<bool>,
+    updates: mpsc::UnboundedSender<Update>,
+    config: crate::agent::run::RunConfig,
+}
+
 struct Task {
     run: u64,
     // Opaque UI capability. Rotate whenever a different question is asked,
@@ -66,16 +76,51 @@ struct Task {
     cancel: CancellationToken,
     events: mpsc::UnboundedReceiver<RunEvent>,
     approval: Option<Approval>,
+    #[cfg(target_os = "macos")]
+    phone: Option<remote_task::Phone>,
     state: PillState,
 }
 
 impl Task {
+    fn launch(&mut self, deps: &SessionDeps, launch: Launch, context: WindowContext) {
+        if self.transcript.is_some() {
+            self.target_window = context.summary();
+        }
+        let run = AgentRun::new(
+            deps.model.read().unwrap().clone(),
+            deps.tools.for_task(self.artifacts.clone()),
+            deps.gate.clone(),
+            Arc::new(TaskOverlay {
+                run: self.run,
+                updates: launch.updates,
+                desktop: deps.overlay.clone(),
+            }),
+            launch.config,
+            launch.transcript,
+            context,
+            launch.channels,
+        )
+        .with_artifacts(self.artifacts.clone())
+        .with_pause(launch.paused);
+        self.model = run.model_id().to_owned();
+        tokio::spawn(run.run());
+    }
+
+    fn take_approval(&mut self) -> Option<Approval> {
+        let approval = self.approval.take()?;
+        #[cfg(target_os = "macos")]
+        if let Some(phone) = &self.phone {
+            phone.approval.send_replace(false);
+        }
+        Some(approval)
+    }
+
     fn pending(&self) -> Option<&Approval> {
         self.approval.as_ref().filter(|a| !a.respond.is_closed())
     }
 
     fn decide(&mut self, yes: bool) -> bool {
-        let Some(approval) = self.approval.take() else {
+        let Some(approval) = self.take_approval() else {
             return false;
         };
         self.state = PillState::Thinking;
@@ -113,9 +158,18 @@ impl Task {
         if self.steer.send(SteerMsg::Steer(text)).is_err() {
             return false;
         }
-        self.approval = None;
+        self.take_approval();
         self.state = PillState::Thinking;
         true
+    }
+
+    fn title(&self) -> String {
+        let title = self.transcript.as_deref().unwrap_or("Clipboard action");
+        #[cfg(target_os = "macos")]
+        if self.phone.is_some() {
+            return format!("iPhone: {title}");
+        }
+        title.to_owned()
     }
 
     fn activity(&self, armed: Option<Reply>) -> String {
@@ -138,6 +192,10 @@ impl Task {
         steps: Vec<String>,
         first: Option<Instant>,
     ) -> HistoryEntry {
+        #[cfg(target_os = "macos")]
+        if let Some(phone) = self.phone {
+            phone.finish(&outcome, first.is_some());
+        }
         let status = outcome.status_label().to_owned();
         let summary = outcome.summary_text();
         let artifacts = match outcome {
@@ -227,6 +285,27 @@ impl Tasks {
         started_at: Instant,
         voice_warm: Option<bool>,
     ) -> Result<(), Failure> {
+        let (task, launch) = self.reserve(
+            deps,
+            updates,
+            transcript,
+            started_at,
+            voice_warm,
+            CancellationToken::new(),
+        )?;
+        task.launch(deps, launch, context);
+        Ok(())
+    }
+
+    fn reserve(
+        &mut self,
+        deps: &SessionDeps,
+        updates: mpsc::UnboundedSender<Update>,
+        transcript: String,
+        started_at: Instant,
+        voice_warm: Option<bool>,
+        cancel: CancellationToken,
+    ) -> Result<(&mut Task, Launch), Failure> {
         let config = {
             let settings = deps.settings.read().unwrap();
             if !self.has_room(&settings) {
@@ -236,64 +315,141 @@ impl Tasks {
         };
         self.serial += 1;
         let id = self.serial;
-        let artifacts = Arc::new(Mutex::new(DevArtifacts::default()));
         let (steer, commands) = mpsc::unbounded_channel();
         let (pause, paused) = watch::channel(false);
-        let cancel = CancellationToken::new();
         let (tx, events) = mpsc::unbounded_channel();
-        let visible = (!mentions_clipboard(&transcript)).then(|| transcript.clone());
-        let target_window = if visible.is_some() {
-            context.summary()
-        } else {
-            String::new()
-        };
-        let run = AgentRun::new(
-            deps.model.read().unwrap().clone(),
-            deps.tools.for_task(artifacts.clone()),
-            deps.gate.clone(),
-            Arc::new(TaskOverlay {
-                run: id,
-                updates,
-                desktop: deps.overlay.clone(),
-            }),
-            config,
-            transcript,
-            context,
-            RunChannels {
-                steer: commands,
-                events: tx,
-                cancel: cancel.clone(),
-            },
-        )
-        .with_artifacts(artifacts.clone())
-        .with_pause(paused);
         self.live.push(Task {
             run: id,
             id,
-            transcript: visible,
-            target_window,
-            model: run.model_id().to_owned(),
+            transcript: (!mentions_clipboard(&transcript)).then(|| transcript.clone()),
+            target_window: String::new(),
+            model: String::new(),
             started_at,
             voice_warm,
-            artifacts,
+            artifacts: Arc::new(Mutex::new(DevArtifacts::default())),
             steer,
             pause,
-            cancel,
+            cancel: cancel.clone(),
             events,
             approval: None,
+            #[cfg(target_os = "macos")]
+            phone: None,
             state: PillState::Thinking,
         });
         self.selected = Some(id);
-        tokio::spawn(run.run());
-        Ok(())
+        let launch = Launch {
+            transcript,
+            channels: RunChannels {
+                steer: commands,
+                events: tx,
+                cancel,
+            },
+            paused,
+            updates,
+            config,
+        };
+        Ok((self.live.last_mut().unwrap(), launch))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn remote(
+        &mut self,
+        deps: &SessionDeps,
+        updates: &mpsc::UnboundedSender<Update>,
+        request: RemoteTask,
+        capture: fn(&[String]) -> Result<WindowContext>,
+    ) -> bool {
+        let RemoteTask {
+            text,
+            cancel,
+            approval,
+            result,
+        } = request;
+        if cancel.is_cancelled() || result.is_closed() || text.trim().is_empty() {
+            let _ = result.send(Err("No task was started on your Mac.".into()));
+            return false;
+        }
+        let armed_selection = self.armed.and(self.selected);
+        let now = Instant::now();
+        let (task, mut launch) =
+            match self.reserve(deps, updates.clone(), text, now, None, cancel.child_token()) {
+                Ok(slot) => slot,
+                Err(error) => {
+                    let _ = result.send(Err(error.summary().into()));
+                    return false;
+                }
+            };
+        let run = task.run;
+        let action = format!(
+            "Run this iPhone request on your Mac? Haste may use desktop context and your model.\n{:?}",
+            launch.transcript
+        );
+        let (respond, decision) = oneshot::channel();
+        let settings = deps.settings.clone();
+        task.phone = Some(remote_task::Phone {
+            approval,
+            result,
+            pending: Some(Box::pin(async move {
+                let deadline = now + launch.config.max_wall;
+                let context = remote_task::authorize(
+                    decision,
+                    launch.paused.clone(),
+                    &launch.channels.cancel,
+                    deadline,
+                    settings,
+                    capture,
+                )
+                .await?;
+                if launch.channels.cancel.is_cancelled() {
+                    return Err(RunOutcome::Cancelled);
+                }
+                launch.config.max_wall = deadline.saturating_duration_since(Instant::now());
+                Ok((launch, context))
+            })),
+        });
+        self.ask(run, action, respond);
+        if armed_selection.is_some() {
+            self.selected = armed_selection;
+        }
+        true
     }
 
     /// Poll at most 16 independent channels. Finished is sent after cleanup;
     /// a panic closes just this channel and still releases its task slot.
-    pub(super) async fn next(&mut self) -> (u64, RunEvent) {
+    pub(super) async fn next(&mut self, _deps: &SessionDeps) -> (u64, RunEvent) {
         poll_fn(|cx| {
             for task in &mut self.live {
+                #[cfg(target_os = "macos")]
+                if let Some(phone) = &mut task.phone {
+                    if let Some(pending) = &mut phone.pending {
+                        let Poll::Ready(ready) = pending.as_mut().poll(cx) else {
+                            continue;
+                        };
+                        phone.pending = None;
+                        match ready {
+                            Ok((launch, context)) => task.launch(_deps, launch, context),
+                            Err(outcome) => {
+                                return Poll::Ready((
+                                    task.run,
+                                    RunEvent::Finished {
+                                        outcome,
+                                        steps: Vec::new(),
+                                        first_action: None,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
                 if let Poll::Ready(event) = task.events.poll_recv(cx) {
+                    #[cfg(target_os = "macos")]
+                    if event.is_none() {
+                        // A failed worker cannot tell us whether it dispatched.
+                        // Never report it as a known block.
+                        if let Some(phone) = task.phone.take() {
+                            phone.approval.send_replace(false);
+                        }
+                    }
                     return Poll::Ready((
                         task.run,
                         event.unwrap_or_else(|| RunEvent::Finished {
@@ -315,7 +471,7 @@ impl Tasks {
         &mut self,
         run: u64,
         event: RunEvent,
-        history: &HistoryStore,
+        deps: &SessionDeps,
     ) -> Option<PillState> {
         match event {
             RunEvent::NeedsApproval { action, respond } => self.ask(run, action, respond),
@@ -344,7 +500,7 @@ impl Tasks {
                         );
                     }
                 }
-                if let Err(error) = history.append(&entry) {
+                if let Err(error) = deps.append_history(&entry) {
                     eprintln!("Haste: could not save task history: {}", error.message);
                 }
                 return terminal;
@@ -364,6 +520,10 @@ impl Tasks {
         self.serial += 1;
         task.id = self.serial;
         task.approval = Some(Approval { action, respond });
+        #[cfg(target_os = "macos")]
+        if let Some(phone) = &task.phone {
+            phone.approval.send_replace(true);
+        }
     }
 
     fn remove(&mut self, run: u64) -> Option<Task> {
@@ -414,11 +574,7 @@ impl Tasks {
             .iter()
             .map(|task| TaskView {
                 id: task.id,
-                title: task
-                    .transcript
-                    .as_deref()
-                    .unwrap_or("Clipboard action")
-                    .to_owned(),
+                title: task.title(),
                 activity: task.activity(self.armed),
                 approval: task.pending().map(|a| a.action.clone()),
                 paused: *task.pause.borrow(),

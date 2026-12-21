@@ -6,9 +6,16 @@ mod answers;
 mod conversation;
 mod mic;
 mod mic_test;
+#[cfg(target_os = "macos")]
+mod remote_task;
+#[cfg(target_os = "macos")]
+pub(crate) use answers::{PhoneConversation, PhoneIntent};
+#[cfg(target_os = "macos")]
+pub use remote_task::RemoteTask;
+mod replay;
+pub use replay::replay;
 mod tasks;
 
-use crate::safety::SafetyGate;
 use crate::agent::model::ModelClient;
 use crate::agent::run::{AgentRun, RunChannels, RunEvent, RunOutcome, SteerMsg};
 use crate::agent::tools::ToolRegistry;
@@ -16,9 +23,10 @@ use crate::context::{self, WindowContext};
 use crate::error::{Error, Result};
 use crate::hotkey::{HotkeyEvent, Talk};
 use crate::overlay::{Overlay, PillState};
+use crate::safety::SafetyGate;
 use crate::sound::Cue;
 use crate::storage::{now_unix_ms, DevArtifacts, HistoryEntry, HistoryStore, Settings};
-use crate::voice::{StopOutcome, VoiceEngine, VoiceUpdate};
+use crate::voice::{MicrophoneMode, StopOutcome, VoiceEngine, VoiceUpdate};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -69,7 +77,9 @@ pub enum Act {
 #[derive(Debug)]
 pub enum SessionCommand {
     Cancel,
-    TestMicrophone(oneshot::Sender<Result<f32>>),
+    /// Suspend global voice shortcuts for this session, not submitted work.
+    PauseVoice(bool),
+    TestMicrophone(MicrophoneMode, oneshot::Sender<Result<f32>>),
     StopMicrophoneTest,
     /// Preview only. A live decision must identify the displayed approval.
     Approve(bool),
@@ -80,6 +90,8 @@ pub enum SessionCommand {
     SteerTask(u64),
     /// An explicit Discover selection starts new work, never a steering reply.
     Example(&'static str),
+    #[cfg(target_os = "macos")]
+    Remote(RemoteTask),
     SimulateUtterance(String),
 }
 
@@ -301,6 +313,14 @@ pub struct SessionDeps {
     pub history: Arc<HistoryStore>,
 }
 
+impl SessionDeps {
+    fn append_history(&self, entry: &HistoryEntry) -> Result<()> {
+        self.history.append(entry)?;
+        self.overlay.history_changed();
+        Ok(())
+    }
+}
+
 // Only these fixed descriptions may reach History. Provider errors (including
 // their fixes) can contain device names, paths, or details about an editor.
 #[derive(Debug)]
@@ -328,9 +348,7 @@ impl Failure {
             Self::Field(_) => {
                 "Routing failed. Choose a plain text box or use the command shortcut."
             }
-            Self::Delivery(_) => {
-                "Dictation not confirmed. Check the text before using Paste Last."
-            }
+            Self::Delivery(_) => "Dictation not confirmed. Check the text before using Paste Last.",
             Self::NothingToPaste => "Nothing to paste. Dictate some text first.",
             Self::TaskLimit => "Task limit reached. Finish or stop a task first.",
             Self::ReplyChanged => {
@@ -380,6 +398,8 @@ impl Failure {
 struct Session {
     deps: SessionDeps,
     mic: mic::Mic,
+    voice_paused: bool,
+    preview: Option<mic_test::MicTest>,
     tasks: tasks::Tasks,
     answers: answers::Answers,
     updates: mpsc::UnboundedSender<tasks::Update>,
@@ -406,12 +426,13 @@ pub async fn run(
         activity.is_some()
     };
     let mut activity = None;
-    let mut test: Option<mic_test::MicTest> = None;
     crate::timing::enable(deps.settings.read().unwrap().statistics);
     let (updates, mut activity_rx) = mpsc::unbounded_channel();
     let mut session = Session {
         deps,
         mic: mic::Mic::default(),
+        voice_paused: false,
+        preview: None,
         tasks: tasks::Tasks::default(),
         answers: answers::Answers::default(),
         updates,
@@ -427,11 +448,11 @@ pub async fn run(
             // Queued releases, kill and a second tap precede the tap timer.
             biased;
             ev = hotkeys.recv() => match ev {
+                #[cfg(target_os = "macos")]
+                Some(HotkeyEvent::Unavailable) => session.hotkey(HotkeyEvent::Unavailable, None),
                 Some(ev) => {
                     if !acquire(&mut activity) { break; }
-                    if test.take().is_some() {
-                        session.project(None);
-                    }
+                    session.stop_preview();
                     session.hotkey(ev, activity.clone());
                 }
                 None => break,
@@ -444,36 +465,16 @@ pub async fn run(
             } => {
                 if let Some(cmd) = cmd {
                     if !acquire(&mut activity) { break; }
-                    match cmd {
-                        SessionCommand::TestMicrophone(done) => {
-                            if test.is_some() || session.mic.busy() || !session.tasks.is_empty() {
-                                let _ = done.send(Err(Error::new("Finish the current recording or task first.")));
-                            } else {
-                                session.interrupt_answer();
-                                test = Some(mic_test::start(&session.deps, done));
-                            }
-                        }
-                        SessionCommand::StopMicrophoneTest => {
-                            if test.take().is_some() {
-                                session.project(None);
-                            }
-                        }
-                        other => {
-                            test = None;
-                            session.command(other);
-                        }
-                    }
+                    session.command(cmd);
                 } else {
                     commands = None;
+                    session.stop_preview();
                 }
             }
-            level = async { test.as_mut().unwrap().levels.recv().await }, if test.is_some() => {
+            level = async { session.preview.as_mut().unwrap().levels.recv().await }, if session.preview.is_some() => {
                 match level {
                     Some(level) => session.deps.overlay.set_level(level),
-                    None => {
-                        test = None;
-                        session.project(None);
-                    }
+                    None => session.stop_preview(),
                 }
             }
             _ = async {
@@ -500,7 +501,7 @@ pub async fn run(
                 let state = session.answers.finish(answer, &session.deps);
                 session.respond(state);
             }
-            (run, event) = session.tasks.next() => {
+            (run, event) = session.tasks.next(&session.deps) => {
                 if !session.mic.owns_pill() {
                     let cue = match &event {
                         RunEvent::NeedsApproval { .. } => Cue::Approval,
@@ -510,7 +511,7 @@ pub async fn run(
                     };
                     session.cue(cue);
                 }
-                let terminal = session.tasks.event(run, event, &session.deps.history);
+                let terminal = session.tasks.event(run, event, &session.deps);
                 session.refresh(terminal);
             }
             Some(update) = activity_rx.recv() => {
@@ -530,7 +531,11 @@ pub async fn run(
         // Keep the same lease through mic startup, tap grace, final
         // transcription, approval, tool cleanup and the history write. The
         // pill may already show Idle while cancellation is still draining.
-        if test.is_none() && !session.mic.busy() && session.tasks.is_empty() && !session.answers.busy() {
+        if session.preview.is_none()
+            && !session.mic.busy()
+            && session.tasks.is_empty()
+            && !session.answers.busy()
+        {
             activity = None;
         }
     }
@@ -546,7 +551,45 @@ impl Session {
         }
     }
 
+    fn stop_preview(&mut self) {
+        if self.preview.take().is_some() {
+            self.deps.overlay.set_level(Default::default());
+            self.project(None);
+        }
+    }
+
     fn command(&mut self, command: SessionCommand) {
+        match command {
+            SessionCommand::TestMicrophone(mode, done) => mic_test::start(self, mode, done),
+            SessionCommand::StopMicrophoneTest => self.stop_preview(),
+            #[cfg(target_os = "macos")]
+            SessionCommand::Remote(request) => {
+                if self
+                    .tasks
+                    .remote(&self.deps, &self.updates, request, context::capture_allowed)
+                {
+                    self.stop_preview();
+                    if !self.mic.owns_pill() {
+                        self.cue(Cue::Approval);
+                    }
+                    self.refresh(None);
+                }
+            }
+            SessionCommand::PauseVoice(paused) => {
+                self.voice_paused = paused;
+                if paused {
+                    self.stop_preview();
+                    self.discard_unsubmitted();
+                }
+            }
+            other => {
+                self.preview = None;
+                self.control(other);
+            }
+        }
+    }
+
+    fn control(&mut self, command: SessionCommand) {
         match command {
             SessionCommand::Cancel => self.kill(),
             SessionCommand::Example(phrase) => {
@@ -554,7 +597,8 @@ impl Session {
                     return;
                 }
                 let now = Instant::now();
-                let origin = context::capture_allowed(&self.deps.settings.read().unwrap().excluded_apps);
+                let origin =
+                    context::capture_allowed(&self.deps.settings.read().unwrap().excluded_apps);
                 match origin {
                     Ok(context) => self.start(phrase.into(), context, now, None),
                     Err(error) => self.error(Failure::Access(error), now),
@@ -640,7 +684,7 @@ impl Session {
                 message: failure.message(),
             });
         }
-        if self.deps.history.append(&entry).is_err() {
+        if self.deps.append_history(&entry).is_err() {
             eprintln!("Haste: could not save voice failure history");
         }
     }
@@ -654,12 +698,13 @@ impl Session {
     }
 
     async fn shutdown(&mut self) {
+        self.preview = None;
         self.kill();
         while self.mic.busy() || !self.tasks.is_empty() {
             tokio::select! {
                 event = self.mic.next() => self.input(event),
-                (run, event) = self.tasks.next() => {
-                    let terminal = self.tasks.event(run, event, &self.deps.history);
+                (run, event) = self.tasks.next(&self.deps) => {
+                    let terminal = self.tasks.event(run, event, &self.deps);
                     self.refresh(terminal);
                 }
             }

@@ -380,11 +380,12 @@ pub(crate) fn launch(layout: &Layout, args: &Args, background: bool) -> io::Resu
         .arg("--stderr")
         .arg(&stderr_log)
         .arg("-a")
-        .arg(&bundle)
-        .arg("--args")
-        .arg("app");
-    if args.settings {
-        cmd.arg("--settings");
+        .arg(&bundle);
+    if let Some(settings) = args.settings {
+        cmd.arg("--args").arg("app");
+        if settings {
+            cmd.arg("--settings");
+        }
     }
     cmd.stdin(std::process::Stdio::null());
     let output = cmd.output()?;

@@ -5,6 +5,8 @@ mod conversation;
 mod glyph;
 mod motion;
 mod tasks;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use tasks::watch_dismissal;
 
 use crate::holo_painter::{HoloMode, HoloPainter, HoloUniforms};
 use glyph::{glyph, icon_button, Glyph};
@@ -64,6 +66,7 @@ const MATRIX_SIZE: (f32, f32) = (156.0, 38.0);
 pub struct PillCallbacks {
     pub on_command: Arc<dyn Fn(SessionCommand) + Send + Sync>,
     pub preview: bool,
+    pub on_request_permission: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     pub on_open_settings: Arc<dyn Fn() + Send + Sync>,
     pub on_pin_changed: Arc<dyn Fn(bool) + Send + Sync>,
     pub on_position: Arc<dyn Fn(f32, f32, Option<(i32, i32)>) + Send + Sync>,
@@ -74,6 +77,7 @@ impl Default for PillCallbacks {
         Self {
             on_command: Arc::new(|_| {}),
             preview: false,
+            on_request_permission: None,
             on_open_settings: Arc::new(|| {}),
             on_pin_changed: Arc::new(|_| {}),
             on_position: Arc::new(|_, _, _| {}),
@@ -81,7 +85,7 @@ impl Default for PillCallbacks {
     }
 }
 
-fn pointer_position() -> Option<(i32, i32)> {
+pub(crate) fn pointer_position() -> Option<(i32, i32)> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
@@ -97,7 +101,7 @@ fn pointer_position() -> Option<(i32, i32)> {
     None
 }
 
-fn display_at(displays: &[rune::Display], (x, y): (i32, i32)) -> Option<&rune::Display> {
+pub(crate) fn display_at(displays: &[rune::Display], (x, y): (i32, i32)) -> Option<&rune::Display> {
     displays
         .iter()
         .find(|d| ((x - d.position.0) as u32) < d.size.0 && ((y - d.position.1) as u32) < d.size.1)
@@ -284,6 +288,21 @@ enum Panel {
     Menu,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Permission {
+    Accessibility,
+    Microphone,
+}
+
+impl Permission {
+    fn anchor(self) -> &'static str {
+        match self {
+            Self::Accessibility => "accessibility",
+            Self::Microphone => "microphone",
+        }
+    }
+}
+
 pub struct PillOverlayState {
     pub state: PillState,
     pub pinned: bool,
@@ -316,6 +335,7 @@ pub struct PillOverlayState {
     material: Material,
     tasks: Vec<TaskView>,
     outgoing_tasks: Vec<TaskView>,
+    permission: Option<Permission>,
     expanded: bool,
     panel: Panel,
     reading_height: f32,
@@ -360,6 +380,7 @@ impl PillOverlayState {
             material: Material::REST,
             tasks: Vec::new(),
             outgoing_tasks: Vec::new(),
+            permission: None,
             expanded: false,
             panel: Panel::Tasks,
             reading_height: conversation::MAX_HEIGHT,
@@ -464,6 +485,23 @@ impl PillOverlayState {
         self.sync_visibility();
     }
 
+    // A permission issue is an idle affordance, not a session result. Never
+    // replace a task, interrupt a reader, or reset a message's expiry.
+    pub(crate) fn set_permission(&mut self, permission: Option<Permission>) {
+        if !self.callbacks.preview && self.permission != permission {
+            self.permission = permission;
+            self.sync_visibility();
+        }
+    }
+
+    fn repair(&self) -> Option<Permission> {
+        if matches!(self.display_state(), PillState::Idle) && self.capsule_tasks().is_empty() {
+            self.permission
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn sync_visibility(&mut self) {
         if self.is_visible() {
             self.outgoing = None;
@@ -513,7 +551,7 @@ impl PillOverlayState {
             return None;
         }
         match self.display_state() {
-            PillState::Idle => Some(false),
+            PillState::Idle if self.permission.is_none() => Some(false),
             PillState::Listening { .. }
                 if self.pinned && self.holographic && self.listening == ListeningStyle::Matrix =>
             {
@@ -540,7 +578,7 @@ impl PillOverlayState {
     fn message_key(&self) -> &'static str {
         match self.display_state() {
             PillState::Idle if !self.capsule_tasks().is_empty() => "task-status",
-            PillState::Idle => "ready",
+            PillState::Idle => self.permission.map_or("ready", Permission::anchor),
             PillState::Listening { .. } => "listening",
             PillState::Thinking if self.uses_matrix() => "listening",
             PillState::ToolRunning { .. } if self.retracting() => "listening",
@@ -560,6 +598,7 @@ impl PillOverlayState {
 
     pub fn is_visible(&self) -> bool {
         self.pinned
+            || self.permission.is_some()
             || self.dragging.is_some()
             || !self.tasks.is_empty()
             || !matches!(self.state, PillState::Idle)
@@ -573,7 +612,8 @@ impl PillOverlayState {
         }
         match self.display_state() {
             // Keep the task drawer's host height stable while removed rows fold away.
-            PillState::Idle if !self.capsule_tasks().is_empty()
+            PillState::Idle if self.permission.is_some()
+                || !self.capsule_tasks().is_empty()
                 || (self.panel == Panel::Tasks && self.drawer_mounted()) => (194.0, 44.0),
             PillState::Idle => IDLE_SIZE,
             PillState::Listening { .. } if self.listening != ListeningStyle::Transcript => {
@@ -603,6 +643,7 @@ impl PillOverlayState {
         match self.display_state() {
             PillState::Listening { .. } => HoloMode::Listening,
             PillState::Idle if !self.capsule_tasks().is_empty() => HoloMode::Working,
+            PillState::Idle if self.permission.is_some() => HoloMode::Error,
             PillState::Thinking | PillState::ToolRunning { .. } => HoloMode::Working,
             PillState::NeedsApproval { .. } => HoloMode::Approval,
             PillState::Reply { .. }
@@ -667,7 +708,9 @@ impl PillOverlayState {
                 | PillState::Reply { .. }
                 | PillState::Answer { .. }
                 | PillState::Discover
-        ) || (matches!(self.display_state(), PillState::Idle) && self.capsule_tasks().is_empty())
+        ) || (matches!(self.display_state(), PillState::Idle)
+            && self.capsule_tasks().is_empty()
+            && self.permission.is_none())
         {
             return Material::REST;
         }
@@ -1180,6 +1223,24 @@ fn alert(label: &str) -> El {
         .child(details())
 }
 
+fn permission_repair(permission: Permission) -> El {
+    let message = match permission {
+        Permission::Accessibility => "Allow Accessibility for shortcuts",
+        Permission::Microphone => "Microphone access needed",
+    };
+    line()
+        .child(dot(CORAL))
+        .child(status(message, PEARL_TEXT))
+        .child(action("pill-permission", "Open Settings", ACCENT, move |s, _| {
+            // A new task or a grant can arrive between pointer down and up.
+            if !s.callbacks.preview && s.repair() == Some(permission) {
+                if let Some(request) = &s.callbacks.on_request_permission {
+                    request(permission.anchor());
+                }
+            }
+        }))
+}
+
 fn listening(s: &PillOverlayState, locked: bool, partial: &str) -> El {
     let matrix = s.uses_matrix() || s.retracting();
     let speaking = matches!(s.display_state(), PillState::Listening { .. });
@@ -1333,9 +1394,12 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
                 .map_or("Tasks", |t| t.activity.as_str());
             line().child(dot(VIOLET)).child(status(label, PEARL_TEXT))
         }
-        PillState::Idle => row().center()
-            .label("Haste menu")
-            .child(el().key("hare").size(26.0, 26.0)),
+        PillState::Idle => match s.permission {
+            Some(permission) => permission_repair(permission),
+            None => row().center()
+                .label("Haste menu")
+                .child(el().key("hare").size(26.0, 26.0)),
+        },
         PillState::Listening { locked, .. } if s.mercury_target().is_some() => {
             let mut voice = row().child(
                 el().key("voice-matrix").label("Listening").w_full().h_full(),

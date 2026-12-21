@@ -2,6 +2,7 @@
 mod desktop;
 pub(crate) use desktop::Plan;
 mod grammar;
+mod intent;
 pub(crate) mod local;
 pub use grammar::split_commands;
 mod commands;

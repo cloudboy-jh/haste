@@ -116,7 +116,10 @@ fn screen_for_window(window: &WindowInfo, screens: &[Screen]) -> usize {
         .map_or(0, |(index, _)| index)
 }
 
-pub(crate) fn windows() -> Vec<Window> {
+pub(super) fn windows(
+    only: Option<(u32, u64)>,
+    displays: Option<&mut Vec<Display>>,
+) -> Vec<Window> {
     if !interactive() {
         return Vec::new();
     }
@@ -124,18 +127,21 @@ pub(crate) fn windows() -> Vec<Window> {
     if screens.is_empty() {
         return Vec::new();
     }
+    if let Some(displays) = displays {
+        displays.extend(screens.iter().map(to_display));
+    }
     let excluded = Settings::load().excluded_apps;
     let own = std::process::id();
     let mut out = Vec::new();
-    for window in macos::windows() {
+    let mut add = |window: WindowInfo| {
         if window.pid == own {
-            continue;
+            return;
         }
         let Some(process_name) = macos::process_name_for_pid(window.pid) else {
-            continue;
+            return;
         };
         if safety::check_app(&process_name, &excluded).is_err() {
-            continue;
+            return;
         }
         let display = screen_for_window(&window, &screens);
         out.push(Window {
@@ -145,6 +151,13 @@ pub(crate) fn windows() -> Vec<Window> {
             process_name,
             minimized: false,
         });
+    };
+    if let Some((pid, id)) = only {
+        if let Some(window) = macos::visible_window(pid, id, false) {
+            add(window);
+        }
+    } else {
+        macos::windows().into_iter().for_each(add);
     }
     out
 }
@@ -159,7 +172,7 @@ pub(crate) fn display_for(window_id: u64, desktop: bool) -> Option<usize> {
 }
 
 pub(crate) fn move_window(pid: u32, window_id: u64, destination: Display) -> Result<String> {
-    place(pid, window_id, None, Some(destination))
+    place(pid, window_id, None, Some(destination), None)
 }
 
 pub(crate) fn arrange(
@@ -168,18 +181,25 @@ pub(crate) fn arrange(
     layout: Layout,
     destination: Option<Display>,
 ) -> Result<String> {
-    place(pid, window_id, Some(layout), destination)
+    place(pid, window_id, Some(layout), destination, None)
+}
+
+pub(crate) fn arrange_checked(
+    pid: u32,
+    window_id: u64,
+    layout: Layout,
+    before_write: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    place(pid, window_id, Some(layout), None, Some(before_write))
 }
 
 fn allowed_process(pid: u32) -> Result<String> {
     if !interactive() {
-        return Err(Error::new("Unlock your Mac before moving a window."));
+        return Err(Error::new("unavailable: Unlock your Mac before moving a window."));
     }
-    let unavailable = || Error::new("That app window is no longer available or allowed.");
-    let name = macos::process_name_for_pid(pid)
-        .filter(|_| pid != std::process::id())
-        .ok_or_else(unavailable)?;
-    safety::check_app(&name, &Settings::load().excluded_apps).map_err(|_| unavailable())?;
+    let name = macos::process_name_for_pid(pid).ok_or_else(window_changed)?;
+    safety::check_app(&name, &Settings::load().excluded_apps)
+        .map_err(|reason| Error::new(format!("Blocked: {reason}.")))?;
     Ok(name)
 }
 
@@ -203,21 +223,93 @@ fn work_area(screen: &Screen) -> Result<Frame> {
     )
 }
 
+// Only local layout commands can target Haste's own Settings window. Use its
+// captured window number, never the key window at the time the command runs.
+fn settings_frame(id: u64, primary_height: f64, change: Option<(Frame, Frame)>) -> Result<Frame> {
+    use objc2_app_kit::{NSApplication, NSWindowStyleMask as Style};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    dispatch2::run_on_main(|mtm| {
+        let unavailable = || Error::new("The original Haste Settings window is no longer available.");
+        let window = NSApplication::sharedApplication(mtm)
+            .windowWithWindowNumber(id as isize)
+            .ok_or_else(unavailable)?;
+        let style = window.styleMask();
+        if !style.contains(Style::Titled | Style::Resizable)
+            || style.contains(Style::FullScreen)
+            || !window.isVisible()
+            || window.isMiniaturized()
+            || window.isSheet()
+            || window.attachedSheet().is_some()
+            || window.title().to_string() != "Haste"
+        {
+            return Err(unavailable());
+        }
+        // WindowServer can include a one-point border. Save and restore the
+        // actual AppKit frame so repeated layouts never grow the window.
+        let read = || {
+            let rect = window.frame();
+            Frame::new(
+                rect.origin.x.round() as i32,
+                (primary_height - rect.origin.y - rect.size.height).round() as i32,
+                rect.size.width.round() as i32,
+                rect.size.height.round() as i32,
+            )
+        };
+        let Some((current, target)) = change else {
+            return read();
+        };
+        if !interactive() || read()? != current {
+            return Err(unavailable());
+        }
+        let min = window.minSize();
+        let size = NSSize::new(target.width.into(), target.height.into());
+        if size.width < min.width || size.height < min.height {
+            return Err(Error::new("Haste Settings needs more room for that layout."));
+        }
+        let origin = NSPoint::new(
+            target.x.into(),
+            primary_height - f64::from(target.y) - size.height,
+        );
+        window.setFrame_display(NSRect::new(origin, size), true);
+        read()
+    })
+}
+
+fn window_changed() -> Error {
+    Error::new("stale: The original window changed. Bring it to the front and repeat the command.")
+}
+
 fn place(
     pid: u32,
     window_id: u64,
     layout: Option<Layout>,
     destination: Option<Display>,
+    mut before_write: Option<&mut dyn FnMut() -> Result<()>>,
 ) -> Result<String> {
+    let own = pid == std::process::id();
+    if own && (before_write.is_some() || layout.is_none()) {
+        return Err(Error::new("Blocked: Name a window outside Haste."));
+    }
     let name = allowed_process(pid)?;
-    let unavailable = || Error::new("That app window is no longer available or allowed.");
-    let disconnected = || Error::new("The selected display changed or disconnected.");
-    let info = macos::visible_window(pid, window_id, true).ok_or_else(unavailable)?;
+    let disconnected = || {
+        Error::new("disconnected: The display layout changed. Choose a connected display by number.")
+    };
+    let info = macos::visible_window(pid, window_id, true).ok_or_else(window_changed)?;
     let screens = ordered_screens();
     let source = screens
         .get(screen_for_window(&info, &screens))
         .ok_or_else(disconnected)?;
-    let current = frame(&info)?;
+    let settings = if own {
+        let primary = screens.iter().find(|s| s.primary).ok_or_else(disconnected)?;
+        Some(|change| settings_frame(window_id, primary.height, change))
+    } else {
+        None
+    };
+    let current = match settings {
+        Some(settings) => settings(None)?,
+        None => frame(&info)?,
+    };
     let plan = Plan::new(
         (pid, window_id),
         layout.unwrap_or(Layout::Center),
@@ -236,16 +328,18 @@ fn place(
 
     let work = work_area(screen)?;
     let target = plan.target(work)?;
-    if current != target {
-        if !macos::accessibility_trusted() {
-            return Err(Error::with_fix(
-                "macOS needs Accessibility access to arrange windows.",
-                "Grant Haste access in System Settings → Privacy & Security → Accessibility",
-            ));
-        }
-        let app = macos::ax_application(pid).ok_or_else(unavailable)?;
+    let mut settings_result = None;
+    if let Some(settings) = settings {
+        settings_result = Some(if current == target {
+            current
+        } else {
+            settings(Some((current, target)))?
+        });
+    } else if current != target {
+        super::check_window_access(macos::accessibility_trusted())?;
+        let app = macos::ax_application(pid).ok_or_else(window_changed)?;
         let window = macos::ax_window_by_info(&app, &info).ok_or_else(|| {
-            Error::new("Could not uniquely identify that window through Accessibility.")
+            Error::new("ambiguous: I couldn't identify a unique window through Accessibility. Separate overlapping windows and try again.")
         })?;
         let resize = (current.width, current.height) != (target.width, target.height);
         let reposition = (current.x, current.y) != (target.x, target.y);
@@ -255,23 +349,40 @@ fn place(
             || (reposition && !macos::ax_settable(&window, "AXPosition"))
         {
             return Err(Error::new(
-                "macOS cannot arrange that window in its current state.",
+                "unavailable: Restore the window or exit full screen, then try again. Some windows can't be resized.",
             ));
         }
-        let visible = || macos::visible_window(pid, window_id, false).ok_or_else(unavailable);
+        let visible = || macos::visible_window(pid, window_id, false).ok_or_else(window_changed);
         if allowed_process(pid)? != name || frame(&visible()?)? != current {
-            return Err(unavailable());
+            return Err(window_changed());
         }
+        // Each AX call can block. Check remote authorization and identity
+        // again before the next write, including between resize and move.
+        let mut apply = |change: &dyn Fn() -> bool| -> Result<()> {
+            if let Some(check) = &mut before_write {
+                check()?;
+            }
+            if !change() {
+                super::check_window_access(macos::accessibility_trusted())?;
+                return Err(Error::new(
+                    "macOS couldn't position or resize that window. Check its position before retrying.",
+                ));
+            }
+            Ok(())
+        };
         // Shrink before moving to the far edge; grow only once the window is
         // on its destination display so the old display cannot cap its size.
         let w = current.width.min(target.width);
         let h = current.height.min(target.height);
         let size = |w: i32, h: i32| macos::ax_set_size(&window, w.into(), h.into());
-        if ((w, h) != (current.width, current.height) && !size(w, h))
-            || (reposition && !macos::ax_set_position(&window, target.x.into(), target.y.into()))
-            || ((w, h) != (target.width, target.height) && !size(target.width, target.height))
-        {
-            return Err(Error::new("macOS couldn't position or resize that window."));
+        if (w, h) != (current.width, current.height) {
+            apply(&|| size(w, h))?;
+        }
+        if reposition {
+            apply(&|| macos::ax_set_position(&window, target.x.into(), target.y.into()))?;
+        }
+        if (w, h) != (target.width, target.height) {
+            apply(&|| size(target.width, target.height))?;
         }
     }
 
@@ -290,12 +401,12 @@ fn place(
         .ok_or_else(disconnected)?;
     if work_area(after_screen)? != work || allowed_process(pid)? != name {
         return Err(Error::new(
-            "The window or display changed during placement.",
+            "unverified: The window or display changed during placement. Check the result before retrying.",
         ));
     }
     if layout.is_none() {
         Ok(format!("{name} is on display {}.", index + 1))
     } else {
-        Ok(plan.complete(actual, &name, index + 1))
+        Ok(plan.complete(settings_result.unwrap_or(actual), &name, index + 1))
     }
 }

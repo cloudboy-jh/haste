@@ -37,6 +37,7 @@ Rebuilds wait for active work. Quit from the tray or use cargo dev --stop.
 
 Only with cargo dev --preview (press Enter after each command):
   p  next pill state    c  cursor demo    s  Settings    o  onboarding
+  t  toggle tray        x  close window   home  Home
   r  restart            q  quit           h  help";
 
 #[derive(Parser)]
@@ -55,10 +56,10 @@ struct Args {
     /// Build and stage once without launching or watching (smoke check)
     #[arg(long)]
     build_only: bool,
-    /// Open Settings on launch (use --settings=false to start in the tray)
+    /// Open Settings instead of Home (use --settings=false to start in the tray)
     #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
-          default_value_t = true, default_missing_value = "true")]
-    settings: bool,
+          default_missing_value = "true")]
+    settings: Option<bool>,
     /// Run an isolated Haste CLI command once instead of watching the desktop
     #[arg(last = true, conflicts_with_all = ["stop", "build_only"])]
     extra: Vec<OsString>,
@@ -342,6 +343,9 @@ fn run(args: Args) -> io::Result<ExitCode> {
                     "p" | "pill" => pending.push_str("p\n"),
                     "c" | "cursor" => pending.push_str("c\n"),
                     "s" | "settings" => pending.push_str("s\n"),
+                    "t" | "tray" => pending.push_str("t\n"),
+                    "x" | "close" => pending.push_str("x\n"),
+                    "home" => pending.push_str("home\n"),
                     "o" | "onboarding" => pending.push_str("o\n"),
                     "r" | "restart" | "" => {}
                     _ => eprintln!("{HELP}"),
@@ -604,13 +608,15 @@ impl Runner<'_> {
         }
         if self.args.extra.is_empty() {
             cmd.env("HASTE_DEV_RUNNER", "1")
-                .stdin(Stdio::piped())
-                .arg("app");
+                .stdin(Stdio::piped());
             if self.args.preview {
                 cmd.env("HASTE_PREVIEW", "1");
             }
-            if self.args.settings {
-                cmd.arg("--settings");
+            if self.args.settings.is_some() || !cfg!(windows) {
+                cmd.arg("app");
+                if self.args.settings.unwrap_or(true) {
+                    cmd.arg("--settings");
+                }
             }
         } else {
             cmd.args(&self.args.extra);

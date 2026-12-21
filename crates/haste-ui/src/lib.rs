@@ -1,7 +1,7 @@
 //! Haste Rune desktop UI:
 //! - Bottom-center moving-holographic `wgpu` pill overlay (draggable & pinnable)
 //! - Click-through gliding agent cursor overlay with iridescent ribbon trail
-//! - Native tray and Hex-style Settings window with inline first-run setup
+//! - Tray controls and desktop Home, Settings and first-run setup
 //! - Headless GPU PNG renderer (`headless::render_all_snapshots`)
 
 pub mod cursor;
@@ -10,13 +10,13 @@ pub mod headless;
 pub mod holo_painter;
 pub mod icons;
 #[cfg(target_os = "macos")]
-mod macos_tray;
+mod macos_permissions;
 pub mod palette;
 pub mod pill;
 mod preview;
 pub mod settings;
 mod startup;
-pub mod tray;
+mod tray;
 mod voice_setup;
 
 use crate::cursor::CursorOverlayState;
@@ -25,20 +25,19 @@ use crate::settings::{
     BrowserAction, SettingsState, SpeechAction, Tab, UiAction, UiActions, WINDOW_MIN_SIZE,
     WINDOW_SIZE,
 };
-use crate::tray::{TrayCallbacks, TrayController};
-use haste_core::integrations::cdp::CdpHandle;
-use haste_core::integrations::cua::CuaClient;
-use haste_core::safety::DefaultGate;
 use haste_core::agent::model::{ModelClient, OpenRouterClient};
 use haste_core::agent::tools::ToolRegistry;
 use haste_core::auth::chatgpt::{ChatGptAuth, ChatGptSession};
 use haste_core::auth::keychain;
 use haste_core::auth::openrouter;
 use haste_core::auth::responses::ChatGptResponsesClient;
-use haste_core::integrations::compi;
 use haste_core::error::Result;
 use haste_core::hotkey::{HotkeyEvent, Hotkeys};
+use haste_core::integrations::cdp::CdpHandle;
+use haste_core::integrations::compi;
+use haste_core::integrations::cua::CuaClient;
 use haste_core::overlay::{Overlay, PillState, SettingsPage, TaskView};
+use haste_core::safety::DefaultGate;
 use haste_core::session::{self, SessionCommand, SessionControls, SessionDeps};
 use haste_core::storage::{DevArtifacts, HistoryStore, ProviderKind, Settings};
 use haste_core::voice::LocalVoiceEngine;
@@ -48,30 +47,30 @@ use tokio::sync::mpsc;
 
 /// Bridge from `haste_core::overlay::Overlay` into the live Rune desktop.
 pub struct RuneOverlay {
+    #[cfg(target_os = "macos")]
+    remote_tasks: tokio::sync::watch::Sender<Vec<haste_core::remote::TaskInfo>>,
     app: AppHandle<SettingsState>,
     pill: OverlayHandle<PillOverlayState>,
     cursor: OverlayHandle<CursorOverlayState>,
-    tray: Arc<TrayController>,
 }
 
 impl Overlay for RuneOverlay {
     fn set(&self, state: PillState) {
-        let status = match &state {
-            PillState::Idle
-            | PillState::Reply { .. }
-            | PillState::Answer { .. }
-            | PillState::Discover => "Idle".to_string(),
-            PillState::Listening { .. } => "Listening…".to_string(),
-            PillState::Thinking => "Thinking…".to_string(),
-            PillState::ToolRunning { activity, .. } => activity.clone(),
-            PillState::NeedsApproval { .. } => "Approval needed".to_string(),
-            PillState::Done { .. } => "Done".to_string(),
-            PillState::Cancelled => "Cancelled".to_string(),
-            PillState::Stuck { .. } => "Stuck".to_string(),
-            PillState::Limit { .. } => "Limit reached".to_string(),
-            PillState::Error { .. } => "Error".to_string(),
+        let activity = match &state {
+            PillState::Listening { locked: true, .. } => "Recording hands-free",
+            PillState::Listening { .. } => "Recording",
+            PillState::Thinking => "Thinking…",
+            PillState::NeedsApproval { .. } => "Approval needed",
+            _ => "",
         };
-        self.tray.set_status(&status);
+        self.app.update_if(move |s, _| {
+            if s.activity == activity {
+                return false;
+            }
+            s.activity = activity;
+            s.sync_tray();
+            true
+        });
 
         self.pill.update(move |st, _| {
             if st.callbacks.preview {
@@ -83,9 +82,30 @@ impl Overlay for RuneOverlay {
     }
 
     fn tasks(&self, tasks: Vec<TaskView>) {
+        #[cfg(target_os = "macos")]
+        self.remote_tasks.send_modify(|current| {
+            current.clear();
+            current.extend(tasks.iter().map(haste_core::remote::TaskInfo::from));
+        });
+        let live = tasks.clone();
+        self.app.update(move |s, _| {
+            s.tasks = live;
+            s.sync_tray();
+        });
         self.pill.update(move |st, _| {
             st.set_tasks(tasks);
             st.sync_visibility();
+        });
+    }
+
+    fn history_changed(&self) {
+        self.app.update_if(|s, _| {
+            if matches!(s.tab, Tab::Home | Tab::History)
+                && s.desktop.as_ref().is_some_and(|d| d.app.is_visible())
+            {
+                s.emit(UiAction::RefreshHistory);
+            }
+            false
         });
     }
 
@@ -113,11 +133,13 @@ impl Overlay for RuneOverlay {
     }
 }
 
-/// Launch the full Rune desktop companion (tray + holo pill + agent cursor +
-/// Settings window + background hotkey/voice/agent session).
-pub fn run_desktop_app(open_settings: bool) -> Result<()> {
+/// A login launch has no destination; explicit launches open Home or Settings.
+pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
     #[cfg(target_os = "macos")]
     settings::wait_for_previous_app();
+    if std::env::var_os("HASTE_INSTANCE").is_none() && !rune::single_instance("dev.haste.app") {
+        return Ok(());
+    }
     let preview = std::env::var_os("HASTE_PREVIEW").is_some();
     let live_runner = (!preview && std::env::var_os("HASTE_DEV_RUNNER").is_some())
         .then(|| mpsc::channel::<()>(1));
@@ -126,15 +148,7 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
     if preview {
         initial_settings.first_run_complete = true;
     }
-    let show_window_now = open_settings || !initial_settings.first_run_complete;
-    #[cfg(target_os = "macos")]
-    if !preview
-        && (!initial_settings.first_run_complete
-            || !haste_core::platform::macos::accessibility_trusted())
-    {
-        haste_core::platform::macos::request_permissions();
-    }
-    let initial_pinned = initial_settings.pill.pinned;
+    let show_window_now = page.is_some() || !initial_settings.first_run_complete;
     let history_store = Arc::new(HistoryStore::default_store());
 
     let (ui_action_tx, mut ui_action_rx) = mpsc::unbounded_channel();
@@ -160,6 +174,7 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
     spec.min_size = Some(WINDOW_MIN_SIZE);
     spec.fonts = pill::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
+    spec.on_key = Some(tray::desktop_key);
 
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
@@ -169,30 +184,58 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
     let _ = rune::set_app_icon(include_bytes!("../../../assets/app-icon/icon.icns").as_slice());
     let config = initial_settings.clone();
     let mut app = App::new_with(spec, move || {
-        SettingsState::new(initial_settings, Vec::new(), actions)
+        let mut state = SettingsState::new(initial_settings, Vec::new(), actions);
+        if state.settings.first_run_complete {
+            if let Some(page) = page {
+                state.navigate(page);
+            }
+        }
+        state
     })
-    .color_scheme(rune::ColorScheme::Dark)
+    .standard_menus()
     .on_close(|s, _| {
         s.cancel_recording();
         s.stop_preview();
+        if let Some(link) = &s.desktop {
+            link.app.set_dock_icon(false);
+        }
+    })
+    .on_reopen(|s, visible, _| {
+        if !visible {
+            s.open_desktop(Tab::Home);
+        }
+        !visible
+    })
+    .on_open_args(|s, launch, _| {
+        let tab = if launch.args().iter().any(|arg| arg == "--settings") {
+            Tab::General
+        } else {
+            Tab::Home
+        };
+        s.open_desktop(tab);
     })
     .keep_running()
     .release_gpu_when_closed();
     if !show_window_now {
-        app = app.windowless();
+        app = app.windowless().accessory();
     }
 
     let app_handle: AppHandle<SettingsState> = app.handle();
+    app_handle.set_dock_icon(show_window_now);
 
     let commands = session_cmd_tx.clone();
     let pill_callbacks = PillCallbacks {
         preview,
+        #[cfg(target_os = "macos")]
+        on_request_permission: Some(Arc::new(haste_core::platform::macos::request_permission)),
+        #[cfg(not(target_os = "macos"))]
+        on_request_permission: None,
         on_command: Arc::new(move |command| {
             let _ = session_cmd_tx.send(command);
         }),
         on_open_settings: Arc::new({
             let h = app_handle.clone();
-            move || h.open()
+            move || h.update(|s, _| s.open_desktop(Tab::General))
         }),
         on_pin_changed: Arc::new({
             let send = dispatch.clone();
@@ -215,36 +258,16 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
     pill::configure(&pill_handle, None, &config.pill);
     cursor::configure(&cursor_handle, &config.pill);
 
-    let tray = Arc::new(TrayController::install(
-        initial_pinned,
-        TrayCallbacks {
-            on_open_settings: Arc::new({
-                let h = app_handle.clone();
-                move || {
-                    h.update(|s, _| s.navigate(Tab::General));
-                    h.open();
-                }
-            }),
-            on_open_history: Arc::new({
-                let h = app_handle.clone();
-                move || {
-                    h.update(|s, _| s.navigate(Tab::History));
-                    h.open();
-                }
-            }),
-            on_toggle_pin: Arc::new(move |pinned| dispatch(UiAction::TogglePin(pinned))),
-            on_quit: Arc::new({
-                let h = app_handle.clone();
-                move || h.quit()
-            }),
-        },
-    ));
+    tray::install(&mut app);
 
+    #[cfg(target_os = "macos")]
+    let (remote_tasks, task_state) = tokio::sync::watch::channel(Vec::new());
     let overlay: Arc<dyn Overlay> = Arc::new(RuneOverlay {
+        #[cfg(target_os = "macos")]
+        remote_tasks,
         app: app_handle.clone(),
         pill: pill_handle.clone(),
         cursor: cursor_handle.clone(),
-        tray: tray.clone(),
     });
 
     if preview {
@@ -258,10 +281,11 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
         app: app_handle,
         pill: pill_handle,
         cursor: cursor_handle,
-        tray,
         history: history_store,
         voice: Arc::new(voice),
         hotkeys: Arc::new(Mutex::new(None)),
+        #[cfg(target_os = "macos")]
+        remote: None,
         commands,
         preview,
     };
@@ -274,7 +298,26 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
                 .build()
                 .expect("tokio runtime");
             rt.block_on(async move {
+                #[cfg(windows)]
+                tokio::spawn(tray::windows::watch(runtime.app.clone()));
                 if !preview {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let (controls, mut updates) = haste_core::remote::start(
+                            task_state,
+                            runtime.commands.clone(),
+                            runtime.model.clone(),
+                            runtime.settings.clone(),
+                        );
+                        runtime.remote = Some(controls);
+                        let app = runtime.app.clone();
+                        tokio::spawn(async move {
+                            while updates.changed().await.is_ok() {
+                                let status = updates.borrow_and_update().clone();
+                                app.update(move |s, _| s.set_remote(status));
+                            }
+                        });
+                    }
                     let startup = live_runner.map(|(tx, rx)| {
                         let startup = tx.clone();
                         preview::watch(runtime.app.clone(), tx, rx);
@@ -289,104 +332,16 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
                     };
                     let (hotkey_tx, hotkey_rx) = mpsc::unbounded_channel::<HotkeyEvent>();
                     tokio::spawn(session::run(deps, hotkey_rx, Some(controls)));
-                    let hotkey_slot = runtime.hotkeys.clone();
-                    match Hotkeys::listen() {
-                        Ok((listener, rx)) => {
-                            let status = {
-                                let cfg = runtime.settings.read().unwrap();
-                                attach_hotkeys(
-                                    listener,
-                                    rx,
-                                    hotkey_tx.clone(),
-                                    &hotkey_slot,
-                                    &cfg,
-                                )
-                            };
-                            if let Err(message) = status {
-                                runtime
-                                    .app
-                                    .update(move |s, _| s.hotkey_error = Some(message));
-                            }
-                        }
-                        Err(e) => {
-                            let message = error_text(e);
-                            runtime
-                                .app
-                                .update(move |s, _| s.hotkey_error = Some(message));
-                            #[cfg(target_os = "macos")]
-                            {
-                                let slot = hotkey_slot.clone();
-                                let settings_arc = runtime.settings.clone();
-                                let app_handle = runtime.app.clone();
-                                let tx = hotkey_tx.clone();
-                                tokio::spawn(async move {
-                                    // Keep the session's hotkey channel open until a
-                                    // listener can be attached once Accessibility is granted.
-                                    let _keep_open = tx.clone();
-                                    loop {
-                                        tokio::time::sleep(std::time::Duration::from_millis(500))
-                                            .await;
-                                        if slot.lock().unwrap().is_some() {
-                                            break;
-                                        }
-                                        if !haste_core::platform::macos::accessibility_trusted() {
-                                            continue;
-                                        }
-                                        match Hotkeys::listen() {
-                                            Ok((listener, rx)) => {
-                                                let status = {
-                                                    let cfg = settings_arc.read().unwrap();
-                                                    attach_hotkeys(
-                                                        listener,
-                                                        rx,
-                                                        tx.clone(),
-                                                        &slot,
-                                                        &cfg,
-                                                    )
-                                                };
-                                                match status {
-                                                    Ok(()) => {
-                                                        app_handle.update(|s, _| {
-                                                            s.hotkey_error = None;
-                                                            s.permission_rev =
-                                                                s.permission_rev.wrapping_add(1);
-                                                        });
-                                                    }
-                                                    Err(message) => {
-                                                        let app = app_handle.clone();
-                                                        app.update(move |s, _| {
-                                                            s.hotkey_error = Some(message)
-                                                        });
-                                                    }
-                                                }
-                                                break;
-                                            }
-                                            Err(_) => break,
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                    }
                     #[cfg(target_os = "macos")]
+                    macos_permissions::watch(&runtime, hotkey_tx);
+                    #[cfg(not(target_os = "macos"))]
+                    if let Some(mut input) =
+                        attach_hotkeys(&runtime.hotkeys, &runtime.settings, &runtime.app)
                     {
-                        let app_handle = runtime.app.clone();
                         tokio::spawn(async move {
-                            let snapshot = || {
-                                (
-                                    haste_core::platform::macos::accessibility_trusted(),
-                                    haste_core::platform::macos::screen_recording_trusted(),
-                                )
-                            };
-                            let mut last = snapshot();
-                            loop {
-                                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-                                let now = snapshot();
-                                if now != last {
-                                    last = now;
-                                    app_handle.update(|s, _| {
-                                        s.permission_rev = s.permission_rev.wrapping_add(1);
-                                    });
+                            while let Some(event) = input.recv().await {
+                                if hotkey_tx.send(event).is_err() {
+                                    break;
                                 }
                             }
                         });
@@ -398,10 +353,12 @@ pub fn run_desktop_app(open_settings: bool) -> Result<()> {
                                 SessionCommand::Example(phrase) => PillState::Reply {
                                     text: format!("Preview: {phrase}"),
                                 },
-                                SessionCommand::Approve(true) | SessionCommand::Decide(_, true) => PillState::Done {
-                                    summary: "Approved in preview".into(),
-                                    artifacts: DevArtifacts::default(),
-                                },
+                                SessionCommand::Approve(true) | SessionCommand::Decide(_, true) => {
+                                    PillState::Done {
+                                        summary: "Approved in preview".into(),
+                                        artifacts: DevArtifacts::default(),
+                                    }
+                                }
                                 _ => PillState::Cancelled,
                             });
                         }
@@ -425,10 +382,11 @@ struct Desktop {
     app: AppHandle<SettingsState>,
     pill: OverlayHandle<PillOverlayState>,
     cursor: OverlayHandle<CursorOverlayState>,
-    tray: Arc<TrayController>,
     history: Arc<HistoryStore>,
     voice: Arc<LocalVoiceEngine>,
     hotkeys: Arc<Mutex<Option<Hotkeys>>>,
+    #[cfg(target_os = "macos")]
+    remote: Option<mpsc::UnboundedSender<haste_core::remote::Control>>,
     commands: mpsc::UnboundedSender<SessionCommand>,
     preview: bool,
 }
@@ -441,24 +399,31 @@ fn error_text(error: haste_core::error::Error) -> String {
 }
 
 fn attach_hotkeys(
-    mut listener: Hotkeys,
-    mut rx: mpsc::UnboundedReceiver<HotkeyEvent>,
-    events: mpsc::UnboundedSender<HotkeyEvent>,
-    slot: &Arc<Mutex<Option<Hotkeys>>>,
-    settings: &Settings,
-) -> std::result::Result<(), String> {
-    let result = listener
-        .rebind_configured(settings)
-        .map_err(error_text);
-    *slot.lock().unwrap() = Some(listener);
-    tokio::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            if events.send(event).is_err() {
-                break;
-            }
+    slot: &Mutex<Option<Hotkeys>>,
+    settings: &RwLock<Settings>,
+    app: &AppHandle<SettingsState>,
+) -> Option<mpsc::UnboundedReceiver<HotkeyEvent>> {
+    let (mut listener, input) = match Hotkeys::listen() {
+        Ok(pair) => pair,
+        Err(error) => {
+            let message = error_text(error);
+            app.update(move |s, _| {
+                s.hotkey_error = Some(message);
+                s.sync_tray();
+            });
+            return None;
         }
+    };
+    // Use the latest shortcuts after a grant. Keep a working listener even
+    // with invalid bindings so Settings can repair them without a restart.
+    let settings = settings.read().unwrap();
+    let error = listener.rebind_configured(&settings).err().map(error_text);
+    *slot.lock().unwrap() = Some(listener);
+    app.update(move |s, _| {
+        s.hotkey_error = error;
+        s.sync_tray();
     });
-    result
+    Some(input)
 }
 
 impl Desktop {
@@ -563,7 +528,6 @@ impl Desktop {
         }
         if current.microphone != next.microphone || current.avoid_bluetooth != next.avoid_bluetooth
         {
-            let _ = self.commands.send(SessionCommand::StopMicrophoneTest);
             self.voice.set_preferred_mic(next.microphone.clone());
         }
         if current.statistics != next.statistics {
@@ -577,7 +541,6 @@ impl Desktop {
             *self.model.write().unwrap() = resolve_initial_model(&next);
         }
         if current.pill != next.pill {
-            self.tray.set_pinned(next.pill.pinned);
             pill::configure(&self.pill, Some(&current.pill), &next.pill);
             cursor::configure(&self.cursor, &next.pill);
         }
@@ -608,13 +571,31 @@ impl Desktop {
         let history = &self.history;
         match action {
             UiAction::SaveSettings(next) => {
+                let refresh = {
+                    let old = self.settings.read().unwrap();
+                    old.statistics != next.statistics || old.retention_days != next.retention_days
+                };
                 if let Err(msg) = self.save(next) {
                     let old = self.settings.read().unwrap().clone();
                     self.app.update(move |s, _| {
                         s.restore_shortcuts(&old);
                         s.settings = old;
                         s.notice = Some(msg);
+                        s.sync_tray();
                     });
+                } else {
+                    self.app.update_if(move |s, _| {
+                        s.sync_tray();
+                        if refresh {
+                            s.emit(UiAction::RefreshHistory);
+                        }
+                        false
+                    });
+                }
+            }
+            UiAction::PauseVoice(paused) => {
+                if !self.preview {
+                    let _ = self.commands.send(SessionCommand::PauseVoice(paused));
                 }
             }
             UiAction::TogglePin(pinned) => app.update(move |s, _| {
@@ -629,7 +610,10 @@ impl Desktop {
             }),
             UiAction::RefreshHistory => {
                 let fresh = history.list();
+                let dictations =
+                    haste_core::storage::events::recent_dictations(&settings.read().unwrap());
                 app.update(move |s, _| {
+                    s.dictations = dictations;
                     if s.selected_history_id.is_none() {
                         s.selected_history_id = fresh.first().map(|e| e.id.clone());
                     }
@@ -657,6 +641,16 @@ impl Desktop {
                     );
                 });
             }
+            #[cfg(target_os = "macos")]
+            UiAction::Remote(control) => {
+                if let Some(tx) = &self.remote {
+                    if tx.send(control).is_err() {
+                        app.update(|s, _| {
+                            s.notice = Some("Device sharing stopped. Restart Haste.".into());
+                        });
+                    }
+                }
+            }
             UiAction::Browser(browser, action) => {
                 let permitted = {
                     let cfg = settings.read().unwrap();
@@ -673,7 +667,9 @@ impl Desktop {
                 tokio::spawn(async move {
                     let _activity = activity;
                     let result = match action {
-                        BrowserAction::Check => haste_core::integrations::browser::status(&browser).await,
+                        BrowserAction::Check => {
+                            haste_core::integrations::browser::status(&browser).await
+                        }
                         BrowserAction::Connect => {
                             haste_core::integrations::browser::connect(&browser).await
                         }
@@ -698,8 +694,10 @@ impl Desktop {
             }
             UiAction::Update(action) => action.run(app.clone()),
             UiAction::Speech(action) => self.speech(action, activity),
-            UiAction::TestMicrophone(true) => self.test_microphone(activity),
-            UiAction::TestMicrophone(false) => {
+            UiAction::TestMicrophone(mode, request) => {
+                self.test_microphone(mode, request, activity)
+            }
+            UiAction::StopMicrophoneTest => {
                 let _ = self.commands.send(SessionCommand::StopMicrophoneTest);
             }
             UiAction::RefreshMicrophones => {
@@ -709,7 +707,10 @@ impl Desktop {
                     if let Ok(mics) =
                         tokio::task::spawn_blocking(haste_core::voice::list_microphones).await
                     {
-                        app.update(move |s, _| s.microphones = mics);
+                        app.update(move |s, _| {
+                            s.microphones = mics;
+                            s.sync_tray();
+                        });
                     }
                 });
             }

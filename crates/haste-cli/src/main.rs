@@ -1,18 +1,18 @@
 use clap::{Parser, Subcommand};
-use haste_core::integrations::cdp::CdpHandle;
-use haste_core::integrations::cua::CuaClient;
-use haste_core::safety::DefaultGate;
 use haste_core::agent::model::{ModelClient, OpenRouterClient, DEFAULT_OPENROUTER_MODEL};
 use haste_core::agent::tools::ToolRegistry;
 use haste_core::auth::chatgpt::{ChatGptAuth, ChatGptSession};
 use haste_core::auth::keychain;
 use haste_core::auth::openrouter;
 use haste_core::auth::responses::ChatGptResponsesClient;
-use haste_core::integrations::compi;
 use haste_core::context;
 use haste_core::error::{Error, Result};
 use haste_core::hotkey::{shortcut_label, Hotkeys};
+use haste_core::integrations::cdp::CdpHandle;
+use haste_core::integrations::compi;
+use haste_core::integrations::cua::CuaClient;
 use haste_core::overlay::ConsoleOverlay;
+use haste_core::safety::DefaultGate;
 use haste_core::session::{self, SessionDeps};
 use haste_core::storage::{ActivationBehavior, DevArtifacts, HistoryStore, ProviderKind, Settings};
 use haste_core::voice::{self, ensure_model_downloaded, model_status, LocalVoiceEngine};
@@ -77,6 +77,15 @@ enum Cmd {
         #[command(subcommand)]
         action: ModelCmd,
     },
+    /// Interpret quoted commands without a microphone or executing any action
+    Replay {
+        /// One or more quoted transcripts
+        #[arg(required_unless_present = "failed", conflicts_with = "failed")]
+        text: Vec<String>,
+        /// Reinterpret unsuccessful commands in local History (newest first)
+        #[arg(long)]
+        failed: bool,
+    },
     /// Print the active foreground window (title, process, pid)
     Context,
     /// Check voice model, microphones, Cua Driver MCP, Compi daemon, hotkeys, and auth
@@ -108,6 +117,8 @@ enum ModelCmd {
     Automatic,
     /// Show speech model install status and path
     Status,
+    /// Show licenses for the bundled voice isolation model and runtime
+    Licenses,
 }
 
 fn main() {
@@ -115,7 +126,7 @@ fn main() {
     // macOS; subcommands and flags still route through clap.
     #[cfg(any(target_os = "macos", windows))]
     if std::env::args_os().len() == 1 {
-        if let Err(err) = haste_ui::run_desktop_app(false) {
+        if let Err(err) = haste_ui::run_desktop_app(Some(haste_ui::settings::Tab::Home)) {
             eprintln!("error: {}", err.message);
             if let Some(fix) = err.fix {
                 eprintln!("fix:   {fix}");
@@ -148,9 +159,12 @@ fn main() {
             })
         }
         // `App` owns the main thread for Rune/winit's native event loop.
-        Cmd::App { settings } => haste_ui::run_desktop_app(settings),
+        Cmd::App { settings } => {
+            haste_ui::run_desktop_app(settings.then_some(haste_ui::settings::Tab::General))
+        }
         Cmd::Snap { out } => cmd_snap(cli.json, out),
         Cmd::Context => cmd_context(cli.json),
+        Cmd::Replay { text, failed } => cmd_replay(cli.json, text, failed),
         other => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -169,6 +183,7 @@ fn main() {
                     Cmd::ExtensionInstall { .. }
                     | Cmd::App { .. }
                     | Cmd::Snap { .. }
+                    | Cmd::Replay { .. }
                     | Cmd::Context => unreachable!(),
                 }
             })
@@ -182,6 +197,61 @@ fn main() {
         }
         std::process::exit(1);
     }
+}
+
+fn cmd_replay(json_out: bool, text: Vec<String>, failed: bool) -> Result<()> {
+    let mut results = Vec::new();
+    let mut interpret = |text: &str, previous: Option<(&str, &str)>| {
+        let start = std::time::Instant::now();
+        let mut result = session::replay(text);
+        result["elapsed_us"] = json!(start.elapsed().as_micros());
+        if let Some((id, status)) = previous {
+            result["id"] = json!(id);
+            result["previous_status"] = json!(status);
+        }
+        if !text.to_ascii_lowercase().contains("clipboard") {
+            result["transcript"] = json!(text);
+        }
+        if json_out {
+            results.push(result);
+        } else {
+            let detail = result.get("actions").or_else(|| result.get("names"));
+            let label = result["transcript"].as_str().unwrap_or("Clipboard action");
+            let route = result["route"].as_str().unwrap();
+            let reason = result["reason"].as_str().unwrap_or("");
+            let detail = detail.map(|v| v.to_string()).unwrap_or_default();
+            println!(
+                "{label} → {route} {detail}{reason} ({} µs)",
+                result["elapsed_us"]
+            );
+        }
+    };
+    if failed {
+        for entry in HistoryStore::default_store().list() {
+            if matches!(entry.status.as_str(), "error" | "stuck" | "limit")
+                && !entry.transcript.trim().is_empty()
+                && entry.transcript != "Clipboard action"
+            {
+                interpret(&entry.transcript, Some((&entry.id, &entry.status)));
+            }
+        }
+    } else {
+        if text.iter().any(|s| s.trim().is_empty()) {
+            return Err(Error::with_fix(
+                "Empty command",
+                "provide a quoted transcript",
+            ));
+        }
+        for transcript in text {
+            interpret(&transcript, None);
+        }
+    }
+    if json_out {
+        println!("{}", json!({"results":results}));
+    } else if failed {
+        println!("Replayed local History. No actions ran.");
+    }
+    Ok(())
 }
 
 fn cmd_snap(json_out: bool, out: PathBuf) -> Result<()> {
@@ -299,6 +369,20 @@ async fn cmd_auth(json_out: bool, action: AuthCmd) -> Result<()> {
 
 async fn cmd_model(json_out: bool, action: ModelCmd) -> Result<()> {
     match action {
+        ModelCmd::Licenses => {
+            let notices = concat!(
+                "Scicom Voice Isolator CPU (agent/int8), Apache-2.0\n",
+                "https://huggingface.co/Scicom-intl/voice-isolator-cpu/tree/e5799ee4a33539658cc349a6d1b063694e382e87/agent/int8\n",
+                include_str!("../../../assets/voice-isolation/LICENSE"),
+                "\nONNX Runtime\n",
+                include_str!("../../../assets/voice-isolation/ort-license"),
+            );
+            if json_out {
+                println!("{}", json!({ "licenses": notices }));
+            } else {
+                println!("{notices}");
+            }
+        }
         ModelCmd::Download => {
             let path = ensure_model_downloaded(|dl, total| {
                 if !json_out {
@@ -329,7 +413,7 @@ async fn cmd_model(json_out: bool, action: ModelCmd) -> Result<()> {
                 ModelCmd::Locate { path } => voice::locate_model(&path)?,
                 ModelCmd::Automatic => voice::use_automatic_model()?,
                 ModelCmd::Status => model_status(),
-                ModelCmd::Download => unreachable!(),
+                ModelCmd::Download | ModelCmd::Licenses => unreachable!(),
             };
             if json_out {
                 let mut value = json!(st);

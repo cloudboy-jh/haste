@@ -27,9 +27,23 @@ pub(super) fn monitor_suffix(phrase: &str) -> (&str, Option<&str>) {
             return (body, Some("this"));
         }
     }
+    location_suffix(phrase, moving)
+}
+
+pub(super) fn location_suffix(phrase: &str, moving: bool) -> (&str, Option<&str>) {
     let Some((body, location)) = phrase
-        .rsplit_once(if moving { " to " } else { " on " })
-        .or_else(|| moving.then(|| phrase.rsplit_once(" on ")).flatten())
+        .rsplit_once(" on ")
+        .into_iter()
+        .chain(moving.then(|| phrase.rsplit_once(" to ")).flatten())
+        .chain(phrase.rsplit_once(" of ").filter(|(body, location)| {
+            [" side", " half", " quarter", " corner"]
+                .iter()
+                .any(|s| body.ends_with(s))
+                && [" monitor", " display", " screen"]
+                    .iter()
+                    .any(|s| location.ends_with(s))
+        }))
+        .max_by_key(|(body, _)| body.len())
     else {
         return (phrase, None);
     };
@@ -76,6 +90,41 @@ pub(super) fn clean_app_label(raw: &str) -> &str {
         .or_else(|| name.strip_suffix(" app"))
         .unwrap_or(name);
     name.trim()
+}
+
+// None means invalid. A valid implicit target stays unbound until dispatch
+// checks the window captured when the user pressed the shortcut.
+pub(super) fn window_label(raw: &str) -> Option<Option<&str>> {
+    let raw = raw.trim();
+    let name = clean_app_label(raw.strip_suffix(" over").unwrap_or(raw));
+    match name {
+        "" | "app" | "window" | "this" | "that" | "current" | "active" | "it" => Some(None),
+        _ if name.split_whitespace().any(|w| {
+            matches!(
+                w,
+                "this"
+                    | "that"
+                    | "current"
+                    | "active"
+                    | "it"
+                    | "left"
+                    | "right"
+                    | "top"
+                    | "bottom"
+                    | "other"
+                    | "instead"
+                    | "never"
+                    | "dont"
+                    | "unless"
+                    | "both"
+            )
+        }) =>
+        {
+            None
+        }
+        _ if name == "copy" || application_name(name) => Some(Some(name)),
+        _ => None,
+    }
 }
 
 pub(super) fn launch_target(text: &str) -> Option<&str> {
@@ -278,6 +327,9 @@ impl Plan {
         if let Some(actions) = Direct::plan(text) {
             return Ok(Some(Self::Steps(actions)));
         }
+        if let Some(actions) = super::intent::infer(&lower) {
+            return Ok(Some(Self::Steps(actions)));
+        }
         // An explicit observation following a valid navigation needs the
         // planner. Give it the entire task; don't execute the prefix locally.
         if let Some((navigation, review)) = lower
@@ -337,9 +389,9 @@ impl Plan {
         if let Some(reason) = super::commands::clarification(&lower) {
             return Err(Error::new(reason));
         }
-        if local {
+        if local || super::intent::needs_clarification(&lower) {
             return Err(Error::new(
-                "Haste Direct couldn't validate the whole command. Check the app, browser and count. Nothing was run.",
+                "I couldn't tell which action and target you meant. Nothing ran. Try one command at a time.",
             ));
         }
         Ok(None)
@@ -364,29 +416,29 @@ pub(super) fn named_action(phrase: &str, has_monitor: bool) -> Option<Direct> {
         ]
         .iter()
         .find_map(|prefix| phrase.strip_prefix(prefix))
-        .map(clean_app_label)
         {
-            return application_name(name)
-                .then(|| Direct::Action("native_action", json!({"op":"move","application":name})));
+            return window_action("move", name);
         }
     }
     if let Some(name) = ["minimize ", "minimizes ", "minimise ", "minimises "]
         .iter()
         .find_map(|prefix| phrase.strip_prefix(prefix))
-        .map(clean_app_label)
     {
-        if application_name(name) {
-            return Some(Direct::Action(
-                "native_action",
-                json!({"op":"minimize", "application":name}),
-            ));
-        }
+        return window_action("minimize", name);
     }
     let name = launch_target(phrase)?;
     if let Some((exe, _)) = launch::application(name) {
         return Some(Direct::Launch(exe));
     }
     application_name(name).then(|| Direct::Action("launch_app", json!({"name":name})))
+}
+
+fn window_action(op: &str, raw: &str) -> Option<Direct> {
+    let mut args = json!({"op":op});
+    if let Some(name) = window_label(raw)? {
+        args["application"] = json!(name);
+    }
+    Some(Direct::Action("native_action", args))
 }
 
 #[cfg(test)]

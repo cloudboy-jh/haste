@@ -100,6 +100,8 @@ pub struct TaskView {
 pub trait Overlay: Send + Sync {
     fn set(&self, state: PillState);
     fn tasks(&self, _tasks: Vec<TaskView>) {}
+    /// A completed entry or dictation count is available in local storage.
+    fn history_changed(&self) {}
     /// Request a Settings page without activating the app or waiting for a frame.
     fn open_settings(&self, _page: SettingsPage) -> crate::error::Result<()> {
         Err(crate::error::Error::new(

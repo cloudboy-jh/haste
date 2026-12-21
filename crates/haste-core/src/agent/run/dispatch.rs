@@ -242,16 +242,11 @@ impl AgentRun {
                     "Blocked: this requires an explicit local command.".into(),
                 ));
             }
-            let mut display = None;
-            if name == "arrange_window" {
-                let selector = args
-                    .as_object_mut()
-                    .and_then(|fields| fields.remove("monitor"));
-                desktop::native_target(args, &self.context, &self.settings).await?;
-                if let Some(selector) = selector.as_ref().and_then(Value::as_str) {
-                    display = Some(desktop::move_destination(selector, args, &self.context).await?);
-                }
-            }
+            let display = if name == "arrange_window" {
+                desktop::native_target(args, &self.context, &self.settings, direct).await?
+            } else {
+                None
+            };
             return Ok(Binding::Local(actions::Local::bind(name, args, display)?));
         }
         if !self.tools.has(name)
@@ -298,22 +293,12 @@ impl AgentRun {
                     "Blocked: Haste never takes focus. Switch windows yourself.".into(),
                 ));
             }
-            let move_selector = if args["op"] == "move" {
-                // For moves the monitor is a destination, not a filter on the source.
-                let selector = args
-                    .as_object_mut()
-                    .and_then(|a| a.remove("monitor"))
-                    .ok_or_else(|| Failure::Recover("Choose a destination monitor.".into()))?;
-                Some(selector.as_str().unwrap_or_default().to_owned())
-            } else {
-                None
-            };
-            if direct {
-                desktop::native_target(args, &self.context, &self.settings).await?;
-            }
-            if let Some(selector) = move_selector {
-                let display = desktop::move_destination(&selector, args, &self.context).await?;
-                return Ok(Binding::Move(display));
+            if direct || args["op"] == "move" {
+                if let Some(display) =
+                    desktop::native_target(args, &self.context, &self.settings, direct).await?
+                {
+                    return Ok(Binding::Move(display));
+                }
             }
         }
         Ok(Binding::Tool)
@@ -328,7 +313,16 @@ impl AgentRun {
     ) -> Result<String, Failure> {
         let (binding, approval) = match prepared {
             Some(prepared) => (prepared.binding, Some(prepared.assessment)),
-            None => (self.resolve_tool(name, &mut args, direct).await?, None),
+            None => {
+                let binding = self.resolve_tool(name, &mut args, direct).await.inspect_err(|e| {
+                    if matches!(name, "native_action" | "arrange_window") {
+                        if let Failure::Recover(note) = e {
+                            desktop::record_resolution_failure(name, 1, note);
+                        }
+                    }
+                })?;
+                (binding, None)
+            }
         };
         let mut policy = Cow::Borrowed(&args);
         let mut expected = None;
@@ -405,6 +399,13 @@ impl AgentRun {
         }
         if self.cancel.is_cancelled() {
             return Err(Failure::Stop(RunOutcome::Cancelled));
+        }
+        // Access can be revoked while waiting for approval or another task.
+        #[cfg(target_os = "macos")]
+        if direct && matches!(name, "native_action" | "arrange_window") {
+            crate::platform::workspace::check_window_access(
+                crate::platform::macos::accessibility_trusted(),
+            )?;
         }
         let activity = brain::activity(name, &args);
         self.overlay.set(PillState::ToolRunning {
