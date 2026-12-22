@@ -163,7 +163,7 @@ impl Surface {
 }
 
 /// A missing keyboard focus is different from a control whose provider hasn't
-/// answered yet. Only the former can safely skip Smart's editable-field probe.
+/// answered yet. Only the former can safely skip the editable-field probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Focus {
     Idle,
@@ -188,7 +188,9 @@ pub(crate) use self::voice_press as command_press;
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn voice_press() -> Result<Option<Press>> {
-    Err(Error::new("Window focus detection is not available on this platform."))
+    Err(Error::new(
+        "Window focus detection is not available on this platform.",
+    ))
 }
 
 pub(crate) struct Authorized(Option<(Press, String)>);
@@ -231,7 +233,9 @@ pub(crate) fn authorize(press: Option<Press>, excluded: &[String]) -> Result<Aut
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn authorize(_: Option<Press>, _: &[String]) -> Result<Authorized> {
-    Err(Error::new("Window focus detection is not available on this platform."))
+    Err(Error::new(
+        "Window focus detection is not available on this platform.",
+    ))
 }
 
 #[cfg(any(windows, test))]
@@ -269,7 +273,8 @@ impl Press {
                 String::from_utf16_lossy(&buf[..count.max(0) as usize])
             }
         };
-        let display = crate::platform::workspace::display_for(hwnd, self.surface == Surface::Desktop);
+        let display =
+            crate::platform::workspace::display_for(hwnd, self.surface == Surface::Desktop);
         WindowContext {
             title,
             pid: self.pid,

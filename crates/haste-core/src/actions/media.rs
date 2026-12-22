@@ -8,6 +8,8 @@ use crate::storage::Settings;
 #[path = "media/mac.rs"]
 mod platform;
 #[cfg(target_os = "macos")]
+pub use platform::media_access;
+#[cfg(target_os = "macos")]
 pub(crate) use platform::{now_playing, verified};
 #[cfg(windows)]
 #[path = "media/windows.rs"]

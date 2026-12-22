@@ -4,11 +4,14 @@ import SwiftUI
 struct VoicePill: View {
     @ObservedObject var speech: Speech
     let status: String?
-    let test: Bool
     let width: CGFloat
     let compact: Bool
     var sendOnStop = false
-    let prepare: () -> Void
+    var dictation = false
+    var unavailable: String?
+    var prepare: (() -> Bool)?
+
+    private var test: Bool { prepare == nil }
 
     private enum Press {
         case stop
@@ -30,12 +33,15 @@ struct VoicePill: View {
         }
         if status == "pending" { return "Working…" }
         if test { return "Tap to test microphone" }
-        return status == "answer" ? "Ask a follow-up" : "Tap or hold to speak"
+        if let unavailable { return unavailable }
+        if status == "answer" { return dictation ? "Say “Haste” for a follow-up" : "Ask a follow-up" }
+        return "Tap or hold to speak"
     }
 
     private var hint: String {
         if test { return "Test audio input without sending anything." }
         if speech.listening { return "Slide up and release to cancel." }
+        if unavailable != nil { return "" }
         return sendOnStop ? "Sends when you stop" : "Review before sending"
     }
 
@@ -48,7 +54,7 @@ struct VoicePill: View {
 
     var body: some View {
         let height = min(width * 0.30, compact ? 66 : 108)
-        VStack(spacing: 14) {
+        VStack(spacing: compact ? 6 : 12) {
             Mercury(speech: speech, status: mercuryStatus)
                 .frame(width: width, height: height)
             VStack(spacing: 3) {
@@ -56,12 +62,12 @@ struct VoicePill: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(discard ? Color.orange : .porcelain.opacity(0.85))
                     .contentTransition(.opacity)
-                if !test && !speech.finalizing && status != "pending" && !discard {
+                if !test && !speech.finalizing && status != "pending" && !discard && unavailable == nil {
                     Text(hint).font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
-        .frame(width: speech.listening ? width : min(width, height * 2.42))
+        .frame(width: speech.listening ? width : min(width, max(218, height * 2.42)))
         .contentShape(.rect)
         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
             .updating($touching) { _, down, _ in down = true }
@@ -112,7 +118,6 @@ struct VoicePill: View {
     }
 
     private func start(prepareOnly: Bool = false) {
-        prepare()
-        speech.start(test: test, prepareOnly: prepareOnly, sendOnStop: sendOnStop)
+        speech.start(prepare: prepare, prepareOnly: prepareOnly, sendOnStop: sendOnStop)
     }
 }

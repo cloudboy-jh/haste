@@ -17,7 +17,7 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
             &format!("{microphone} · {isolation}"),
         )
         .on_press(|s: &mut SettingsState, tx: &mut Tx| {
-            s.navigate(Tab::Dictation);
+            s.navigate(Tab::Voice);
             tx.scroll_into_view("mic-trigger");
         }),
     );
@@ -99,7 +99,7 @@ fn devices(s: &SettingsState, p: Paint) -> El {
     } else {
         "No iPhone paired"
     };
-    tile(p, &PHONE, "Connected devices", detail)
+    tile(p, &PHONE, "iPhone sharing", detail)
         .on_press(|s: &mut SettingsState, _: &mut Tx| s.navigate(Tab::Devices))
 }
 
@@ -155,7 +155,7 @@ fn recent(s: &SettingsState, p: Paint) -> El {
                 .color(p.k.c.text_base),
         )
         .child(spacer())
-        .child(p.button("Task history", |s| s.navigate(Tab::History)));
+        .child(p.button("History", |s| s.open_history(false)));
     let section = col().gap(10.0).child(heading);
     if s.history.is_empty() && s.dictations.is_empty() {
         let hint = if s.settings.statistics {
@@ -184,13 +184,13 @@ fn recent(s: &SettingsState, p: Paint) -> El {
                     &SPEECH,
                     p.k.c.icon_accent,
                     &title,
-                    "Dictation statistics",
+                    "Dictation",
                 )
                 .child(age(p, now, at));
                 return Some(
                     link(p, item, &title)
                         .key(format!("dictation-{at}"))
-                        .on_press(|s: &mut SettingsState, _: &mut Tx| s.navigate(Tab::Profile)),
+                        .on_press(|s: &mut SettingsState, _: &mut Tx| s.open_history(true)),
                 );
             }
         }
@@ -203,6 +203,7 @@ fn history_row(p: Paint, now: u64, e: &HistoryEntry) -> El {
     let (status, color) = match e.status.as_str() {
         "done" => ("Completed", p.success()),
         "cancelled" => ("Cancelled", p.k.c.icon_muted),
+        "question" => ("Needs detail", p.k.c.icon_accent),
         "stuck" => ("Stuck", p.k.c.danger.fg),
         "limit" => ("Limit reached", p.k.c.danger.fg),
         "error" => ("Error", p.k.c.danger.fg),
@@ -224,18 +225,23 @@ fn history_row(p: Paint, now: u64, e: &HistoryEntry) -> El {
             // A previous search must not hide the run the user just picked.
             s.search = TextEdit::default();
             s.selected_history_id = Some(id.clone());
-            s.navigate(Tab::History);
+            s.open_history(false);
             tx.scroll_into_view_in("runs", id.as_str());
         })
 }
 
-fn age(p: Paint, now: u64, timestamp: u64) -> El {
+pub(super) fn age_label(now: u64, timestamp: u64) -> String {
     let minutes = now.saturating_sub(timestamp) / 60_000;
-    let label = match minutes {
+    match minutes {
         0 => "Just now".into(),
         1..60 => format!("{minutes}m ago"),
         60..1440 => format!("{}h ago", minutes / 60),
         _ => format!("{}d ago", minutes / 1440),
-    };
-    text(label).font(p.k.ty.text_xsmall).color(p.k.c.text_faint)
+    }
+}
+
+fn age(p: Paint, now: u64, timestamp: u64) -> El {
+    text(age_label(now, timestamp))
+        .font(p.k.ty.text_xsmall)
+        .color(p.k.c.text_faint)
 }

@@ -1,5 +1,5 @@
 //! Narrow, pre-authorized controls. A failed action never falls through to an agent.
-use super::{snapshot, Card, Outcome};
+use super::{desktop::Access, snapshot, Card, Outcome};
 use crate::actions::{self, Local};
 use crate::brain::Direct;
 use crate::control;
@@ -11,6 +11,7 @@ use crate::safety::{Decision, DefaultGate, SafetyGate};
 use crate::storage::Settings;
 use futures_util::FutureExt;
 use serde_json::{json, Value};
+use std::sync::LazyLock;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, PartialEq)]
@@ -19,12 +20,17 @@ pub(super) enum Request {
     Displays,
     NowPlaying,
     Brave(Value),
+    App { verb: &'static str, name: String },
     Local(&'static str, Value),
 }
 
 impl Request {
-    pub(super) fn allowed(&self, expanded: bool) -> bool {
-        expanded || matches!(self, Self::Brave(_))
+    pub(super) fn allowed(&self, access: Access) -> bool {
+        match self {
+            Self::Brave(_) => true,
+            Self::App { .. } => access.apps,
+            _ => access.expanded,
+        }
     }
 }
 
@@ -77,6 +83,25 @@ pub(super) fn parse(text: &str) -> Option<Request> {
         _ => (),
     }
     let (verb, rest) = phrase.split_once(' ')?;
+    if matches!(verb, "open" | "show" | "launch" | "minimize") {
+        // A literal app label only. Never expand a skill or reinterpret a URL,
+        // multi-step request, or Haste navigation as an activation.
+        let name = rest.strip_prefix("up ").unwrap_or(rest);
+        if crate::brain::application_name(name)
+            && !name.starts_with("haste ")
+            && !matches!(name, "this" | "it" | "that")
+        {
+            return Some(Request::App {
+                verb: if verb == "minimize" {
+                    "minimize"
+                } else {
+                    "open"
+                },
+                name: name.into(),
+            });
+        }
+        return None;
+    }
     let (tool, key, op, target) = match verb {
         "center" | "maximize" | "restore" => ("arrange_window", "layout", verb, Some(rest)),
         "split" => {
@@ -85,10 +110,10 @@ pub(super) fn parse(text: &str) -> Option<Request> {
             };
             ("arrange_window", "layout", side, Some(app))
         }
-        "pause" | "resume" | "next" => {
+        "pause" | "resume" | "play" | "next" | "previous" => {
             let (op, player) = match verb {
-                "next" => ("next", rest.strip_prefix("track in ")?),
-                "resume" => ("play", rest),
+                "next" | "previous" => (verb, rest.strip_prefix("track in ")?),
+                "resume" | "play" => ("play", rest),
                 _ => ("pause", rest),
             };
             if !matches!(player, "spotify" | "apple music") {
@@ -109,13 +134,23 @@ pub(super) fn parse(text: &str) -> Option<Request> {
     } else {
         "player"
     };
+    let target = if tool == "arrange_window" && target == Some("this window") {
+        None
+    } else {
+        target
+    };
     (name == tool && args[key] == op && args[slot].as_str() == target && args["monitor"].is_null())
         .then_some(Request::Local(name, args))
 }
 
 fn authorize(settings: &Settings, tool: &str, args: &Value) -> Result<()> {
     if tool == "browser_tabs" {
-        browser::check_access("brave", settings)?;
+        browser::check_access("brave", settings).map_err(|error| {
+            Error::new(format!(
+                "{} Check Haste → Settings → Browser on your Mac.",
+                error.message
+            ))
+        })?;
     }
     match DefaultGate::from_settings(settings).decide(tool, args) {
         Decision::Allow => Ok(()),
@@ -124,6 +159,26 @@ fn authorize(settings: &Settings, tool: &str, args: &Value) -> Result<()> {
         )),
         Decision::Deny(reason) => Err(Error::new(reason)),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum BraveTabs {
+    Disabled,
+    Restricted,
+    Locked,
+    NotPaired,
+    Offline,
+    Ready,
+}
+
+pub(super) fn brave_policy(settings: &Settings) -> Result<(), BraveTabs> {
+    static ARGS: LazyLock<Value> =
+        LazyLock::new(|| json!({"browser":"brave", "op":"create", "count":1}));
+    if !settings.browser_access || !settings.browser.eq_ignore_ascii_case("brave") {
+        return Err(BraveTabs::Disabled);
+    }
+    authorize(settings, "browser_tabs", &ARGS).map_err(|_| BraveTabs::Restricted)
 }
 
 // Use the desktop mutation locks, but never queue a phone action behind an
@@ -135,37 +190,30 @@ fn reserve(tool: &str, args: &Value) -> Result<control::Reservation> {
         .ok_or_else(|| Error::new("The Mac is already working on this target."))
 }
 
-// CG inventory is geometry-only. Do not inspect the focused field or require
-// Accessibility for an inactive tab, a status query or a media command.
-fn foreground(settings: &Settings) -> Result<(u32, Option<u64>)> {
-    let pid = snapshot::foreground_pid(settings).map_err(Error::new)?;
-    Ok((pid, macos::frontmost_window(pid).map(|w| w.id)))
-}
-
-fn select_window(pid: u32, front: u32, mut ids: impl Iterator<Item = u64>) -> Result<u64> {
-    if pid == front {
-        return Err(Error::new(
-            "Choose a background app, not the active Mac app.",
-        ));
-    }
+fn select_window(mut ids: impl Iterator<Item = u64>) -> Result<u64> {
     let id = ids
         .next()
-        .ok_or_else(|| Error::new("No visible window for that app."))?;
+        .ok_or_else(|| Error::new("No window available for that app."))?;
     if ids.next().is_some() {
         return Err(Error::new(
-            "Keep just one visible window open for that app.",
+            "Which window? Select it on your Mac and say “this window”.",
         ));
     }
     Ok(id)
 }
 
-fn window(name: &str, front: u32) -> Result<(u32, u64)> {
-    let pid = snapshot::unique_app(name).map_err(Error::new)?;
-    let ids = macos::windows()
-        .into_iter()
-        .filter(|w| w.pid == pid)
-        .map(|w| w.id);
-    Ok((pid, select_window(pid, front, ids)?))
+fn window(name: Option<&str>, settings: &Settings) -> Result<(u32, u64)> {
+    if let Some(name) = name {
+        let pid = snapshot::unique_app(name).map_err(Error::new)?;
+        let ids = workspace::windows_for_pid(pid)
+            .into_iter()
+            .map(|w| w.window_id);
+        return Ok((pid, select_window(ids)?));
+    }
+    let pid = snapshot::foreground_pid(settings).map_err(Error::new)?;
+    let active = macos::frontmost_window(pid)
+        .ok_or_else(|| Error::new("Select a window on your Mac first."))?;
+    Ok((pid, active.id))
 }
 
 fn status(request: Request) -> Result<String> {
@@ -195,7 +243,25 @@ fn status(request: Request) -> Result<String> {
 
 fn local(request: Request, cancelled: CancellationToken) -> Result<Outcome> {
     let settings = snapshot::settings().map_err(Error::new)?;
-    let front = foreground(&settings)?;
+    if let Request::App { verb, name } = request {
+        let mut attempted = false;
+        let result = actions::launch::phone(verb, &name, &settings, || {
+            let live = snapshot::settings().map_err(Error::new)?;
+            if live.excluded_apps != settings.excluded_apps
+                || live.approval_policy != settings.approval_policy
+                || cancelled.is_cancelled()
+            {
+                return Err(Error::new("Mac permissions changed."));
+            }
+            attempted = true;
+            Ok(())
+        });
+        return match result {
+            Ok(message) => Ok(Outcome::Card(message, Card::Window { target: name })),
+            Err(error) if attempted => Ok(Outcome::Unknown(error.message)),
+            Err(error) => Err(error),
+        };
+    }
     let Request::Local(tool, mut args) = request else {
         let card = match request {
             Request::Apps => Card::Apps,
@@ -208,14 +274,11 @@ fn local(request: Request, cancelled: CancellationToken) -> Result<Outcome> {
         } else {
             status(request)?
         };
-        if !focus_unchanged(front) {
-            return Err(Error::new("Mac focus changed during the request."));
-        }
         return Ok(Outcome::Card(message, card));
     };
     let action = Local::bind(tool, &args, None)?;
-    let target = if let Some(name) = args["application"].as_str() {
-        let (pid, id) = window(name, front.0)?;
+    let target = if tool == "arrange_window" {
+        let (pid, id) = window(args["application"].as_str(), &settings)?;
         args["pid"] = json!(pid);
         args["window_id"] = json!(id);
         Some((pid, id))
@@ -226,15 +289,13 @@ fn local(request: Request, cancelled: CancellationToken) -> Result<Outcome> {
     let _reservation = reserve(tool, &args)?;
     let mut attempted = false;
     let mut before_write = || {
-        if let Some(name) = args["application"].as_str() {
-            if Some(window(name, front.0)?) != target {
-                return Err(Error::new("The selected Mac window changed."));
-            }
-        }
         let live = snapshot::settings().map_err(Error::new)?;
+        if target.is_some() && Some(window(args["application"].as_str(), &live)?) != target {
+            return Err(Error::new("The selected Mac window changed."));
+        }
         authorize(&live, tool, &args)?;
-        if foreground(&live)? != front || cancelled.is_cancelled() {
-            return Err(Error::new("Mac focus or remote access changed."));
+        if cancelled.is_cancelled() {
+            return Err(Error::new("Remote access changed."));
         }
         attempted = true;
         Ok(())
@@ -249,10 +310,10 @@ fn local(request: Request, cancelled: CancellationToken) -> Result<Outcome> {
         _ => return Err(Error::new("Unsupported remote command.")),
     };
     match result {
-        Ok(message) if focus_unchanged(front) => {
-            let card = if let Some(name) = args["application"].as_str() {
+        Ok(message) => {
+            let card = if target.is_some() {
                 Card::Window {
-                    target: name.into(),
+                    target: args["application"].as_str().unwrap_or("this window").into(),
                 }
             } else if let Some(player) = args["player"].as_str() {
                 Card::Media {
@@ -265,9 +326,6 @@ fn local(request: Request, cancelled: CancellationToken) -> Result<Outcome> {
             };
             Ok(Outcome::Card(message, card))
         }
-        Ok(_) => Ok(Outcome::Unknown(
-            "Could not verify that Mac focus stayed unchanged.".into(),
-        )),
         Err(error) if attempted => Ok(Outcome::Unknown(format!(
             "{} Check the Mac before trying again.",
             error.message
@@ -276,21 +334,13 @@ fn local(request: Request, cancelled: CancellationToken) -> Result<Outcome> {
     }
 }
 
-fn focus_unchanged(front: (u32, Option<u64>)) -> bool {
-    snapshot::settings().is_ok_and(|live| foreground(&live).ok() == Some(front))
-}
-
 async fn brave(args: Value) -> Result<Outcome> {
     let settings = snapshot::settings().map_err(Error::new)?;
     authorize(&settings, "browser_tabs", &args)?;
     let _reservation = reserve("browser_tabs", &args)?;
-    let front = foreground(&settings)?;
     Ok(match extension::remote_blank().await {
-        BlankResult::Verified if focus_unchanged(front) => {
-            Outcome::Card("Opened one inactive tab in Brave.".into(), Card::Browser)
-        }
         BlankResult::Verified => {
-            Outcome::Unknown("The tab opened, but Mac focus could not be verified.".into())
+            Outcome::Card("Opened one inactive tab in Brave.".into(), Card::Browser)
         }
         BlankResult::Blocked(reason) => Outcome::Blocked(reason),
         BlankResult::Unknown => Outcome::Unknown(
@@ -329,7 +379,7 @@ mod tests {
         ] {
             let request = parse(text).unwrap();
             assert!(matches!(request, Request::Brave(_)), "{text}");
-            assert!(request.allowed(false));
+            assert!(request.allowed(Access::default()));
         }
         for text in [
             "open a new tab",
@@ -354,12 +404,14 @@ mod tests {
         for (text, op, target) in [
             ("Please pause Spotify!", "pause", Some("spotify")),
             ("Resume Apple Music", "play", Some("apple music")),
+            ("Play Apple Music", "play", Some("apple music")),
+            ("Previous track in Spotify", "previous", Some("spotify")),
             ("Next track in Spotify", "next", Some("spotify")),
             ("Next track in Apple Music", "next", Some("apple music")),
             ("Mute speakers", "mute", None),
             ("Unmute speakers", "unmute", None),
         ] {
-            assert!(!parse(text).unwrap().allowed(false));
+            assert!(!parse(text).unwrap().allowed(Access::default()));
             assert_eq!(
                 parse(text),
                 Some(Request::Local(
@@ -379,7 +431,7 @@ mod tests {
             ("Split Finder right", "right", "finder"),
             ("Restore Notes", "restore", "notes"),
         ] {
-            assert!(!parse(text).unwrap().allowed(false));
+            assert!(!parse(text).unwrap().allowed(Access::default()));
             assert_eq!(
                 parse(text),
                 Some(Request::Local(
@@ -397,7 +449,7 @@ mod tests {
             ("How many displays?", Request::Displays),
             ("How many displays are connected?", Request::Displays),
         ] {
-            assert!(!parse(text).unwrap().allowed(false));
+            assert!(!parse(text).unwrap().allowed(Access::default()));
             assert_eq!(parse(text), Some(expected));
         }
     }
@@ -405,18 +457,16 @@ mod tests {
     #[test]
     fn no_implicit_targets_fallbacks_or_multiple_actions() {
         for text in [
-            "Open Spotify",
+            "Open Spotify and quit Notes",
             "Pause",
             "Pause music",
             "Pause Spotify or Apple Music",
             "Next track",
-            "Play Apple Music",
             "Resume Zoom",
             "Mute microphone",
             "Mute",
             "Mute speakers and pause Spotify",
             "Set volume to 50%",
-            "Center this window",
             "Restore it",
             "Split left",
             "Maximize the Finder window",
@@ -434,11 +484,55 @@ mod tests {
     }
 
     #[test]
-    fn one_visible_background_window_or_nothing() {
-        assert!(select_window(7, 7, [11].into_iter()).is_err());
-        assert!(select_window(7, 8, std::iter::empty()).is_err());
-        assert!(select_window(7, 8, [11, 12].into_iter()).is_err());
-        assert_eq!(select_window(7, 8, [11].into_iter()).unwrap(), 11);
+    fn layout_needs_one_window_not_a_background_window() {
+        assert!(select_window(std::iter::empty()).is_err());
+        assert!(select_window([11, 12].into_iter()).is_err());
+        assert_eq!(select_window([11].into_iter()).unwrap(), 11);
+        assert_eq!(
+            parse("Center this window"),
+            Some(Request::Local(
+                "arrange_window",
+                json!({"layout":"center","application":null,"monitor":null})
+            ))
+        );
+    }
+
+    #[test]
+    fn app_grant_is_independent_of_inventory_and_intelligence() {
+        let apps = Access {
+            apps: true,
+            ..Default::default()
+        };
+        let other = Access {
+            expanded: true,
+            intelligence: true,
+            ..Default::default()
+        };
+        for (phrase, verb) in [
+            ("Open Spotify", "open"),
+            ("Show Spotify", "open"),
+            ("Minimize Spotify", "minimize"),
+        ] {
+            let request = parse(phrase).unwrap();
+            assert_eq!(
+                request,
+                Request::App {
+                    verb,
+                    name: "spotify".into()
+                }
+            );
+            assert!(request.allowed(apps));
+            assert!(!request.allowed(other));
+        }
+        assert!(!parse("Maximize Spotify").unwrap().allowed(apps));
+        for phrase in [
+            "Close Spotify",
+            "Quit Spotify",
+            "Open https://example.org",
+            "Open Spotify then open Notes",
+        ] {
+            assert!(parse(phrase).is_none());
+        }
     }
 
     #[test]
@@ -456,17 +550,20 @@ mod tests {
         let media = json!({"op":"pause","player":"spotify"});
         settings.approval_policy = ApprovalPolicy::Strict;
         assert!(brave(&settings).is_err());
+        assert_eq!(brave_policy(&settings), Err(BraveTabs::Restricted));
         assert!(authorize(&settings, "media_control", &media).is_err());
         settings.approval_policy = ApprovalPolicy::Autonomous;
         settings.excluded_apps.push("Spotify.app".into());
         assert!(authorize(&settings, "media_control", &media).is_err());
         settings.excluded_apps.push("Brave Browser.app".into());
         assert!(brave(&settings).is_err());
+        assert_eq!(brave_policy(&settings), Err(BraveTabs::Restricted));
         settings.excluded_apps.clear();
         settings.browser_access = false;
         assert!(brave(&settings).is_err());
         settings.browser_access = true;
         settings.browser = "chrome".into();
         assert!(brave(&settings).is_err());
+        assert_eq!(brave_policy(&settings), Err(BraveTabs::Disabled));
     }
 }

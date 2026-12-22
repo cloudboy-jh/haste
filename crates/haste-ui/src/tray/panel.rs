@@ -198,7 +198,7 @@ fn picker(p: Paint, data: &Data) -> El {
         .child(divider(p))
         .child(
             item(p, &SLIDERS, "Microphone settings")
-                .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Open(Tab::Dictation))),
+                .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Open(Tab::Voice))),
         )
 }
 

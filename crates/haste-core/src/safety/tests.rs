@@ -336,6 +336,50 @@ fn typed_actions_do_not_bypass_policy() {
 }
 
 #[test]
+fn explicit_app_commands_do_not_grant_background_or_destructive_access() {
+    let balanced = gate(ApprovalPolicy::Balanced);
+    let strict = gate(ApprovalPolicy::Strict);
+    let app = json!({"name":"slack.exe"});
+    let window = json!({"pid":2,"window_id":8,"op":"minimize"});
+    for (tool, args) in [
+        ("show_app", &app),
+        ("window_control", &window),
+        ("arrange_window", &window),
+    ] {
+        assert_eq!(balanced.decide(tool, args), Decision::Allow);
+        assert!(matches!(strict.decide(tool, args), Decision::Ask(_)));
+    }
+    assert!(matches!(balanced.decide("launch_app", &app), Decision::Ask(_)));
+    assert!(matches!(balanced.decide("native_action", &window), Decision::Ask(_)));
+    let autonomous = gate(ApprovalPolicy::Autonomous);
+    for (tool, args) in [
+        ("native_action", json!({"pid":2,"op":"invoke","label":"Quit Slack"})),
+        ("click", json!({"pid":2,"element_label":"Close Window"})),
+        ("invoke_menu", json!({"pid":2,"path":["File","Quit"]})),
+        ("invoke_menu", json!({"pid":2,"path":["Window","Close All Windows"]})),
+    ] {
+        assert!(matches!(autonomous.decide(tool, &args), Decision::Ask(_)), "{args}");
+    }
+    assert_eq!(
+        autonomous.decide("click", &json!({"pid":2,"element_label":"Close sidebar"})),
+        Decision::Allow
+    );
+    for (op, verb) in [("quit", "Quit"), ("close", "Close the window")] {
+        let request = json!({"pid":2,"window_id":8,"op":op});
+        assert!(matches!(autonomous.decide("window_control", &request),
+            Decision::Ask(prompt) if prompt.contains(verb) && prompt.contains("Slack")));
+        assert!(matches!(autonomous.decide("native_action", &request), Decision::Deny(_)));
+    }
+    for (tool, args) in [
+        ("show_app", json!({"name":"Bitwarden.exe"})),
+        ("window_control", json!({"pid":5,"window_id":8,"op":"close"})),
+        ("window_control", json!({"pid":2,"op":"close"})),
+    ] {
+        assert!(matches!(autonomous.decide(tool, &args), Decision::Deny(_)));
+    }
+}
+
+#[test]
 fn closing_a_range_confirms_the_intended_end_of_the_strip() {
     let gate = gate(ApprovalPolicy::Autonomous);
     let args = json!({"op":"close","browser":"brave","direction":"last","count":2});

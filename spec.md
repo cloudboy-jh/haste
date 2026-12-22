@@ -26,7 +26,7 @@ tags:
 
 - **Built for dev surfaces.** The browser (including devtools and dev dashboards), Compi, the editor, terminals and the file explorer. Disappears when idle unless pinned.
 - **Its own agent.** Haste runs a small, tight agent loop of its own, with a system prompt built around dev tasks. There is no bundled general-purpose coding agent.
-- **Direct control first, background only.** The browser is driven through the Chrome DevTools Protocol and Compi through its daemon. Screen actions fall back to Cua Driver's background tools.
+- **Direct control first.** Open and Show bring the requested app forward. Browser work, playback and agent actions stay in the background. On Mac, use Brave or Chrome Automation for supported tab actions and explicit website chat commands. Keep Haste Tabs optional for background tabs. Use the Compi daemon for Compi and Cua Driver's background tools for other screen actions.
 - **Standalone on-device voice.** No Hex installation required. Haste captures mic audio directly (`cpal`) and runs local streaming speech-to-text (`transcribe-cpp`, Parakeet Unified English by default — the same engine Hex uses), giving live streaming transcripts and frequency levels for the pill’s voice matrix.
 
 ## Where Haste fits in development
@@ -55,9 +55,13 @@ Coding agents work in your repository and terminal. Haste handles the work aroun
 
 The phone is another way to use Haste across apps, not a Compi client or a switch for the desktop microphone. The user chooses a computer, speaks or types and sees the response. The desktop owns execution, permissions and approvals.
 
-[Haste for iPhone](docs/haste-remote-ios.md) pairs one iPhone with one Mac. Test the microphone before pairing. Tap or hold the Mercury pill to reveal the voice matrix. Stopping sends the final transcript unless review is enabled or a draft is open. Typed requests and examples always require Send. Unfold Duo to see the computer sidebar.
+[Haste for iPhone](docs/haste-remote-ios.md) pairs one iPhone with one Mac. Test the microphone before pairing. With Dictation enabled, speech follows the same rules as desktop using the Mac field at recording start. Tap or hold the pill to reveal the voice matrix. Stopping sends the final transcript unless review is enabled or a draft is open. Typed drafts require Send and remain commands unless prefixed with “Dictate”. Examples and shortcuts run as commands on tap. Unfold Duo to see the computer sidebar.
 
 The paired phone uses desktop Haste’s greetings, microphone checks and Discover without sign-in. It can request a background tab in an authorized Brave window. **Remote controls** adds running apps, window layout, displays, Haste task status and playback. **Desktop intelligence** separately enables questions through the Mac’s provider and new desktop tasks. Phone follow-ups have their own three-exchange, three-minute memory. General questions receive no desktop context or tools. Broader tasks require explicit approval on the Mac before accessing context, planning or acting, in addition to normal desktop permissions.
+
+**App control** allows opening, showing and minimizing named apps. **Dictation** inserts literal text into the field selected on the Mac when dictation starts. Recheck the field, contents, available selection and permissions before inserting. Editors that require Paste can use temporary Mac clipboard access with permission, without a browser connection. Never submit the field, execute the words or send them to a provider. Each permission is independent and starts off.
+
+**Website chat** is an explicit command, not dictation. Use open Grok or ChatGPT tabs in the authorized Mac browser. Require one Mac approval to send or clear the exact text. Only share a website reply with the iPhone after approval under Desktop intelligence. Keep website content out of Haste History and provider memory.
 
 Build with the **iOS 27.1 SDK or later**. Standard iPhone and both iPhone Duo layouts are required from Phase 1. Folding must preserve the draft and request without repeating the action. Test primarily in Simulator against a real desktop, then verify voice and pairing on hardware.
 
@@ -67,10 +71,10 @@ The goal is very low friction: install once, sign in once, then hold and talk.
 
 1. **Start Haste.** From a source checkout, run `cargo dev --settings` to open Settings with an isolated development profile. On macOS, grant Accessibility for the chosen app (`Haste` or `Haste Dev`); screen recording is optional. Signed installers are planned.
 2. **First run.** Haste Voice verifies and reuses a compatible local NVIDIA Parakeet model. If none is available, locate one or explicitly download it. ChatGPT and OpenRouter are optional for tasks requiring reasoning. Credentials stay in the OS keychain.
-3. **Use it.** Hold Left Alt on Windows (Left Option on macOS) for a command, or Right Ctrl to dictate. The hare stays visible while the dot matrix responds to the microphone. Live words are optional. Release to send.
+3. **Use it.** Hold Left Alt on Windows (Left Option on macOS). Speak to type in a field or give commands and ask questions elsewhere. Say “Haste, open Spotify” to give a command anywhere. The hare stays visible while the dot matrix responds to the microphone. Live words are optional. Release to finish.
 4. **Long instructions.** Double-tap the hotkey to lock recording on. Press it once more to stop and send.
-5. **Steer.** Choose Steer on a task and use the command shortcut shown in General.
-6. **Approvals.** Approve or deny the displayed action, or use the explicitly armed Agent shortcut. Normal dictation never answers an approval.
+5. **Steer.** Choose Steer on a task and use the Talk shortcut shown in General.
+6. **Approvals.** Approve or deny the displayed action, or use the talk shortcut after choosing Steer. Normal dictation never answers an approval.
 7. **Stop.** Ctrl+Alt+K cancels dictation or the active task.
 
 ## Core loop (v1)
@@ -82,10 +86,11 @@ The goal is very low friction: install once, sign in once, then hold and talk.
    - Shows the non-activating pill on the monitor under the pointer, unless you have saved a position.
    - Starts local microphone capture and streaming recognition. Each column lights up with a band of speech frequencies. Show partial words only when selected in Appearance.
 4. You let go (or, after a double-tap lock, press again).
-5. Command first (default) skips editor inspection, even when typing. Dictation only inserts into a verified editable field. Optional Smart mode checks the field to choose between dictation and a command. Silence closes the pill without taking action.
-6. Haste handles app requests, window placement, explicit playback and speaker controls, its own Settings, navigation and tab lookup locally. Familiar commands run directly. Haste interprets paraphrases on-device without a sign-in. “This window” and “that app” refer to the window at shortcut press, never a window behind Haste. “Other monitor” is relative to the window being moved. Ambiguous commands ask for clarification. Complex tasks can use the model with the transcript and available context. A launch that may take focus is refused before starting the app.
+5. One shortcut handles commands, questions and dictation. Ordinary speech in an editable field inserts text, including questions and command phrases. Outside a field it requests a command or answer. Explicit steering and approval replies take precedence over automatic dictation. A leading “Haste” (case insensitive) followed by whitespace or `,.:;!?` and a nonempty request routes that request as a command or question, stripping the prefix and separators. Optional “Dictate” reserves the rest for the original verified field, even if it starts with “Haste”. Protected, failed or changed targets block insertion without falling back to commands. Silence takes no action.
+6. Haste handles app requests, window placement, explicit playback and speaker controls, its own Settings, navigation and tab lookup locally. Familiar commands run directly. Haste interprets paraphrases on-device without a sign-in. “This window” and “that app” refer to the window at shortcut press. If Haste is in front, they refer to the last app you were in, except closing or quitting, which needs a name. “Other monitor” is relative to the window being moved. Ambiguous commands ask for clarification. Complex tasks can use the model with the transcript and available context. “Open Spotify” launches, restores or brings Spotify forward. “Split Spotify left” arranges its window even if active or minimized. “Pause Spotify” controls playback without bringing it forward. Confirm before closing a window or quitting an app.
 7. The agent calls the model and runs actions until verified complete, preferring direct control (browser via CDP, Compi via Compi's daemon) and falling back to Cua Driver background tools.
-   - When the task ends, History keeps the attempted steps, timing, and available artifacts, even on cancellation. Copy or send results to Compi from History.
+   - When the task ends, History keeps the attempted steps, timing, and available artifacts, even on cancellation. Copy or send results to Compi from History. If Haste needs more detail, it asks and History records a question, not a failure.
+   - History lists tasks and dictation separately. Dictation keeps the last 500 entries with their text, app and time on this device, including words that didn’t reach the app. iPhone dictation isn’t saved. Dictation and microphone problems appear briefly in the pill.
    - Simple actions and dictation confirm briefly. While tasks run, the pill stays visible with a task count. The list opens on the roomier side. Dictation can run alongside tasks.
    - The agent cursor glides to each action's position.
 
@@ -110,7 +115,7 @@ Some loop ideas below are borrowed from [Freefall](https://github.com/walidboula
 
 ## Hard constraints
 
-- **Never take the user's real mouse, keyboard or focus.** All GUI automation goes through background tools (`cua-driver mcp`, CDP, Compi daemon). Never use `SendInput`, `SendKeys`, `SetCursorPos`, `SetForegroundWindow`, or Cua Driver foreground delivery.
+- **Never take the user's real mouse or keyboard.** Only explicit user requests to open or show an app may bring it forward. Keep automation in the background (`cua-driver mcp`, CDP, Compi daemon). Never use `SendInput`, `SendKeys`, `SetCursorPos` or Cua Driver foreground delivery.
 - **On-device speech only.** Audio stays on the recording device. Desktop uses `cpal` + `transcribe-cpp` without Hex. The iPhone app transcribes locally and sends only submitted text to the paired computer. No cloud audio uploads.
 - **Don't rebuild Compi.** No terminal multiplexer, worktree manager, git/diff viewer, or agent login/updater matrix.
 - **Stay a separate app from Compi.** Separate process; Compi is a target surface via its daemon.
@@ -120,14 +125,14 @@ Some loop ideas below are borrowed from [Freefall](https://github.com/walidboula
 ```mermaid
 flowchart TD
     U([Hold shortcut and speak]) --> V[Parakeet on your PC]
-    U --> X[Check app exclusions at press]
-    X --> R{Activation behavior}
+    U --> X[Check exclusions and capture field at press]
+    X --> R{Speech route}
     V -->|Transcript| R
-    R -->|Dictation or Smart| F{Verify field}
+    R -->|Dictate or speech in a field| F{Verify field}
+    R -->|Explicit task reply| S[Respond to selected task]
     F -->|Writable| D[Recheck field and insert text]
-    F -->|Smart, confirmed non-editor| P{Local command match?}
-    F -->|Unsupported or uncertain| E1[Show how to retry]
-    R -->|Command first| P
+    R -->|Haste request or no field| P{Local command match?}
+    F -->|Protected, changed or uncertain| E1[Stop without running a command]
     P -->|Yes| G[Check permissions and approvals]
     P -->|No| A[Haste agent]
     A -->|Transcript, context and tool results| M[Model via ChatGPT or OpenRouter]
@@ -186,7 +191,7 @@ The original holographic hare in `assets/app-icon/` is Haste's application artwo
   - Drag anywhere on the pill to reposition it; remembers the last spot (resettable in Settings).
   - Normally **disappears completely when idle** (0 opacity / unmounted).
   - **Always show pill** in Appearance or the tray keeps a 96 × 38 pt obsidian capsule visible. The centered holographic hare and beveled 3 pt rim with thicker reflective ends match the iPhone pill. The settled pill requests no animation frames.
-  - **Hover** shifts the reflections and reveals a pearl chevron pointing toward the roomier side. **Click** the pinned idle pill to listen using the primary shortcut's routing, then click again to send. **Right-click** opens an attached 172 × 96 pt menu with Settings and Auto-hide. Clicking the pill again, clicking outside, Escape or starting speech closes it. Dragging only moves the pill. The pill does not take focus; transparent margins pass clicks through.
+  - **Hover** shifts the reflections and reveals a pearl chevron pointing toward the roomier side. Click the pill body to listen using the primary shortcut's routing, then click again to send. Click the chevron or right-click the pill to open the attached Settings and Auto-hide menu. Clicking the pill again, clicking outside, Escape or starting speech closes it. Dragging only moves the pill. The pill does not take focus; transparent margins pass clicks through.
 - **States of the same capsule:**
   - **Pinned idle ↔ voice matrix:** recording starts immediately. Chrome gathers around the hare (0–60 ms), the shell widens and the hare slides left (60–160 ms), the matrix emerges (100–220 ms) and the hare turns pearl (180–280 ms). A direct return to idle reverses the motion from its current frame. Reduced motion switches immediately. Listening never opens a panel.
   - **Listening (hold):** 156 × 38 pt obsidian shell with a beveled graphite rim, no halo. A stationary 24 pt pearl-tinted hare sits to the left of a 27 × 7 matrix. Speech lights the dots symmetrically from a dim centerline, with a single holographic reflection and pearl peaks. Attack 25 ms, decay 160 ms. Reduced motion changes only centerline brightness. Show the lock indicator when locked. Optional live words can expand the pill.
@@ -211,11 +216,14 @@ The original holographic hare in `assets/app-icon/` is Haste's application artwo
 
 Opening Haste shows Home after setup. Home shows voice readiness, current tasks, recent commands, retained dictation word counts, microphone and connected devices where available. History and Settings are in the sidebar. Closing the window leaves shortcuts and tasks running. Pause Haste stops voice input without cancelling tasks; Quit ends the app.
 
-1. **General** — status, shortcuts, Command first or Smart behavior, Hold or Tap activation and launch at login.
-2. **Dictation and Sound** — Haste Voice, model location, microphone selection, text style, vocabulary and cues. Voice Isolation is on by default. It favors foreground speech and adapts to room noise on the device. The pill and live transcription use the filtered audio without waiting to identify a speaker. Equally loud voices can still mix. Compare records four seconds and plays the original, then the filtered version. Neither recording is saved.
-3. **Appearance** — choose System (default), Light or Dark for the desktop window and tray panel. Preview microphone response, choose voice matrix, matrix with live text or live text alone, pin or reset the pill, toggle the pointer, holographic effects and reduced motion.
-4. **Intelligence, Automation and Skills** — optional providers, Haste Tabs pairing, debugging connection, projects and saved commands.
-5. **Privacy & Safety, History and Profile** — approval policy, exclusions, tasks, artifacts and local diagnostics.
+1. **General** — status, shortcuts, Hold or Tap activation and launch at login.
+2. **Voice** — Haste Voice, model location, microphone selection, text style, vocabulary and sound effects. Voice Isolation is on by default. It favors foreground speech and adapts to room noise on the device. The pill and live transcription use the filtered audio without waiting to identify a speaker. Equally loud voices can still mix. Compare records four seconds and plays the original, then the filtered version. Neither recording is saved.
+3. **Intelligence** — optional providers and models.
+4. On Mac, **Browser**, **iPhone** and **Media** have separate sidebar entries. Check access without prompting. **Connect** requests browser Automation, **Share this Mac** enables iPhone pairing and **Request access** asks for Spotify or Apple Music permission. Keep optional background tabs under **Browser → Advanced**. Show the iPhone shortcut and Discover example only while the Mac can open a background Brave tab. Windows keeps **Connections** for browser setup.
+5. **Appearance** — choose System (default), Light or Dark for the desktop window and tray panel. Preview microphone response, choose voice matrix, matrix with live text or live text alone, pin or reset the pill, toggle the pointer, holographic effects and reduced motion.
+6. **Privacy** — approval policy and app exclusions.
+
+Home, History and Profile remain in the sidebar. General → Advanced contains Projects and Skills.
 
 ### 5. First-run onboarding
 
@@ -229,7 +237,7 @@ The main Rune window opens with the same hare and Haste wordmark as Settings.
 
 - **Autonomous (default):** routine actions on identified targets run without interruption. Sensitive actions such as sending, deleting, submitting or purchasing require confirmation.
 - **Balanced:** also ask before controlling an unfamiliar app for the current task. **Strict:** confirm each input.
-- **Voice answers:** explicitly arm the task with Steer, then answer with the Agent shortcut. A normal dictation gesture never supplies consent.
+- **Voice answers:** explicitly arm the task with Steer, then answer with the talk shortcut. A normal dictation gesture never supplies consent.
 - **Excluded apps:** windows of excluded apps (e.g., 1Password, Bitwarden, KeePass) are never captured and never targeted.
 - **Kill switch:** dedicated kill chord stops dictation and the running agent immediately and calls cleanup.
 
@@ -246,7 +254,7 @@ The main Rune window opens with the same hare and Haste wordmark as Settings.
 - A multi-agent harness or managing logins for other agents.
 - Building Haste into Compi, or a Compi voice mode.
 - Generalist personal-assistant workflows (calendar, email, booking, shopping, Jira).
-- Spoken TTS replies or continuous always-on-mic listening.
+- Automatic spoken replies or continuous always-on-mic listening. Explicit “Read me the response” reads the website reply on the requesting device.
 
 ## Build milestones & next steps
 
@@ -254,8 +262,8 @@ The main Rune window opens with the same hare and Haste wordmark as Settings.
 - [x] **Rune shell, Mercury pill, agent cursor and tray** — persistent placement, attached idle menu, reactive voice matrix and reversible transitions. Verified with GPU snapshots and Windows preview.
 - [x] **Conversation** — local greetings, microphone checks and Discover, plus provider answers and short follow-ups without desktop tools.
 - [x] **First-run design** — local voice first, shared Haste wordmark and branded browser sign-in return.
-- [x] **Embedded Voice & Smart Dictation** — `cpal` + `transcribe-cpp` Parakeet Unified English, single-key `Left Alt` hold-to-talk, Bluetooth-avoidance mic hygiene, and UIA `ValuePattern`/`TextPattern` dictation (including GPUI/Compi composers).
-- [x] **Auth, Settings, Profile & Safety** — OS keychain, ChatGPT Responses API PKCE, OpenRouter PKCE/key paste, flush dark Rune Settings (General, Dictation, Sound, Intelligence, Automation, Skills, Appearance, Privacy & Safety, History, Profile with nested My System), allowlist & excluded-app safety gate.
+- [x] **Embedded Voice & Dictation** — `cpal` + `transcribe-cpp` Parakeet Unified English, single-key `Left Alt` hold-to-talk, Bluetooth-avoidance mic hygiene, and UIA `ValuePattern`/`TextPattern` dictation (including GPUI/Compi composers).
+- [x] **Auth, Settings, Profile & Safety** — OS keychain, ChatGPT Responses API PKCE, OpenRouter PKCE/key paste, grouped Rune Settings, Profile with nested My System, allowlist and excluded apps.
 - [x] **Direct Control Layer (Windows)** — local app and window commands, multi-monitor placement, authorized Brave/Chrome sessions, Windows UI Automation, Compi daemon IPC and Cua Driver background tools.
 - [ ] **Browser extension rollout** — publish/sideload and verify the companion extension (`extension/`) for full multi-window tab control (switch/close/reopen/explicit window targeting).
 - [ ] **Workflow promotion & multi-step recovery** — promote frequent local patterns to skills and harden Cua/UIA fallback recovery on multi-step LLM tasks.

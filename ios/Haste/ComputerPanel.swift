@@ -143,8 +143,9 @@ struct ComputerPanel: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     let wide: Bool
     @Binding var section: RemoteSection
-    let compose: (String) -> Void
+    let runCommand: (String) -> Void
     @State private var refreshCount = 0
+    @State private var enteringApp = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -152,6 +153,16 @@ struct ComputerPanel: View {
                 Text(section.title).font(wide ? .title.bold() : .title2.bold())
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
+                if section == .apps && remote.connected && remote.apps {
+                    Button("By name", systemImage: "plus.app") { enteringApp = true }
+                        .buttonStyle(.glass).controlSize(.large)
+                        .disabled(remote.busy)
+                        .accessibilityIdentifier("appByName")
+                        .sheet(isPresented: $enteringApp) {
+                            NamedAppControls(runCommand: runCommand)
+                                .presentationDetents([.medium, .large])
+                        }
+                }
                 if remote.connected && remote.expanded {
                     Button {
                         remote.refresh()
@@ -173,22 +184,62 @@ struct ComputerPanel: View {
                 ContentUnavailableView {
                     Label("Remote controls are off", systemImage: "lock")
                 } description: {
-                    Text("To see \(section.title.lowercased()), turn on Remote controls for this iPhone in Haste → Settings → Devices on your Mac.")
+                    Text("To see \(section.title.lowercased()), turn on Remote controls in Haste → Settings → iPhone on your Mac.")
                         .accessibilityIdentifier("remoteControlsHint")
                 } actions: {
-                    reviewButton("New Brave tab", symbol: "plus.rectangle", command: braveCommand, compose: compose)
-                        .buttonStyle(.glass).controlSize(.large)
+                    if section == .apps && remote.apps {
+                        Text("You can still control an app by name.").font(.subheadline)
+                    } else if remote.canOpenBraveTab {
+                        commandButton("New Brave tab", symbol: "plus.rectangle", command: braveCommand, run: runCommand)
+                            .buttonStyle(.glass).controlSize(.large).disabled(remote.busy)
+                    }
                 }
             } else if let error = remote.snapshotError {
                 ContentUnavailableView("Mac unavailable", systemImage: "exclamationmark.triangle",
                                        description: Text(error))
             } else if let snapshot = remote.snapshot {
-                InventoryCard(section: section, snapshot: snapshot, wide: wide, compose: compose, panel: $section)
+                InventoryCard(section: section, snapshot: snapshot, wide: wide, runCommand: runCommand, panel: $section)
             } else {
                 ProgressView("Checking Mac…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+}
+
+// App control is independent of permission to read the running app list.
+private struct NamedAppControls: View {
+    @EnvironmentObject private var remote: Remote
+    @Environment(\.dismiss) private var dismiss
+    @State private var appName = ""
+    let runCommand: (String) -> Void
+
+    var body: some View {
+        let name = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        NavigationStack {
+            Form {
+                TextField("App name", text: $appName)
+                    .autocorrectionDisabled()
+                    .privacySensitive()
+                    .accessibilityIdentifier("appName")
+                Section {
+                    ForEach(["Open", "Show", "Minimize"], id: \.self) { action in
+                        Button(action) {
+                            dismiss()
+                            runCommand("\(action) \(name)")
+                        }
+                        .disabled(name.isEmpty || !remote.apps || remote.busy)
+                    }
+                } footer: {
+                    Text("Open and Show bring the app to the front on your Mac.")
+                }
+            }
+            .navigationTitle("Control an app")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            }
+        }
     }
 }
 
@@ -198,9 +249,10 @@ struct InventoryCard: View {
     let section: RemoteSection
     let snapshot: MacSnapshot
     let wide: Bool
-    let compose: (String) -> Void
+    let runCommand: (String) -> Void
     var panel: Binding<RemoteSection>? = nil
 
+    @EnvironmentObject private var remote: Remote
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .subheadline) private var tileWidth: CGFloat = 126
@@ -219,7 +271,7 @@ struct InventoryCard: View {
                 apps
             case .displays:
                 page(position: $displayPosition) {
-                    InventoryDisplays(snapshot: snapshot, inline: inline, wide: wide, compose: compose) { key in
+                    InventoryDisplays(snapshot: snapshot, inline: inline, wide: wide, runCommand: runCommand) { key in
                         expandedApp = key
                         topApp = key
                         panel?.wrappedValue = .apps
@@ -283,6 +335,12 @@ struct InventoryCard: View {
             return groups[index - index % rowWidth].id
         } set: { topApp = $0 }
         return page(position: position) {
+            if !inline && !remote.apps {
+                Label("For Show and Minimize, turn on App control in Haste → Settings → iPhone on your Mac.",
+                      systemImage: "lock")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("appControlHint")
+            }
             if groups.isEmpty {
                 InventoryEmpty(title: "No apps shared", section: section)
             } else {
@@ -306,7 +364,8 @@ struct InventoryCard: View {
                                 }
                             }
                             if let expandedApp, let group = row.apps.first(where: { $0.id == expandedApp }) {
-                                AppDetails(group: group, truncated: snapshot.truncated, compose: compose)
+                                AppDetails(group: group, truncated: snapshot.truncated, runCommand: runCommand)
+                                    .transition(reduced ? .identity : .move(edge: .top).combined(with: .opacity))
                             }
                         }
                     }

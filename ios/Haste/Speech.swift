@@ -11,8 +11,8 @@ final class Speech: ObservableObject {
         let send: Bool
     }
 
-    // Final text is an event, not a value to replay on a layout or scene change.
-    let completed = PassthroughSubject<Transcription, Never>()
+    // A final transcript or cancellation is an event, never replayed on layout changes.
+    let completed = PassthroughSubject<Transcription?, Never>()
     @Published private(set) var sendOnStop = false
     @Published private(set) var listening = false
     @Published private(set) var finalizing = false
@@ -52,8 +52,9 @@ final class Speech: ObservableObject {
         #endif
     }
 
-    func start(test: Bool, prepareOnly: Bool = false, sendOnStop: Bool = false) {
+    func start(prepare: (() -> Bool)?, prepareOnly: Bool = false, sendOnStop: Bool = false) {
         guard !listening, !finalizing else { return }
+        let test = prepare == nil
         generation += 1
         let id = generation
         self.sendOnStop = sendOnStop && !test && !prepareOnly
@@ -66,7 +67,7 @@ final class Speech: ObservableObject {
             let microphone = await AVAudioApplication.requestRecordPermission()
             guard id == generation else { return }
             guard microphone else {
-                finish("Allow microphone access for Haste in Settings → Privacy & Security → Microphone.")
+                finish("In the iPhone Settings app, open Privacy & Security → Microphone and allow Haste.")
                 return
             }
             #if !(targetEnvironment(simulator) && canImport(HasteVoice))
@@ -77,7 +78,7 @@ final class Speech: ObservableObject {
                     }
                     guard id == generation else { return }
                     guard permission == .authorized else {
-                        finish("Allow speech recognition in Settings, or type your command.")
+                        finish("In the iPhone Settings app, open Privacy & Security → Speech Recognition and allow Haste, or type your command.")
                         return
                     }
                 } else {
@@ -94,6 +95,12 @@ final class Speech: ObservableObject {
             #endif
             guard !prepareOnly else {
                 finish("Microphone ready. Tap or hold the pill to start.")
+                return
+            }
+            // Permission sheets, meter tests and cancelled gestures must not
+            // capture a Mac field. Never wait for the reply to start audio.
+            if !meteringOnly && prepare?() != true {
+                finish("Couldn’t start recording. Please try again.")
                 return
             }
             record(id: id)
@@ -126,7 +133,7 @@ final class Speech: ObservableObject {
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.requiresOnDeviceRecognition = true
             request.shouldReportPartialResults = true
-            request.contextualStrings = ["Brave", "Spotify", "Apple Music"]
+            request.contextualStrings = ["Haste", "Dictate", "Brave", "Spotify", "Apple Music"]
             self.request = request
             recognize(request, using: recognizer, id: id)
         } else {
@@ -247,10 +254,9 @@ final class Speech: ObservableObject {
 
     private func complete(_ text: String, requested: Bool) {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard heardInput, !words.isEmpty else { return finish("No speech recognized. Try again or type.") }
+        guard heardInput, !words.isEmpty else { return finish("No speech recognized. Try again.") }
         let send = requested && finalizing && sendOnStop && !expired
-        finish()
-        completed.send(Transcription(text: words, send: send))
+        finish(result: Transcription(text: words, send: send))
     }
 
     func cancel() {
@@ -274,7 +280,7 @@ final class Speech: ObservableObject {
         level = 0
     }
 
-    private func finish(_ message: String? = nil) {
+    private func finish(_ message: String? = nil, result: Transcription? = nil) {
         generation += 1
         timeout?.cancel()
         timeout = nil
@@ -288,5 +294,6 @@ final class Speech: ObservableObject {
         listening = false
         finalizing = false
         transcript = ""
+        completed.send(result)
     }
 }

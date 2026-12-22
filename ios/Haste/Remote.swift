@@ -1,3 +1,4 @@
+import AVFAudio
 import Combine
 import CryptoKit
 import Foundation
@@ -55,6 +56,9 @@ struct Track: Codable, Equatable {
 
 @MainActor
 final class Remote: ObservableObject {
+    static let sharingHelp = "On your Mac, open the copy of Haste you paired with. Go to Settings → iPhone and turn on “Share this Mac”."
+    static let networkHelp = "Use the same Wi-Fi and allow Local Network for Haste on iPhone. On your Mac, check System Settings → Network → Firewall → Options. Allow incoming connections for the copy of Haste you’re using."
+
     @Published private(set) var computers: [String] = []
     @Published private(set) var computer: String?
     @Published private(set) var discovering = false
@@ -68,9 +72,17 @@ final class Remote: ObservableObject {
     @Published private(set) var status: String?
     @Published private(set) var result: String?
     @Published private(set) var expanded = false
+    @Published private(set) var apps = false
+    @Published private(set) var dictation = false
     @Published private(set) var intelligence = false
-    @Published private(set) var examples: [String] = []
-    @Published private(set) var groups: [String] = []
+    @Published private(set) var preparation: FieldPreparation?
+    private(set) var requestTarget: RequestTarget?
+    private var preparationTimer: Task<Void, Never>?
+    private var targetExpiry: ContinuousClock.Instant?
+    @Published private(set) var discover: Discovery?
+    @Published private(set) var braveTabs = BraveTabs.unsupported
+    private var tabsExpiry: Task<Void, Never>?
+    var canOpenBraveTab: Bool { connected && braveTabs == .ready }
     @Published private(set) var card: ResultCard?
     @Published private(set) var tracks: [String: Track] = [:]
     @Published private(set) var icons: [Int: UIImage] = [:]
@@ -94,9 +106,18 @@ final class Remote: ObservableObject {
     private var peer: Peer?
     private var input = Data()
     private var timer: Task<Void, Never>?
+    private var reconnectTimer: Task<Void, Never>?
+    private var reconnectDelay = 1
     private var forgetting = false
     private var pendingID: UUID?
     private var polls = 0
+    private var reader: AVSpeechSynthesizer?
+    private(set) var webReply = false
+
+    func stopReading() {
+        reader?.stopSpeaking(at: .immediate)
+        reader = nil
+    }
 
     init() {
         restorePairing()
@@ -117,13 +138,25 @@ final class Remote: ObservableObject {
     func setActive(_ active: Bool) {
         self.active = active
         if active {
+            if keychainUnavailable { restorePairing() }
             if paired { start() }
             refresh()
         } else {
+            if paired { stopDiscovery() }
+            stopReading()
+            discardPreparation()
             refreshTimer?.cancel()
             discardRefresh = refreshing
             clearInventory()
         }
+    }
+
+    // Suspended TCP connections can look healthy after the Mac restarts.
+    // Keep any outstanding request ID for lookup, never for resubmission.
+    func enteredBackground() {
+        guard paired, !forgetting else { return }
+        stopDiscovery()
+        close()
     }
 
     private func clearInventory() {
@@ -209,6 +242,8 @@ final class Remote: ObservableObject {
             restorePairing()
             guard !keychainUnavailable else { return }
         }
+        reconnectTimer?.cancel()
+        reconnectTimer = nil
         let browser = NWBrowser(for: .bonjour(type: "_haste._tcp", domain: "local."), using: .tcp)
         self.browser = browser
         discovering = true
@@ -217,10 +252,13 @@ final class Remote: ObservableObject {
                 guard let self, let browser, self.browser === browser else { return }
                 switch state {
                 case .waiting, .failed:
-                    self.notice = "Check Wi-Fi and allow Local Network access in Settings → Apps → Haste."
-                    if case .failed = state { self.stopDiscovery() }
+                    self.notice = "Check Wi-Fi. In the iPhone Settings app, open Apps → Haste and turn on Local Network."
+                    if case .failed = state {
+                        self.stopDiscovery()
+                        self.scheduleReconnect()
+                    }
                 case .ready:
-                    self.notice = self.paired ? "Looking for this Mac on the local network…" : nil
+                    self.notice = self.paired ? Self.sharingHelp : nil
                 default: break
                 }
             }
@@ -244,6 +282,8 @@ final class Remote: ObservableObject {
     }
 
     private func stopDiscovery() {
+        reconnectTimer?.cancel()
+        reconnectTimer = nil
         browser?.cancel()
         browser = nil
         discovering = false
@@ -251,9 +291,26 @@ final class Remote: ObservableObject {
         computers = []
     }
 
+    // Bonjour can briefly return the previous port while the Mac is restarting.
+    // Only transport failures retry. Never retry pairing, forgetting or bad pins.
+    private func scheduleReconnect() {
+        guard active, paired, !forgetting, reconnectTimer == nil else { return }
+        let delay = reconnectDelay
+        reconnectDelay = min(15, 2 * delay)
+        reconnectTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled, let self, self.active, self.paired, !self.forgetting else { return }
+            self.reconnectTimer = nil
+            self.start()
+        }
+    }
+
     func reconnect() {
-        guard connection == nil else { return }
+        guard !connected, !forgetting, paired || connection == nil else { return }
+        // The button must also interrupt a stalled connection attempt.
+        if connection != nil { close() }
         stopDiscovery()
+        reconnectDelay = 1
         start()
     }
 
@@ -281,11 +338,12 @@ final class Remote: ObservableObject {
         if connected {
             requestRemoval()
         } else {
-            removePairing("Forgot this Mac on iPhone. Also remove the phone in Haste → Settings → Devices on the Mac.")
+            removePairing("Forgot this Mac on iPhone. Also remove the phone in Haste → Settings → iPhone on your Mac.")
         }
     }
 
     private func requestRemoval() {
+        discardPreparation()
         forgetting = true
         stopSnapshots()
         connected = false
@@ -312,19 +370,80 @@ final class Remote: ObservableObject {
         notice = interrupted ? "\(message) The last request’s outcome is unknown. Check your Mac before sending again." : message
     }
 
-    @discardableResult
-    func send(_ text: String) -> Bool {
-        guard connected, !busy, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+    // Capture before audio or when a typed request first says “Dictate”.
+    // Preparation never queues text or shares the request's lookup timer.
+    func prepareDictation() -> UUID? {
+        guard active, connected, dictation, !busy else { return nil }
         let id = UUID()
-        let command = Frame(type: "command", id: id, text: text)
-        guard let line = command.line else {
+        let expiry = ContinuousClock.now.advanced(by: .seconds(180))
+        targetExpiry = expiry
+        preparation = .waiting(id)
+        notice = nil
+        preparationTimer?.cancel()
+        preparationTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            guard self?.preparation == .waiting(id) else { return }
+            self?.preparation = .failed(id, "The Mac didn’t confirm a text field. Cancel and try again.")
+        }
+        write(Frame(type: "prepare", id: id), timeout: nil)
+        return id
+    }
+
+    private func prepared(_ frame: Frame) {
+        // A cancelled capture's reply can arrive during the next recording.
+        guard let id = frame.id, preparation == .waiting(id), let expiry = targetExpiry else { return }
+        preparationTimer?.cancel()
+        let outcome = FieldPreparation(prepared: id, message: frame.message, noField: frame.noField)
+        preparation = outcome
+        if case .failed = outcome { return }
+        preparationTimer = Task { [weak self] in
+            do { try await Task.sleep(until: expiry, clock: .continuous) } catch { return }
+            guard self?.preparation?.id == id else { return }
+            self?.preparation = .failed(id, "The text field expired. Copy your words before cancelling, then start again.")
+        }
+    }
+
+    func discardPreparation() {
+        guard let preparation else { return }
+        clearPreparation()
+        guard connected else { return }
+        write(Frame(type: "discard", id: preparation.id), timeout: nil)
+    }
+
+    private func clearPreparation() {
+        preparationTimer?.cancel()
+        preparationTimer = nil
+        targetExpiry = nil
+        if preparation != nil { preparation = nil }
+    }
+
+    func target(for request: PhoneRequest) -> RequestTarget? {
+        guard active, connected, !busy else { return nil }
+        if request.source == .shortcut, request.text == braveCommand, !canOpenBraveTab { return nil }
+        let valid = dictation && targetExpiry.map { ContinuousClock.now < $0 } == true
+        return request.target(preparation: valid ? preparation : nil)
+    }
+
+    func send(_ request: PhoneRequest) -> Bool {
+        guard let target = target(for: request) else { return false }
+        let text = String(request.text)
+        let id: UUID
+        let type: String
+        switch target {
+        case .command: id = UUID(); type = "command"
+        case .dictation(let capture): id = capture; type = "dictate"
+        }
+        guard let line = Frame(type: type, id: id, text: text).line else {
             notice = "This request is too long. Shorten it and try again."
             return false
         }
+        if target == .command { discardPreparation() } else { clearPreparation() }
         notice = nil
-        request = text
-        examples = []
-        groups = []
+        stopReading()
+        webReply = false
+        requestTarget = target
+        self.request = request.original
+        discover = nil
         card = nil
         status = "pending"
         result = "Waiting for the Mac…"
@@ -362,7 +481,7 @@ final class Remote: ObservableObject {
                 case .failed, .cancelled:
                     self.disconnected()
                 case .waiting:
-                    self.notice = "Waiting for the Mac. Check that both devices are on the same Wi-Fi."
+                    self.notice = "Waiting for the Mac. \(Self.networkHelp)"
                 default: break
                 }
             }
@@ -379,11 +498,15 @@ final class Remote: ObservableObject {
         if let credential {
             write(Frame(type: "auth", token: credential.token))
         } else if let nonce = peer?.nonce {
+            #if targetEnvironment(simulator)
+            let name = "iPhone Simulator"
+            #else
             let device = UIDevice.current
-            let name = device.name.components(separatedBy: .controlCharacters).joined(separator: " ")
+            let deviceName = device.name.components(separatedBy: .controlCharacters).joined(separator: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            write(Frame(type: "pair", name: name.isEmpty || name.utf8.count > 256 ? device.model : name,
-                        model: Self.model, nonce: nonce))
+            let name = deviceName.isEmpty || deviceName.utf8.count > 256 ? device.model : deviceName
+            #endif
+            write(Frame(type: "pair", name: name, model: Self.model, nonce: nonce))
         }
         receive()
     }
@@ -473,6 +596,8 @@ final class Remote: ObservableObject {
             authenticated(frame)
         case "ready" where paired && !connected:
             authenticated(frame)
+        case "braveTabs" where connected:
+            updateTabs(BraveTabs(status: frame.braveTabs))
         case "icon" where connected && expanded && refreshing:
             if active, !discardRefresh, stagedIcons.count < 8, let pid = frame.pid,
                let data = frame.image, let image = thumbnail(data, size: 96) {
@@ -487,6 +612,8 @@ final class Remote: ObservableObject {
             }
         case "snapshot" where connected && expanded && refreshing:
             receivedSnapshot(frame)
+        case "prepared" where connected:
+            prepared(frame)
         case "result" where connected:
             guard let id = frame.id, id == pendingID, let status = frame.status, let message = frame.message,
                   ["verified", "blocked", "unknown", "pending"].contains(status) else {
@@ -495,10 +622,16 @@ final class Remote: ObservableObject {
             }
             timer?.cancel()
             let kind = status == "verified" ? frame.kind : nil
-            self.status = kind ?? status
+            webReply = kind == "chat" || kind == "chatAloud"
+            self.status = webReply ? "answer" : kind ?? status
+            if kind == "chatAloud", active, intelligence, requestTarget == .command,
+               UIApplication.shared.applicationState == .active {
+                reader = AVSpeechSynthesizer()
+                reader?.speak(AVSpeechUtterance(string: message))
+            }
             result = message
-            examples = kind == "discover" ? frame.examples ?? [] : []
-            groups = kind == "discover" ? frame.groups ?? [] : []
+            discover = kind == "discover"
+                ? Discovery(phrases: frame.examples ?? [], groups: frame.groups ?? [], tabs: braveTabs) : nil
             card = status == "verified" ? frame.card : nil
             // Keep checking through the Mac's five-minute approval and execution deadline.
             if status == "pending" && polls < 310 {
@@ -520,17 +653,41 @@ final class Remote: ObservableObject {
 
     private func authenticated(_ frame: Frame) {
         timer?.cancel()
+        reconnectDelay = 1
         pairingCode = nil
         confirming = false
         expanded = frame.expanded == true
+        apps = frame.apps == true
+        dictation = frame.dictation == true
         intelligence = frame.intelligence == true
         connected = true
         notice = nil
+        // Old Macs reject unknown requests. Only subscribe when advertised.
+        if frame.braveTabs == "checking" {
+            updateTabs(.checking)
+            write(Frame(type: "watchtabs"), timeout: nil)
+        }
         lookup()
         refresh()
     }
 
-    private func write(_ frame: Frame, timeout: Int = 12) {
+    private func updateTabs(_ status: BraveTabs) {
+        if braveTabs != status {
+            braveTabs = status
+            discover?.updateTabs(status)
+        }
+        // The Mac reports every five seconds. A stale connection must not
+        // leave an actionable shortcut, or disturb a pending request's lookup.
+        tabsExpiry?.cancel()
+        tabsExpiry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.braveTabs = .offline
+            self.discover?.updateTabs(.offline)
+        }
+    }
+
+    private func write(_ frame: Frame, timeout: Int? = 12) {
         guard let line = frame.line else {
             fail("Couldn’t prepare the request for the Mac.")
             return
@@ -566,25 +723,26 @@ final class Remote: ObservableObject {
     private func disconnected() {
         if peer?.rejected == true {
             fail("The Mac’s identity changed. Check the Mac before forgetting it and pairing again.")
-        } else if connected {
+        } else if paired && !forgetting {
             close()
-            start()
+            notice = "Reconnecting to your Mac…"
+            scheduleReconnect()
         } else if !paired && confirming {
-            fail("Pairing was interrupted. Check Devices on the Mac before pairing again.")
+            fail("Pairing was interrupted. Check Haste → Settings → iPhone on your Mac before pairing again.")
         } else if !paired {
-            fail("Couldn’t pair. Open pairing in Haste → Settings → Devices on the Mac and try again.")
+            fail("Couldn’t pair. Choose Pair iPhone in Haste → Settings → iPhone on your Mac. \(Self.networkHelp)")
         } else {
-            fail("Couldn’t connect. Check Wi-Fi and make sure sharing is enabled in Haste on the Mac.")
+            fail("Couldn’t connect. \(Self.sharingHelp) \(Self.networkHelp)")
         }
     }
 
     private func fail(_ message: String) {
         if forgetting {
             if paired {
-                removePairing("Forgot this Mac on iPhone. Check Devices on the Mac to finish removing the phone.")
+                removePairing("Forgot this Mac on iPhone. Check Haste → Settings → iPhone on your Mac to finish removing the phone.")
             } else {
                 close()
-                notice = "Couldn’t save this pairing in Keychain. Remove the phone in Devices on the Mac, then pair again."
+                notice = "Couldn’t save this pairing in Keychain. Remove the phone in Haste → Settings → iPhone on your Mac, then pair again."
             }
             return
         }
@@ -596,10 +754,15 @@ final class Remote: ObservableObject {
         refreshTimer?.cancel()
         refreshTimer = nil
         refreshing = false
+        clearPreparation()
         expanded = false
+        apps = false
+        dictation = false
         intelligence = false
-        examples = []
-        groups = []
+        tabsExpiry?.cancel()
+        tabsExpiry = nil
+        braveTabs = .unsupported
+        discover = nil
         card = nil
         discardRefresh = false
         visiblePlayers.removeAll()
@@ -608,6 +771,7 @@ final class Remote: ObservableObject {
 
     private func close() {
         stopSnapshots()
+        stopReading()
         timer?.cancel()
         timer = nil
         connection?.cancel()
@@ -646,7 +810,11 @@ private struct Frame: Codable {
     var message: String?
     var code: String?
     var expanded: Bool?
+    var apps: Bool?
+    var dictation: Bool?
+    var noField: Bool?
     var intelligence: Bool?
+    var braveTabs: String?
     var kind: String?
     var examples: [String]?
     var groups: [String]?

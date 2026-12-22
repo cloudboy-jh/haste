@@ -1,6 +1,4 @@
-//! Dictation is an edit of the original selection, never an agent command.
-//! A Compi composer must expose that same editable selection: the daemon's
-//! prompt, steer and queue operations all send messages, not drafts.
+//! Dictation edits the original editor, never a command or a message submission.
 
 mod format;
 
@@ -18,18 +16,17 @@ static LAST: Recall = Recall(Mutex::new(None));
 struct Recall(Mutex<Option<Arc<str>>>);
 
 impl Recall {
-    fn remember(&self, raw: &str) -> Result<Arc<str>> {
+    fn remember(&self, raw: Arc<str>) -> Result<Arc<str>> {
         if raw.trim().is_empty() {
             return Err(Error::new("No speech to insert"));
         }
-        if !format::valid_text(raw) {
+        if !format::valid_text(&raw) {
             return Err(Error::new(
                 "Dictation contains an invalid control character",
             ));
         }
-        let text = Arc::from(raw);
-        *self.0.lock().unwrap() = Some(Arc::clone(&text));
-        Ok(text)
+        *self.0.lock().unwrap() = Some(Arc::clone(&raw));
+        Ok(raw)
     }
 
     fn last(&self) -> Option<Arc<str>> {
@@ -45,9 +42,8 @@ pub fn clear_last() {
     LAST.clear();
 }
 
-// Store only confirmed dictation, synchronously at final recognition. Neither
-// cancelled edits nor a late polish can overwrite a later clear or utterance.
-pub(crate) fn remember(raw: &str) -> Result<Arc<str>> {
+// Store only confirmed dictation for a permitted target, before polishing.
+pub(crate) fn remember(raw: Arc<str>) -> Result<Arc<str>> {
     LAST.remember(raw)
 }
 
@@ -57,7 +53,7 @@ pub(crate) fn last() -> Option<Arc<str>> {
 
 pub(crate) fn retry(mut error: Error, settings: &Settings) -> Error {
     let retry = format!(
-        "Check the text first. To retry, click in a text box and press {}.",
+        "If the words are missing, click in the field and press {}.",
         crate::hotkey::shortcut_label(&settings.paste_hotkey)
     );
     error.fix = Some(match error.fix {
@@ -69,8 +65,7 @@ pub(crate) fn retry(mut error: Error, settings: &Settings) -> Error {
 
 pub struct Target(Field);
 
-/// `None` means the foreground isn't editable. A protected or excluded target
-/// is an error, not permission to interpret the speech as an agent request.
+/// `None` means the foreground isn't editable. Protected fields are errors.
 pub fn capture(settings: &Settings) -> Result<Option<Target>> {
     native::focused_with(settings).map(|field| field.map(Target))
 }
@@ -84,7 +79,7 @@ impl Target {
         self.0.matches_press(press)
     }
 
-    /// The session keeps the reservation until the worker confirms the edit.
+    /// Only an explicit edit reserves the app, never a speculative field read.
     pub(crate) async fn insert(
         self,
         raw: &str,
@@ -93,6 +88,7 @@ impl Target {
     ) -> Result<String> {
         // The live list can change while recording. Native also validates the
         // exact field, selection and protection status at the point of edit.
+        let reservation = crate::control::reserve(self.pid())?;
         let app = crate::context::process_name_for_pid(self.pid());
         let app = check_destination(app.as_deref(), settings)?;
         let text = if native::terminal(app) {
@@ -108,6 +104,7 @@ impl Target {
             return Err(Error::new("No text left to insert after formatting"));
         }
         tokio::task::spawn_blocking(move || {
+            let _reservation = reservation;
             native::insert(&self.0, &text, &cancel)?;
             Ok(text)
         })
@@ -116,10 +113,15 @@ impl Target {
     }
 }
 
-// Never turn speech into submission, completion or a different command.
+// Neither terminal nor phone dictation may trigger submission or completion.
+pub(crate) fn single_line(raw: &str) -> bool {
+    !raw.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 // A terminal still has to expose a writable field and exact selection.
 fn terminal_text(raw: &str) -> Result<String> {
-    if raw.chars().any(char::is_control) || raw.contains(['\u{2028}', '\u{2029}']) {
+    if !single_line(raw) {
         return Err(Error::new(
             "Terminal dictation must be a single line without tabs",
         ));
@@ -144,13 +146,27 @@ mod tests {
     #[test]
     fn retry_survives_undelivered_speech_but_not_an_explicit_clear() {
         let recall = Recall::default();
-        recall.remember("previous").unwrap();
-        recall.remember("new draft").unwrap();
-        assert!(recall.remember("  ").is_err());
-        assert!(recall.remember("bad\0speech").is_err());
+        recall.remember("previous".into()).unwrap();
+        recall.remember("new draft".into()).unwrap();
+        assert!(recall.remember("  ".into()).is_err());
+        assert!(recall.remember("bad\0speech".into()).is_err());
         assert_eq!(&*recall.last().unwrap(), "new draft");
         recall.clear();
         assert!(recall.last().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retry_names_the_actual_mac_keys_including_custom_bindings() {
+        let mut settings = Settings::default();
+        for (binding, keys) in [
+            ("ctrl+alt+shift+v", "Control+Option+Shift+V"),
+            ("win+shift+p", "Command+Shift+P"),
+        ] {
+            settings.paste_hotkey = binding.into();
+            let error = retry(Error::new("No edit"), &settings);
+            assert!(error.fix.unwrap().contains(keys));
+        }
     }
 
     #[test]

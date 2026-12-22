@@ -30,6 +30,7 @@ impl Phone {
             // closed result channel tells the remote runtime to report unknown.
             _ if attempted => return,
             RunOutcome::Cancelled => Err("The task was declined or cancelled on your Mac.".into()),
+            RunOutcome::Question { .. } => Err("Haste needs more detail. Check your Mac.".into()),
             RunOutcome::Limit { .. } => Err("The task reached a limit on your Mac.".into()),
             _ => Err("Couldn’t complete the task. Check Haste on your Mac.".into()),
         };
@@ -37,8 +38,23 @@ impl Phone {
     }
 }
 
-// Do not even construct AgentRun before the Mac confirms: planning can look
-// up a saved workflow. A withdrawn approval (including steering) fails closed.
+// A single explicit close or quit already needs a target-specific confirmation
+// in dispatch. Don't ask twice. No active-window capture, skills or planner.
+pub(super) fn confirmation_only(text: &str) -> Option<crate::brain::Plan> {
+    use crate::brain::{Direct, Plan};
+    let steps = Direct::plan(text)?;
+    match steps.as_slice() {
+        [Direct::Action("browser_tabs", args)] if args["op"] == "close" => {}
+        [Direct::Action("native_action" | "window_control", args)]
+            if matches!(args["op"].as_str(), Some("close" | "quit"))
+                && args["application"].is_string() => {}
+        _ => return None,
+    }
+    Some(Plan::Steps(steps))
+}
+
+// Broader requests can access desktop context, skills and a planner only
+// after confirmation. A withdrawn approval (including steering) fails closed.
 pub(super) async fn authorize(
     decision: oneshot::Receiver<bool>,
     mut paused: watch::Receiver<bool>,

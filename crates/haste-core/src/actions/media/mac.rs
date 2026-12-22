@@ -33,10 +33,132 @@ struct Running {
     access: Access,
 }
 
+#[derive(Clone, Copy)]
 enum Access {
+    SettingsPage,
     Local,
     Remote,
     Snapshot,
+}
+
+impl Access {
+    // Local dispatch uses the leading category for its control receipt. The
+    // phone and Media settings display the recovery instructions directly.
+    fn failure(self, player: &str, status: isize) -> Error {
+        let error = |kind: &str, message: std::fmt::Arguments<'_>| {
+            if matches!(self, Self::Local) {
+                Error::new(format!("{kind}: {message}"))
+            } else {
+                Error::new(message.to_string())
+            }
+        };
+        match status {
+            -1744 if matches!(self, Self::SettingsPage) => {
+                Error::new("Choose Request access to allow playback controls.")
+            }
+            -1744 => error(
+                "denied",
+                format_args!(
+                    "Choose Request access for {player} in Haste Settings → Media on the Mac."
+                ),
+            ),
+            -1743 => error(
+                "denied",
+                format_args!(
+                    "In Mac System Settings → Privacy & Security → Automation, \
+                     allow Haste to control {player}."
+                ),
+            ),
+            -1742 => error(
+                "denied",
+                format_args!("macOS blocked access to {player}. Check restrictions on Haste."),
+            ),
+            -600 | -609 => error(
+                "unavailable",
+                format_args!("Open {player} on the Mac and wait for it to finish starting."),
+            ),
+            -1712 => error(
+                "timeout",
+                format_args!(
+                    "{player} didn’t respond in time. Check playback before trying again."
+                ),
+            ),
+            -1708 | -1717 => error(
+                "unsupported",
+                format_args!("{player} didn’t recognize this request. Check for an app update."),
+            ),
+            -1713 => error(
+                "unavailable",
+                format_args!("Check {player} on the Mac for a dialog that needs your attention."),
+            ),
+            -1728 | -1730 => error(
+                "unavailable",
+                format_args!("Select a track in {player} on the Mac first."),
+            ),
+            _ => error(
+                "failed",
+                format_args!(
+                    "Check {player} on the Mac. The request failed (Apple event {status})."
+                ),
+            ),
+        }
+    }
+}
+
+// AEDataModel.h uses two-byte packing. The descriptor owns its data handle.
+#[repr(C, packed(2))]
+struct AEDesc {
+    kind: u32,
+    handle: *mut libc::c_void,
+}
+
+#[link(name = "CoreServices", kind = "framework")]
+extern "C" {
+    fn AECreateDesc(
+        kind: u32,
+        data: *const libc::c_void,
+        size: libc::c_long,
+        out: *mut AEDesc,
+    ) -> i16;
+    fn AEDisposeDesc(desc: *mut AEDesc) -> i16;
+    fn AEDeterminePermissionToAutomateTarget(
+        target: *const AEDesc,
+        event_class: u32,
+        event_id: u32,
+        ask: u8,
+    ) -> i32;
+}
+
+/// Check Automation access to a running player without sending an event.
+/// Call off the main thread. Only an explicit request in Media settings may
+/// pass `prompt = true`; the OS may wait for the user to answer.
+pub fn media_access(player: &str, prompt: bool) -> Result<String> {
+    let player = player_named(player.trim(), &Settings::load())?;
+    autoreleasepool(|_| unsafe {
+        let app = Running::require(player, Access::SettingsPage)?;
+        app.validate()?;
+        let mut target = AEDesc {
+            kind: 0,
+            handle: ptr::null_mut(),
+        };
+        let status = AECreateDesc(
+            code(b"kpid"),
+            ptr::addr_of!(app.pid).cast(),
+            std::mem::size_of_val(&app.pid) as libc::c_long,
+            &mut target,
+        );
+        if status != 0 {
+            return Err(app.access.failure(player.label, status.into()));
+        }
+        let wildcard = code(b"****");
+        let status =
+            AEDeterminePermissionToAutomateTarget(&target, wildcard, wildcard, prompt.into());
+        AEDisposeDesc(&mut target);
+        if status != 0 {
+            return Err(app.access.failure(player.label, status as isize));
+        }
+        Ok(format!("{} is connected.", player.label))
+    })
 }
 
 enum Event {
@@ -82,21 +204,31 @@ impl Running {
         }
     }
 
-    unsafe fn send(&self, request: Event) -> Result<*mut AnyObject> {
-        let spotify = self.player.label == "Spotify";
-        let suffix = if spotify {
+    unsafe fn require(player: &'static Player, access: Access) -> Result<Self> {
+        Self::lookup(player, access)?.ok_or_else(|| access.failure(player.label, -600))
+    }
+
+    unsafe fn validate(&self) -> Result<()> {
+        let terminated: bool = msg_send![self.app, isTerminated];
+        if terminated || self.pid <= 0 {
+            return Err(self.access.failure(self.player.label, -600));
+        }
+        let suffix = if self.player.label == "Spotify" {
             "/Spotify.app/Contents/MacOS/Spotify"
         } else {
             "/Music.app/Contents/MacOS/Music"
         };
-        let terminated: bool = msg_send![self.app, isTerminated];
-        if terminated
-            || self.pid <= 0
-            || !crate::platform::macos::executable_path(self.pid as u32)
-                .is_some_and(|p| p.ends_with(suffix))
+        if !crate::platform::macos::executable_path(self.pid as u32)
+            .is_some_and(|p| p.ends_with(suffix))
         {
             return Err(Error::new("Cannot verify the running player."));
         }
+        Ok(())
+    }
+
+    unsafe fn send(&self, request: Event) -> Result<*mut AnyObject> {
+        self.validate()?;
+        let spotify = self.player.label == "Spotify";
         enum Part {
             Property(&'static [u8; 4]),
             FirstArtwork,
@@ -125,8 +257,8 @@ impl Running {
         let descriptor = class!(NSAppleEventDescriptor);
         let address: *mut AnyObject =
             msg_send![descriptor, descriptorWithProcessIdentifier: self.pid];
-        let event: *mut AnyObject = msg_send![descriptor, appleEventWithEventClass: code(class)
-            eventID: code(action) targetDescriptor: address returnID: -1i16 transactionID: 0i32];
+        let event: *mut AnyObject = msg_send![descriptor, appleEventWithEventClass: code(class),
+            eventID: code(action), targetDescriptor: address, returnID: -1i16, transactionID: 0i32];
         let mut object: *mut AnyObject = ptr::null_mut();
         for part in path {
             if object.is_null() {
@@ -153,7 +285,7 @@ impl Running {
                 (b"seld", key),
                 (b"from", object),
             ] {
-                let _: () = msg_send![record, setDescriptor: value forKeyword: code(field)];
+                let _: () = msg_send![record, setDescriptor: value, forKeyword: code(field)];
             }
             object = msg_send![record, coerceToDescriptorType: code(b"obj ")];
             if object.is_null() {
@@ -161,32 +293,39 @@ impl Running {
             }
         }
         if !object.is_null() {
-            let _: () = msg_send![event, setParamDescriptor: object forKeyword: code(b"----")];
+            let _: () = msg_send![event, setParamDescriptor: object, forKeyword: code(b"----")];
         }
-        // kAEWaitReply | kAENeverInteract, without kAECanSwitchLayer.
-        // Remote sends also set kAEDoNotPromptForUserConsent.
-        let (options, timeout) = match self.access {
-            Access::Local => (0x13usize, 3.0f64),
-            Access::Remote => (0x20013, 3.0),
-            Access::Snapshot => (0x20013, 0.25), // At most six reads; never retry.
+        // kAEWaitReply | kAENeverInteract | kAEDoNotPromptForUserConsent.
+        // No command, discovery read or snapshot may prompt or switch layers.
+        const OPTIONS: usize = 0x03 | 0x10 | 0x20000;
+        let timeout = match self.access {
+            Access::Snapshot => 0.25f64,
+            Access::Local | Access::Remote => 3.0,
+            Access::SettingsPage => unreachable!(),
         };
-        let reply: *mut AnyObject = msg_send![event, sendEventWithOptions: options
-            timeout: timeout error: ptr::null_mut::<*mut AnyObject>()];
-        if !reply.is_null() {
-            let error: *mut AnyObject = msg_send![reply, paramDescriptorForKeyword: code(b"errn")];
-            let number: i32 = if error.is_null() {
-                0
-            } else {
-                msg_send![error, int32Value]
-            };
-            if number == 0 {
-                return Ok(reply);
+        let mut error: *mut AnyObject = ptr::null_mut();
+        let reply: *mut AnyObject = msg_send![event, sendEventWithOptions: OPTIONS,
+            timeout: timeout, error: ptr::addr_of_mut!(error)];
+        // Transport errors arrive via NSError; the player can also reject an
+        // event in a valid reply. Never forward untrusted error text.
+        if reply.is_null() {
+            if error.is_null() {
+                return Err(Error::new(format!(
+                    "No reply from {}. Check playback on the Mac.",
+                    self.player.label
+                )));
+            }
+            let status: isize = msg_send![error, code];
+            return Err(self.access.failure(self.player.label, status));
+        }
+        let number: *mut AnyObject = msg_send![reply, paramDescriptorForKeyword: code(b"errn")];
+        if !number.is_null() {
+            let status: i32 = msg_send![number, int32Value];
+            if status != 0 {
+                return Err(self.access.failure(self.player.label, status as isize));
             }
         }
-        Err(Error::new(format!(
-            "Cannot control {}. Check Automation permission.",
-            self.player.label
-        )))
+        Ok(reply)
     }
 
     unsafe fn value(&self, request: Event) -> Result<*mut AnyObject> {
@@ -318,30 +457,48 @@ pub(crate) fn now_playing(
 
 pub(super) fn playback(
     command: Media,
-    target: Option<&Player>,
+    target: Option<&'static Player>,
     settings: &Settings,
 ) -> Result<String> {
     autoreleasepool(|_| unsafe {
-        let running = select(PLAYERS.iter().filter_map(|player| {
-            if target.is_some_and(|p| !ptr::eq(p, player)) || !player.allowed(settings) {
-                return None;
-            }
-            Running::lookup(player, Access::Local)
-                .and_then(|app| {
-                    if let Some(app) = app {
-                        if target.is_some() || app.state()? == State::Playing {
-                            return Ok(Some(app));
+        let running = if let Some(player) = target {
+            // A named, closed player must not fall back to another session.
+            Running::require(player, Access::Local)?
+        } else {
+            select(PLAYERS.iter().filter_map(|player| {
+                if !player.allowed(settings) {
+                    return None;
+                }
+                Running::lookup(player, Access::Local)
+                    .and_then(|app| {
+                        if let Some(app) = app {
+                            if app.state()? == State::Playing {
+                                return Ok(Some(app));
+                            }
                         }
-                    }
-                    Ok(None)
-                })
-                .transpose()
-        }))?;
+                        Ok(None)
+                    })
+                    .transpose()
+            }))?
+        };
         running.send(Event::Control(command))?;
-        Ok(format!(
-            "Playback command sent to {}.",
-            running.player.label
-        ))
+        let label = running.player.label;
+        let (desired, summary) = match command {
+            Media::Play => (State::Playing, "is playing"),
+            Media::Pause => (State::Paused, "is paused"),
+            // A skip can restart the same track. Acknowledge the request
+            // without claiming a track change that we couldn't establish.
+            _ => return Ok(format!("Playback command sent to {label}.")),
+        };
+        verify(
+            || Ok(running.state()? == desired),
+            || {
+                Error::new(format!(
+                    "unverified: Check playback and select a track in {label}."
+                ))
+            },
+        )?;
+        Ok(format!("{label} {summary}."))
     })
 }
 
@@ -445,11 +602,14 @@ pub(super) fn output(command: Media) -> Result<String> {
 }
 
 // State changes can lag the reply. Reobserve only; never repeat a mutation.
-fn verify(mut observed: impl FnMut() -> Result<bool>) -> Result<()> {
+fn verify(
+    mut observed: impl FnMut() -> Result<bool>,
+    failure: impl FnOnce() -> Error,
+) -> Result<()> {
     let start = Instant::now();
     while !observed()? {
         if start.elapsed() >= Duration::from_secs(1) {
-            return Err(Error::new("Could not verify the audio change."));
+            return Err(failure());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -473,22 +633,24 @@ pub(crate) fn verified(
             before_write()?;
             set_output(device, &address, desired)?;
         }
-        verify(|| Ok(read(device, &address)? == desired && default_output()? == device))?;
+        verify(
+            || Ok(read(device, &address)? == desired && default_output()? == device),
+            || Error::new("Could not verify the audio change."),
+        )?;
         return Ok(output_message(command, 0.0));
     }
 
     let player = player_named(target.unwrap_or_default(), settings)?;
     autoreleasepool(|_| unsafe {
-        let running = Running::lookup(player, Access::Remote)?
-            .ok_or_else(|| Error::new(format!("Open {} on the Mac first.", player.label)))?;
+        let running = Running::require(player, Access::Remote)?;
         let current = running.state()?;
         let (desired, summary) = match command {
             Media::Pause => (State::Paused, "is paused"),
             Media::Play => (State::Playing, "is playing"),
-            Media::Next => (State::Playing, "advanced to another track"),
+            Media::Next | Media::Previous => (State::Playing, "changed tracks"),
             _ => return Err(Error::new("Unsupported player command.")),
         };
-        let track = if command == Media::Next {
+        let track = if matches!(command, Media::Next | Media::Previous) {
             if current != State::Playing {
                 return Err(Error::new("Start playback on the Mac before skipping."));
             }
@@ -505,15 +667,18 @@ pub(crate) fn verified(
             }
             before_write()?;
             running.send(Event::Control(command))?;
-            verify(|| {
-                if running.state()? != desired {
-                    return Ok(false);
-                }
-                if let Some(previous) = track {
-                    return Ok(running.track_id()? != previous);
-                }
-                Ok(true)
-            })?;
+            verify(
+                || {
+                    if running.state()? != desired {
+                        return Ok(false);
+                    }
+                    if let Some(previous) = track {
+                        return Ok(running.track_id()? != previous);
+                    }
+                    Ok(true)
+                },
+                || Error::new(format!("Could not verify the change in {}.", player.label)),
+            )?;
         }
         Ok(format!("{} {summary}.", player.label))
     })
@@ -522,6 +687,60 @@ pub(crate) fn verified(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consent_recovery_distinguishes_first_use_from_a_denial() {
+        let ask = Access::SettingsPage.failure("Spotify", -1744);
+        let denied = Access::SettingsPage.failure("Spotify", -1743);
+        assert!(ask.message.contains("Request access"));
+        assert!(!ask.message.contains("Haste Settings"));
+        assert!(Access::Local
+            .failure("Spotify", -1744)
+            .message
+            .contains("Haste Settings → Media"));
+        assert!(denied.message.contains("Privacy & Security → Automation"));
+        assert!(!denied.message.contains("Haste Settings"));
+        assert!(Access::Remote
+            .failure("Apple Music", -1744)
+            .message
+            .contains("Apple Music"));
+    }
+
+    #[test]
+    fn playback_failures_do_not_send_users_to_permissions() {
+        for (status, category) in [
+            (-600, "unavailable"),
+            (-609, "unavailable"),
+            (-1712, "timeout"),
+            (-1708, "unsupported"),
+            (-1728, "unavailable"),
+            (-9999, "failed"),
+        ] {
+            let error = Access::Local.failure("Spotify", status);
+            assert_eq!(crate::control::code(&error.message), category);
+            assert!(error.message.contains("Spotify"));
+            assert!(!error.message.contains("Automation"));
+            assert!(!error.message.contains("Settings"));
+        }
+        assert!(Access::Remote
+            .failure("Spotify", -9999)
+            .message
+            .contains("-9999"));
+    }
+
+    #[test]
+    fn verification_preserves_permission_errors_instead_of_waiting_or_retrying() {
+        let mut reads = 0;
+        let result = verify(
+            || {
+                reads += 1;
+                Err(Access::Local.failure("Spotify", -1743))
+            },
+            || unreachable!(),
+        );
+        assert_eq!(crate::control::code(&result.unwrap_err().message), "denied");
+        assert_eq!(reads, 1);
+    }
 
     #[test]
     fn art_keys_do_not_expose_or_cross_player_track_ids() {

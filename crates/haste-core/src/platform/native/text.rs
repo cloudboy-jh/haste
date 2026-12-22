@@ -46,6 +46,7 @@ pub(super) struct Snapshot {
 impl Snapshot {
     /// EDIT positions count UTF-16 units, not bytes. RichEdit counts a paragraph
     /// break as one unit even when WM_GETTEXT expands it to CRLF.
+    #[cfg(any(windows, test))]
     pub fn native(mut units: Vec<u16>, start: usize, end: usize, rich: bool) -> Result<Self> {
         if rich {
             let mut cr = false;
@@ -59,6 +60,10 @@ impl Snapshot {
             });
         }
         let value = String::from_utf16(&units).map_err(|_| invalid_selection())?;
+        Self::utf16_range(value, start, end)
+    }
+
+    pub(super) fn utf16_range(value: String, start: usize, end: usize) -> Result<Self> {
         let mut utf16 = 0;
         let mut left = None;
         for (pos, ch) in value.char_indices().chain([(value.len(), '\0')]) {
@@ -111,7 +116,9 @@ impl Snapshot {
             focus_handle,
             runtime_id,
             digest: Sha256::digest(self.value.as_bytes()).into(),
-            selection: self.selection.clone(),
+            selection: Some(self.selection.clone()),
+            #[cfg(target_os = "macos")]
+            original: None,
             adjacent: (
                 self.value[..self.selection.start].chars().next_back(),
                 self.value[self.selection.end..].chars().next(),

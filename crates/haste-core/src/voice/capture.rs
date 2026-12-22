@@ -403,7 +403,7 @@ impl Audio {
         if !self.received && elapsed >= FIRST_PACKET {
             return Err(Error::with_fix(
                 format!("Microphone “{}” opened but sent no audio", self.name),
-                "check the device's privacy switch or select another input in Settings → Dictation",
+                "check the device's privacy switch or select another input in Settings → Voice",
             ));
         }
         if self.received && elapsed >= STALE {

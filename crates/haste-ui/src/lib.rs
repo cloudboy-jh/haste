@@ -39,7 +39,7 @@ use haste_core::integrations::cua::CuaClient;
 use haste_core::overlay::{Overlay, PillState, SettingsPage, TaskView};
 use haste_core::safety::DefaultGate;
 use haste_core::session::{self, SessionCommand, SessionControls, SessionDeps};
-use haste_core::storage::{DevArtifacts, HistoryStore, ProviderKind, Settings};
+use haste_core::storage::{DevArtifacts, DictationStore, HistoryStore, ProviderKind, Settings};
 use haste_core::voice::LocalVoiceEngine;
 use rune::{App, AppHandle, AppSpec, OverlayHandle};
 use std::sync::{Arc, Mutex, RwLock};
@@ -282,6 +282,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         pill: pill_handle,
         cursor: cursor_handle,
         history: history_store,
+        dictations: Arc::new(HistoryStore::dictations()),
         voice: Arc::new(voice),
         hotkeys: Arc::new(Mutex::new(None)),
         #[cfg(target_os = "macos")]
@@ -388,6 +389,7 @@ struct Desktop {
     pill: OverlayHandle<PillOverlayState>,
     cursor: OverlayHandle<CursorOverlayState>,
     history: Arc<HistoryStore>,
+    dictations: Arc<DictationStore>,
     voice: Arc<LocalVoiceEngine>,
     hotkeys: Arc<Mutex<Option<Hotkeys>>>,
     #[cfg(target_os = "macos")]
@@ -454,6 +456,7 @@ impl Desktop {
             settings: self.settings.clone(),
             artifacts,
             history: self.history.clone(),
+            dictations: self.dictations.clone(),
         }
     }
 
@@ -495,11 +498,8 @@ impl Desktop {
     fn save(&mut self, next: Settings) -> std::result::Result<(), String> {
         let mut current = self.settings.write().unwrap();
         let rebind = !self.preview
-            && (current.activation_behavior != next.activation_behavior
-                || current.talk_hotkey != next.talk_hotkey
+            && (current.talk_hotkey != next.talk_hotkey
                 || current.kill_hotkey != next.kill_hotkey
-                || current.dictation_hotkey != next.dictation_hotkey
-                || current.agent_hotkey != next.agent_hotkey
                 || current.paste_hotkey != next.paste_hotkey);
         let login = !self.preview
             && std::env::var_os("HASTE_INSTANCE").is_none()
@@ -617,8 +617,10 @@ impl Desktop {
                 let fresh = history.list();
                 let dictations =
                     haste_core::storage::events::recent_dictations(&settings.read().unwrap());
+                let dictated = self.dictations.list();
                 app.update(move |s, _| {
                     s.dictations = dictations;
+                    s.dictated = dictated;
                     if s.selected_history_id.is_none() {
                         s.selected_history_id = fresh.first().map(|e| e.id.clone());
                     }
@@ -635,7 +637,13 @@ impl Desktop {
                 activity,
             ),
             _ if self.preview
-                && !matches!(action, UiAction::DeleteHistory(_) | UiAction::ClearHistory) =>
+                && !matches!(
+                    action,
+                    UiAction::DeleteHistory(_)
+                        | UiAction::ClearHistory
+                        | UiAction::DeleteDictation(_)
+                        | UiAction::ClearDictations
+                ) =>
             {
                 app.update(|s, _| {
                     s.download_progress = None;
@@ -656,6 +664,45 @@ impl Desktop {
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            UiAction::MediaAccess { player, prompt } => {
+                player.check_access(prompt, app.clone(), activity);
+            }
+            #[cfg(target_os = "macos")]
+            UiAction::PasteboardAccess { prompt } => settings::background(
+                app.clone(),
+                activity,
+                move || {
+                    if prompt {
+                        haste_core::clipboard::request_pasteboard_access()
+                    } else {
+                        haste_core::clipboard::pasteboard_allowed()
+                    }
+                },
+                move |s, result| s.finish_pasteboard(prompt, result),
+            ),
+            #[cfg(target_os = "macos")]
+            UiAction::BrowserAutomation { browser, prompt } => {
+                let settings = settings.clone();
+                let target = browser.clone();
+                settings::background(
+                    app.clone(),
+                    activity,
+                    move || {
+                        let permitted = {
+                            let cfg = settings.read().unwrap();
+                            cfg.browser_access && cfg.browser == target && !cfg.is_excluded(&target)
+                        };
+                        if !permitted {
+                            return Err(haste_core::error::Error::new(
+                                "Enable access for a non-excluded browser first.",
+                            ));
+                        }
+                        haste_core::integrations::browser::automation_access(&target, prompt)
+                    },
+                    move |s, result| s.finish_automation(&browser, result),
+                );
+            }
             UiAction::Browser(browser, action) => {
                 let permitted = {
                     let cfg = settings.read().unwrap();
@@ -675,9 +722,10 @@ impl Desktop {
                         BrowserAction::Check => {
                             haste_core::integrations::browser::status(&browser).await
                         }
-                        BrowserAction::Connect => {
-                            haste_core::integrations::browser::connect(&browser).await
-                        }
+                        #[cfg(windows)]
+                        BrowserAction::Connect => haste_core::integrations::browser::connect(&browser)
+                            .await
+                            .map(|_| haste_core::integrations::browser::Status::Debugging),
                         BrowserAction::Pair(id) => {
                             let target = browser.clone();
                             tokio::task::spawn_blocking(move || {
@@ -685,14 +733,23 @@ impl Desktop {
                             })
                             .await
                             .unwrap_or_else(|_| Err(haste_core::error::Error::new("Pairing interrupted")))
-                            .map(|()| "Paired. Reload Haste Tabs in this profile, then refresh the connection.".into())
+                            .map(|()| haste_core::integrations::browser::Status::NeedsAttention(
+                                "Paired. Reload Haste Tabs on the Extensions page, then choose Refresh.",
+                            ))
                         }
                     };
                     app.update(move |s, _| {
                         s.browser_busy = false;
                         if s.settings.browser_access && s.settings.browser == browser {
-                            s.browser_status =
-                                Some((browser, result.unwrap_or_else(|e| e.message)));
+                            s.finish_browser(result);
+                        } else if s.settings.browser_access {
+                            // Access changed browsers while the old check owned the busy flag.
+                            match s.tab {
+                                Tab::Browser => s.check_extension(),
+                                #[cfg(not(target_os = "macos"))]
+                                Tab::Connections => s.check_extension(),
+                                _ => {}
+                            }
                         }
                     });
                 });
@@ -850,8 +907,25 @@ impl Desktop {
                     s.selected_history_id = s.history.first().map(|e| e.id.clone());
                 });
             }
-            UiAction::ClearHistory => {
+            UiAction::DeleteDictation(id) => {
+                let result = self.dictations.delete(&id);
+                let dictated = self.dictations.list();
+                app.update(move |s, _| {
+                    s.dictated = dictated;
+                    if let Err(e) = result {
+                        s.notice = Some(e.message);
+                    }
+                });
+            }
+            UiAction::ClearDictations => {
                 haste_core::dictation::clear_last();
+                let result = self.dictations.clear();
+                app.update(move |s, _| match result {
+                    Ok(()) => s.dictated.clear(),
+                    Err(e) => s.notice = Some(e.message),
+                });
+            }
+            UiAction::ClearHistory => {
                 if let Err(e) = history.clear() {
                     app.update(move |s, _| s.notice = Some(e.message));
                     return;

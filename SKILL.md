@@ -38,7 +38,7 @@ haste context [--json]         # inspect active foreground window
 
 - Linked worktrees share the dev ChatGPT sign-in and sign-out. OpenRouter, settings and history remain per checkout. The installed app signs in separately.
 - First run offers local voice setup before optional accounts. Check connection status in Intelligence, not in the browser return page. Never echo authorization codes or provider errors into HTML.
-- Command first skips editor inspection. Verify dictation targets separately. “Hi”, “Testing” and “What can you do?” work without a provider.
+- Use one talk shortcut. Speak to type in an editable field or give commands and ask questions elsewhere. Start with “Haste” to give a command anywhere. Optional “Dictate” requires a verified original field. “Hi”, “Testing” and “What can you do?” work without a provider.
 - For pill changes, inspect idle, hover, menu and listening snapshots. Check that dragging does not open the menu, speech interrupts it and reduced motion skips the handoff.
 - Every CLI command supports `--json`; failures print `error:` / `fix:` to stderr and exit 1.
 - Never wire Haste to foreground/real input (`SendInput`, `SetForegroundWindow`, foreground Cua).

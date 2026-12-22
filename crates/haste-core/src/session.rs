@@ -3,6 +3,8 @@
 //! automatic History, including interrupted tasks.
 
 mod answers;
+#[cfg(target_os = "macos")]
+pub(crate) mod chat;
 mod conversation;
 mod mic;
 mod mic_test;
@@ -25,7 +27,9 @@ use crate::hotkey::{HotkeyEvent, Talk};
 use crate::overlay::{Overlay, PillState};
 use crate::safety::SafetyGate;
 use crate::sound::Cue;
-use crate::storage::{now_unix_ms, DevArtifacts, HistoryEntry, HistoryStore, Settings};
+use crate::storage::{
+    now_unix_ms, DevArtifacts, DictationEntry, DictationStore, HistoryEntry, HistoryStore, Settings,
+};
 use crate::voice::{MicrophoneMode, StopOutcome, VoiceEngine, VoiceUpdate};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -35,6 +39,26 @@ use tokio_util::sync::CancellationToken;
 /// Grace after key-up before a tap is sent; a second press inside it locks
 /// recording on (double-tap).
 pub const GRACE_MS: u64 = crate::hotkey::DOUBLE_TAP_MS;
+
+fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let text = text.trim();
+    if !text.get(..word.len())?.eq_ignore_ascii_case(word) {
+        return None;
+    }
+    let rest = &text[word.len()..];
+    let separator = |c: char| c.is_whitespace() || ",.:;!?".contains(c);
+    (rest.is_empty() || rest.starts_with(separator)).then(|| rest.trim_start_matches(separator))
+}
+
+fn addressed(text: &str) -> Option<&str> {
+    after_word(text, "haste").filter(|body| !body.is_empty())
+}
+
+/// Reserve explicit dictation before any conversation or command parsing.
+/// An empty payload must never reach a provider.
+pub(crate) fn dictated(text: &str) -> Option<&str> {
+    after_word(addressed(text).unwrap_or(text), "dictate")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -313,6 +337,7 @@ pub struct SessionDeps {
     pub settings: Arc<RwLock<Settings>>,
     pub artifacts: Arc<Mutex<DevArtifacts>>,
     pub history: Arc<HistoryStore>,
+    pub dictations: Arc<DictationStore>,
 }
 
 impl SessionDeps {
@@ -323,8 +348,9 @@ impl SessionDeps {
     }
 }
 
-// Only these fixed descriptions may reach History. Provider errors (including
-// their fixes) can contain device names, paths, or details about an editor.
+// Voice problems appear in the pill and never in the task history.
+// Only the fixed summaries may be logged. Provider errors (including their
+// fixes) can contain device names, paths, or details about an editor.
 #[derive(Debug)]
 enum Failure {
     Activation(Error),
@@ -338,6 +364,18 @@ enum Failure {
 }
 
 impl Failure {
+    fn delivery_summary(error: &Error) -> &'static str {
+        #[cfg(target_os = "macos")]
+        if error.message == crate::clipboard::UNREAD {
+            return "The app didn't request the text. Check the text box before trying again.";
+        }
+        if crate::control::code(&error.message) == "uncertain" {
+            "Couldn't verify the edit. Check the text box before trying again."
+        } else {
+            "Couldn't insert text. Check the text box and try again."
+        }
+    }
+
     fn summary(&self) -> &'static str {
         match self {
             Self::Activation(_) => {
@@ -347,31 +385,13 @@ impl Failure {
             Self::Access(_) => {
                 "Routing failed. Unlock your desktop and try again in an allowed app."
             }
-            Self::Field(_) => {
-                "Routing failed. Choose a plain text box or use the command shortcut."
-            }
-            Self::Delivery(_) => "Dictation not confirmed. Check the text before using Paste Last.",
+            Self::Field(_) => "Click in a writable text box and speak again.",
+            Self::Delivery(e) => Self::delivery_summary(e),
             Self::NothingToPaste => "Nothing to paste. Dictate some text first.",
             Self::TaskLimit => "Task limit reached. Finish or stop a task first.",
             Self::ReplyChanged => {
                 "The task or approval changed. Select the task again to give directions."
             }
-        }
-    }
-
-    fn entry(&self, elapsed: Duration) -> HistoryEntry {
-        HistoryEntry {
-            id: HistoryEntry::new_id(),
-            timestamp_unix_ms: now_unix_ms(),
-            transcript: String::new(),
-            target_window: String::new(),
-            model: String::new(),
-            status: "error".into(),
-            summary: self.summary().into(),
-            duration_ms: elapsed.as_millis() as u64,
-            first_action_ms: None,
-            steps: Vec::new(),
-            artifacts: DevArtifacts::default(),
         }
     }
 
@@ -381,6 +401,10 @@ impl Failure {
             Self::Access(mut e) => {
                 e.fix
                     .get_or_insert_with(|| "Try again in an allowed app.".into());
+                e
+            }
+            Self::Delivery(mut e) if crate::control::code(&e.message) == "uncertain" => {
+                e.message = Self::delivery_summary(&e).into();
                 e
             }
             Self::Field(e) | Self::Delivery(e) => e,
@@ -516,7 +540,8 @@ pub async fn run(
             (run, event) = session.tasks.next(&session.deps) => {
                 if !session.mic.owns_pill() {
                     let cue = match &event {
-                        RunEvent::NeedsApproval { .. } => Cue::Approval,
+                        RunEvent::NeedsApproval { .. }
+                        | RunEvent::Finished { outcome: RunOutcome::Question { .. }, .. } => Cue::Approval,
                         RunEvent::Finished { outcome: RunOutcome::Done { .. }, .. } => Cue::Complete,
                         RunEvent::Finished { outcome: RunOutcome::Cancelled, .. } => Cue::Cancelled,
                         RunEvent::Finished { .. } => Cue::Error,
@@ -609,12 +634,15 @@ impl Session {
                 if self.mic.busy() || self.answers.busy() {
                     return;
                 }
+                if let Some(body) = dictated(phrase) {
+                    return self.dictate_now(body);
+                }
                 let now = Instant::now();
                 let origin =
                     context::capture_allowed(&self.deps.settings.read().unwrap().excluded_apps);
                 match origin {
                     Ok(context) => self.start(phrase.into(), context, now, None),
-                    Err(error) => self.error(Failure::Access(error), now),
+                    Err(error) => self.error(Failure::Access(error)),
                 }
             }
             SessionCommand::SimulateUtterance(text) => {
@@ -622,8 +650,11 @@ impl Session {
                     return;
                 }
                 self.interrupt_answer();
+                if let Some(body) = dictated(&text) {
+                    return self.dictate_now(body);
+                }
                 if let Some(reply) = self.tasks.take_reply() {
-                    self.direct(reply, text, Instant::now());
+                    self.direct(reply, text);
                 } else {
                     let context = context::capture_filtered(
                         &self.deps.settings.read().unwrap().excluded_apps,
@@ -662,14 +693,14 @@ impl Session {
                 self.cue(Cue::Accepted);
                 self.refresh(None);
             }
-            Err(error) => self.error(error, sent_at),
+            Err(error) => self.error(error),
         }
     }
 
-    fn direct(&mut self, reply: tasks::Reply, text: String, sent_at: Instant) {
+    fn direct(&mut self, reply: tasks::Reply, text: String) {
         match self.tasks.direct(reply, text) {
             Ok(()) => self.refresh(None),
-            Err(error) => self.error(error, sent_at),
+            Err(error) => self.error(error),
         }
     }
 
@@ -688,17 +719,16 @@ impl Session {
             .set(selected.or(terminal).unwrap_or(PillState::Idle));
     }
 
-    fn error(&mut self, failure: Failure, started_at: Instant) {
-        let entry = failure.entry(started_at.elapsed());
+    fn error(&mut self, failure: Failure) {
+        if std::env::var_os("HASTE_DEV_RUNNER").is_some() {
+            eprintln!("Haste: {}", failure.summary());
+        }
         if !self.mic.owns_pill() {
             self.cue(Cue::Error);
             self.notice = Some(Instant::now() + Duration::from_secs(3));
             self.deps.overlay.set(PillState::Error {
                 message: failure.message(),
             });
-        }
-        if self.deps.append_history(&entry).is_err() {
-            eprintln!("Haste: could not save voice failure history");
         }
     }
 

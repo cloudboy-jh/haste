@@ -665,13 +665,13 @@ fn listen(
 mod tests {
     use super::*;
     use crate::hotkey::{configured, parse_chord};
-    use crate::storage::{ActivationBehavior, Settings};
+    use crate::storage::Settings;
     use HotkeyEvent::*;
 
     fn pair(talk: &str, kill: &str) -> Bindings {
         vec![
             (
-                Role::Voice(Talk::Smart),
+                Role::Voice(Talk::Agent),
                 MacKey::from_chord(&parse_chord(talk).unwrap()).unwrap(),
             ),
             (
@@ -718,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn rebind_changes_both_taps_and_discards_the_old_provisional_press() {
+    fn rebind_moves_voice_and_discards_the_old_provisional_press() {
         let (mut kb, mut rx, shared) = listener();
         let mut settings = Settings::default();
         rebind(&shared, &settings);
@@ -732,7 +732,7 @@ mod tests {
             drain(&mut rx),
             [SoloDown(Talk::Agent), Up(Talk::Agent), SoloDown(Talk::Agent)]
         );
-        settings.activation_behavior = ActivationBehavior::Smart;
+        settings.talk_hotkey = "rightctrl".into();
         rebind(&shared, &settings);
         kb.input(12, alt, 0, 210, false, &shared);
         kb.input(12, alt, FLAG_ALT, 300, false, &shared);
@@ -741,33 +741,27 @@ mod tests {
         kb.input(12, KEYCODE_RIGHT_CONTROL, 0, 410, false, &shared);
         assert_eq!(
             drain(&mut rx),
-            [
-                Discard(Talk::Agent),
-                SoloDown(Talk::Smart),
-                Up(Talk::Smart),
-                SoloDown(Talk::Dictation),
-                Up(Talk::Dictation),
-            ]
+            [Discard(Talk::Agent), SoloDown(Talk::Agent), Up(Talk::Agent)]
         );
     }
 
     #[test]
-    fn releasing_a_second_command_key_does_not_end_the_first_hold() {
+    fn old_voice_keys_pass_through_after_rebinding() {
         let (mut kb, mut rx, shared) = listener();
-        let settings = Settings {
-            talk_hotkey: "f8".into(),
-            agent_hotkey: "f9".into(),
-            ..Settings::default()
-        };
+        let settings: Settings = serde_json::from_str(
+            r#"{"talk_hotkey":"f8","agent_hotkey":"f9","dictation_hotkey":"rightctrl"}"#,
+        )
+        .unwrap();
         rebind(&shared, &settings);
-        let first = keycode_for_token("f8").unwrap();
-        let second = keycode_for_token("f9").unwrap();
-        kb.input(10, first, 0, 10, false, &shared);
-        kb.input(10, second, 0, 20, false, &shared);
-        kb.input(11, second, 0, 30, false, &shared);
-        assert_eq!(drain(&mut rx), [Down(Talk::Agent)]);
-        kb.input(11, first, 0, 40, false, &shared);
-        assert_eq!(drain(&mut rx), [Up(Talk::Agent)]);
+        let talk = keycode_for_token("f8").unwrap();
+        let old = keycode_for_token("f9").unwrap();
+        assert!(!kb.input(10, old, 0, 10, false, &shared));
+        assert!(!kb.input(11, old, 0, 20, false, &shared));
+        kb.input(12, KEYCODE_RIGHT_CONTROL, FLAG_CTRL, 30, false, &shared);
+        kb.input(12, KEYCODE_RIGHT_CONTROL, 0, 40, false, &shared);
+        assert!(kb.input(10, talk, 0, 50, false, &shared));
+        assert!(kb.input(11, talk, 0, 60, false, &shared));
+        assert_eq!(drain(&mut rx), [Down(Talk::Agent), Up(Talk::Agent)]);
     }
 
     #[test]

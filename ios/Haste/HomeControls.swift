@@ -2,8 +2,6 @@ import SwiftUI
 
 struct DeviceHeader<Actions: View>: View {
     @EnvironmentObject private var remote: Remote
-    @State private var confirmingForget = false
-    @State private var showingSettings = false
     @Binding var reviewBeforeSending: Bool
     @ViewBuilder let actions: () -> Actions
 
@@ -37,30 +35,25 @@ struct DeviceHeader<Actions: View>: View {
                             .accessibilityIdentifier("reconnect")
                     }
                     actions()
-                    Menu {
-                        Button("Voice & Access", systemImage: "slider.horizontal.3") { showingSettings = true }
-                            .accessibilityIdentifier("voiceSettings")
-                        Divider()
-                        Button("Forget Mac", systemImage: "trash", role: .destructive) { confirmingForget = true }
-                            .accessibilityIdentifier("forget")
-                    } label: {
-                        Label("Manage Mac", systemImage: "ellipsis")
-                    }
-                    .accessibilityIdentifier("deviceMenu")
-                    .confirmationDialog("Forget \(remote.computer ?? "this Mac")?", isPresented: $confirmingForget,
-                                        titleVisibility: .visible) {
-                        Button("Forget Mac", role: .destructive) { remote.forget() }
-                    } message: {
-                        Text(remote.connected ? "You’ll need to pair again to use this Mac." :
-                                "Also remove this iPhone in Haste → Settings → Devices on your Mac.")
-                    }
+                    SettingsButton(reviewBeforeSending: $reviewBeforeSending)
                 }
                 .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large)
             }
         }
-        .sheet(isPresented: $showingSettings) {
-            VoiceSettings(reviewBeforeSending: $reviewBeforeSending)
-        }
+    }
+}
+
+struct SettingsButton: View {
+    @Binding var reviewBeforeSending: Bool
+    @State private var showingSettings = false
+
+    var body: some View {
+        Button("Settings", systemImage: "gearshape") { showingSettings = true }
+            .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large)
+            .accessibilityIdentifier("voiceSettings")
+            .sheet(isPresented: $showingSettings) {
+                VoiceSettings(reviewBeforeSending: $reviewBeforeSending)
+            }
     }
 }
 
@@ -68,6 +61,7 @@ private struct VoiceSettings: View {
     @EnvironmentObject private var remote: Remote
     @Environment(\.dismiss) private var dismiss
     @Binding var reviewBeforeSending: Bool
+    @State private var confirmingForget = false
 
     var body: some View {
         NavigationStack {
@@ -82,7 +76,7 @@ private struct VoiceSettings: View {
                         Text(reviewBeforeSending
                              ? "Check your words and tap Send after speaking."
                              : "Hold and release to send, or tap to start and tap again to send. Slide up to cancel.")
-                        Text("Typing, shortcuts and edits always open for review. Audio stays on this iPhone.")
+                        Text("This applies to spoken commands and dictation. Typing and edits wait for Send. Shortcuts and suggestions run when tapped. Audio stays on this iPhone.")
                     }
                 }
 
@@ -90,30 +84,79 @@ private struct VoiceSettings: View {
                     if remote.connected {
                         LabeledContent("Remote controls", value: remote.expanded ? "On" : "Off")
                             .accessibilityIdentifier("remoteAccess")
+                        LabeledContent("App control", value: remote.apps ? "On" : "Off")
+                            .accessibilityIdentifier("appsAccess")
+                        LabeledContent("Dictation", value: remote.dictation ? "On" : "Off")
+                            .accessibilityIdentifier("dictationAccess")
                         LabeledContent("Desktop intelligence", value: remote.intelligence ? "On" : "Off")
                             .accessibilityIdentifier("intelligenceAccess")
+                    } else if remote.paired {
+                        Label("Disconnected", systemImage: "wifi.slash")
                     } else {
-                        Label("Reconnect to check access", systemImage: "wifi.slash")
+                        Label("No Mac paired", systemImage: "laptopcomputer")
                     }
                 } header: {
                     Text("Mac access")
                 } footer: {
-                    Text("Change access for this iPhone in Haste → Settings → Devices on your Mac.")
+                    if remote.connected {
+                        Text("On your Mac, open Haste → Settings → iPhone to change access.")
+                    } else if remote.paired {
+                        Text(Remote.sharingHelp)
+                    } else {
+                        Text("On your Mac, open Haste → Settings → iPhone to get started.")
+                    }
+                }
+
+                if remote.connected {
+                    Section {
+                        LabeledContent("Brave background tabs", value: remote.braveTabs.label)
+                            .accessibilityIdentifier("braveTabsStatus")
+                    } header: {
+                        Text("Browser")
+                    } footer: {
+                        Text(remote.braveTabs.help)
+                            .accessibilityIdentifier("braveTabsHelp")
+                    }
                 }
 
                 Section("What you can ask") {
-                    Label("Pairing includes greetings, microphone checks, Discover and requesting a new Brave tab.",
+                    Label("Pairing includes greetings, microphone checks and Discover.",
                           systemImage: "waveform")
-                    Label("With Remote controls, see app icons, windows, displays and tasks. Open a player to see the track and control playback. Spotify covers load from Spotify.",
+                    Label("With Remote controls, see apps, displays and tasks. Arrange windows and control playback. For player access, open Haste → Settings → Media on your Mac. Spotify covers load from Spotify.",
                           systemImage: "macwindow")
-                    Label("Desktop intelligence lets you ask questions and start desktop tasks. Review sensitive actions on your Mac.",
+                    Label("App control lets you open, show or minimize an app by name. Open and Show bring the app to the front.",
+                          systemImage: "square.grid.2x2")
+                    Label("With Dictation on, speech goes into the selected Mac text field. Keep it selected and send within three minutes. Outside a field, speak normally to ask or give commands. Start with “Haste” to do that anywhere.",
+                          systemImage: "waveform")
+                    Label("Typed requests stay commands or questions. Say or type “Dictate” first to require a text field, even for words that start with “Haste”.",
+                          systemImage: "text.alignleft")
+                    Label("Desktop intelligence answers questions and starts tasks. Review sensitive actions, including closing or quitting apps, on your Mac.",
                           systemImage: "sparkles")
+                    Label("With Desktop intelligence, ask Grok or ChatGPT in an open tab. Connect your browser in Haste → Settings → Browser on your Mac and allow JavaScript from Apple Events. Neither chat nor dictation needs Haste Tabs.",
+                          systemImage: "globe")
                     Label("For answers, set up a provider in Haste on your Mac. Questions use recent conversation, not your desktop.",
                           systemImage: "lock")
                 }
                 .font(.subheadline)
+
+                if remote.paired {
+                    Section {
+                        Button("Forget Mac", systemImage: "trash", role: .destructive) { confirmingForget = true }
+                            .accessibilityIdentifier("forget")
+                            .confirmationDialog("Forget \(remote.computer ?? "this Mac")?", isPresented: $confirmingForget,
+                                                titleVisibility: .visible) {
+                                Button("Forget Mac", role: .destructive) {
+                                    dismiss()
+                                    remote.forget()
+                                }
+                            } message: {
+                                Text(remote.connected ? "You’ll need to pair again to use this Mac." :
+                                     "Also remove this iPhone in Haste → Settings → iPhone on your Mac.")
+                            }
+                    }
+                }
             }
-            .navigationTitle("Voice & Access")
+            .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 Button("Done") { dismiss() }.accessibilityIdentifier("doneVoiceSettings")
@@ -189,41 +232,43 @@ struct Shortcuts: View {
     @EnvironmentObject private var remote: Remote
     @Environment(\.dynamicTypeSize) private var typeSize
     let wide: Bool
-    let compose: (String) -> Void
+    let runCommand: (String) -> Void
 
     var body: some View {
         Group {
-            Button { compose(braveCommand) } label: {
-                if typeSize > .large {
-                    Image(systemName: "plus.rectangle.on.rectangle")
-                } else {
-                    Label("Brave tab", systemImage: "plus.rectangle.on.rectangle")
-                        .lineLimit(1).minimumScaleFactor(0.75)
+            if remote.canOpenBraveTab {
+                Button { runCommand(braveCommand) } label: {
+                    if typeSize > .large {
+                        Image(systemName: "plus.rectangle.on.rectangle")
+                    } else {
+                        Label("Brave tab", systemImage: "plus.rectangle.on.rectangle")
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                    }
                 }
+                .accessibilityLabel("New Brave tab")
+                .accessibilityIdentifier("shortcut-brave")
             }
-            .accessibilityLabel("New Brave tab")
-            .accessibilityIdentifier("shortcut-brave")
             if remote.expanded {
                 if wide && typeSize <= .large { listApps }
                 speakerButtons
                 moreCommands
             }
         }
-        .disabled(!remote.connected)
+        .disabled(!remote.connected || remote.busy)
     }
 
     private var speakerButtons: some View {
         Group {
-            Button("Mute speakers", systemImage: "speaker.slash.fill") { compose("Mute speakers") }
+            Button("Mute speakers", systemImage: "speaker.slash.fill") { runCommand("Mute speakers") }
                 .accessibilityIdentifier("shortcut-mute")
-            Button("Unmute speakers", systemImage: "speaker.wave.2.fill") { compose("Unmute speakers") }
+            Button("Unmute speakers", systemImage: "speaker.wave.2.fill") { runCommand("Unmute speakers") }
                 .accessibilityIdentifier("shortcut-unmute")
         }
         .labelStyle(.iconOnly).buttonBorderShape(.circle)
     }
 
     private var listApps: some View {
-        Button("List apps", systemImage: "square.grid.2x2") { compose("List apps") }
+        Button("List apps", systemImage: "square.grid.2x2") { runCommand("List apps") }
             .lineLimit(1).minimumScaleFactor(0.7)
             .accessibilityIdentifier("shortcut-apps")
     }
@@ -231,9 +276,15 @@ struct Shortcuts: View {
     private var moreCommands: some View {
         Menu {
             if !wide || typeSize > .large { listApps }
-            Button("How many displays?", systemImage: "display") { compose("How many displays?") }
-            Button("What’s playing?", systemImage: "music.note") { compose("What’s playing?") }
+            Button("How many displays?", systemImage: "display") { runCommand("How many displays?") }
+            Button("What’s playing?", systemImage: "music.note") { runCommand("What’s playing?") }
             if let snapshot = remote.snapshot, remote.snapshotError == nil {
+                if !snapshot.truncated, let front = snapshot.appGroups.first(where: { $0.app.frontmost }),
+                   front.instances == 1, front.windows.count == 1 {
+                    Menu("Arrange \(front.app.name)", systemImage: "macwindow") {
+                        LayoutCommands(app: front.app.name, runCommand: runCommand)
+                    }
+                }
                 if snapshot.apps.contains(where: { $0.name == "Spotify" }) { playback("Spotify") }
                 if snapshot.apps.contains(where: { $0.name == "Music" || $0.name == "Apple Music" }) {
                     playback("Apple Music")
@@ -248,9 +299,9 @@ struct Shortcuts: View {
 
     private func playback(_ player: String) -> some View {
         Section(player) {
-            Button("Pause", systemImage: "pause.fill") { compose("Pause \(player)") }
-            Button("Resume", systemImage: "play.fill") { compose("Resume \(player)") }
-            Button("Next track", systemImage: "forward.end.fill") { compose("Next track in \(player)") }
+            Button("Pause", systemImage: "pause.fill") { runCommand("Pause \(player)") }
+            Button("Resume", systemImage: "play.fill") { runCommand("Resume \(player)") }
+            Button("Next track", systemImage: "forward.end.fill") { runCommand("Next track in \(player)") }
         }
     }
 }

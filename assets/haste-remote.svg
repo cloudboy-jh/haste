@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1000" height="440" viewBox="0 0 1000 440" role="img" aria-labelledby="title desc">
   <title id="title">One Mac, two ways to speak to Haste</title>
-  <desc id="desc">On an unfolded iPhone Duo, Haste Remote transcribes “Split Calendar left”. The paired Mac shows the result: Calendar fills the left half and the editor on the right still has the cursor.</desc>
+  <desc id="desc">On an unfolded iPhone Duo, Haste Remote transcribes “Haste, split Calendar left”. The paired Mac shows the result: Calendar fills the left half and the editor on the right still has the cursor.</desc>
   <defs>
     <style>
       text { font-family: 'Helvetica Neue', Arial, sans-serif; fill: #f7f7ff; font-size: 16px }
@@ -85,7 +85,7 @@
       <circle r="3"/>
     </g>
   </g>
-  <text x="808" y="218" class="mid bold" style="font-size:23px">Split Calendar left</text>
+  <text x="808" y="218" class="mid bold" style="font-size:18px">Haste, split Calendar left</text>
   <rect x="691" y="239" width="234" height="66" rx="33" fill="#050508" stroke="url(#foil)" stroke-width="2"/>
   <use xlink:href="#hare" transform="translate(707 251) scale(1.16)"/>
   <g transform="translate(766 272)" stroke-width="3.3" stroke-linecap="round">

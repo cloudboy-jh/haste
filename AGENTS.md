@@ -24,7 +24,7 @@ Rust workspace (`crates/haste-core`, `crates/haste-ui`, `crates/haste-cli`, `too
 - stdout: summary line or `--json` payload. stderr: `error:` then `fix:`. Exit 0 ok, 1 otherwise.
 - Never take the user's real mouse, keyboard, or window focus. Background tools only; excluded apps (password managers, etc.) are denied even for reads.
 - Voice audio never leaves the machine; silence/empty speech is a clean no-op.
-- Command first skips editor inspection. Dictation verifies the focused field. Local greetings, microphone checks and Discover need no sign-in. General questions get no desktop context or tools.
+- One talk shortcut. Speech types in the original editable field and runs commands or asks questions elsewhere. Leading “Haste” requests a command anywhere; “Dictate” forces insertion only. Never route failed dictation to the agent. Local greetings, microphone checks and Discover need no sign-in. General questions get no desktop context or tools.
 - Always show keeps the idle hare visible. Hover reveals direction; click opens Settings and Auto-hide. Drag only moves the pill. Recording never waits for animation or opens a listening panel.
 - Sign in with ChatGPT calls public `POST https://api.openai.com/v1/responses` (`store: false`, `stream: true`, `instructions`, no `role: "system"`, no `max_output_tokens`, `GET /v1/models`), never `chatgpt.com/backend-api`.
 

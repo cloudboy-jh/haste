@@ -6,14 +6,14 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::time::Instant;
 
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod registration;
 #[cfg(windows)]
 mod security;
 #[cfg(windows)]
 mod windows;
-#[cfg(target_os = "macos")]
-mod macos;
 
 const PROTOCOL: u32 = 2;
 
@@ -36,7 +36,9 @@ pub fn install(id: &str, browser: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     return macos::install(id, browser);
     #[cfg(not(any(windows, target_os = "macos")))]
-    Err(Error::new("the Haste tab bridge is not available on this platform"))
+    Err(Error::new(
+        "the Haste tab bridge is not available on this platform",
+    ))
 }
 
 /// Called before command-line parsing. Standard output is exclusively Chromium's
@@ -47,7 +49,9 @@ pub fn host() -> Result<()> {
     #[cfg(target_os = "macos")]
     return macos::host();
     #[cfg(not(any(windows, target_os = "macos")))]
-    Err(Error::new("the Haste tab bridge is not available on this platform"))
+    Err(Error::new(
+        "the Haste tab bridge is not available on this platform",
+    ))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -198,10 +202,10 @@ async fn exchange(_: &str, _: &[u8]) -> Result<Vec<u8>> {
         "unavailable: the Haste tab bridge is not available on this platform",
     ))
 }
-#[cfg(windows)]
-use windows::exchange;
 #[cfg(target_os = "macos")]
 use macos::exchange;
+#[cfg(windows)]
+use windows::exchange;
 
 #[cfg(windows)]
 fn paired_id(browser: &str) -> Result<Option<String>> {
@@ -255,7 +259,7 @@ fn verified_status(bytes: &[u8], id: &str, browser: &str, extension: &str) -> bo
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-pub(super) async fn status(browser: &str) -> &'static str {
+pub(crate) async fn status(browser: &str) -> &'static str {
     let extension = match paired_id(browser) {
         Ok(Some(id)) => id,
         Ok(None) => return "not paired",
@@ -303,7 +307,9 @@ fn blank_result(bytes: &[u8], id: &str, args: &Value) -> BlankResult {
         ("ambiguous", 0) => BlankResult::Blocked("Keep just one visible Brave window open.".into()),
         ("not_found", 0) => BlankResult::Blocked("Open a normal Brave window first.".into()),
         ("invalid", 0) => BlankResult::Blocked("Update and reload Haste Tabs in Brave.".into()),
-        ("blocked" | "stale", 0) => BlankResult::Blocked("Cannot safely target this Brave window.".into()),
+        ("blocked" | "stale", 0) => {
+            BlankResult::Blocked("Cannot safely target this Brave window.".into())
+        }
         _ => BlankResult::Unknown,
     }
 }
@@ -433,14 +439,20 @@ mod tests {
     #[test]
     fn remote_blank_requires_correlated_tab_and_window_evidence() {
         let args = json!({"browser":"brave", "op":"remote_blank", "count":1});
-        let classify = |reply: &Value| blank_result(&serde_json::to_vec(reply).unwrap(), "current", &args);
+        let classify =
+            |reply: &Value| blank_result(&serde_json::to_vec(reply).unwrap(), "current", &args);
         let reply = json!({"id":"current", "code":"ok", "requested":1,
             "completed":1, "ids":[42], "window_id":7});
         assert!(matches!(classify(&reply), BlankResult::Verified));
         for (key, invalid) in [
-            ("id", json!("old")), ("window_id", Value::Null), ("window_id", json!(0)),
-            ("ids", json!([])), ("ids", json!([42, 43])), ("ids", json!([0])),
-            ("code", json!("unverified")), ("completed", json!(0)),
+            ("id", json!("old")),
+            ("window_id", Value::Null),
+            ("window_id", json!(0)),
+            ("ids", json!([])),
+            ("ids", json!([42, 43])),
+            ("ids", json!([0])),
+            ("code", json!("unverified")),
+            ("completed", json!(0)),
         ] {
             let mut bad = reply.clone();
             bad[key] = invalid;

@@ -3,7 +3,7 @@
 //! release: it may still become part of a native Windows shortcut.
 
 use crate::error::{Error, Result};
-use crate::storage::{ActivationBehavior, Settings};
+use crate::storage::Settings;
 use serde::Serialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
@@ -37,8 +37,37 @@ pub fn solo_label(key: &str) -> Option<&'static str> {
     }
 }
 
-pub fn shortcut_label(key: &str) -> &str {
-    solo_label(key).unwrap_or(key)
+pub fn shortcut_label(key: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(label) = solo_label(key) {
+        return label.into();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut label = String::with_capacity(key.len() + 8);
+        for token in key.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+            if !label.is_empty() {
+                label.push('+');
+            }
+            let start = label.len();
+            label.push_str(token);
+            label[start..].make_ascii_lowercase();
+            let name = match &label[start..] {
+                "ctrl" | "control" => "Control",
+                "alt" | "option" => "Option",
+                "shift" => "Shift",
+                "cmd" | "command" | "win" | "meta" | "super" => "Command",
+                _ => {
+                    label[start..].make_ascii_uppercase();
+                    continue;
+                }
+            };
+            label.truncate(start);
+            label.push_str(name);
+        }
+        label.into()
+    }
+    #[cfg(not(target_os = "macos"))]
+    key.into()
 }
 
 // Odd while Settings owns the keyboard. A generation change also invalidates
@@ -98,9 +127,7 @@ impl Chord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Talk {
-    Smart,
     Agent,
-    Dictation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,9 +299,7 @@ enum Role {
 impl Role {
     fn name(self) -> &'static str {
         match self {
-            Self::Voice(Talk::Smart) => "smart",
-            Self::Voice(Talk::Agent) => "command",
-            Self::Voice(Talk::Dictation) => "dictation",
+            Self::Voice(_) => "talk",
             Self::Kill => "kill",
             Self::Paste => "paste last",
         }
@@ -290,11 +315,6 @@ fn validate(bindings: &[(Role, &Chord)]) -> Result<()> {
             )));
         }
         if let Some((other, _)) = bindings[..i].iter().find(|(_, c)| c.same_key(key)) {
-            if *other == role {
-                return Err(Error::new(
-                    "Choose a different shortcut for the second command key.",
-                ));
-            }
             return Err(Error::new(format!(
                 "Choose different shortcuts for {} and {}.",
                 other.name(),
@@ -305,98 +325,9 @@ fn validate(bindings: &[(Role, &Chord)]) -> Result<()> {
     Ok(())
 }
 
-// Each caller supplies more distinct candidates than occupied slots. Only
-// generated shortcuts may move; conflicts between explicit keys go to validate.
-fn free_shortcut<const N: usize>(choices: &[&'static str], keys: [&str; N]) -> &'static str {
-    let occupied = keys.map(|key| parse_chord(key).ok());
-    choices
-        .iter()
-        .copied()
-        .find(|key| {
-            let chord = parse_chord(key).unwrap();
-            !occupied.iter().flatten().any(|other| chord.same_key(other))
-        })
-        .expect("more choices than occupied shortcuts")
-}
-
 impl Settings {
-    pub(crate) fn migrate_voice_shortcuts(&mut self) {
-        // Match only the shipped strings, but check for conflicts by physical key.
-        if self.version == 0
-            && self.talk_hotkey == "ctrl+alt+space"
-            && !self.agent_hotkey.trim().eq_ignore_ascii_case("leftalt")
-            && !self.dictation_hotkey.trim().eq_ignore_ascii_case("leftalt")
-        {
-            self.talk_hotkey = "leftalt".into();
-        }
-        if self.agent_hotkey == "rightctrl" {
-            self.agent_hotkey.clear();
-        }
-        // A partial legacy file may have inherited the new Right Ctrl default.
-        if matches!(
-            self.dictation_hotkey.as_str(),
-            "ctrl+alt+shift+d" | "rightctrl"
-        ) {
-            let key = free_shortcut(
-                &[
-                    "rightctrl",
-                    "ctrl+alt+shift+d",
-                    "ctrl+alt+shift+i",
-                    "ctrl+alt+shift+t",
-                    "ctrl+alt+shift+w",
-                ],
-                [
-                    &self.talk_hotkey,
-                    &self.agent_hotkey,
-                    &self.paste_hotkey,
-                    &self.kill_hotkey,
-                ],
-            );
-            self.dictation_hotkey.replace_range(.., key);
-        }
-    }
-
     pub(crate) fn primary_talk(&self) -> Talk {
-        match self.activation_behavior {
-            ActivationBehavior::CommandFirst => Talk::Agent,
-            ActivationBehavior::Smart => Talk::Smart,
-        }
-    }
-
-    /// The command key to show for steering, including when Smart owns the primary.
-    pub fn command_hotkey(&self) -> &str {
-        if self.activation_behavior == ActivationBehavior::CommandFirst {
-            return &self.talk_hotkey;
-        }
-        if !self.agent_hotkey.is_empty() {
-            return &self.agent_hotkey;
-        }
-        free_shortcut(
-            &[
-                "ctrl+alt+shift+a",
-                "ctrl+alt+shift+c",
-                "ctrl+alt+shift+h",
-                "ctrl+alt+shift+t",
-                "ctrl+alt+shift+r",
-            ],
-            [
-                &self.talk_hotkey,
-                &self.dictation_hotkey,
-                &self.paste_hotkey,
-                &self.kill_hotkey,
-            ],
-        )
-    }
-
-    /// Do not reserve a redundant global chord in command-first mode. A user
-    /// assignment is always active, even after switching back from Smart.
-    pub fn agent_shortcut(&self) -> Option<&str> {
-        match self.activation_behavior {
-            ActivationBehavior::Smart => Some(self.command_hotkey()),
-            ActivationBehavior::CommandFirst => {
-                (!self.agent_hotkey.is_empty()).then_some(self.agent_hotkey.as_str())
-            }
-        }
+        Talk::Agent
     }
 }
 
@@ -404,24 +335,16 @@ fn configured(
     settings: &Settings,
     bind: impl FnOnce(&[(Role, &Chord)]) -> Result<()>,
 ) -> Result<()> {
-    let primary = settings.primary_talk();
-    let talk = (Role::Voice(primary), &parse_chord(&settings.talk_hotkey)?);
-    let dictate = (
-        Role::Voice(Talk::Dictation),
-        &parse_chord(&settings.dictation_hotkey)?,
-    );
-    let paste = (Role::Paste, &parse_chord(&settings.paste_hotkey)?);
-    let kill = (Role::Kill, &parse_chord(&settings.kill_hotkey)?);
-    let apply = |keys: &[(Role, &Chord)]| {
-        validate(keys)?;
-        bind(keys)
-    };
-    if let Some(key) = settings.agent_shortcut() {
-        let agent = (Role::Voice(Talk::Agent), &parse_chord(key)?);
-        apply(&[talk, dictate, paste, kill, agent])
-    } else {
-        apply(&[talk, dictate, paste, kill])
-    }
+    let keys = [
+        (
+            Role::Voice(settings.primary_talk()),
+            &parse_chord(&settings.talk_hotkey)?,
+        ),
+        (Role::Paste, &parse_chord(&settings.paste_hotkey)?),
+        (Role::Kill, &parse_chord(&settings.kill_hotkey)?),
+    ];
+    validate(&keys)?;
+    bind(&keys)
 }
 
 impl Hotkeys {
@@ -445,11 +368,15 @@ pub struct Hotkeys;
 #[cfg(not(any(windows, target_os = "macos")))]
 impl Hotkeys {
     pub fn listen() -> Result<(Self, mpsc::UnboundedReceiver<HotkeyEvent>)> {
-        Err(Error::new("Global hotkeys are not available on this platform"))
+        Err(Error::new(
+            "Global hotkeys are not available on this platform",
+        ))
     }
 
     fn bind(&mut self, _bindings: &[(Role, &Chord)]) -> Result<()> {
-        Err(Error::new("Global hotkeys are not available on this platform"))
+        Err(Error::new(
+            "Global hotkeys are not available on this platform",
+        ))
     }
 }
 
@@ -498,35 +425,32 @@ mod tests {
         }
         let first = parse_chord("ctrl+return").unwrap();
         let second = parse_chord("control+enter").unwrap();
-        assert!(validate(&[
-            (Role::Voice(Talk::Dictation), &first),
-            (Role::Kill, &second)
-        ])
-        .is_err());
+        assert!(validate(&[(Role::Voice(Talk::Agent), &first), (Role::Kill, &second)]).is_err());
     }
 
     #[test]
-    fn smart_keeps_an_explicit_command_without_shadowing_custom_chords() {
-        let mut settings = Settings {
-            talk_hotkey: "Shift+Control+Option+A".into(),
-            activation_behavior: ActivationBehavior::Smart,
-            ..Settings::default()
-        };
-        let command = settings.command_hotkey().to_owned();
+    fn only_the_talk_shortcut_activates_voice_even_with_legacy_settings() {
+        let mut settings: Settings = serde_json::from_str(
+            r#"{
+                "activation_behavior": "smart",
+                "talk_hotkey": "Shift+Control+Option+A",
+                "agent_hotkey": "f8",
+                "dictation_hotkey": "rightctrl"
+            }"#,
+        )
+        .unwrap();
         configured(&settings, |keys| {
-            assert!(keys.iter().any(|(role, key)| {
-                *role == Role::Voice(Talk::Smart) && key.vk == b'A' as u32
-            }));
-            assert!(keys.iter().any(|(role, key)| {
-                *role == Role::Voice(Talk::Agent) && key.label() == command
-            }));
+            let mut voice = keys
+                .iter()
+                .filter(|(role, _)| matches!(role, Role::Voice(_)));
+            let (role, key) = voice.next().unwrap();
+            assert!(*role == Role::Voice(Talk::Agent));
+            assert_eq!(key.label(), "ctrl+alt+shift+a");
+            assert!(voice.next().is_none());
             Ok(())
         })
         .unwrap();
-        settings.activation_behavior = ActivationBehavior::CommandFirst;
-        assert_eq!(settings.command_hotkey(), settings.talk_hotkey);
-        assert!(settings.agent_shortcut().is_none());
-        settings.agent_hotkey = "ctrl+alt+shift+a".into();
+        settings.paste_hotkey = "ctrl+alt+shift+a".into();
         assert!(configured(&settings, |_| panic!("conflicting rebind reached the OS")).is_err());
     }
 

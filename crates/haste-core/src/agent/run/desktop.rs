@@ -2,7 +2,7 @@ use super::*;
 use crate::actions::launch;
 use crate::error::Error;
 use crate::platform::workspace;
-use futures_util::stream;
+use workspace::WindowCommand;
 
 pub(super) async fn application(name: &str, policy: &dyn SafetyGate) -> Result<String, Failure> {
     let name = name.to_owned();
@@ -18,6 +18,106 @@ pub(super) async fn application(name: &str, policy: &dyn SafetyGate) -> Result<S
         .await
         .map_err(|_| Failure::Recover("Application preflight failed.".into()))?
         .map_err(Failure::from)
+}
+
+pub(super) enum Explicit {
+    Show(launch::Show),
+    Window(u32, u64, WindowCommand),
+    Quit(u32),
+    Move(u32, u64, workspace::Display),
+}
+
+impl Explicit {
+    pub(super) fn policy(&self) -> &'static str {
+        match self {
+            Self::Show(_) => "show_app",
+            _ => "window_control",
+        }
+    }
+
+    pub(super) async fn execute(
+        self,
+        reservation: Option<crate::control::Reservation>,
+        mut before_write: impl FnMut() -> Result<(), Error> + Send + 'static,
+    ) -> Result<String, Error> {
+        #[cfg(any(windows, target_os = "macos"))]
+        let starting = if let Self::Show(app) = &self {
+            Some(crate::control::starting(&app.exe).await)
+        } else {
+            None
+        };
+        let moving = matches!(self, Self::Move(..));
+        let start = Instant::now();
+        let result = tokio::task::spawn_blocking(move || {
+            let _reservation = reservation;
+            #[cfg(any(windows, target_os = "macos"))]
+            let _starting = starting;
+            before_write()?;
+            let summary = match self {
+                Self::Show(app) => return app.execute(&mut before_write),
+                Self::Window(pid, id, command) => {
+                    workspace::control_window(pid, id, command, &mut before_write)?
+                }
+                Self::Quit(pid) => launch::quit(pid, &mut before_write)?,
+                Self::Move(pid, id, display) => {
+                    #[cfg(target_os = "macos")]
+                    let summary = workspace::move_checked(pid, id, display, &mut before_write)?;
+                    #[cfg(not(target_os = "macos"))]
+                    let summary = workspace::move_window(pid, id, display)?;
+                    summary
+                }
+            };
+            Ok(json!({"requested":1,"completed":1,"summary":summary}).to_string())
+        })
+        .await
+        .map_err(|_| Error::new("unverified: Check the app before retrying."))?;
+        if moving {
+            record_move(start, &result);
+        }
+        result
+    }
+}
+
+pub(super) async fn explicit_window(
+    args: &mut Value,
+    context: &WindowContext,
+    settings: &Settings,
+) -> Result<Explicit, Failure> {
+    if args["op"] == "quit" {
+        let name = if let Some(name) = args["application"].as_str() {
+            launch::spoken_name(name, &settings.vocabulary)?
+        } else {
+            if context.pid == 0
+                || context.pid == std::process::id()
+                || context.process_name.is_empty()
+            {
+                return Err(Error::new("Name the app you want to quit.").into());
+            }
+            &context.process_name
+        };
+        let name = name.to_owned();
+        let pid =
+            tokio::task::spawn_blocking(move || launch::running_pid(&name, &Settings::load()))
+                .await
+                .map_err(|_| Error::new("Could not verify the running app."))??;
+        if args["application"].is_null() && pid != context.pid {
+            return Err(Error::new("stale: The original app changed.").into());
+        }
+        *args = json!({"op":"quit","pid":pid});
+        return Ok(Explicit::Quit(pid));
+    }
+    let destination = native_target(args, context, settings, true).await?;
+    let (pid, id) = window_ids(args)?;
+    match args["op"].as_str() {
+        Some("move") => Ok(Explicit::Move(
+            pid,
+            id,
+            destination.ok_or_else(|| Error::new("Choose a destination display."))?,
+        )),
+        Some("minimize") => Ok(Explicit::Window(pid, id, WindowCommand::Minimize)),
+        Some("close") => Ok(Explicit::Window(pid, id, WindowCommand::Close)),
+        _ => Err(Error::new("Invalid window command.").into()),
+    }
 }
 
 fn window_ids(args: &Value) -> Result<(u32, u64), Error> {
@@ -37,6 +137,11 @@ pub(super) async fn move_window(
     let result = tokio::task::spawn_blocking(move || workspace::move_window(pid, window, display))
         .await
         .map_err(|_| Error::new("unverified: Check the window's position before retrying."))?;
+    record_move(start, &result);
+    result.map(|summary| json!({"requested":1,"completed":1,"summary":summary}).to_string())
+}
+
+fn record_move(start: Instant, result: &Result<String, Error>) {
     crate::control::attempt(
         if cfg!(target_os = "macos") {
             "accessibility"
@@ -51,7 +156,6 @@ pub(super) async fn move_window(
             .err()
             .map_or("ok", |e| crate::control::code(&e.message)),
     );
-    result.map(|summary| json!({"requested":1,"completed":1,"summary":summary}).to_string())
 }
 
 fn geometry(display: &workspace::Display) -> Value {
@@ -70,6 +174,26 @@ pub(super) fn browser_location(args: &mut Value, current: Option<usize>) -> Resu
     args["display"] = geometry(&display);
     args["displays"] = Value::Array(displays.iter().map(geometry).collect());
     Ok(())
+}
+
+// Windows are listed front to back, so the first one outside Haste belongs to
+// the app the user was in before opening Haste.
+fn last_app(
+    windows: Vec<workspace::Window>,
+    pointer_display: Option<usize>,
+) -> Option<WindowContext> {
+    let own = std::process::id();
+    windows
+        .into_iter()
+        .find(|w| w.pid != own && !w.minimized)
+        .map(|w| WindowContext {
+            pid: w.pid,
+            window_id: w.window_id,
+            display: Some(w.display),
+            pointer_display,
+            process_name: w.process_name,
+            ..WindowContext::unknown()
+        })
 }
 
 enum WindowTarget {
@@ -104,7 +228,7 @@ fn select_window<'a>(
         };
         identity && filter.is_none_or(|d| displays.get(w.display) == Some(&d))
     });
-    let window = matches.next().ok_or_else(|| match target {
+    let mut window = matches.next().ok_or_else(|| match target {
         WindowTarget::Named(_) => Error::new(
             "unavailable: No matching app window is available. Open the window or name another app.",
         ),
@@ -112,10 +236,15 @@ fn select_window<'a>(
             "stale: I couldn't verify the original window. Bring it to the front and repeat the command.",
         ),
     })?;
-    if matches.next().is_some() {
-        return Err(Error::new(
+    if let Some(second) = matches.next() {
+        // The active window at press time disambiguates a named app. Never
+        // use the new foreground or an arbitrary minimized document instead.
+        window = [window, second].into_iter().chain(matches).find(|w| {
+            w.pid == context.pid && w.window_id == context.window_id
+                && w.process_name.eq_ignore_ascii_case(&context.process_name)
+        }).ok_or_else(|| Error::new(
             "ambiguous: Which window? Bring it to the front and repeat the command with “this window”.",
-        ));
+        ))?;
     }
     let destination = selector
         .filter(|_| placement)
@@ -142,6 +271,24 @@ pub(super) async fn native_target(
     if moving && selector.is_none() {
         return Err(Error::new("invalid: Choose a destination monitor by number.").into());
     }
+    let behind;
+    let context = if direct && args["application"].is_null() && context.pid == std::process::id() {
+        // Closing can lose work, so never guess which window that means.
+        if args["op"] == "close" {
+            return Err(
+                Error::new("Blocked: Haste is in front. Say which app’s window to close.").into(),
+            );
+        }
+        let windows = tokio::task::spawn_blocking(workspace::windows)
+            .await
+            .map_err(|_| Error::new("unavailable: I couldn't check open windows. Try again."))?;
+        behind = last_app(windows, context.pointer_display).ok_or_else(|| {
+            Error::new("unavailable: No other app window is open. Open one and try again.")
+        })?;
+        &behind
+    } else {
+        context
+    };
     let target = if !direct {
         // A planner move requires explicit IDs. It cannot claim voice context.
         let (pid, id) = window_ids(args)?;
@@ -166,15 +313,11 @@ pub(super) async fn native_target(
             })?;
         WindowTarget::Named(exe)
     } else {
-        if context.pid == std::process::id() {
-            return Err(Error::new(
-                "Blocked: Haste is in front. Name the app or bring its window to the front and try again.",
-            ).into());
-        }
         if context.pid == 0 || context.window_id == 0 || context.process_name.is_empty() {
             return Err(Error::new(
                 "unavailable: Name the app or bring its window to the front and try again.",
-            ).into());
+            )
+            .into());
         }
         WindowTarget::Captured
     };
@@ -184,13 +327,31 @@ pub(super) async fn native_target(
         WindowTarget::Named(_) => None,
     };
     let need_displays = selector.is_some();
-    let (windows, displays) = tokio::task::spawn_blocking(move || {
+    #[cfg(target_os = "macos")]
+    let include_minimized = direct
+        && (moving
+            || args.get("layout").is_some()
+            || matches!(args["op"].as_str(), Some("minimize" | "close")));
+    let (target, windows, displays) = tokio::task::spawn_blocking(move || {
         let mut displays = Vec::new();
-        let windows = workspace::window_snapshot(only, need_displays.then_some(&mut displays));
-        (windows, displays)
+        let output = need_displays.then_some(&mut displays);
+        #[cfg(target_os = "macos")]
+        let windows = if include_minimized {
+            workspace::check_window_access(crate::platform::macos::accessibility_trusted())?;
+            let pid = match &target {
+                WindowTarget::Named(name) => launch::running_pid(name, &Settings::load())?,
+                _ => only.ok_or_else(|| Error::new("Choose a specific app."))?.0,
+            };
+            workspace::command_snapshot(pid, only, output)
+        } else {
+            workspace::window_snapshot(only, output)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let windows = workspace::window_snapshot(only, output);
+        Ok::<_, Error>((target, windows, displays))
     })
     .await
-    .map_err(|_| Error::new("unavailable: I couldn't check open windows. Try again."))?;
+    .map_err(|_| Error::new("unavailable: I couldn't check open windows. Try again."))??;
     let (window, destination) = select_window(
         &target,
         context,
@@ -229,120 +390,16 @@ pub(super) fn interrupted(failure: Failure) -> RunOutcome {
 }
 
 impl AgentRun {
-    // Resolve and authorize all members first. Approval prompts must never
-    // compete for one task's reply channel. Only independent starts overlap.
+    // Verify one foreground transition at a time, in spoken order. The shared
+    // sequence path still resolves and authorizes every app before opening any.
     pub(super) async fn open_apps(&mut self, names: Vec<String>) -> RunOutcome {
-        let mut prepared = Vec::with_capacity(names.len());
-        let mut failures = Vec::new();
-        for name in names {
-            let label = match launch::spoken_name(&name, &self.settings.vocabulary) {
-                Ok(label) => label,
-                Err(error) => return interrupted(error.into()),
-            };
-            let exe = match application(label, self.gate.as_ref()).await {
-                Ok(exe) => exe,
-                Err(Failure::Recover(note)) => {
-                    self.record_miss("launch_app", 1, &note).await;
-                    return RunOutcome::Stuck {
-                        note: format!("{name}: {note} Nothing was opened."),
-                    };
-                }
-                Err(e) => return interrupted(e),
-            };
-            if prepared
-                .iter()
-                .any(|(args, _): &(Value, _)| args["name"] == exe)
-            {
-                continue;
-            }
-            let args = json!({"name":exe});
-            let assessed = self.gate.assess("launch_app", &args);
-            prepared.push((args, assessed));
-        }
-        for (args, _) in &prepared {
-            match self.authorize("launch_app", args).await {
-                Ok(()) => {}
-                Err(Failure::Recover(note)) => {
-                    self.record_miss("launch_app", 1, &note).await;
-                    return RunOutcome::Stuck { note };
-                }
-                Err(e) => return interrupted(e),
-            }
-        }
-        self.wait_running().await;
-        if self.cancel.is_cancelled() {
-            return RunOutcome::Cancelled;
-        }
-        if !prepared.is_empty() {
-            self.first_action.get_or_insert_with(Instant::now);
-            let count = prepared.len();
-            let activity = if count == 1 {
-                "Opening one app…".into()
-            } else {
-                format!("Opening {count} apps…")
-            };
-            self.overlay.set(PillState::ToolRunning {
-                tool: "launch_app".into(),
-                activity,
-            });
-        }
-        self.app = "applications".into();
-        let tools = &self.tools;
-        let gate = &self.gate;
-        let cancel = &self.cancel;
-        let artifacts = &self.artifacts;
-        let pause = &self.pause;
-        let mut opened = Vec::new();
-        let starts = stream::iter(prepared)
-            .map(|(args, assessed)| async move {
-                let result = crate::control::trace(
-                    artifacts.clone(),
-                    "launch_app",
-                    1,
-                    async {
-                        let mut paused = pause.clone();
-                        let _guard = loop {
-                            if let Some(rx) = &mut paused {
-                                rx.wait_for(|p| !*p)
-                                    .await
-                                    .map_err(|_| Error::new("cancelled: task stopped"))?;
-                            }
-                            let guard = crate::control::acquire("launch_app", &args).await;
-                            if paused.as_ref().is_none_or(|rx| !*rx.borrow()) {
-                                break guard;
-                            }
-                        };
-                        if cancel.is_cancelled() || gate.assess("launch_app", &args) != assessed {
-                            return Err(Error::new("blocked: task or permissions changed"));
-                        }
-                        tools.run("launch_app", args.clone()).await
-                    },
-                    |result| {
-                        result
-                            .as_ref()
-                            .err()
-                            .map_or("ok", |e| crate::control::code(&e.message))
-                    },
-                )
-                .await;
-                (args, result)
-            })
-            .buffered(4);
-        tokio::pin!(starts);
-        while let Some((args, result)) = starts.next().await {
-            let app = args["name"].as_str().unwrap_or_default();
-            self.steps.push(format!("launch_app: {app}"));
-            match result {
-                Ok(summary) => opened.push(summary),
-                Err(error) => failures.push(format!("{app}: {}", error.message)),
-            }
-        }
-        if failures.is_empty() {
-            return self.done(opened.join(" "));
-        }
-        opened.extend(failures);
-        RunOutcome::Stuck {
-            note: opened.join(" "),
+        let commands: Vec<_> = names
+            .into_iter()
+            .map(|name| Direct::Action("launch_app", json!({"name":name})))
+            .collect();
+        match self.run_commands(&commands, true).await {
+            Ok(summary) => self.done(summary),
+            Err(failure) => interrupted(failure),
         }
     }
 
@@ -478,6 +535,39 @@ mod tests {
     }
 
     #[test]
+    fn named_app_prefers_the_captured_window_but_can_target_a_single_minimized_window() {
+        let context = WindowContext {
+            pid: 11,
+            window_id: 32,
+            process_name: "Notes".into(),
+            ..WindowContext::unknown()
+        };
+        let windows = [
+            Window {
+                minimized: true,
+                ..window(31, 0)
+            },
+            window(32, 1),
+        ];
+        let target = WindowTarget::Named("notes".into());
+        let selected = select_window(&target, &context, &windows, &[], None, true)
+            .unwrap()
+            .0;
+        assert_eq!(selected.window_id, 32);
+        let selected = select_window(
+            &target,
+            &WindowContext::unknown(),
+            &windows[..1],
+            &[],
+            None,
+            true,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(selected.window_id, 31);
+    }
+
+    #[test]
     fn captured_target_must_still_match_the_app_pid_and_window() {
         let mut context = WindowContext {
             pid: 11,
@@ -521,23 +611,38 @@ mod tests {
         assert_eq!(destination, Some(RIGHT));
     }
 
+    #[test]
+    fn commands_from_haste_use_the_last_app_window() {
+        let own = Window {
+            pid: std::process::id(),
+            ..window(30, 0)
+        };
+        let hidden = Window {
+            minimized: true,
+            ..window(31, 0)
+        };
+        let context = last_app(vec![own, hidden, window(32, 1), window(33, 0)], Some(0)).unwrap();
+        assert_eq!((context.pid, context.window_id), (11, 32));
+        assert_eq!(
+            (context.display, context.pointer_display),
+            (Some(1), Some(0))
+        );
+        assert_eq!(context.process_name, "Notes");
+        assert!(last_app(Vec::new(), None).is_none());
+    }
+
     #[tokio::test]
-    async fn implicit_native_commands_do_not_target_a_window_behind_haste() {
+    async fn closing_from_haste_requires_a_named_app() {
         let context = WindowContext {
             pid: std::process::id(),
             window_id: 42,
             process_name: "haste".into(),
             ..WindowContext::unknown()
         };
-        for mut args in [
-            json!({"op":"move","monitor":"other"}),
-            json!({"op":"minimize"}),
-            json!({"layout":"left","application":null}),
-        ] {
-            let result = native_target(&mut args, &context, &Settings::default(), true).await;
-            assert!(matches!(result, Err(Failure::Recover(note))
-                if note.contains("Name the app") && crate::control::code(&note) == "blocked"));
-            assert!(args.get("pid").is_none());
-        }
+        let mut args = json!({"op":"close"});
+        let result = native_target(&mut args, &context, &Settings::default(), true).await;
+        assert!(matches!(result, Err(Failure::Recover(note))
+            if note.contains("which app") && crate::control::code(&note) == "blocked"));
+        assert!(args.get("pid").is_none());
     }
 }

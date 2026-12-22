@@ -4,9 +4,9 @@
 <dict>
     <key>CFBundleDisplayName</key><string>Haste</string>
     <key>NSBonjourServices</key><array><string>_haste._tcp</string></array>
-    <key>NSLocalNetworkUsageDescription</key><string>Find your Mac and send commands to Haste on your local network.</string>
-    <key>NSMicrophoneUsageDescription</key><string>Record a request to send as text when you stop recording. Audio stays on this iPhone.</string>
-    <key>NSSpeechRecognitionUsageDescription</key><string>Turn speech into editable commands on this iPhone without uploading audio.</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Find your Mac and send commands or dictation to Haste on your local network.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Record commands or dictation to send as text. Audio stays on this iPhone.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Turn speech into editable text on this iPhone without uploading audio.</string>
     <key>UILaunchScreen</key><dict/>
     <key>UISupportedInterfaceOrientations</key>
     <array>

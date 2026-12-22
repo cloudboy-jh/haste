@@ -46,7 +46,7 @@ extension MacSnapshot.App {
 struct MediaCard: View {
     @EnvironmentObject private var remote: Remote
     let player: String
-    let compose: (String) -> Void
+    let runCommand: (String) -> Void
     @State private var artwork: UIImage?
 
     var body: some View {
@@ -61,6 +61,8 @@ struct MediaCard: View {
                     }
                 }
                 .frame(width: 56, height: 56).clipShape(.rect(cornerRadius: 11))
+                .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(.white.opacity(0.12)))
+                .shadow(color: .black.opacity(0.28), radius: 5, y: 3)
                 .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     if let track {
@@ -78,9 +80,13 @@ struct MediaCard: View {
             .privacySensitive()
             GlassEffectContainer(spacing: 6) {
                 HStack(spacing: 8) {
-                    if track?.playing != false { control("Pause", "pause.fill", "Pause \(player)") }
-                    if track?.playing != true { control("Resume", "play.fill", "Resume \(player)") }
-                    control("Next track", "forward.end.fill", "Next track in \(player)")
+                    if track?.playing != false {
+                        commandButton("Pause", symbol: "pause.fill", command: "Pause \(player)", run: runCommand)
+                    }
+                    if track?.playing != true {
+                        commandButton("Resume", symbol: "play.fill", command: "Resume \(player)", run: runCommand)
+                    }
+                    commandButton("Next track", symbol: "forward.end.fill", command: "Next track in \(player)", run: runCommand)
                 }
                 .buttonStyle(.glass).controlSize(.large).labelStyle(.iconOnly)
             }
@@ -98,12 +104,6 @@ struct MediaCard: View {
                 artwork = thumbnail(data, size: 192)
             }
         }
-    }
-
-    private func control(_ title: String, _ symbol: String, _ command: String) -> some View {
-        Button(title, systemImage: symbol) { compose(command) }
-            .accessibilityLabel(command).accessibilityHint("Review before sending")
-            .accessibilityIdentifier("review-\(command)")
     }
 }
 

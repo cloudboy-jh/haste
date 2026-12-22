@@ -1,21 +1,26 @@
 //! macOS Accessibility (AXUIElement) dictation and background control.
 //!
-//! Every mutation re-reads the focused element, its text and selection and
-//! verifies the result before reporting success. Password fields are never
-//! readable or writable; no synthetic keystrokes are ever posted.
+//! Dictation pins the focused element, rechecks all exposed draft evidence,
+//! and verifies a single edit. Never post input to the global event stream.
 
 use super::request::{check_invocation, Op, Request};
 use super::text::{invalid_selection, Snapshot, LIMIT};
 use super::Field;
-use crate::safety::{Decision, DefaultGate, SafetyGate};
+use crate::clipboard;
 use crate::error::{Error, Result};
-use crate::platform::macos::{self, Ax, WindowInfo};
+use crate::platform::macos::{self, Ax, AxIdentity, WindowInfo};
+use crate::safety::{Decision, DefaultGate, SafetyGate};
 use crate::storage::Settings;
+use core_graphics::event::{CGEvent, CGEventFlags, CGEventType, KeyCode};
+use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const VERIFY: Duration = Duration::from_millis(500);
+const PASTE_READ: Duration = Duration::from_secs(2);
 const EDIT_ROLES: &[&str] = &["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"];
 
 fn changed() -> Error {
@@ -73,23 +78,189 @@ fn editable_role(role: &str) -> bool {
 fn secure(element: &Ax, role: &str) -> bool {
     role == "AXSecureTextField"
         || macos::ax_subrole(element).is_some_and(|s| s == "AXSecureTextField")
+        || macos::ax_bool_attr(element, "AXProtectedContent") == Some(true)
 }
 
-fn snapshot_from_ax(value: &str, start: usize, length: usize) -> Result<Snapshot> {
+fn editor(element: &Ax, pid: u32) -> Result<bool> {
+    if macos::ax_pid(element) != Some(pid) {
+        return Err(changed());
+    }
+    let role = macos::ax_role(element).ok_or_else(changed)?;
+    if role == "AXSecureTextField" || !macos::ax_unprotected(element) {
+        return Err(protected());
+    }
+    let editable = macos::ax_editable(element).map_err(|_| changed())?;
+    // Only a text role or a positively identified contenteditable group
+    // can receive an edit. Don't treat an unfamiliar editor as a command.
+    if !editable_role(&role) {
+        if role != "AXGroup" {
+            return if editable == Some(true) {
+                Err(unsupported())
+            } else {
+                Ok(false)
+            };
+        }
+        if editable != Some(true) && !macos::ax_editable_root(element).map_err(|_| changed())? {
+            return Ok(false);
+        }
+    }
+    if editable == Some(false)
+        || macos::ax_bool_attr(element, "AXReadOnly") == Some(true)
+        || macos::ax_enabled(element) == Some(false)
+        || macos::ax_focused(element) == Some(false)
+    {
+        return Err(unsupported());
+    }
+    Ok(true)
+}
+
+fn snapshot_from_ax(value: String, start: usize, length: usize) -> Result<Snapshot> {
+    let end = start.checked_add(length).ok_or_else(invalid_selection)?;
+    Snapshot::utf16_range(value, start, end)
+}
+
+fn read_value(element: &Ax) -> Result<String> {
+    let value = if let Some(value) = macos::ax_value_string(element) {
+        value
+    } else {
+        let units = macos::ax_number(element, "AXNumberOfCharacters")
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n <= LIMIT)
+            .ok_or_else(unsupported)?;
+        if units == 0 {
+            return Ok(String::new());
+        }
+        macos::ax_string_for_range(element, 0, units)
+            .filter(|s| s.encode_utf16().count() == units)
+            .ok_or_else(unsupported)?
+    };
     if value.len() > LIMIT {
         return Err(Error::new("The document is too large to verify safely"));
     }
-    let units = value.encode_utf16().count();
-    if start > units || start.saturating_add(length) > units {
-        return Err(invalid_selection());
-    }
-    Snapshot::native(value.encode_utf16().collect(), start, start + length, false)
+    Ok(value)
 }
 
-fn read_snapshot(element: &Ax) -> Result<Snapshot> {
-    let value = macos::ax_value_string(element).ok_or_else(unsupported)?;
-    let (start, length) = macos::ax_selected_range(element).ok_or_else(invalid_selection)?;
-    snapshot_from_ax(&value, start, length)
+#[derive(PartialEq, Eq)]
+enum Draft {
+    Exact(Snapshot),
+    // No range means the app, not Haste, owns the insertion point. Retain
+    // all available evidence (including selected text) only as a digest.
+    Opaque {
+        value: String,
+        selected: Option<String>,
+    },
+}
+
+impl Draft {
+    fn read(element: &Ax) -> Result<Self> {
+        let value = read_value(element)?;
+        if let Some((start, length)) =
+            macos::ax_selected_range(element).map_err(|_| invalid_selection())?
+        {
+            return snapshot_from_ax(value, start, length).map(Self::Exact);
+        }
+        let selected = macos::ax_string(element, "AXSelectedText");
+        if let Some(text) = selected.as_deref().filter(|s| !s.is_empty()) {
+            unique_selection(&value, text)?;
+        }
+        Ok(Self::Opaque { value, selected })
+    }
+
+    fn capture(&self, pid: u32, window: u64, identity: u64, element: &Ax) -> Field {
+        let mut field = match self {
+            Self::Exact(snapshot) => snapshot.capture(pid, window, 0, identity, Vec::new(), false),
+            Self::Opaque { value, selected } => {
+                let mut digest = Sha256::new();
+                digest.update(value.as_bytes());
+                if let Some(selection) = selected {
+                    digest.update([0xff]); // not a UTF-8 byte
+                    digest.update(selection.as_bytes());
+                }
+                Field {
+                    pid,
+                    window_id: window,
+                    thread: 0,
+                    focus_handle: identity,
+                    runtime_id: Vec::new(),
+                    digest: digest.finalize().into(),
+                    selection: None,
+                    original: None,
+                    adjacent: (None, None),
+                    window_fallback: false,
+                }
+            }
+        };
+        field.original = Some(AxIdentity::new(element));
+        field
+    }
+}
+
+fn unique_selection(value: &str, selected: &str) -> Result<std::ops::Range<usize>> {
+    let start = value.find(selected).ok_or_else(invalid_selection)?;
+    // rfind also catches overlapping matches, e.g. "aa" in "aaa".
+    if value.rfind(selected) != Some(start) {
+        return Err(invalid_selection());
+    }
+    Ok(start..start + selected.len())
+}
+
+// Without a caret offset, prove that *only* the transcript was inserted.
+// Common prefix/suffix can overlap for repeated text, so allow every splice
+// point in their intersection, not merely the first occurrence of the words.
+fn inserted_once(before: &str, after: &str, text: &str) -> bool {
+    if after.len() != before.len() + text.len() {
+        return false;
+    }
+    let prefix: usize = before
+        .chars()
+        .zip(after.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum();
+    let suffix: usize = before
+        .chars()
+        .rev()
+        .zip(after.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum();
+    let start = before.len() - suffix;
+    start <= prefix
+        && after[start..]
+            .find(text)
+            .is_some_and(|i| start + i <= prefix)
+}
+
+fn verifies_opaque(before: &str, selected: Option<&str>, after: &str, text: &str) -> bool {
+    let Some(selected) = selected.filter(|s| !s.is_empty()) else {
+        return inserted_once(before, after, text);
+    };
+    let Ok(range) = unique_selection(before, selected) else {
+        return false;
+    };
+    before != after
+        && after
+            .strip_prefix(&before[..range.start])
+            .and_then(|s| s.strip_prefix(text))
+            == Some(&before[range.end..])
+}
+
+// A web composer may append a separator to a paste at the end of the draft.
+// Require the entire expected value and the collapsed caret after that one
+// space. Never trim the draft, move the browser's caret, or paste again.
+fn expected_caret(method: Method, expected: &Snapshot, utf16: usize, after: &str) -> Option<usize> {
+    if after == expected.value {
+        return Some(utf16);
+    }
+    if method != Method::BrowserPaste || expected.selection.start != expected.value.len() {
+        return None;
+    }
+    // Chromium contenteditable uses a non-breaking space at the end of a line.
+    let body = after.strip_suffix([' ', '\u{a0}'])?;
+    if let Some(prefix) = expected.value.strip_suffix(' ') {
+        return (body == prefix).then_some(utf16);
+    }
+    (body == expected.value && !body.ends_with(char::is_whitespace)).then_some(utf16 + 1)
 }
 
 fn focused_editor(pid: u32, window_id: u64) -> Result<Ax> {
@@ -103,12 +274,11 @@ fn focused_editor(pid: u32, window_id: u64) -> Result<Ax> {
     if window.id != window_id {
         return Err(changed());
     }
-    let element = macos::ax_focused_for_pid(pid).ok_or_else(changed)?;
-    let role = macos::ax_role(&element).ok_or_else(changed)?;
-    if secure(&element, &role) {
-        return Err(protected());
-    }
-    if !editable_role(&role) || macos::ax_enabled(&element) == Some(false) {
+    let element = macos::ax_focused_for_pid(pid)
+        .ok()
+        .flatten()
+        .ok_or_else(changed)?;
+    if !editor(&element, pid)? {
         return Err(changed());
     }
     Ok(element)
@@ -168,105 +338,352 @@ pub fn focused_with(settings: &Settings) -> Result<Option<Field>> {
         return Ok(None);
     };
     validate_target_window(pid, window.id, settings)?;
-    let Some(element) = macos::ax_focused_for_pid(pid) else {
+    let Some(element) = macos::ax_focused_for_pid(pid).map_err(|_| changed())? else {
         return Ok(None);
     };
-    let role = macos::ax_role(&element).unwrap_or_default();
-    if secure(&element, &role) {
-        return Err(protected());
-    }
-    if !editable_role(&role) {
+    if !editor(&element, pid)? {
         return Ok(None);
     }
-    if macos::ax_enabled(&element) == Some(false) {
-        return Err(Error::new("The focused field is disabled"));
+    let draft = Draft::read(&element)?;
+    let identity = macos::ax_identity(&element)
+        .filter(|&id| id != 0)
+        .ok_or_else(changed)?;
+    let field = draft.capture(pid, window.id, identity, &element);
+    if matches!(
+        method(&element, &field)?,
+        Method::Paste | Method::BrowserPaste
+    ) {
+        paste_menu(pid)?;
+        if !clipboard::pasteboard_allowed() {
+            return Err(Error::new(clipboard::PERMISSION));
+        }
     }
-    let snapshot = read_snapshot(&element)?;
-    let identity = macos::ax_identity(&element).filter(|&id| id != 0).ok_or_else(changed)?;
-    validate_focus(pid, window.id, identity)?;
-    Ok(Some(snapshot.capture(
-        pid,
-        window.id,
-        0,
-        identity,
-        Vec::new(),
-        false,
-    )))
+    if !validate_focus(pid, window.id, identity)?.same_element(&element) {
+        return Err(changed());
+    }
+    Ok(Some(field))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Method {
+    SelectedText,
+    Value,
+    Paste,
+    BrowserPaste,
+}
+
+fn method(element: &Ax, field: &Field) -> Result<Method> {
+    let app = macos::process_name_for_pid(field.pid).ok_or_else(changed)?;
+    // Chromium can acknowledge a closed menu's AXPress or an AX string
+    // setter without delivering an edit to the page. Use its normal paste
+    // shortcut, addressed only to the verified browser process.
+    if macos::chromium(&app) {
+        return Ok(if macos::can_post_events() {
+            Method::BrowserPaste
+        } else {
+            Method::Paste
+        });
+    }
+    if field.has_selection() {
+        if macos::ax_settable_string(element, "AXSelectedText") {
+            return Ok(Method::SelectedText);
+        }
+        // Whole-value writes bypass the site's draft model.
+        let web = matches!(app.as_str(), "safari" | "firefox")
+            || app.eq_ignore_ascii_case("discord")
+            || macos::ax_role(element).as_deref() == Some("AXGroup");
+        if !web && macos::ax_settable_string(element, "AXValue") {
+            return Ok(Method::Value);
+        }
+    }
+    if super::terminal(&app) {
+        return Err(unsupported());
+    }
+    Ok(Method::Paste)
+}
+
+fn paste_shortcut(key: &str, modifiers: Option<i64>) -> bool {
+    // AX uses zero for Command alone; Shift, Option, Control and NoCommand
+    // are independent bits. Never press Paste and Match Style or another key.
+    key.eq_ignore_ascii_case("v") && modifiers == Some(0)
+}
+
+fn browser_paste_events() -> Result<[CGEvent; 4]> {
+    // Build the complete chord before sending anything. A private source
+    // keeps held talk modifiers out of the browser's shortcut.
+    let source = CGEventSource::new(CGEventSourceStateID::Private).map_err(|_| unsupported())?;
+    let key = |code, down| {
+        let event =
+            CGEvent::new_keyboard_event(source.clone(), code, down).map_err(|_| unsupported())?;
+        if code == KeyCode::COMMAND {
+            event.set_type(CGEventType::FlagsChanged);
+        }
+        event.set_flags(if code == KeyCode::COMMAND && !down {
+            CGEventFlags::empty()
+        } else {
+            CGEventFlags::CGEventFlagCommand
+        });
+        Ok::<_, Error>(event)
+    };
+    const ANSI_V: u16 = 0x09;
+    Ok([
+        key(KeyCode::COMMAND, true)?,
+        key(ANSI_V, true)?,
+        key(ANSI_V, false)?,
+        key(KeyCode::COMMAND, false)?,
+    ])
+}
+
+fn is_paste(item: &Ax, pid: u32) -> bool {
+    macos::ax_string(item, "AXMenuItemCmdChar").is_some_and(|key| {
+        key.eq_ignore_ascii_case("v")
+            && paste_shortcut(&key, macos::ax_number(item, "AXMenuItemCmdModifiers"))
+            && macos::ax_pid(item) == Some(pid)
+            && macos::ax_role(item).as_deref() == Some("AXMenuItem")
+    })
+}
+
+fn paste_menu(pid: u32) -> Result<Ax> {
+    let app = macos::ax_application(pid).ok_or_else(changed)?;
+    let bar = macos::ax_menu_bar(&app).ok_or_else(unsupported)?;
+    let headings = macos::ax_children(&bar);
+    // Prefer Edit; on localized systems require a unique Command-V among
+    // top-level menus. Never open a menu or traverse submenus.
+    let mut edits = headings
+        .iter()
+        .filter(|heading| macos::ax_title(heading).is_some_and(|t| t.eq_ignore_ascii_case("Edit")));
+    let edit = edits.next();
+    if edits.next().is_some() {
+        return Err(unsupported());
+    }
+    let mut found = None;
+    for heading in &headings {
+        if edit.is_some_and(|edit| !heading.same_element(edit)) {
+            continue;
+        }
+        for menu in macos::ax_children(heading) {
+            for item in macos::ax_children(&menu) {
+                if is_paste(&item, pid) && found.replace(item).is_some() {
+                    return Err(unsupported());
+                }
+            }
+        }
+    }
+    found.ok_or_else(unsupported)
+}
+
+// Web editors rewrite their own contents, so matching the draft afterwards
+// can fail on a good paste. Paste went to the verified field; once the text is
+// read, it was delivered. Only a paste nobody picked up is a failure.
+fn paste_result(seen: Result<()>, read: Option<bool>) -> Result<()> {
+    if read == Some(true) {
+        return Ok(());
+    }
+    seen
 }
 
 pub fn insert(field: &Field, text: &str, cancel: &CancellationToken) -> Result<()> {
+    insert_checked(field, text, cancel, |_| Ok(()))
+}
+
+// Remote edits also keep the original AX object and must reauthorize each
+// mutation, including a separate caret correction after the text lands.
+pub(crate) fn insert_checked(
+    field: &Field,
+    text: &str,
+    cancel: &CancellationToken,
+    before_write: impl Fn(&Ax) -> Result<()>,
+) -> Result<()> {
     if text.is_empty() || text.len() > LIMIT || text.contains('\0') {
         return Err(Error::new(
             "Provide non-empty plain text without NUL characters",
         ));
     }
-    if !macos::interactive() {
-        return Err(changed());
+    if cancel.is_cancelled() {
+        return Err(Error::new("Dictation cancelled"));
     }
-    let settings = Settings::load();
-    validate_target_window(field.pid, field.window_id, &settings)?;
+    validate_target_window(field.pid, field.window_id, &Settings::load())?;
     let element = validate_focus(field.pid, field.window_id, field.focus_handle)?;
-    let before = read_snapshot(&element)?;
-    if before.capture(field.pid, field.window_id, 0, field.focus_handle, Vec::new(), false) != *field
+    if !field
+        .original
+        .as_ref()
+        .is_some_and(|id| id.matches(&element))
     {
         return Err(changed());
     }
-    let expected = before.replace(text)?;
-    let recheck = |element: &Ax| -> Result<()> {
+    let before = Draft::read(&element)?;
+    if before.capture(field.pid, field.window_id, field.focus_handle, &element) != *field {
+        return Err(changed());
+    }
+    let method = method(&element, field)?;
+    let expected = match &before {
+        Draft::Exact(snapshot) => Some(snapshot.replace(text)?),
+        Draft::Opaque { value, selected } => {
+            if value.len() - selected.as_deref().map_or(0, str::len) + text.len() > LIMIT {
+                return Err(unsupported());
+            }
+            None
+        }
+    };
+    let authorize = |element: &Ax| -> Result<()> {
+        before_write(element)?;
+        // An app-wide menu action needs the same live responder, not just an
+        // editor that was focused before the (possibly slow) draft queries.
+        if macos::frontmost_pid() != Some(field.pid)
+            || !macos::ax_focused_for_pid(field.pid)
+                .is_ok_and(|current| current.is_some_and(|ax| ax.same_element(element)))
+        {
+            return Err(changed());
+        }
+        // AX queries can block long enough for the owner to disappear.
         if cancel.is_cancelled() {
             return Err(Error::new("Dictation cancelled"));
         }
+        Ok(())
+    };
+    let recheck = || -> Result<()> {
+        validate_target_window(field.pid, field.window_id, &Settings::load())?;
         let current = validate_focus(field.pid, field.window_id, field.focus_handle)?;
-        if !current.same_element(element) || read_snapshot(element)? != before {
+        if !current.same_element(&element) || Draft::read(&current)? != before {
             return Err(changed());
         }
+        authorize(&current)
+    };
+
+    let verify = |supplied: Option<&AtomicBool>| -> Result<()> {
+        let caret = expected.as_ref().map(|snapshot| {
+            snapshot.value[..snapshot.selection.start]
+                .encode_utf16()
+                .count()
+        });
+        let mut requested_caret = false;
+        // Give the editor time to show the text after the clipboard is read.
+        let mut deadline = Instant::now()
+            + if matches!(method, Method::Paste | Method::BrowserPaste) {
+                PASTE_READ
+            } else {
+                VERIFY
+            };
+        let mut waiting = supplied.is_some();
+        loop {
+            if waiting && supplied.is_some_and(|read| read.load(Ordering::Relaxed)) {
+                waiting = false;
+                deadline = Instant::now() + VERIFY;
+            }
+            let current = focused_editor(field.pid, field.window_id).map_err(|_| uncertain())?;
+            if cancel.is_cancelled() || !current.same_element(&element) {
+                return Err(uncertain());
+            }
+            if let Ok(after) = read_value(&current) {
+                let observed = expected
+                    .as_ref()
+                    .zip(caret)
+                    .and_then(|(draft, offset)| expected_caret(method, draft, offset, &after));
+                match (&before, observed) {
+                    (Draft::Opaque { value, selected }, None)
+                        if verifies_opaque(value, selected.as_deref(), &after, text) =>
+                    {
+                        break;
+                    }
+                    (_, Some(caret)) => {
+                        let range = macos::ax_selected_range(&current).map_err(|_| uncertain())?;
+                        if range == Some((caret, 0)) {
+                            break;
+                        }
+                        // Correct a direct whole-value edit only once and only
+                        // after it lands. Paste owns its own caret and undo.
+                        if method == Method::Value
+                            && !requested_caret
+                            && macos::ax_settable_string(&current, "AXSelectedTextRange")
+                        {
+                            requested_caret = true;
+                            authorize(&current).map_err(|_| uncertain())?;
+                            if !macos::ax_set_selected_range(&current, caret, 0) {
+                                return Err(uncertain());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(if waiting {
+                    Error::new(clipboard::UNREAD)
+                } else {
+                    uncertain()
+                });
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        validate_target_window(field.pid, field.window_id, &Settings::load())
+            .map_err(|_| uncertain())?;
         Ok(())
     };
 
-    let can_set_value = macos::ax_settable_string(&element, "AXValue");
-    let can_set_selected = macos::ax_settable_string(&element, "AXSelectedText");
-    if !can_set_value && !can_set_selected {
-        return Err(unsupported());
+    // Choose the transport before the first mutation. Even a failed AX call
+    // may have reached the app; never fall through to another write.
+    if matches!(method, Method::Paste | Method::BrowserPaste) {
+        let events = (method == Method::BrowserPaste)
+            .then(browser_paste_events)
+            .transpose()?;
+        return clipboard::with_pasteboard(text, recheck, |unchanged, supplied| {
+            let item = paste_menu(field.pid)?;
+            if macos::ax_enabled(&item) != Some(true) {
+                return Err(unsupported());
+            }
+            recheck()?;
+            if !unchanged() || cancel.is_cancelled() {
+                return Err(changed());
+            }
+            if let Some(events) = events {
+                // Keep event order, including the final modifier release.
+                // Never post to the system-wide keyboard stream.
+                for (i, event) in events.iter().enumerate() {
+                    if i != 0 {
+                        std::thread::sleep(Duration::from_millis(3));
+                    }
+                    event.post_to_pid(field.pid as libc::pid_t);
+                }
+            } else {
+                // AXPress can time out after delivery. The actual field
+                // change, not the return code, is the receipt.
+                macos::ax_action(&item, "AXPress");
+            }
+            let sent = Instant::now();
+            let seen = verify(supplied);
+            let read = supplied.map(|read| {
+                if seen.is_err() {
+                    // Leaving the field ends the check early. Keep the text on
+                    // the clipboard until the app has had time to take it.
+                    while !read.load(Ordering::Relaxed) && sent.elapsed() < PASTE_READ {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    std::thread::sleep(VERIFY.saturating_sub(sent.elapsed()));
+                }
+                read.load(Ordering::Relaxed)
+            });
+            if std::env::var_os("HASTE_DEV_RUNNER").is_some() {
+                eprintln!(
+                    "Haste: dictation {method:?} clipboard_read={read:?} seen={}",
+                    seen.is_ok()
+                );
+            }
+            paste_result(seen, read)
+        });
     }
-    recheck(&element)?;
-
-    if can_set_value {
-        if !macos::ax_set_string(&element, "AXValue", &expected.value) {
-            return Err(uncertain());
+    recheck()?;
+    let applied = match method {
+        Method::SelectedText => macos::ax_set_string(&element, "AXSelectedText", text),
+        Method::Value => {
+            let expected = expected.as_ref().ok_or_else(invalid_selection)?;
+            macos::ax_set_string(&element, "AXValue", &expected.value)
         }
-    } else if !macos::ax_set_string(&element, "AXSelectedText", text) {
+        Method::Paste | Method::BrowserPaste => unreachable!(),
+    };
+    if !applied {
         return Err(uncertain());
     }
-
-    // AXValue may be delivered on the editor's next frame. Sending the new
-    // range against the old draft can move the wrong selection or be dropped.
-    let caret = expected.value[..expected.selection.start].encode_utf16().count();
-    let mut requested_caret = false;
-    let start = Instant::now();
-    loop {
-        let current = focused_editor(field.pid, field.window_id).map_err(|_| uncertain())?;
-        if cancel.is_cancelled() || !current.same_element(&element) {
-            return Err(uncertain());
-        }
-        if macos::ax_value_string(&current).as_deref() == Some(expected.value.as_str()) {
-            if macos::ax_selected_range(&current) == Some((caret, 0)) {
-                break;
-            }
-            if !requested_caret && macos::ax_settable_string(&current, "AXSelectedTextRange") {
-                requested_caret = true;
-                if !macos::ax_set_selected_range(&current, caret, 0) {
-                    return Err(uncertain());
-                }
-                continue;
-            }
-        }
-        if start.elapsed() >= VERIFY {
-            return Err(uncertain());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    validate_target_window(field.pid, field.window_id, &Settings::load()).map_err(|_| uncertain())?;
-    Ok(())
+    verify(None)
 }
 
 // ---- Background native_action ---------------------------------------------
@@ -291,10 +708,10 @@ impl Window {
                 .ok_or_else(stale)?,
             None => macos::frontmost_window(pid).ok_or_else(stale)?,
         };
-        let process = macos::process_name_for_pid(pid).ok_or_else(stale)?;
+        // The gate resolves the app from its PID and refuses app labels.
         match DefaultGate::from_settings(settings).decide(
             "get_window_state",
-            &json!({"pid": pid, "window_id": info.id, "app": process}),
+            &json!({"pid": pid, "window_id": info.id}),
         ) {
             Decision::Allow => {}
             Decision::Deny(reason) => return Err(Error::new(reason)),
@@ -409,7 +826,9 @@ pub async fn execute(args: &Value) -> Result<String> {
         Op::Toggle => {
             let before = macos::ax_bool_value(&target).ok_or_else(unsupported)?;
             check()?;
-            if !macos::ax_action(&target, "AXPress") && !macos::ax_set_bool(&target, "AXValue", !before) {
+            if !macos::ax_action(&target, "AXPress")
+                && !macos::ax_set_bool(&target, "AXValue", !before)
+            {
                 return Err(uncertain());
             }
             if !poll(|| macos::ax_bool_value(&target) == Some(!before)) {
@@ -584,8 +1003,8 @@ fn find(root: &Ax, req: &Request) -> Result<Ax> {
         if secure(element, &role) {
             return true;
         }
-        let matching = label_of(element)
-            .is_some_and(|label| label.eq_ignore_ascii_case(&req.selector));
+        let matching =
+            label_of(element).is_some_and(|label| label.eq_ignore_ascii_case(&req.selector));
         if matching {
             found.push(element.clone());
             return false;
@@ -607,6 +1026,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_paste_the_app_read_succeeds_even_if_the_editor_rewrote_it() {
+        assert!(paste_result(Err(uncertain()), Some(true)).is_ok());
+        assert!(paste_result(Ok(()), Some(false)).is_ok());
+        for read in [Some(false), None] {
+            assert!(paste_result(Err(Error::new(clipboard::UNREAD)), read).is_err());
+        }
+    }
+
+    #[test]
     fn secure_fields_and_non_text_roles_are_never_editable() {
         assert!(editable_role("AXTextArea"));
         assert!(!editable_role("AXButton"));
@@ -617,11 +1045,102 @@ mod tests {
     fn ax_utf16_ranges_map_to_utf8_selections() {
         // "𐐀" is two UTF-16 units; replacing the middle selection must keep
         // both the surrogate pair and following text intact.
-        let snap = snapshot_from_ax("a𐐀b", 1, 2).unwrap();
+        let snap = snapshot_from_ax("a𐐀b".into(), 1, 2).unwrap();
         let edit = snap.replace("X").unwrap();
         assert_eq!(edit.value, "aXb");
         assert_eq!(edit.selection, 2..2);
-        assert!(snapshot_from_ax("a𐐀b", 2, 1).is_err());
-        assert!(snapshot_from_ax("abc", 2, 2).is_err());
+        assert!(snapshot_from_ax("a𐐀b".into(), 2, 1).is_err());
+        assert!(snapshot_from_ax("abc".into(), 2, 2).is_err());
+        assert!(snapshot_from_ax("abc".into(), usize::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn only_plain_command_v_can_dispatch_a_paste() {
+        assert!(paste_shortcut("V", Some(0)));
+        assert!(paste_shortcut("v", Some(0)));
+        for modifiers in [None, Some(1), Some(2), Some(3), Some(4), Some(8)] {
+            assert!(!paste_shortcut("v", modifiers));
+        }
+        assert!(!paste_shortcut("x", Some(0)));
+    }
+
+    #[test]
+    fn browser_paste_is_one_command_v_without_talk_modifiers() {
+        use core_graphics::event::EventField;
+        let [press, down, up, release] = browser_paste_events().unwrap();
+        assert!(matches!(press.get_type(), CGEventType::FlagsChanged));
+        assert!(matches!(down.get_type(), CGEventType::KeyDown));
+        assert!(matches!(up.get_type(), CGEventType::KeyUp));
+        assert!(matches!(release.get_type(), CGEventType::FlagsChanged));
+        for event in [&press, &down, &up] {
+            assert_eq!(event.get_flags(), CGEventFlags::CGEventFlagCommand);
+        }
+        assert!(release.get_flags().is_empty());
+        for (event, key) in [(press, 55), (down, 9), (up, 9), (release, 55)] {
+            assert_eq!(
+                event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
+                key
+            );
+        }
+    }
+
+    #[test]
+    fn browser_separator_requires_one_complete_paste_at_the_end() {
+        let empty = snapshot_from_ax(String::new(), 0, 0).unwrap();
+        let expected = empty.replace("Dictation test").unwrap();
+        let paste = |after| expected_caret(Method::BrowserPaste, &expected, 14, after);
+        assert_eq!(paste("Dictation test"), Some(14));
+        assert_eq!(paste("Dictation test "), Some(15));
+        assert_eq!(paste("Dictation test\u{a0}"), Some(15));
+        assert_eq!(
+            expected_caret(Method::Value, &expected, 14, "Dictation test "),
+            None
+        );
+        for after in [
+            "",
+            " ",
+            "Dictation ",
+            "Dictation test  ",
+            "Dictation test\n",
+            "Dictation testDictation test ",
+            " Dictation test ",
+        ] {
+            assert_eq!(paste(after), None);
+        }
+        let browser = Method::BrowserPaste;
+        let middle = snapshot_from_ax("a𐐀b".into(), 1, 2)
+            .unwrap()
+            .replace("X")
+            .unwrap();
+        assert_eq!(expected_caret(browser, &middle, 2, "aXb "), None);
+        let spaced = empty.replace("X ").unwrap();
+        assert_eq!(expected_caret(browser, &spaced, 2, "X  "), None);
+        assert_eq!(expected_caret(browser, &spaced, 2, "X\u{a0}"), Some(2));
+        let unicode = empty.replace("𐐀").unwrap();
+        assert_eq!(expected_caret(browser, &unicode, 2, "𐐀 "), Some(3));
+    }
+
+    #[test]
+    fn opaque_caret_requires_one_exact_insertion_with_unchanged_surroundings() {
+        for (before, after, text) in [
+            ("", "words", "words"),
+            ("𐐀b", "𐐀abcab", "abca"),
+            ("aaa", "aaaa", "a"),
+            ("a𐐀", "a𐐀a𐐀", "a𐐀"),
+        ] {
+            assert!(verifies_opaque(before, None, after, text));
+        }
+        for after in ["ab", "aXXb", "aX", "aXc", "Xba"] {
+            assert!(!verifies_opaque("ab", Some(""), after, "X"));
+        }
+    }
+
+    #[test]
+    fn opaque_selection_must_be_unique_and_replaced_in_place() {
+        assert!(verifies_opaque("a𐐀b", Some("𐐀"), "aXb", "X"));
+        assert!(!verifies_opaque("abc", Some("b"), "abX", "X"));
+        assert!(!verifies_opaque("abc", Some("b"), "abc", "b"));
+        assert!(unique_selection("aaa", "aa").is_err());
+        assert!(unique_selection("abc", "missing").is_err());
     }
 }

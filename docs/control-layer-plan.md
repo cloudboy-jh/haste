@@ -6,15 +6,17 @@ Haste interprets speech before choosing how to act. **Finding an app, starting i
 
 ## Contract
 
-- Work in the background. Never move the real pointer, synthesize global input, activate an app or briefly take and restore focus. If safe execution is unavailable, explain why and stop.
+- Explicit “Open” and “Show” requests bring the named app forward. Other work stays in the background. Never move the real pointer, synthesize global input or briefly take and restore focus. If the requested result can’t be verified, explain why and stop.
 - Respect excluded apps even for reads. Do not enter passwords or use an approval for another task. A browser profile, an isolated browser and an external service are separate targets.
 - Only an explicit local media command may change playback or speaker output. Do not change meeting controls, microphones, audio routing or per-app volume. Do not expose these controls to the planner.
 
 ## iPhone requests
 
-[Haste for iPhone](haste-remote-ios.md) accepts submitted text, not audio, keystrokes or tool calls. Authenticate the phone and check the request ID before acting. Pairing enables local conversation, Discover and one inactive blank tab in an authorized Brave profile. **Remote controls** adds desktop status, named background windows, playback and speaker output. Never send window titles, task text or approval details.
+[Haste for iPhone](haste-remote-ios.md) accepts submitted text, not audio, keystrokes or tool calls. Authenticate the phone and check the request ID before acting. Pairing enables local conversation, Discover and one inactive blank tab in an authorized Brave profile. **Remote controls** adds desktop status, window layout, playback and speaker output. **App control** allows opening, showing and minimizing named apps. Never send window titles, task text or approval details.
 
-**Desktop intelligence** is a separate opt-in. General questions use the Mac’s provider without tools or desktop context. Other commands can start a new desktop task only after task-specific confirmation on the Mac. Never interpret phone text as dictation, steering or approval. A refused or failed control must not fall through to an agent.
+**Dictation** is a separate permission. When enabled, capture the Mac field when the phone starts recording. Speech types in an editable field unless it starts with “Haste” for a command. Typed requests remain commands unless prefixed with “Dictate”. Recheck the selection, field, text and access before inserting. Never route dictation to commands, steering, approvals or a provider.
+
+**Desktop intelligence** is a separate opt-in. General questions use the Mac’s provider without tools or desktop context. A single named close or quit needs the specific action approved on the Mac. Broader tasks require confirmation before accessing desktop context, skills or a planner. A refused or failed control must not fall through to an agent.
 
 Apply desktop exclusions, permissions and [browser verification](#browser). Report only verified outcomes. Changing access ends the connection, cancels outstanding requests and clears phone conversation memory. Reconnecting can retrieve a result, never repeat a mutation. If verification was interrupted, report an unknown outcome rather than retrying.
 
@@ -42,8 +44,8 @@ Keep phrasing in the shared parser, not in the OS implementations. Add a transcr
 
 ## Routing and verification
 
-- **Command first** skips editor inspection. Hovering over Compi or typing in an editor must not block a command. Pointer position chooses the pill’s monitor, not the speech target.
-- **Dictation** captures the focused control at press. **Smart** checks whether the field is editable before choosing a route. Recheck identity before insertion; on mismatch retain the transcript for explicit recovery. Never reinterpret dictation as instructions or approval. See [Freefall's identity check](https://github.com/walidboulanouar/freefall/blob/9f629e4941/clients/core/src/session.rs#L575-L607) and [OpenSkydive's focus checks](https://github.com/nafisfaysal/OpenSkydive/blob/3fdacc372d/Sources/OpenSkydive/MacDesktop.swift).
+- Speech types in the focused editor and requests commands or answers elsewhere. **Haste, open Spotify** requests a command anywhere. **Dictate** forces insertion, including **Dictate Haste, open Spotify**. Explicit steering and approval replies take priority over automatic dictation. Pointer position chooses the pill’s monitor, not the speech target.
+- **Dictation** captures the focused control at press. Recheck identity before insertion; on mismatch retain the transcript for explicit recovery. Never reinterpret dictation as instructions or approval. See [Freefall's identity check](https://github.com/walidboulanouar/freefall/blob/9f629e4941/clients/core/src/session.rs#L575-L607) and [OpenSkydive's focus checks](https://github.com/nafisfaysal/OpenSkydive/blob/3fdacc372d/Sources/OpenSkydive/MacDesktop.swift).
 - **Conversation** handles greetings, microphone checks, capabilities and status locally. General questions use recent conversation only, without desktop context or tools. A reply or menu click never authorizes a task. Use Steer to address a specific task.
 - Parse the whole request before doing anything. Reject invalid counts, unsafe combinations and ambiguous targets. A supported compound observation such as “Open GitHub in Chrome and check the console for errors” goes to the planner as one request, not after running the first command. Saved workflows and planner calls still pass through dispatch and permission checks.
 - A task owns its events, observations, approvals, cancellation and history. Serialize conflicting mutations, not unrelated work. A foreground text target belongs to the person dictating. Check authorization again after waiting. See [DeskDive stale scene rejection](https://github.com/lymvista/DeskDive/blob/acabc64eae/src/control/owner.rs#L628-L662) and [Freefall recovery](https://github.com/walidboulanouar/freefall/blob/9f629e4941/src/freefall/server/dispatch.py#L346-L379).
@@ -51,25 +53,29 @@ Keep phrasing in the shared parser, not in the OS implementations. Add a transcr
 
 ## Local commands
 
+Say these outside a text field, or start with “Haste” while editing.
+
 | Say | Expected behavior |
 | --- | --- |
 | “Move compy split left” or “Move copy split left” | Resolve the app in the window command and place one matching Compi window on the left half. “Copy” is not a general alias for launching Compi. |
 | “Move Compi to the left monitor” | Move between displays rather than split the current one. |
 | “Put this window in the top right corner on display two” | Use the captured window and the second display's usable area. Halves, quarters, maximize and center also use the work area. |
 | “Restore Compi” | Return to the frame saved before the first consecutive layout. A manual move or resize invalidates it. Windows can also restore a native minimized or maximized window. |
-| “Open Haste Settings”, “Open Haste's history”, “Show Haste microphone settings” | Ask the running desktop UI to show General, History or the microphone controls in Dictation. Do not search for another application. |
+| “Open Haste Settings”, “Open Haste's history”, “Show Haste microphone settings” | Ask the running desktop UI to show General, History or the microphone controls in Voice. Do not search for another application. |
 | “Pause Spotify”, “Resume Apple Music”, “Skip track on Spotify” | Address an existing player. An unnamed request needs exactly one eligible playing session. |
 | “Set volume to 40 percent”, “Mute”, “Unmute” | Change the default speaker output only. Absolute volume is 0–100%. |
 
 **Names.** Resolve app names in their command context, not by rewriting the transcript. Use the user's `spoken=written` vocabulary, discovered names, joined words and limited sound-alike endings. Reject collisions rather than guessing. Keep literal clipboard text intact.
 
-**Launch.** Being in the app index does not grant permission to start. On macOS, report an already running app without reopening it. Only the system copies of Calculator, Activity Monitor and Console are candidates for a hidden start. `open -g` alone cannot keep another app from activating itself. On Windows, supported browsers can start without a window from verified installation paths; a minimized window can be restored without activation. A closed Spotify or an editor project that could take focus needs a manual start.
+**Launch.** “Open Spotify” and “Show Spotify” mean a visible, frontmost app, not just a running process. Restore a minimized window. “Minimize” hides the window, “Close” closes one window and “Quit” exits the app. Ask before closing or quitting. Check exclusions and the actual app identity. Background launches and planner calls never inherit permission to bring an app forward.
 
 **Playback.** macOS uses targeted Apple events for Spotify and Music; the user may need to grant Automation permission. Windows uses media sessions for Spotify, Apple Music, iTunes, VLC and Media Player. Do not send a global media key. A player acknowledging a command is not proof that the track or playback state changed.
 
 ## Browser
 
-Use the authorized Brave or Chrome profile. On **macOS**, pair [Haste Tabs](../README.md#pair-a-browser) in Settings → Automation. On **Windows**, Haste Tabs and a verified existing Chromium debugging connection are both options. The isolated development browser is never a substitute for a signed-in profile.
+On **Mac**, use the authorized running Brave or Chrome first for listing, selecting, reloading and navigating tab history. Only check normal windows. Do not substitute a selected new tab for a requested background tab. [Haste Tabs](../README.md#pair-a-browser) remains optional for actions such as background creation and closing. On **Windows**, a verified existing Chromium debugging connection is also available under Advanced in browser setup. The isolated development browser is never a substitute for a signed-in profile.
+
+**Website commands** target an open HTTPS tab on grok.com or chatgpt.com. An unnamed chat must be in front. Confirm sends and clears against the exact draft, never click twice, and check for a new matching user message before reporting submission. Confirm sharing a reply with iPhone on the Mac. Never forward a website reply to the planner or History. Ordinary dictation requires no website access.
 
 For Windows remote debugging, enable it in the intended browser at `brave://inspect/#remote-debugging` or `chrome://inspect/#remote-debugging` and accept the browser's connection request. Validate the loopback socket owner before attaching. Never automate consent, copy a profile, scan ports or restart the browser. See [Chrome's consent flow](https://developer.chrome.com/blog/chrome-devtools-mcp-debug-your-browser-session) and [default-profile restrictions](https://developer.chrome.com/blog/remote-debugging-port).
 
@@ -79,7 +85,7 @@ Use CDP for unambiguous inactive creation. [Chromium chooses an eligible window]
 
 Use macOS Accessibility or Windows UI Automation for supported controls. A background driver may help locate or invoke a control only within the authorized window. Screenshots never authorize system input. Recheck identity and read back control state. Verify a launch against the intended process, not the existence of a new foreground window. Verify a layout against the resulting frame and display.
 
-Translate shortcuts to semantic operations or decline. Clipboard changes require explicit intent. Leave secure desktops, password entry, arbitrary global shortcuts, raw-input games and manual dialogs to the user.
+Translate shortcuts to semantic operations or decline. Clipboard changes require explicit intent. With permission, Mac dictation can temporarily stage text for the verified app’s Paste command. In Chromium, send Command-V only to that browser process, never globally. Allow time for the app to read the clipboard. Once it reads the text, treat the paste as delivered, even if the editor reformats it. If nothing reads it, report a failure without retrying. Preserve previous clipboard formats, never overwrite a newer copy, and stop if the original contents cannot be safely preserved. Leave secure desktops, password entry, arbitrary global shortcuts, raw-input games and manual dialogs to the user.
 
 ### Prior art and techniques to avoid
 

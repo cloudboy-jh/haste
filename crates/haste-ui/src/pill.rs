@@ -283,6 +283,12 @@ impl WorkArea {
     }
 }
 
+#[derive(PartialEq)]
+enum DragTarget {
+    Body,
+    Chevron,
+}
+
 struct PillDrag {
     voice_click: Option<bool>,
     displays: Vec<rune::Display>,
@@ -990,10 +996,14 @@ impl PillOverlayState {
         tx.live_only();
     }
 
+    fn idle_controls(&self) -> bool {
+        self.idle_capsule() && self.permission.is_none() && !self.expanded
+    }
+
     // Remember the intended action at pointer-down. A recording ending under
     // the pointer must not turn a stop click into a new microphone request.
     fn voice_click(&self) -> Option<bool> {
-        if self.idle_capsule() && self.permission.is_none() && !self.expanded {
+        if self.idle_controls() {
             Some(true)
         } else if self.pinned && matches!(self.state, PillState::Listening { locked: true, .. }) {
             Some(false)
@@ -1002,7 +1012,7 @@ impl PillOverlayState {
         }
     }
 
-    fn drag(&mut self, drag: &mut Drag, _tx: &mut Tx) {
+    fn drag(&mut self, drag: &mut Drag, target: DragTarget) {
         if drag.phase == Phase::Down {
             let displays = rune::displays();
             let original = self.work_area;
@@ -1090,7 +1100,7 @@ impl PillOverlayState {
                     self.drag_offset.1,
                     self.work_area.map(|a| a.origin),
                 );
-            } else if !drag.cancelled() && !drag.escaped() {
+            } else if target == DragTarget::Body && !drag.cancelled() && !drag.escaped() {
                 if let Some(start) = voice {
                     if self.voice_click() == Some(start) {
                         (self.callbacks.on_command)(if start {
@@ -1486,7 +1496,7 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
         PillState::Idle => match s.permission {
             Some(permission) => permission_repair(permission),
             None => row().center()
-                .label("Click to talk, right-click for the Haste menu")
+                .label("Click to talk. Click the chevron or right-click for the Haste menu.")
                 .child(el().key("hare").size(37.0, 37.0)),
         },
         PillState::Listening { locked, .. } if s.mercury_target().is_some() => {
@@ -1580,7 +1590,27 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
         } else {
             Cursor::Grab
         })
-        .on_drag(PillOverlayState::drag);
+        .on_drag(|s: &mut PillOverlayState, drag, _| s.drag(drag, DragTarget::Body));
+    if s.idle_controls() {
+        // The shader draws the chevron 3–6 points from the menu-facing edge.
+        // Give it the middle third of that edge. Sharing the drag handler lets
+        // Rune cancel the button press when the gesture moves the pill.
+        let above = s.above();
+        let inset = Some(1.0 / 3.0);
+        capsule = capsule.child(
+            el().key("pill-chevron")
+                .label("Haste menu")
+                .pin_frac(inset, above.then_some(0.0), inset, (!above).then_some(0.0))
+                .h(12.0)
+                .cursor(if s.dragging.is_some() { Cursor::Grabbing } else { Cursor::Pointer })
+                .on_drag(|s: &mut PillOverlayState, drag, _| s.drag(drag, DragTarget::Chevron))
+                .on_press(|s: &mut PillOverlayState| {
+                    if s.idle_controls() {
+                        s.expand(true);
+                    }
+                }),
+        );
+    }
     if s.idle_capsule() {
         capsule = capsule
             .on_secondary_press(|s: &mut PillOverlayState, _, _| {
@@ -1865,6 +1895,42 @@ mod tests {
         rt.frame(0.02);
         rt.click("pill-drag-box");
         assert!(matches!(commands.try_recv(), Ok(SessionCommand::StopListening)));
+    }
+
+    #[test]
+    fn only_a_completed_chevron_click_opens_the_menu_and_never_listens() {
+        let (send, commands) = std::sync::mpsc::channel();
+        let mut s = PillOverlayState::new(true, PillCallbacks {
+            on_command: Arc::new(move |cmd| send.send(cmd).unwrap()),
+            ..Default::default()
+        });
+        s.settle_geometry();
+        let mut rt = rune::Runtime::with_text(
+            s, pill_view, PILL_SURFACE, rune::Env::new(true, 1.5),
+            rune::text::TextSystem::new(FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("pill-chevron").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.cancel_pointer();
+        rt.frame(0.0);
+        assert!(rt.state.anchor.is_none() && !rt.state.expanded);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 9.0, y);
+        rt.pointer_up(x + 9.0, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.anchor.unwrap().offset, (9.0, 0.0));
+        assert!(!rt.state.expanded);
+
+        // A normal press spans frames; the hover animation retracts on down.
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        assert!(!rt.state.expanded);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.expanded && rt.state.panel == Panel::Menu);
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]

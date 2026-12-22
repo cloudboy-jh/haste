@@ -1,6 +1,13 @@
-//! Cross-platform clipboard export for dev artifacts (no paste simulation).
+//! Clipboard export and a temporary, local-only macOS dictation pasteboard.
 
 use crate::error::{Error, Result};
+
+#[cfg(target_os = "macos")]
+mod pasteboard;
+#[cfg(target_os = "macos")]
+pub use pasteboard::{pasteboard_allowed, request_pasteboard_access};
+#[cfg(target_os = "macos")]
+pub(crate) use pasteboard::{with_pasteboard, PERMISSION, UNREAD};
 
 /// Copy plain/Markdown text to the OS clipboard. Never synthesizes Ctrl+V.
 pub fn copy_text(text: &str) -> Result<()> {

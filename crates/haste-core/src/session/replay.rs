@@ -5,11 +5,18 @@ use crate::brain::{understand, Plan};
 use serde_json::{json, Value};
 
 pub fn replay(text: &str) -> Value {
+    if super::dictated(text).is_some() {
+        return json!({"route":"dictation"});
+    }
     let (intent, text) = classify(text, false);
     match intent {
         Intent::Local(_) | Intent::Status => return json!({"route":"conversation"}),
         Intent::Question => return json!({"route":"question"}),
         Intent::Command => {}
+    }
+    #[cfg(target_os = "macos")]
+    if super::chat::parse(text).is_some() {
+        return json!({"route":"direct","actions":[{"action":"browser_chat"}]});
     }
     let isolated = text.strip_prefix("isolated browser: ");
     match understand(text, isolated) {
@@ -43,6 +50,35 @@ pub fn replay(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictation_is_not_a_command_or_a_replay_disclosure() {
+        for text in [
+            "Dictate",
+            "Dictate.",
+            "DICTATE: Open Spotify",
+            "Dictate send that",
+            "Haste, dictate send that",
+        ] {
+            assert_eq!(replay(text), json!({"route":"dictation"}));
+        }
+        assert_eq!(
+            super::super::dictated("Dictate, Hello  World!"),
+            Some("Hello  World!")
+        );
+        assert_eq!(super::super::dictated("Dictated text"), None);
+    }
+
+    #[test]
+    fn addressing_haste_preserves_commands_questions_and_literal_arguments() {
+        for (address, body) in [
+            ("Haste, ", "open Spotify"),
+            ("HASTE: ", "What is a mutex?"),
+            ("haste ", "Copy to clipboard: Hi, Zoë?!"),
+        ] {
+            assert_eq!(replay(&format!("{address}{body}")), replay(body));
+        }
+    }
 
     fn one(text: &str, action: &str) -> Value {
         let result = replay(text);

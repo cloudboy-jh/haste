@@ -148,7 +148,7 @@ pub(super) fn launch_target(text: &str) -> Option<&str> {
     .map(clean_app_label)
 }
 
-pub(super) fn application_name(name: &str) -> bool {
+pub(crate) fn application_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 96
         && name.split_whitespace().count() <= 6
@@ -195,6 +195,8 @@ pub(super) fn application_name(name: &str) -> bool {
                     | "delete"
                     | "remove"
                     | "close"
+                    | "quit"
+                    | "minimise"
                     | "type"
                     | "send"
                     | "press"
@@ -298,8 +300,7 @@ impl Plan {
         if let Some(projects) = repositories(body, monitor)? {
             return Ok(Some(projects));
         }
-        // An explicit sequence, saved skill or mixed operation is ordered.
-        // Only coordinate lists of independent app launches run in parallel.
+        // Coordinate lists may omit the repeated launch verb.
         if launch_target(&lower).is_some()
             && (lower.contains(" and ") || lower.contains(", "))
             && !lower.contains(" then ")
@@ -360,6 +361,8 @@ impl Plan {
                     | "pull"
                     | "minimize"
                     | "minimise"
+                    | "close"
+                    | "quit"
                     | "focus"
                     | "copy"
                     | "reopen"
@@ -374,7 +377,6 @@ impl Plan {
                     | "locate"
                     | "look"
                     | "switch"
-                    | "close"
                     | "restore"
                     | "select"
                     | "list"
@@ -420,11 +422,17 @@ pub(super) fn named_action(phrase: &str, has_monitor: bool) -> Option<Direct> {
             return window_action("move", name);
         }
     }
-    if let Some(name) = ["minimize ", "minimizes ", "minimise ", "minimises "]
-        .iter()
-        .find_map(|prefix| phrase.strip_prefix(prefix))
-    {
-        return window_action("minimize", name);
+    if let Some((verb, target)) = phrase.split_once(' ') {
+        match verb {
+            "minimize" | "minimizes" | "minimise" | "minimises" => {
+                return window_action("minimize", target);
+            }
+            "close" => return window_action("close", target),
+            "quit" if !has_monitor && target != "window" && !target.ends_with(" window") => {
+                return window_action("quit", target);
+            }
+            _ => {}
+        }
     }
     let name = launch_target(phrase)?;
     if let Some((exe, _)) = launch::application(name) {
@@ -493,6 +501,37 @@ mod tests {
             assert_eq!(names, ["compi", "haste"]);
         }
         assert!(Plan::parse("Open Compi and Haste repo pages in three new tabs").is_err());
+    }
+
+    #[test]
+    fn closing_a_window_is_not_quitting_an_app_or_closing_a_tab() {
+        for (phrase, op, app) in [
+            ("Close Spotify", "close", Some("spotify")),
+            ("Close the Spotify window", "close", Some("spotify")),
+            ("Close this window", "close", None),
+            ("Quit Spotify", "quit", Some("spotify")),
+            ("Quit the current app", "quit", None),
+            ("Minimise the active window", "minimize", None),
+        ] {
+            let Some(Plan::Steps(steps)) = Plan::parse(phrase).unwrap() else {
+                panic!("{phrase}")
+            };
+            let [step] = &steps[..] else { panic!("{phrase}") };
+            let (tool, args) = step.call();
+            assert_eq!(tool, "native_action", "{phrase}");
+            assert_eq!(args["op"], op, "{phrase}");
+            assert_eq!(args["application"].as_str(), app, "{phrase}");
+        }
+        for phrase in [
+            "quit",
+            "close",
+            "quit this window",
+            "quit Spotify on display two",
+            "close Spotify or Steam",
+            "close all tabs",
+        ] {
+            assert!(Plan::parse(phrase).is_err(), "{phrase}");
+        }
     }
 
     #[test]

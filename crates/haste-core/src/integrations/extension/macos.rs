@@ -50,18 +50,22 @@ fn app_support(browser: &str) -> Result<PathBuf> {
 
 fn staged_data(exe: &std::path::Path) -> Option<PathBuf> {
     let bin = exe.parent()?;
-    bin.ends_with("haste-dev/bin").then(|| bin.with_file_name("data"))
+    bin.ends_with("haste-dev/bin")
+        .then(|| bin.with_file_name("data"))
 }
 
 fn pairing_file() -> PathBuf {
     // Brave starts the native host directly from its manifest, without
     // cargo dev's environment. Resolve the staged binary's own checkout.
     let data = if std::env::var_os("HASTE_DATA_DIR").is_none() {
-        std::env::current_exe().ok().and_then(|exe| staged_data(&exe))
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| staged_data(&exe))
     } else {
         None
     };
-    data.unwrap_or_else(crate::storage::data_dir).join("tabs_pairing.json")
+    data.unwrap_or_else(crate::storage::data_dir)
+        .join("tabs_pairing.json")
 }
 
 fn pairings() -> Result<BTreeMap<String, String>> {
@@ -78,7 +82,9 @@ fn pairings() -> Result<BTreeMap<String, String>> {
             Ok(map)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(_) => Err(Error::new("could not read the Haste tab bridge registration")),
+        Err(_) => Err(Error::new(
+            "could not read the Haste tab bridge registration",
+        )),
     }
 }
 
@@ -109,9 +115,9 @@ pub(super) fn read_id(browser: &str) -> Result<Option<String>> {
 }
 
 pub(super) fn paired(browser: &str) -> Result<String> {
-    read_id(browser)?.ok_or_else(|| Error::with_fix(
-        format!("unavailable: pair Haste Tabs for {browser} in Settings"),
-        format!("Load Haste Tabs unpacked, then run haste extension-install --id <id> --browser {browser} and reload the extension.")))
+    read_id(browser)?.ok_or_else(|| Error::new(format!(
+        "unavailable: Set up Haste Tabs for {browser} in Settings → Browser → Advanced → Background tabs."
+    )))
 }
 
 pub(super) fn install(id: &str, browser: &str) -> Result<()> {
@@ -124,7 +130,9 @@ pub(super) fn install(id: &str, browser: &str) -> Result<()> {
         .and_then(std::fs::canonicalize)
         .map_err(|_| Error::new("could not locate the Haste executable"))?;
     if !exe.is_absolute() {
-        return Err(Error::new("the tab bridge requires an absolute executable path"));
+        return Err(Error::new(
+            "the tab bridge requires an absolute executable path",
+        ));
     }
     let mut map = pairings()?;
     map.insert(browser.to_string(), id.to_string());
@@ -146,16 +154,17 @@ pub(super) fn install(id: &str, browser: &str) -> Result<()> {
     let nonce = getrandom::u64().map_err(|_| Error::new("could not stage the host manifest"))?;
     for target in ["chrome", "brave"] {
         let dir = app_support(target)?.join("NativeMessagingHosts");
-        std::fs::create_dir_all(&dir).map_err(|_| {
-            Error::new("could not create the browser NativeMessagingHosts folder")
-        })?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|_| Error::new("could not create the browser NativeMessagingHosts folder"))?;
         let file = dir.join("com.haste.tabs.json");
         let pending = dir.join(format!("com.haste.tabs.{nonce}.tmp"));
         std::fs::write(&pending, &text)
             .and_then(|_| std::fs::rename(&pending, &file))
             .map_err(|e| {
                 let _ = std::fs::remove_file(&pending);
-                Error::new(format!("could not write the native messaging manifest: {e}"))
+                Error::new(format!(
+                    "could not write the native messaging manifest: {e}"
+                ))
             })?;
     }
     write_pairings(&map)
@@ -168,12 +177,18 @@ fn tabs_dir() -> Result<PathBuf> {
     match builder.create(&dir) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(Error::new(format!("could not create the tab bridge folder: {e}"))),
+        Err(e) => {
+            return Err(Error::new(format!(
+                "could not create the tab bridge folder: {e}"
+            )))
+        }
     }
     let metadata = std::fs::symlink_metadata(&dir)
         .map_err(|e| Error::new(format!("could not inspect the tab bridge folder: {e}")))?;
     if !metadata.is_dir() || metadata.uid() != current_uid() {
-        return Err(Error::new("the tab bridge folder is not private to this user"));
+        return Err(Error::new(
+            "the tab bridge folder is not private to this user",
+        ));
     }
     if metadata.mode() & 0o077 != 0 {
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
@@ -274,11 +289,7 @@ async fn read_request(stream: &mut UnixStream, browser: &str) -> io::Result<Vec<
     Ok(request)
 }
 
-async fn serve(
-    listener: UnixListener,
-    browser: &str,
-    extension_id: &str,
-) -> Result<()> {
+async fn serve(listener: UnixListener, browser: &str, extension_id: &str) -> Result<()> {
     let (sender, mut replies) = mpsc::channel(1);
     std::thread::Builder::new()
         .name("haste-native-reader".into())
@@ -366,12 +377,20 @@ async fn profile(dir: &std::path::Path, prefix: &str) -> Result<Option<UnixStrea
         let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(prefix)) else {
             continue;
         };
-        if !suffix.is_empty() && !suffix.strip_prefix('.').is_some_and(|pid| pid.parse::<u32>().is_ok()) {
+        if !suffix.is_empty()
+            && !suffix
+                .strip_prefix('.')
+                .is_some_and(|pid| pid.parse::<u32>().is_ok())
+        {
             continue;
         }
         match UnixStream::connect(entry.path()).await {
             Ok(stream) if selected.is_none() => selected = Some(stream),
-            Ok(_) => return Err(Error::new("blocked: enable Haste Tabs in only one browser profile.")),
+            Ok(_) => {
+                return Err(Error::new(
+                    "blocked: enable Haste Tabs in only one browser profile.",
+                ))
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                 // Stale socket left behind by a terminated native host.
@@ -428,7 +447,12 @@ mod tests {
             staged_data(std::path::Path::new("/checkout/target/haste-dev/bin/haste")),
             Some(PathBuf::from("/checkout/target/haste-dev/data"))
         );
-        assert_eq!(staged_data(std::path::Path::new("/Applications/Haste.app/Contents/MacOS/haste")), None);
+        assert_eq!(
+            staged_data(std::path::Path::new(
+                "/Applications/Haste.app/Contents/MacOS/haste"
+            )),
+            None
+        );
     }
 
     #[tokio::test]
@@ -439,8 +463,14 @@ mod tests {
         let b = UnixListener::bind(dir.join("brave.sock.2")).unwrap();
         assert!(profile(&dir, "brave.sock").await.is_err());
         for listener in [a, b] {
-            let (mut client, _) = timeout(CLIENT_IO, listener.accept()).await.unwrap().unwrap();
-            assert_eq!(client.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            let (mut client, _) = timeout(CLIENT_IO, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                client.read_u8().await.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

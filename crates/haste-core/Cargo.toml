@@ -78,11 +78,11 @@ cc = "1"
 libc = "0.2"
 objc2 = "0.6"
 dispatch2 = { version = "0.3", features = ["objc2"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSWindow", "NSResponder"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSWindow", "NSResponder", "NSPasteboard", "NSPasteboardItem"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString", "NSArray", "NSData", "NSEnumerator"] }
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
-core-graphics = "0.24"
+core-graphics = { version = "0.24", features = ["elcapitan"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rusqlite = "0.37"
 socket2 = "0.6"

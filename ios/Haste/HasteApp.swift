@@ -11,6 +11,7 @@ struct HasteApp: App {
                 .environmentObject(remote)
                 .onChange(of: phase, initial: true) { _, phase in
                     remote.setActive(phase == .active)
+                    if phase == .background { remote.enteredBackground() }
                 }
         }
     }

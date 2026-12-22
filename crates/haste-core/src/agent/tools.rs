@@ -1,9 +1,9 @@
 //! Background actions available to Haste's planner and direct commands.
 
-use crate::integrations::cua::CuaClient;
 use crate::actions::launch;
 use crate::agent::model::ToolSpec;
 use crate::error::{Error, Result};
+use crate::integrations::cua::CuaClient;
 use crate::storage::{DevArtifacts, Settings};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -51,7 +51,8 @@ impl ToolRegistry {
             order: self.order.clone(),
         };
         if task.local.contains_key("cdp_navigate") {
-            let session = crate::integrations::cdp::CdpHandle::new(Settings::load().cdp_port, artifacts);
+            let session =
+                crate::integrations::cdp::CdpHandle::new(Settings::load().cdp_port, artifacts);
             for tool in session.tools() {
                 task.local.insert(tool.spec().name, tool);
             }
@@ -221,8 +222,22 @@ async fn tabs(mut args: Value) -> Result<String> {
     let browser = args["browser"]
         .as_str()
         .ok_or_else(|| Error::new("Choose a browser."))?;
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        if pinned.is_none() {
+            if let Some(result) = crate::integrations::browser::native_action(&args).await {
+                return result;
+            }
+        }
+        // Existing-profile CDP pairing is Windows-only. Don't suggest a
+        // second connection when an operation needs the optional extension.
+        if pinned.as_ref().is_none_or(|via| via == "extension") {
+            return crate::integrations::extension::execute(&args).await;
+        }
+    }
     let extension_first = !cfg!(test)
-        && crate::storage::events::preferred(browser, "browser_tabs").as_deref() == Some("extension");
+        && crate::storage::events::preferred(browser, "browser_tabs").as_deref()
+            == Some("extension");
     let mut prior = None;
     for extension in [extension_first, !extension_first] {
         if pinned

@@ -7,7 +7,7 @@ struct InventoryDisplays: View {
     let snapshot: MacSnapshot
     let inline: Bool
     let wide: Bool
-    let compose: (String) -> Void
+    let runCommand: (String) -> Void
     let openApp: (String) -> Void
 
     var body: some View {
@@ -81,7 +81,8 @@ struct InventoryDisplays: View {
                         .accessibilityHint(selected ? "Hide app controls" : "Show app controls")
                         .accessibilityIdentifier("window-\(window.id)")
                         if selected, let group = snapshot.appGroups.first(where: { $0.id == app.groupID }) {
-                            AppDetails(group: group, truncated: snapshot.truncated, compose: compose)
+                            AppDetails(group: group, truncated: snapshot.truncated, runCommand: runCommand)
+                                .transition(reduced ? .identity : .opacity)
                         }
                     }
                     .id("window-\(window.id)")

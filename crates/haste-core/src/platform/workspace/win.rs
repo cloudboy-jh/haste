@@ -1,7 +1,8 @@
 mod placement;
 pub(crate) use placement::{arrange, move_window};
 
-use super::{Display, Window};
+use super::{Display, Window, WindowCommand};
+use crate::error::{Error, Result};
 use crate::{safety, context::process_name_for_pid, storage::Settings};
 use std::{
     mem::size_of,
@@ -230,4 +231,53 @@ pub(super) fn windows(
         return Vec::new();
     }
     snapshot.windows
+}
+
+pub(crate) fn control_window(
+    pid: u32,
+    id: u64,
+    command: WindowCommand,
+    before_write: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, ShowWindowAsync, SW_MINIMIZE, WM_CLOSE,
+    };
+
+    let target = windows(Some((pid, id)), None)
+        .pop()
+        .ok_or_else(|| Error::new("stale: The original window is no longer available."))?;
+    let hwnd = id as HWND;
+    let owner = || {
+        let mut current = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut current) };
+        current
+    };
+    let name = target.process_name.trim_end_matches(".exe");
+    if command == WindowCommand::Minimize && target.minimized {
+        return Ok(format!("Minimized {name}."));
+    }
+    before_write()?;
+    if owner() != pid || !super::interactive() {
+        return Err(Error::new("stale: The target window changed."));
+    }
+    let sent = unsafe {
+        match command {
+            WindowCommand::Minimize => ShowWindowAsync(hwnd, SW_MINIMIZE),
+            WindowCommand::Close => PostMessageW(hwnd, WM_CLOSE, 0, 0),
+        }
+    };
+    let start = Instant::now();
+    while sent != 0 && start.elapsed() < Duration::from_secs(2) {
+        match command {
+            WindowCommand::Minimize if owner() == pid && unsafe { IsIconic(hwnd) } != 0 => {
+                return Ok(format!("Minimized {name}."));
+            }
+            WindowCommand::Close if owner() == 0 || unsafe { IsWindowVisible(hwnd) } == 0 => {
+                return Ok(format!("Closed the {name} window."));
+            }
+            _ => std::thread::sleep(Duration::from_millis(30)),
+        }
+    }
+    Err(Error::new("unverified: Check the window for a prompt before retrying."))
 }

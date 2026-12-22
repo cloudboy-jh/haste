@@ -11,6 +11,16 @@ enum Binding {
     Tool,
     Move(crate::platform::workspace::Display),
     Local(actions::Local),
+    Explicit(desktop::Explicit),
+}
+
+impl Binding {
+    fn policy<'a>(&self, tool: &'a str) -> &'a str {
+        match self {
+            Self::Explicit(command) => command.policy(),
+            _ => tool,
+        }
+    }
 }
 
 struct Prepared {
@@ -114,12 +124,20 @@ impl AgentRun {
     // Validate targets and collect all approvals before the first mutation.
     // Keep resolved identities, not names to look up again after the prompt.
     pub(super) async fn sequence(&mut self, commands: &[Direct]) -> Result<String, Failure> {
+        self.run_commands(commands, false).await
+    }
+
+    pub(super) async fn run_commands(
+        &mut self,
+        commands: &[Direct],
+        app_list: bool,
+    ) -> Result<String, Failure> {
         if let [command] = commands {
             let (name, args) = command.call();
             let result = self.dispatch(name, args, true).await?;
             return Ok(command.summary(&result)?);
         }
-        let mut ready = Vec::with_capacity(commands.len());
+        let mut ready: Vec<(&Direct, &str, Value, Prepared)> = Vec::with_capacity(commands.len());
         for command in commands {
             let (name, mut args) = command.call();
             let binding = match self.resolve_tool(name, &mut args, true).await {
@@ -145,8 +163,16 @@ impl AgentRun {
                     return Err(error.into());
                 }
             }
-            let assessment = self.gate.assess(name, &args);
+            if app_list
+                && ready
+                    .iter()
+                    .any(|(_, _, prior, _)| prior["name"] == args["name"])
+            {
+                continue;
+            }
+            let assessment = self.gate.assess(binding.policy(name), &args);
             ready.push((
+                command,
                 name,
                 args,
                 Prepared {
@@ -155,8 +181,8 @@ impl AgentRun {
                 },
             ));
         }
-        for (name, args, _) in &ready {
-            if let Err(failure) = self.authorize(name, args).await {
+        for (_, name, args, prepared) in &ready {
+            if let Err(failure) = self.authorize(prepared.binding.policy(name), args).await {
                 if let Failure::Recover(note) = &failure {
                     self.record_miss(name, args["count"].as_u64().unwrap_or(1) as u32, note)
                         .await;
@@ -165,7 +191,8 @@ impl AgentRun {
             }
         }
         let mut summary = String::new();
-        for (index, (command, (name, args, prepared))) in commands.iter().zip(ready).enumerate() {
+        let count = ready.len();
+        for (index, (command, name, args, prepared)) in ready.into_iter().enumerate() {
             let result = self
                 .traced(name, args, true, Some(prepared))
                 .await
@@ -174,8 +201,7 @@ impl AgentRun {
                 Ok(step) => step,
                 Err(Failure::Recover(note)) if index > 0 => {
                     return Err(Failure::Recover(format!(
-                        "Verified {index} of {} steps. {note} Check the result before retrying.",
-                        commands.len()
+                        "Verified {index} of {count} steps. {note} Check the result before retrying."
                     )));
                 }
                 Err(failure) => return Err(failure),
@@ -269,11 +295,17 @@ impl AgentRun {
             let name = args["name"]
                 .as_str()
                 .ok_or_else(|| Failure::Recover("Name the app to open.".into()))?;
-            let name = if direct {
-                launch::spoken_name(name, &self.settings.vocabulary)?
-            } else {
-                name
-            };
+            if direct {
+                let label = launch::spoken_name(name, &self.settings.vocabulary)?.to_owned();
+                let app = tokio::task::spawn_blocking(move || {
+                    launch::Show::prepare(&label, &Settings::load())
+                })
+                .await
+                .map_err(|_| Failure::Recover("Application discovery failed.".into()))?
+                .map_err(|e| Failure::Recover(format!("{name}: {}", e.message)))?;
+                args["name"] = json!(app.exe);
+                return Ok(Binding::Explicit(desktop::Explicit::Show(app)));
+            }
             args["name"] = json!(desktop::application(name, self.gate.as_ref()).await?);
         }
         if name == "browser_tabs" {
@@ -288,6 +320,21 @@ impl AgentRun {
             desktop::browser_location(args, self.context.display)?;
         }
         if name == "native_action" {
+            if direct
+                && matches!(
+                    args["op"].as_str(),
+                    Some("move" | "minimize" | "close" | "quit")
+                )
+            {
+                return desktop::explicit_window(args, &self.context, &self.settings)
+                    .await
+                    .map(Binding::Explicit);
+            }
+            if matches!(args["op"].as_str(), Some("close" | "quit")) {
+                return Err(Failure::Recover(
+                    "Blocked: this requires an explicit local command.".into(),
+                ));
+            }
             if args["op"] == "focus" {
                 return Err(Failure::Recover(
                     "Blocked: Haste never takes focus. Switch windows yourself.".into(),
@@ -314,13 +361,16 @@ impl AgentRun {
         let (binding, approval) = match prepared {
             Some(prepared) => (prepared.binding, Some(prepared.assessment)),
             None => {
-                let binding = self.resolve_tool(name, &mut args, direct).await.inspect_err(|e| {
-                    if matches!(name, "native_action" | "arrange_window") {
-                        if let Failure::Recover(note) = e {
-                            desktop::record_resolution_failure(name, 1, note);
+                let binding = self
+                    .resolve_tool(name, &mut args, direct)
+                    .await
+                    .inspect_err(|e| {
+                        if matches!(name, "native_action" | "arrange_window") {
+                            if let Failure::Recover(note) = e {
+                                desktop::record_resolution_failure(name, 1, note);
+                            }
                         }
-                    }
-                })?;
+                    })?;
                 (binding, None)
             }
         };
@@ -343,11 +393,12 @@ impl AgentRun {
         } else if let Some(cua) = self.tools.cua().filter(|cua| cua.has_tool(name)) {
             cua.policy_context(name, policy.to_mut())?;
         }
+        let policy_name = binding.policy(name);
         let assessed = if let Some(assessment) = approval {
             assessment
         } else {
-            let assessment = self.gate.assess(name, &policy);
-            self.authorize(name, &policy).await?;
+            let assessment = self.gate.assess(policy_name, &policy);
+            self.authorize(policy_name, &policy).await?;
             assessment
         };
         let _reservation = loop {
@@ -361,7 +412,7 @@ impl AgentRun {
                 break guard;
             }
         };
-        if let Some(pid) = playback_target(name, &policy) {
+        if let Some(pid) = playback_target(policy_name, &policy) {
             let playing =
                 tokio::task::spawn_blocking(move || crate::platform::system::playing(pid))
                     .await
@@ -376,7 +427,7 @@ impl AgentRun {
                 }));
             }
         }
-        if assessed != self.gate.assess(name, &policy) {
+        if assessed != self.gate.assess(policy_name, &policy) {
             return Err(Failure::Stop(RunOutcome::Stuck {
                 note: "The target or permissions changed while waiting.".into(),
             }));
@@ -402,7 +453,7 @@ impl AgentRun {
         }
         // Access can be revoked while waiting for approval or another task.
         #[cfg(target_os = "macos")]
-        if direct && matches!(name, "native_action" | "arrange_window") {
+        if direct && matches!(name, "native_action" | "arrange_window") && args["op"] != "quit" {
             crate::platform::workspace::check_window_access(
                 crate::platform::macos::accessibility_trusted(),
             )?;
@@ -425,6 +476,22 @@ impl AgentRun {
             _ => name.to_owned(),
         });
         let result = match binding {
+            Binding::Explicit(command) => {
+                let gate = self.gate.clone();
+                let cancel = self.cancel.child_token();
+                let _on_drop = cancel.clone().drop_guard();
+                let policy_name = command.policy();
+                command
+                    .execute(_reservation, move || {
+                        if cancel.is_cancelled() || gate.assess(policy_name, &args) != assessed {
+                            return Err(crate::error::Error::new(
+                                "Blocked: task or permissions changed.",
+                            ));
+                        }
+                        Ok(())
+                    })
+                    .await?
+            }
             Binding::Move(display) => desktop::move_window(&args, display).await?,
             Binding::Local(action) => action.execute(args, self.overlay.as_ref()).await?,
             Binding::Tool => self.tools.run(name, args).await?,

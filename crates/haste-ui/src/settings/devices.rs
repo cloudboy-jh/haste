@@ -16,7 +16,7 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
         &ROUTE,
         "Share this Mac",
         if std::env::var_os("HASTE_INSTANCE").is_some() {
-            "Allow a paired iPhone to connect over the local network. Haste Dev keeps the pairing but turns sharing off after each restart."
+            "Make this Mac discoverable on the local network. Haste Dev reconnects after a restart if Keychain allows access to this build."
         } else {
             "Make this Mac discoverable on the local network. Only a paired iPhone can send commands."
         },
@@ -45,7 +45,7 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
     } else {
         let (hint, action) = if status.enabled {
             (
-                "Connect both devices to the same network, then start pairing here.",
+                "Use the same Wi-Fi, then choose Pair a Mac in Haste on iPhone.",
                 p.button("Pair iPhone", |s| {
                     s.emit(UiAction::Remote(Control::StartPairing))
                 }),
@@ -56,41 +56,80 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
         p.surface("unpaired")
             .child(p.item(&PHONE, "No iPhone paired", hint, action))
     };
-    let mut scope = p.surface("device-access");
+    let mut page = p
+        .page("devices")
+        .child(p.section("Local network", sharing))
+        .child(p.section("Pairing", phone));
     if let Some(device) = &status.device {
-        scope = scope.child(p.action_switch(
-            &icons::SHIELD,
-            "Desktop intelligence",
-            "Use this Mac’s AI provider for questions. Other desktop tasks need your approval on this Mac before they start.",
-            device.intelligence,
+        page = page.child(p.section("Allowed on this iPhone", permissions(p, device)));
+    }
+    if status.error.is_some() || !status.device.as_ref().is_some_and(|d| d.connected) {
+        let help = p.surface("network-help").padding(16.0).gap(8.0)
+            .child(p.caption("Use the same Wi-Fi, not a guest network. On iPhone, allow Haste in Settings → Privacy & Security → Local Network."))
+            .child(p.caption("On Mac, open System Settings → Network → Firewall → Options. Allow incoming connections for Haste or Haste Dev, whichever you’re using. Keep the firewall on."));
+        let help = if status.device.is_some() && !status.enabled {
+            help.child(p.caption("This Mac already has a pairing. Turn on sharing to reconnect. To replace the pairing, forget this iPhone here first."))
+        } else {
+            help
+        };
+        page = page.child(p.section("Can’t connect?", help));
+    }
+    page
+}
+
+fn permissions(p: Paint, device: &Device) -> El {
+    p.group("device-access", [
+        p.action_switch(
+            &MONITOR,
+            "App control",
+            "Open, show or minimize apps. Opening or showing an app brings it forward.",
+            device.apps,
             |s| {
                 if let Some(phone) = &s.remote.device {
-                    s.emit(UiAction::Remote(Control::SetIntelligence(!phone.intelligence)));
+                    s.emit(UiAction::Remote(Control::SetApps(!phone.apps)));
                 }
             },
-        ));
-        scope = scope.child(p.action_switch(
+        ),
+        p.action_switch(
+            &MIC,
+            "Dictation",
+            "Speak to type in a Mac field. Say “Haste” first for commands. Typed requests are commands unless you start with “Dictate”.",
+            device.dictation,
+            |s| {
+                if let Some(phone) = &s.remote.device {
+                    s.emit(UiAction::Remote(Control::SetDictation(!phone.dictation)));
+                }
+            },
+        ),
+        p.action_switch(
             &ROUTE,
             "Remote controls",
-            "Share app icons, windows, displays, task status and playing tracks. Allow background window layout, playback and speaker controls.",
+            "Share apps, windows, displays, task status and tracks. Allow window layout, playback and speaker controls.",
             device.expanded,
             |s| {
                 if let Some(phone) = &s.remote.device {
                     s.emit(UiAction::Remote(Control::SetAccess(!phone.expanded)));
                 }
             },
-        ));
-    }
-    let scope = scope.child(p.item(
-        &icons::SHIELD,
-        "Brave tabs",
-        "A paired iPhone can open one blank tab in the background if you’ve allowed Brave and paired Haste Tabs.",
-        p.button("Review access", |s| s.navigate(Tab::Automation)),
-    ));
-    p.page("devices")
-        .child(p.section("Local network", sharing))
-        .child(p.section("iPhone", phone))
-        .child(p.section("Allowed commands", scope))
+        ),
+        p.action_switch(
+            &icons::SHIELD,
+            "Desktop intelligence",
+            "Ask this Mac’s AI provider or use Grok and ChatGPT in open tabs with browser access. Desktop context and browser chat require approval on this Mac.",
+            device.intelligence,
+            |s| {
+                if let Some(phone) = &s.remote.device {
+                    s.emit(UiAction::Remote(Control::SetIntelligence(!phone.intelligence)));
+                }
+            },
+        ),
+        p.item(
+            &BRAVE,
+            "Background tabs in Brave",
+            "A paired iPhone can open one blank background tab per request. This requires Haste Tabs in Brave, under Browser → Advanced.",
+            p.button("Review browser", |s| s.navigate(Tab::Browser)),
+        ),
+    ])
 }
 
 fn pairing(s: &SettingsState, p: Paint) -> El {
@@ -102,7 +141,7 @@ fn pairing(s: &SettingsState, p: Paint) -> El {
         return panel.child(p.item(
             &PHONE,
             "Waiting for iPhone…",
-            "Open Haste on your iPhone and select this Mac.",
+            "Open Haste on iPhone, tap Pair a Mac and select this Mac.",
             cancel,
         ));
     };
@@ -143,20 +182,23 @@ fn paired(p: Paint, device: &Device) -> El {
         .role("status")
         .child(el().size(8.0, 8.0).radius(4.0).fill(color).a11y_hidden())
         .child(p.value(state));
-    p.group(
-        "paired",
-        [
-            p.item(&PHONE, &device.name, &device.model, connection),
-            p.item(
-                &HISTORY,
-                &format!("Last seen: {}", local_time(device.last_seen)),
-                "Forgetting this iPhone ends access immediately.",
-                p.button("Forget iPhone", |s| {
-                    s.emit(UiAction::Remote(Control::Revoke))
-                }),
-            ),
-        ],
-    )
+    let controls = row()
+        .center_y()
+        .gap(12.0)
+        .child(connection)
+        .child(p.button("Forget iPhone", |s| {
+            s.emit(UiAction::Remote(Control::Revoke))
+        }));
+    p.surface("paired").child(p.item(
+        &PHONE,
+        &device.name,
+        &format!(
+            "{} · Last seen: {}\nForgetting this iPhone ends access immediately.",
+            device.model,
+            local_time(device.last_seen)
+        ),
+        controls,
+    ))
 }
 
 fn local_time(seconds: u64) -> String {
@@ -186,7 +228,7 @@ mod tests {
     #[test]
     fn new_pairing_code_requires_fresh_confirmation_and_sharing_off_allows_revoke() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let state = SettingsState::new(
+        let mut state = SettingsState::new(
             Settings {
                 first_run_complete: true,
                 ..Settings::default()
@@ -196,6 +238,7 @@ mod tests {
                 dispatch: Arc::new(move |action| tx.send(action).unwrap()),
             },
         );
+        state.tab = Tab::General;
         let mut rt = Runtime::with_text(
             state,
             view,
@@ -204,7 +247,7 @@ mod tests {
             rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.frame(0.0);
-        rt.click("Devices");
+        rt.click_by_role("button", "iPhone");
         rt.click("Share this Mac");
         assert!(matches!(
             rx.try_recv(),
@@ -234,11 +277,25 @@ mod tests {
                     last_seen: 1_800_000_000,
                     expanded: false,
                     intelligence: false,
+                    apps: false,
+                    dictation: false,
                 }),
                 ..Status::default()
             });
         });
         rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_into_view("device-access"));
+        rt.frame(0.0);
+        rt.click("App control");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(Control::SetApps(true)))
+        ));
+        rt.click("Dictation");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(Control::SetDictation(true)))
+        ));
         rt.click("Desktop intelligence");
         assert!(matches!(
             rx.try_recv(),
@@ -249,6 +306,8 @@ mod tests {
             rx.try_recv(),
             Ok(UiAction::Remote(Control::SetAccess(true)))
         ));
+        rt.update(|_, tx| tx.scroll_into_view("paired"));
+        rt.frame(0.0);
         rt.click_by_role("button", "Forget iPhone");
         assert!(matches!(
             rx.try_recv(),

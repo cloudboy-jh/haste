@@ -3,13 +3,14 @@
 //! pixels; CoreGraphics window APIs use top-left global points.
 
 use super::layout::{Frame, Plan};
-use super::{Display, Window};
+use super::{Display, Window, WindowCommand};
 use crate::brain::Layout;
 use crate::context::{Focus, Press, Surface};
 use crate::error::{Error, Result};
 use crate::platform::macos::{self, Screen, WindowInfo};
 use crate::safety;
 use crate::storage::Settings;
+use std::time::{Duration, Instant};
 
 pub(crate) fn interactive() -> bool {
     macos::interactive()
@@ -38,16 +39,24 @@ pub(crate) fn command_press() -> Result<Option<Press>> {
     }))
 }
 
-pub(crate) fn voice_press() -> Result<Option<Press>> {
+pub(crate) fn voice_press(expected: Press) -> Result<Option<Press>> {
     let Some(mut press) = command_press()? else {
         return Ok(None);
     };
+    // Only ask the app authorized at shortcut press to expose its web tree.
+    if press != expected {
+        return Err(Error::new("The active window changed. Speak again."));
+    }
     if press.window_id != 0 {
-        press.focus = macos::ax_focused_for_pid(press.pid)
-            .and_then(|element| macos::ax_identity(&element))
-            .filter(|&id| id != 0)
-            .map(Focus::Control)
-            .unwrap_or(Focus::Idle);
+        press.focus = match macos::ax_focused_for_pid(press.pid) {
+            Ok(None) => Focus::Idle,
+            Ok(Some(element)) => Focus::Control(macos::ax_identity(&element).unwrap_or(0)),
+            Err(()) => {
+                return Err(Error::new(
+                    "Couldn't identify the text box. Click in it to dictate, or start a command with “Haste”.",
+                ))
+            }
+        };
     }
     Ok(Some(press))
 }
@@ -116,9 +125,14 @@ fn screen_for_window(window: &WindowInfo, screens: &[Screen]) -> usize {
         .map_or(0, |(index, _)| index)
 }
 
+pub(crate) fn windows_for_pid(pid: u32) -> Vec<Window> {
+    windows(None, None, Some(pid))
+}
+
 pub(super) fn windows(
     only: Option<(u32, u64)>,
     displays: Option<&mut Vec<Display>>,
+    direct_pid: Option<u32>,
 ) -> Vec<Window> {
     if !interactive() {
         return Vec::new();
@@ -133,8 +147,9 @@ pub(super) fn windows(
     let excluded = Settings::load().excluded_apps;
     let own = std::process::id();
     let mut out = Vec::new();
-    let mut add = |window: WindowInfo| {
-        if window.pid == own {
+    let minimized = std::cell::OnceCell::new();
+    let mut add = |window: WindowInfo, visible: bool| {
+        if window.pid == own || only.is_some_and(|id| id != (window.pid, window.id)) {
             return;
         }
         let Some(process_name) = macos::process_name_for_pid(window.pid) else {
@@ -143,21 +158,41 @@ pub(super) fn windows(
         if safety::check_app(&process_name, &excluded).is_err() {
             return;
         }
+        if !visible {
+            // Offscreen windows are requested for a single authorized PID.
+            // Fetch AXWindows once, not again for every other Space.
+            let candidates = minimized.get_or_init(|| {
+                let mut windows = macos::ax_application(window.pid)
+                    .map(|app| macos::ax_windows(&app))
+                    .unwrap_or_default();
+                windows.retain(|w| macos::ax_minimized(w) == Some(true));
+                windows
+            });
+            if macos::ax_match_window(candidates, &window).is_none() {
+                return;
+            }
+        }
         let display = screen_for_window(&window, &screens);
         out.push(Window {
             pid: window.pid,
             window_id: window.id,
             display,
             process_name,
-            minimized: false,
+            minimized: !visible,
         });
     };
-    if let Some((pid, id)) = only {
+    if let Some(pid) = direct_pid {
+        for (window, visible) in macos::app_windows(pid) {
+            add(window, visible);
+        }
+    } else if let Some((pid, id)) = only {
         if let Some(window) = macos::visible_window(pid, id, false) {
-            add(window);
+            add(window, true);
         }
     } else {
-        macos::windows().into_iter().for_each(add);
+        for window in macos::windows() {
+            add(window, true);
+        }
     }
     out
 }
@@ -173,6 +208,15 @@ pub(crate) fn display_for(window_id: u64, desktop: bool) -> Option<usize> {
 
 pub(crate) fn move_window(pid: u32, window_id: u64, destination: Display) -> Result<String> {
     place(pid, window_id, None, Some(destination), None)
+}
+
+pub(crate) fn move_checked(
+    pid: u32,
+    window_id: u64,
+    destination: Display,
+    before_write: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    place(pid, window_id, None, Some(destination), Some(before_write))
 }
 
 pub(crate) fn arrange(
@@ -201,6 +245,86 @@ fn allowed_process(pid: u32) -> Result<String> {
     safety::check_app(&name, &Settings::load().excluded_apps)
         .map_err(|reason| Error::new(format!("Blocked: {reason}.")))?;
     Ok(name)
+}
+
+fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        if done() {
+            return true;
+        }
+        if start.elapsed() >= Duration::from_secs(2) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn ax_window(info: &WindowInfo) -> Result<macos::Ax> {
+    super::check_window_access(macos::accessibility_trusted())?;
+    let app = macos::ax_application(info.pid).ok_or_else(window_changed)?;
+    macos::ax_window_by_info(&app, info)
+        .filter(|w| macos::ax_pid(w) == Some(info.pid))
+        .ok_or_else(|| Error::new(
+            "ambiguous: I couldn't identify a unique window through Accessibility. Separate overlapping windows and try again.",
+        ))
+}
+
+pub(crate) fn control_window(
+    pid: u32,
+    id: u64,
+    command: WindowCommand,
+    before_write: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    if pid == std::process::id() {
+        return Err(Error::new("Blocked: Choose a window outside Haste."));
+    }
+    let name = allowed_process(pid)?;
+    let info = macos::owned_window(pid, id).ok_or_else(window_changed)?;
+    let window = ax_window(&info)?;
+    let check = || -> Result<()> {
+        if allowed_process(pid)? != name
+            || !macos::owned_window(pid, id)
+                .is_some_and(|w| ax_window(&w).is_ok_and(|live| live.same_element(&window)))
+        {
+            return Err(window_changed());
+        }
+        Ok(())
+    };
+    match command {
+        WindowCommand::Minimize => {
+            if macos::ax_minimized(&window) != Some(true) {
+                if !macos::ax_settable(&window, "AXMinimized") {
+                    return Err(Error::new("This window cannot be minimized."));
+                }
+                check()?;
+                before_write()?;
+                if !macos::ax_set_minimized(&window, true)
+                    || !wait_for(|| macos::ax_minimized(&window) == Some(true))
+                {
+                    return Err(Error::new("unverified: Could not confirm minimization."));
+                }
+            }
+            Ok(format!("Minimized {name}."))
+        }
+        WindowCommand::Close => {
+            let button = macos::ax_close_button(&window)
+                .ok_or_else(|| Error::new("This window has no enabled close button."))?;
+            check()?;
+            before_write()?;
+            if !macos::ax_action(&button, "AXPress")
+                || !wait_for(|| {
+                    macos::visible_window(pid, id, false).is_none()
+                        && macos::ax_window_closed(pid, &window)
+                })
+            {
+                return Err(Error::new(
+                    "unverified: Could not confirm the window closed. Check for a save prompt.",
+                ));
+            }
+            Ok(format!("Closed the {name} window."))
+        }
+    }
 }
 
 fn frame(window: &WindowInfo) -> Result<Frame> {
@@ -295,7 +419,34 @@ fn place(
     let disconnected = || {
         Error::new("disconnected: The display layout changed. Choose a connected display by number.")
     };
-    let info = macos::visible_window(pid, window_id, true).ok_or_else(window_changed)?;
+    let mut restored = false;
+    let info = match macos::visible_window(pid, window_id, true) {
+        Some(info) => info,
+        None if !own && (layout.is_some() || before_write.is_some()) => {
+            let info = macos::owned_window(pid, window_id).ok_or_else(window_changed)?;
+            let window = ax_window(&info)?;
+            if macos::ax_minimized(&window) != Some(true)
+                || !macos::ax_settable(&window, "AXMinimized")
+                || allowed_process(pid)? != name
+            {
+                return Err(window_changed());
+            }
+            if let Some(check) = &mut before_write {
+                check()?;
+            }
+            if !macos::ax_set_minimized(&window, false)
+                || !wait_for(|| {
+                    macos::ax_minimized(&window) == Some(false)
+                        && macos::visible_window(pid, window_id, false).is_some()
+                })
+            {
+                return Err(Error::new("unverified: Could not confirm restoration of the window."));
+            }
+            restored = true;
+            macos::visible_window(pid, window_id, true).ok_or_else(window_changed)?
+        }
+        None => return Err(window_changed()),
+    };
     let screens = ordered_screens();
     let source = screens
         .get(screen_for_window(&info, &screens))
@@ -315,7 +466,7 @@ fn place(
         layout.unwrap_or(Layout::Center),
         destination,
         (to_display(source), current),
-        false,
+        restored,
     )?;
     let (index, screen) = screens
         .iter()
@@ -336,11 +487,7 @@ fn place(
             settings(Some((current, target)))?
         });
     } else if current != target {
-        super::check_window_access(macos::accessibility_trusted())?;
-        let app = macos::ax_application(pid).ok_or_else(window_changed)?;
-        let window = macos::ax_window_by_info(&app, &info).ok_or_else(|| {
-            Error::new("ambiguous: I couldn't identify a unique window through Accessibility. Separate overlapping windows and try again.")
-        })?;
+        let window = ax_window(&info)?;
         let resize = (current.width, current.height) != (target.width, target.height);
         let reposition = (current.x, current.y) != (target.x, target.y);
         if macos::ax_minimized(&window) == Some(true)

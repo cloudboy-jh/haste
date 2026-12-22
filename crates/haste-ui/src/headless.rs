@@ -241,9 +241,7 @@ fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
     st.tab = tab;
     st.preview = false;
     st.speech_checking = false;
-    if tab == Tab::Automation {
-        st.settings.browser_access = true;
-    }
+    st.snapshot_connections();
     #[cfg(target_os = "macos")]
     if tab == Tab::Devices {
         st.set_remote(haste_core::remote::Status {
@@ -255,6 +253,8 @@ fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
                 last_seen: 1_800_000_000,
                 expanded: true,
                 intelligence: false,
+                apps: true,
+                dictation: false,
             }),
             ..Default::default()
         });
@@ -436,8 +436,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         (
             "pill-error-details.png",
             PillState::Error {
-                message: "Could not reach Chrome.\nCheck the Haste Tabs connection in Automation."
-                    .into(),
+                message: "Could not reach Chrome.\nCheck browser access in Haste Settings.".into(),
             },
             true,
         ),
@@ -676,16 +675,22 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
     // 3. Settings tabs + First-Run onboarding
     let window_cases = [
         ("settings-general.png", Tab::General, false),
-        ("settings-dictation.png", Tab::Dictation, false),
+        ("settings-voice.png", Tab::Voice, false),
         ("settings-sound.png", Tab::Sound, false),
-        ("settings-automation.png", Tab::Automation, false),
+        ("settings-intelligence.png", Tab::Intelligence, false),
+        #[cfg(not(target_os = "macos"))]
+        ("settings-connections.png", Tab::Connections, false),
+        ("settings-browser.png", Tab::Browser, false),
         #[cfg(target_os = "macos")]
-        ("settings-devices.png", Tab::Devices, false),
+        ("settings-iphone.png", Tab::Devices, false),
+        #[cfg(target_os = "macos")]
+        ("settings-media.png", Tab::Media, false),
+        ("settings-advanced.png", Tab::Advanced, false),
+        ("settings-projects.png", Tab::Projects, false),
         ("settings-skills.png", Tab::Skills, false),
         ("settings-profile.png", Tab::Profile, false),
         ("settings-appearance.png", Tab::Appearance, false),
-        ("settings-model.png", Tab::Model, false),
-        ("settings-safety.png", Tab::Safety, false),
+        ("settings-privacy.png", Tab::Privacy, false),
         ("settings-history.png", Tab::History, false),
         ("onboarding.png", Tab::General, true),
     ];
@@ -700,8 +705,45 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         written.push(path);
     }
 
-    let path = out_dir.join("settings-dictation-compare.png");
-    let mut state = demo_settings_state(Tab::Dictation, false);
+    #[cfg(target_os = "macos")]
+    {
+        let path = out_dir.join("settings-browser-setup.png");
+        let mut state = demo_settings_state(Tab::Browser, false);
+        state.settings.browser_access = false;
+        render_settings_png(&gpu, &mut renderer, &path, state)?;
+        written.push(path);
+
+        let path = out_dir.join("settings-iphone-setup.png");
+        let mut state = demo_settings_state(Tab::Devices, false);
+        state.set_remote(Default::default());
+        render_settings_png(&gpu, &mut renderer, &path, state)?;
+        written.push(path);
+    }
+
+    let path = out_dir.join("settings-history-dictation.png");
+    let mut state = demo_settings_state(Tab::History, false);
+    state.show_dictated = true;
+    let now = haste_core::storage::now_unix_ms();
+    state.dictated = [
+        ("This is a dictation test where I’m talking", "brave", true, 3),
+        ("Ask the team to review the release notes before Friday", "slack", true, 48),
+        ("Move the pairing code above the fold", "code", false, 190),
+    ]
+    .into_iter()
+    .map(|(text, app, inserted, minutes)| haste_core::storage::DictationEntry {
+        id: text.into(),
+        timestamp_unix_ms: now - minutes * 60_000,
+        text: text.into(),
+        app: app.into(),
+        duration_ms: 2400,
+        inserted,
+    })
+    .collect();
+    render_settings_png(&gpu, &mut renderer, &path, state)?;
+    written.push(path);
+
+    let path = out_dir.join("settings-voice-compare.png");
+    let mut state = demo_settings_state(Tab::Voice, false);
     state.mic.mode = Some(MicrophoneMode::Compare);
     render_settings_png(&gpu, &mut renderer, &path, state)?;
     written.push(path);

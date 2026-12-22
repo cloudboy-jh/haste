@@ -29,6 +29,8 @@ const WATCHED_ROOTS: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
     ".cargo/config.toml",
+    #[cfg(target_os = "macos")]
+    macos_dev_app::PLIST_PATH,
 ];
 const POLL: Duration = Duration::from_millis(100);
 const QUIET: Duration = Duration::from_millis(250);
@@ -370,8 +372,13 @@ fn run(args: Args) -> io::Result<ExitCode> {
                 // Replace even a queued build atomically: a failed copy must
                 // not leave the runner about to launch a partial executable.
                 let incoming = layout.bin_dir.join("haste.incoming");
-                let stage = fs::copy(layout.built_exe(), &incoming)
-                    .and_then(|_| fs::rename(&incoming, layout.next_exe()));
+                let stage = fs::copy(layout.built_exe(), &incoming).and_then(|_| {
+                    #[cfg(target_os = "macos")]
+                    if !args.preview {
+                        macos_dev_app::sign_companion(&incoming, &layout.instance)?;
+                    }
+                    fs::rename(&incoming, layout.next_exe())
+                });
                 match stage {
                     Ok(()) if runner.app.is_some() && !args.preview => {
                         if !replacing {
@@ -390,6 +397,8 @@ fn run(args: Args) -> io::Result<ExitCode> {
                         runner.stop_app();
                         runner.install()?;
                         if args.build_only {
+                            #[cfg(target_os = "macos")]
+                            macos_dev_app::ensure_bundle(&layout)?;
                             eprintln!("haste-dev: staged {}", layout.staged_exe().display());
                             return Ok(ExitCode::SUCCESS);
                         }
@@ -540,9 +549,10 @@ impl Runner<'_> {
     fn write_app(&mut self, bytes: &[u8]) -> io::Result<()> {
         match self.app.as_mut() {
             Some(AppProcess::Child(child)) => {
-                let pipe = child.stdin.as_mut().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "app stdin closed")
-                })?;
+                let pipe = child
+                    .stdin
+                    .as_mut()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "app stdin closed"))?;
                 pipe.write_all(bytes)
             }
             #[cfg(target_os = "macos")]
@@ -559,9 +569,7 @@ impl Runner<'_> {
             return Ok(None);
         };
         let code = match app {
-            AppProcess::Child(child) => child
-                .try_wait()?
-                .map(|status| status.code().unwrap_or(1)),
+            AppProcess::Child(child) => child.try_wait()?.map(|status| status.code().unwrap_or(1)),
             #[cfg(target_os = "macos")]
             AppProcess::Bundle(bundle) => bundle.poll()?,
         };
@@ -607,8 +615,7 @@ impl Runner<'_> {
                 .env("HASTE_DEV_AUTH_DIR", &auth.dir);
         }
         if self.args.extra.is_empty() {
-            cmd.env("HASTE_DEV_RUNNER", "1")
-                .stdin(Stdio::piped());
+            cmd.env("HASTE_DEV_RUNNER", "1").stdin(Stdio::piped());
             if self.args.preview {
                 cmd.env("HASTE_PREVIEW", "1");
             }

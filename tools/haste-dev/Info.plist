@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Haste Dev</string>
+  <key>CFBundleDisplayName</key><string>Haste Dev</string>
+  <key>CFBundleIdentifier</key><string>dev.haste.app.dev</string>
+  <key>CFBundleExecutable</key><string>launcher</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIconName</key><string>AppIcon</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSAccessibilityUsageDescription</key><string>Haste Dev uses Accessibility for local hotkeys, dictation and background app control.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Haste transcribes your voice on this Mac. Audio never leaves the device.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Haste controls browser tabs, works with Grok and ChatGPT, controls music, shares playback with your paired iPhone and opens privacy settings when you ask.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Let your paired iPhone find this Mac and send commands to Haste.</string>
+  <key>NSBonjourServices</key><array><string>_haste._tcp</string></array>
+</dict>
+</plist>

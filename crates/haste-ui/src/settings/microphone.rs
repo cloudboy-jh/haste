@@ -161,7 +161,7 @@ mod tests {
                     dispatch: Arc::new(move |action| send.send(action).unwrap()),
                 },
             );
-            state.tab = Tab::Dictation;
+            state.tab = Tab::Voice;
             state.preview = false;
             state.speech_checking = false;
             state

@@ -17,7 +17,7 @@ pub(super) enum Intent {
 
 /// Match on speech, but pass the original spelling, punctuation and literal payloads on.
 pub(super) fn classify(text: &str, has_context: bool) -> (Intent, &str) {
-    let text = without_greeting(text);
+    let text = without_greeting(super::addressed(text).unwrap_or(text));
     let words = normalized(text);
     let phrase = words.strip_suffix(" please").unwrap_or(&words);
     // An address can end a social phrase, but "Haste" could also be the app
