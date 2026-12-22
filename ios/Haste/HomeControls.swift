@@ -28,18 +28,39 @@ struct DeviceHeader<Actions: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
 
-            GlassEffectContainer(spacing: 6) {
-                HStack(spacing: 8) {
-                    if !remote.connected {
-                        Button("Reconnect", systemImage: "arrow.clockwise") { remote.reconnect() }
-                            .accessibilityIdentifier("reconnect")
-                    }
-                    actions()
-                    SettingsButton(reviewBeforeSending: $reviewBeforeSending)
+            HStack(spacing: 8) {
+                if !remote.connected {
+                    Button("Reconnect", systemImage: "arrow.clockwise") { remote.reconnect() }
+                        .accessibilityIdentifier("reconnect")
                 }
-                .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large)
+                actions()
+                SettingsButton(reviewBeforeSending: $reviewBeforeSending)
             }
+            .buttonStyle(HeaderButtonStyle())
         }
+    }
+}
+
+/// Matches the Mac tile across the header, so the pill stays the brightest control.
+struct HeaderButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
+        configuration.label
+            .labelStyle(.iconOnly)
+            .font(.title3.weight(.medium))
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .foregroundStyle(Color.porcelain.opacity(configuration.isPressed ? 1 : 0.8))
+            .frame(width: 44, height: 44)
+            .background(.white.opacity(configuration.isPressed ? 0.16 : 0.07), in: shape)
+            .overlay { shape.strokeBorder(.white.opacity(0.08)) }
+            .contentShape(shape)
+            .hoverEffect(.highlight)
+            .opacity(enabled ? 1 : 0.4)
+            .scaleEffect(configuration.isPressed && !reduced ? 0.94 : 1)
+            .animation(reduced ? nil : .snappy(duration: 0.18), value: configuration.isPressed)
     }
 }
 
@@ -49,7 +70,7 @@ struct SettingsButton: View {
 
     var body: some View {
         Button("Settings", systemImage: "gearshape") { showingSettings = true }
-            .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large)
+            .buttonStyle(HeaderButtonStyle())
             .accessibilityIdentifier("voiceSettings")
             .sheet(isPresented: $showingSettings) {
                 VoiceSettings(reviewBeforeSending: $reviewBeforeSending)

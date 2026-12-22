@@ -157,18 +157,20 @@ jobs:
           cd dist/release
           sha256sum haste-"$TAG"-*.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          NOTES="First-run setup: run \`haste model download\` (or locate/download Parakeet in Settings -> Dictation; the ~731 MB speech model is not bundled).
+          NOTES="First-run setup: run \`haste model download\` (or locate/download Parakeet in Settings -> Voice; the ~731 MB speech model is not bundled).
 
           - **Windows x64** (\`haste-${TAG}-windows-x86_64.zip\`): unzip \`haste.exe\` and open it (or run \`haste.exe app\`).
           - **macOS arm64** (\`haste-${TAG}-macos-arm64.zip\`): unzip \`Haste.app\` (ad-hoc signed unless a Developer ID certificate was supplied) and grant Accessibility in System Settings.
-          - **Haste Tabs** (\`haste-${TAG}-tabs-extension.zip\`): unpack and load via Developer mode in Brave or Chrome, then pair in Settings -> Automation."
+          - **Haste Tabs** (\`haste-${TAG}-tabs-extension.zip\`): unpack and load via Developer mode in Brave or Chrome, then pair in Settings -> Browser -> Advanced on Mac or Settings -> Connections on Windows."
           if [ "$TAG" = v0.2.0 ]; then
             NOTES="## What's new
 
+          - Use one shortcut for everything. Speak to type in a text field, or give commands and ask questions elsewhere. Start with “Haste” to give a command anywhere.
+          - Find your dictated words in History, separate from tasks. They stay on your computer.
           - Use the new desktop Home and tray controls, adjust the Mercury pill and check for updates in Settings.
           - Reduce background noise with local voice isolation. Ask a question, follow up or say “What can you do?” for examples.
-          - Arrange background windows, manage browser tabs and control playback without leaving your editor.
-          - On Mac, pair the development iPhone app in Settings → Devices. Choose whether to share running apps, displays and task status or allow questions and new tasks. Audio stays on the phone. The iPhone app is distributed separately.
+          - Open, show, minimize and arrange apps, manage browser tabs and control playback by voice. On Mac, everyday Brave and Chrome tab commands need no extension.
+          - On Mac, pair the development iPhone app in Settings → iPhone. Choose whether to allow dictation, app control, remote controls, or questions and new tasks. Audio stays on the phone. The iPhone app is distributed separately.
 
           ## Installation
 
