@@ -21,7 +21,7 @@ Prefer one shortcut? Choose **Settings → General → Activation behavior → S
 
 Dictation and built-in commands work without an AI account. For questions and agent tasks, connect ChatGPT or OpenRouter in **Intelligence**.
 
-![Haste Remote keeps audio on iPhone and sends the submitted text to your Mac. Built-in controls run locally, general questions go to your provider without desktop context, and desktop tasks need approval on the Mac.](assets/haste-model-boundary.svg)
+![Haste Remote keeps audio on iPhone and sends submitted text to your Mac. With App control on, opening Safari runs locally. Quitting Safari needs Mac approval. General questions go to your provider without desktop context.](assets/haste-model-boundary.svg)
 
 Agent tasks can share the transcript, window context and tool results with your provider. For tasks requested through **Desktop intelligence** on iPhone, Haste asks on the Mac before reading desktop context or starting work.
 

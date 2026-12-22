@@ -49,5 +49,5 @@
     <path d="M123 80h100" stroke="#525365" stroke-width="6" stroke-linecap="round"/>
   </g>
   <text x="260" y="337" class="label">Your words appear at the cursor.</text>
-  <text x="740" y="337" class="label">Your current tab stays selected.</text>
+  <text x="740" y="337" class="label">Haste Tabs opens a tab in the background.</text>
 </svg>

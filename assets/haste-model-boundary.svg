@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="358" viewBox="0 0 1000 358" role="img" aria-labelledby="title desc">
   <title id="title">What leaves your iPhone when you use Haste Remote?</title>
-  <desc id="desc">Audio stays on iPhone. Submitted text travels to the paired Mac. Muting speakers is a local control. A general question goes to your provider without desktop context. A desktop task such as opening Safari needs approval on the Mac first.</desc>
+  <desc id="desc">Audio stays on iPhone. Submitted text travels to the paired Mac. With App control enabled, opening Safari runs locally. A general question goes to your provider without desktop context. Quitting Safari needs approval on the Mac.</desc>
   <defs>
     <style>
       text { font-family: 'Helvetica Neue', Arial, sans-serif; fill: #f7f7ff; font-size: 20px; font-weight: 600 }
@@ -45,9 +45,12 @@
   </g>
   <path d="M585 123h381m-381 111h381" stroke="#333342"/>
   <circle cx="610" cy="68" r="26" fill="#153033"/>
-  <path d="M595 63h6l8-7v24l-8-7h-6Zm20 1 9 9m0-9-9 9" class="line" stroke="#9cece3"/>
-  <text x="652" y="60">“Mute speakers”</text>
-  <text x="652" y="88" class="note" style="fill:#9cece3">Runs on your Mac. No AI needed.</text>
+  <g class="line" stroke="#9cece3">
+    <rect x="597" y="58" width="26" height="20" rx="4"/>
+    <path d="M597 64h26"/>
+  </g>
+  <text x="652" y="60">“Open Safari”</text>
+  <text x="652" y="88" class="note" style="fill:#9cece3">Runs locally with App control on.</text>
   <circle cx="610" cy="179" r="26" fill="#2f2646"/>
   <path d="M601 189a7 7 0 0 1-1-14 11 11 0 0 1 21-1 8 8 0 0 1-1 15Z" class="line" stroke="#d1bdff"/>
   <text x="652" y="160">“What is a mutex?”</text>
@@ -57,6 +60,6 @@
   <g stroke="#ffc7d9" class="line">
     <rect x="599" y="288" width="22" height="16" rx="4"/><path d="M603 288v-4a7 7 0 0 1 14 0v4m-7 6v4"/>
   </g>
-  <text x="652" y="282">“Open Safari”</text>
+  <text x="652" y="282">“Quit Safari”</text>
   <text x="652" y="310" class="note" style="fill:#ffc7d9">Needs your approval on the Mac.</text>
 </svg>
