@@ -40,9 +40,20 @@ pub(super) enum Request {
         id: String,
         text: String,
     },
+    Prepare {
+        id: String,
+    },
+    Discard {
+        id: String,
+    },
+    Dictate {
+        id: String,
+        text: String,
+    },
     Lookup {
         id: String,
     },
+    WatchTabs,
     Snapshot {
         icons: Option<Vec<u32>>,
         #[serde(default)]

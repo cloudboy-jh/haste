@@ -30,7 +30,7 @@ impl Mac {
             socket.set_nonblocking(true).unwrap();
             Endpoint::new(identity, socket.into())
         };
-        let cert = server.store.identity().await.unwrap().cert;
+        let cert = server.store.identity(false).await.unwrap().cert;
         let mut hash = Sha256::new();
         hash.update(&cert);
         hash.update(NONCE.as_bytes());
@@ -50,7 +50,7 @@ impl Mac {
         .with_root_certificates(roots)
         .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(config));
-        server.enable().await.unwrap();
+        server.enable(false).await.unwrap();
         let address = server
             .endpoint
             .as_ref()
@@ -171,6 +171,14 @@ async fn tls_disconnect_keeps_execution_and_revoke_ends_access() {
     let ready = phone.receive().await;
     assert_eq!(ready["intelligence"], true);
     assert_eq!(ready["expanded"], false);
+    assert_eq!(ready["apps"], false);
+    assert_eq!(ready["dictation"], false);
+    assert_eq!(phone.ask("Open Spotify").await["status"], "blocked");
+    // Even a client that sends the wrong frame cannot turn dictated words
+    // into an approved desktop task through Desktop intelligence.
+    for text in ["Dictate: quit Safari", "Dictate send that", "Dictate."] {
+        assert_eq!(phone.ask(text).await["status"], "blocked");
+    }
     let missing = phone.ask("What is a mutex?").await;
     assert_eq!(missing["status"], "blocked");
     assert!(missing["message"].as_str().unwrap().contains("Sign in"));
@@ -180,14 +188,14 @@ async fn tls_disconnect_keeps_execution_and_revoke_ends_access() {
     );
     assert!(mac.commands.try_recv().is_err());
     phone
-        .send(json!({"type":"command", "id":ID, "text":"Hello, open Safari"}))
+        .send(json!({"type":"command", "id":ID, "text":"Hello, close Safari"}))
         .await;
     assert_eq!(phone.receive().await["status"], "pending");
     let Some(SessionCommand::Remote(task)) = timeout(WAIT, mac.commands.recv()).await.unwrap()
     else {
         panic!("missing Mac task");
     };
-    assert_eq!(task.text, "open Safari");
+    assert_eq!(task.text, "close Safari");
     task.approval.send_replace(true);
     drop(phone);
     mac.wait(|s| s.device.as_ref().is_some_and(|d| !d.connected))
@@ -217,7 +225,7 @@ async fn tls_disconnect_keeps_execution_and_revoke_ends_access() {
     assert!(mac.commands.try_recv().is_err());
 
     phone
-        .send(json!({"type":"command","id":Uuid::nil().to_string(),"text":"Open Calendar"}))
+        .send(json!({"type":"command","id":Uuid::nil().to_string(),"text":"Quit Calendar"}))
         .await;
     assert_eq!(phone.receive().await["status"], "pending");
     let Some(SessionCommand::Remote(next)) = timeout(WAIT, mac.commands.recv()).await.unwrap()
@@ -263,6 +271,11 @@ async fn tls_pairing_needs_current_mac_approval_and_phone_can_forget() {
     assert_eq!(paired["type"], "paired");
     assert_eq!(paired["expanded"], false);
     assert_eq!(paired["intelligence"], false);
+    assert_eq!(paired["braveTabs"], "checking");
+    phone.send(json!({"type":"prepare","id":ID})).await;
+    let denied = phone.receive().await;
+    assert_eq!(denied["type"], "prepared");
+    assert!(denied["message"].as_str().unwrap().contains("Dictation"));
     for (text, reply) in [
         ("Hello", "Hey. What can I help with?"),
         ("Can you hear me?", "Loud and clear."),
@@ -277,6 +290,7 @@ async fn tls_pairing_needs_current_mac_approval_and_phone_can_forget() {
     let examples = discover["examples"].as_array().unwrap();
     assert!(examples.contains(&json!("Can you hear me?")));
     assert!(!examples.contains(&json!("Open Safari")));
+    assert!(!examples.contains(&json!("Open one new tab in Brave")));
     assert!(!examples.contains(&json!("How many displays?")));
     assert!(!examples.contains(&json!("What’s playing?")));
     assert_eq!(discover["groups"][0], "Voice");
@@ -286,6 +300,10 @@ async fn tls_pairing_needs_current_mac_approval_and_phone_can_forget() {
         "What is a mutex?",
         "What are you doing?",
         "What's playing?",
+        "Ask Grok about Rust",
+        "Send that",
+        "Clear the message",
+        "Read me the response from ChatGPT",
     ] {
         assert_eq!(phone.ask(text).await["status"], "blocked", "{text}");
     }
@@ -321,8 +339,38 @@ async fn tls_pairing_needs_current_mac_approval_and_phone_can_forget() {
     mac.controls.send(Control::SetAccess(false)).unwrap();
     phone.ended().await;
     let mut phone = mac.phone().await;
-    phone.send(auth).await;
+    phone.send(auth.clone()).await;
     assert_eq!(phone.receive().await["expanded"], false);
+    mac.controls.send(Control::SetDictation(true)).unwrap();
+    phone.ended().await;
+    mac.controls.send(Control::SetApps(true)).unwrap();
+    mac.wait(|s| s.device.as_ref().is_some_and(|d| d.apps && d.dictation))
+        .await;
+    let mut phone = mac.phone().await;
+    phone.send(auth).await;
+    let ready = phone.receive().await;
+    assert_eq!(ready["apps"], true);
+    assert_eq!(ready["dictation"], true);
+    assert_eq!(ready["braveTabs"], "checking");
+    phone.send(json!({"type":"watchtabs"})).await;
+    let tabs = phone.receive().await;
+    assert_eq!(tabs["type"], "braveTabs");
+    assert_eq!(tabs["braveTabs"], "disabled");
+    // App control must never route a chat read as launch/open.
+    let denied = phone.ask("Show the response").await;
+    assert_eq!(denied["status"], "blocked");
+    assert!(denied["message"]
+        .as_str()
+        .unwrap()
+        .contains("Desktop intelligence"));
+    // Even an authorized client cannot dictate without a target on this connection.
+    phone
+        .send(json!({"type":"dictate","id":ID,"text":"Open Spotify"}))
+        .await;
+    assert_eq!(phone.receive().await["status"], "pending");
+    phone.send(json!({"type":"lookup","id":ID})).await;
+    assert_eq!(phone.receive().await["status"], "blocked");
+    assert!(mac.commands.try_recv().is_err());
     phone.send(json!({"type":"forget"})).await;
     assert_eq!(phone.receive().await["type"], "forgotten");
     mac.wait(|s| s.device.is_none()).await;
@@ -339,6 +387,10 @@ async fn tls_rejects_bad_frames_and_commands_before_authentication() {
     for message in [
         json!({"type":"auth", "version":2, "token":"wrong"}),
         json!({"type":"snapshot"}),
+        json!({"type":"watchtabs"}),
+        json!({"type":"prepare","id":ID}),
+        json!({"type":"discard","id":ID}),
+        json!({"type":"dictate","id":ID,"text":"Hello"}),
         json!({"type":"command", "id":ID, "text":"no"}),
     ] {
         let mut phone = mac.phone().await;
@@ -351,6 +403,114 @@ async fn tls_rejects_bad_frames_and_commands_before_authentication() {
         .send(json!({"type":"auth", "token":"x".repeat(8192)}))
         .await;
     phone.ended().await;
+}
+
+#[tokio::test]
+async fn chat_reads_use_desktop_intelligence_without_background_tabs() {
+    let (desktop, mut commands) = Desktop::test();
+    let mut conversation = PhoneConversation::default();
+    let response = desktop.respond(
+        &mut conversation,
+        "Show the response from ChatGPT".into(),
+        Access {
+            intelligence: true,
+            brave_tabs: Some(false),
+            ..Access::default()
+        },
+        watch::channel(false).0,
+    );
+    let complete = async {
+        let Some(SessionCommand::Remote(task)) = timeout(WAIT, commands.recv()).await.unwrap()
+        else {
+            panic!("missing chat read")
+        };
+        task.result.send(Ok("Here is the reply.".into())).unwrap();
+    };
+    let (outcome, ()) = tokio::join!(response, complete);
+    assert_eq!(
+        outcome,
+        Outcome::Chat {
+            text: "Here is the reply.".into(),
+            aloud: false,
+        }
+    );
+}
+
+#[tokio::test]
+async fn discover_requires_live_tabs_even_when_browser_access_is_enabled() {
+    let mut mac = Server::new(Store::ephemeral(), Desktop::test().0).unwrap();
+    mac.status.device = Some(Device::default());
+    {
+        let mut settings = mac.desktop.settings.write().unwrap();
+        settings.browser_access = true;
+        settings.browser = "brave".into();
+    }
+    let (tx, rx) = watch::channel(BraveTabs::NotPaired);
+    mac.tabs = Some(rx);
+    let mut conversation = PhoneConversation::default();
+    for status in [BraveTabs::NotPaired, BraveTabs::Ready, BraveTabs::Offline] {
+        tx.send_replace(status);
+        let response = mac
+            .desktop
+            .respond(
+                &mut conversation,
+                "What can you do?".into(),
+                mac.access(),
+                watch::channel(false).0,
+            )
+            .await;
+        let Outcome::Discover(examples) = response else {
+            panic!("expected Discover")
+        };
+        assert_eq!(
+            examples.iter().any(|e| e.phrase == "Open one new tab in Brave"),
+            status == BraveTabs::Ready,
+        );
+    }
+    mac.drop_peer_state();
+    assert_eq!(mac.access().brave_tabs, None);
+}
+
+#[tokio::test]
+async fn only_a_confirmed_non_editor_releases_phone_speech_as_a_command() {
+    let mut mac = Server::new(Store::ephemeral(), Desktop::test().0).unwrap();
+    let id = Uuid::parse_str(ID).unwrap();
+    let blocked = mac.finish_preparation(id, Err("Protected field".into()));
+    assert!(blocked.get("noField").is_none());
+    assert_eq!(blocked["message"], "Protected field");
+    let idle = mac.finish_preparation(id, Ok(None));
+    assert_eq!(idle["noField"], true);
+    assert!(idle["message"]
+        .as_str()
+        .is_some_and(|message| !message.is_empty()));
+    assert!(mac.prepared.is_none());
+}
+
+#[tokio::test]
+async fn discard_only_releases_the_matching_capture() {
+    let mut mac = Server::new(Store::ephemeral(), Desktop::test().0).unwrap();
+    mac.status.device = Some(Device {
+        dictation: true,
+        ..Device::default()
+    });
+    mac.request(Request::Prepare { id: ID.into() })
+        .await
+        .unwrap();
+    mac.request(Request::Discard {
+        id: Uuid::nil().to_string(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        mac.preparing.as_ref().unwrap().id,
+        Uuid::parse_str(ID).unwrap()
+    );
+    mac.request(Request::Discard {
+        id: ID.to_lowercase(),
+    })
+    .await
+    .unwrap();
+    assert!(mac.preparing.is_none());
 }
 
 #[test]
@@ -368,7 +528,8 @@ fn card_lookup_keeps_the_original_plain_result_and_action_state() {
     assert_eq!(reply["message"], "System output muted.");
     assert_eq!(reply["card"], json!({"type":"speakers","muted":true}));
     assert_eq!(
-        mac.answer(ID, Some("Unmute speakers".into())).unwrap(),
+        mac.answer(ID, Some(Input::Command("Unmute speakers".into())))
+            .unwrap(),
         reply
     );
 }
@@ -377,14 +538,16 @@ fn card_lookup_keeps_the_original_plain_result_and_action_state() {
 fn interrupted_command_is_not_replayed_after_restart() {
     let mut first = Server::new(Store::ephemeral(), Desktop::test().0).unwrap();
     assert_eq!(
-        first.answer(ID, Some("one".into())).unwrap()["status"],
+        first
+            .answer(ID, Some(Input::Command("one".into())))
+            .unwrap()["status"],
         "pending"
     );
     let mut restarted = Server::new(first.store, Desktop::test().0).unwrap();
     assert_eq!(restarted.answer(ID, None).unwrap()["status"], "unknown");
     assert_eq!(
         restarted
-            .answer(&ID.to_ascii_lowercase(), Some("one".into()))
+            .answer(&ID.to_ascii_lowercase(), Some(Input::Command("one".into())))
             .unwrap()["status"],
         "unknown"
     );

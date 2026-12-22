@@ -5,9 +5,9 @@
 
 pub mod events;
 
-use crate::safety::default_dev_surfaces;
 use crate::agent::run::RunConfig;
 use crate::error::{Error, Result};
+use crate::safety::default_dev_surfaces;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -85,14 +85,6 @@ pub enum ApprovalPolicy {
     Balanced,
     #[serde(alias = "always_ask")]
     Strict,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActivationBehavior {
-    #[default]
-    CommandFirst,
-    Smart,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,7 +191,6 @@ pub fn default_excluded_apps() -> Vec<String> {
 pub struct Settings {
     #[serde(default)]
     pub version: u32,
-    pub activation_behavior: ActivationBehavior,
     pub talk_hotkey: String,
     pub kill_hotkey: String,
     pub tap_to_talk: bool,
@@ -218,10 +209,6 @@ pub struct Settings {
     pub first_run_complete: bool,
     pub chatgpt_plan_notice_shown: bool,
     pub cdp_port: u16,
-    /// An explicitly assigned second command key. Smart supplies one when unset.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub agent_hotkey: String,
-    pub dictation_hotkey: String,
     pub paste_hotkey: String,
     pub avoid_bluetooth: bool,
     pub voice_isolation: bool,
@@ -246,7 +233,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: 2,
-            activation_behavior: ActivationBehavior::default(),
             talk_hotkey: "leftalt".to_string(),
             kill_hotkey: "ctrl+alt+k".to_string(),
             tap_to_talk: false,
@@ -265,8 +251,6 @@ impl Default for Settings {
             first_run_complete: false,
             chatgpt_plan_notice_shown: false,
             cdp_port: 9222,
-            agent_hotkey: String::new(),
-            dictation_hotkey: "rightctrl".into(),
             paste_hotkey: "ctrl+alt+shift+v".into(),
             avoid_bluetooth: true,
             voice_isolation: true,
@@ -303,10 +287,10 @@ impl Settings {
             return Self::default();
         };
         let mut settings: Self = serde_json::from_str(&raw).unwrap_or_default();
-        if settings.version < 2 {
-            settings.migrate_voice_shortcuts();
-            settings.version = 2;
+        if settings.version == 0 && settings.talk_hotkey == "ctrl+alt+space" {
+            settings.talk_hotkey = "leftalt".into();
         }
+        settings.version = settings.version.max(2);
         settings
     }
 
@@ -468,26 +452,65 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Append-only JSONL history store (capped to the most recent 500 entries on
-/// rewrite).
-pub struct HistoryStore {
-    path: PathBuf,
+/// Dictated words, kept only on this computer and never sent to a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictationEntry {
+    pub id: String,
+    pub timestamp_unix_ms: u64,
+    pub text: String,
+    pub app: String,
+    pub duration_ms: u64,
+    /// False when the words never reached the app. They can still be copied.
+    pub inserted: bool,
 }
+
+pub trait Record: Serialize + serde::de::DeserializeOwned {
+    fn id(&self) -> &str;
+}
+
+impl Record for HistoryEntry {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Record for DictationEntry {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+const KEEP: usize = 500;
+
+/// Append-only JSONL store. Lists and rewrites keep the most recent 500 entries.
+pub struct HistoryStore<T = HistoryEntry> {
+    path: PathBuf,
+    record: std::marker::PhantomData<fn() -> T>,
+}
+
+pub type DictationStore = HistoryStore<DictationEntry>;
 
 static HISTORY_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl HistoryStore {
     pub fn default_store() -> Self {
+        Self::at(data_dir().join("history.jsonl"))
+    }
+
+    pub fn dictations() -> DictationStore {
+        DictationStore::at(data_dir().join("dictations.jsonl"))
+    }
+}
+
+impl<T: Record> HistoryStore<T> {
+    pub fn at(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: data_dir().join("history.jsonl"),
+            path: path.into(),
+            record: std::marker::PhantomData,
         }
     }
 
-    pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
-    }
-
-    pub fn append(&self, entry: &HistoryEntry) -> Result<()> {
+    pub fn append(&self, entry: &T) -> Result<()> {
         let _writer = HISTORY_WRITE.lock().unwrap();
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
@@ -507,23 +530,22 @@ impl HistoryStore {
     }
 
     /// Returns entries newest first.
-    pub fn list(&self) -> Vec<HistoryEntry> {
+    pub fn list(&self) -> Vec<T> {
         let Ok(raw) = std::fs::read_to_string(&self.path) else {
             return Vec::new();
         };
-        let mut entries: Vec<HistoryEntry> = raw
-            .lines()
+        raw.lines()
+            .rev()
             .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| serde_json::from_str::<HistoryEntry>(l).ok())
-            .collect();
-        entries.reverse();
-        entries
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .take(KEEP)
+            .collect()
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
         let _writer = HISTORY_WRITE.lock().unwrap();
         let mut entries = self.list();
-        entries.retain(|e| e.id != id);
+        entries.retain(|e| e.id() != id);
         entries.reverse();
         self.write_all(&entries)
     }
@@ -533,13 +555,13 @@ impl HistoryStore {
         self.write_all(&[])
     }
 
-    fn write_all(&self, entries: &[HistoryEntry]) -> Result<()> {
+    fn write_all(&self, entries: &[T]) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| Error::new(format!("could not create {}: {e}", parent.display())))?;
         }
         let mut out = String::new();
-        for entry in entries.iter().rev().take(500).rev() {
+        for entry in entries {
             if let Ok(line) = serde_json::to_string(entry) {
                 out.push_str(&line);
                 out.push('\n');
@@ -602,52 +624,64 @@ mod tests {
     }
 
     #[test]
-    fn voice_shortcuts_migrate_only_legacy_defaults_and_do_not_reclaim_custom_keys() {
+    fn legacy_activation_settings_are_dropped_without_changing_custom_shortcuts() {
         let path = std::env::temp_dir().join(format!("haste-keys-{}.json", HistoryEntry::new_id()));
-        let load = |json: &str| {
-            std::fs::write(&path, json).unwrap();
-            Settings::load_from(&path)
-        };
-        let old = load(
-            r#"{"version":1,"agent_hotkey":"rightctrl","dictation_hotkey":"ctrl+alt+shift+d","dictation_mode":"raw"}"#,
-        );
-        assert_eq!(old.command_hotkey(), "leftalt");
-        assert_eq!(old.dictation_hotkey, "rightctrl");
-        assert!(old.agent_shortcut().is_none());
-        assert_eq!(old.dictation_mode, "raw");
+        std::fs::write(
+            &path,
+            r#"{
+                "version": 2,
+                "activation_behavior": "smart",
+                "talk_hotkey": "RightControl",
+                "agent_hotkey": "f8",
+                "dictation_hotkey": "f9",
+                "paste_hotkey": "f8",
+                "kill_hotkey": "f9",
+                "dictation_mode": "raw"
+            }"#,
+        )
+        .unwrap();
+        let settings = Settings::load_from(&path);
+        assert_eq!(settings.talk_hotkey, "RightControl");
+        assert_eq!(settings.paste_hotkey, "f8");
+        assert_eq!(settings.kill_hotkey, "f9");
+        assert_eq!(settings.dictation_mode, "raw");
 
-        let swapped = load(
-            r#"{"version":1,"talk_hotkey":"RightControl","agent_hotkey":"f8","dictation_hotkey":"ctrl+alt+shift+d"}"#,
-        );
-        assert_eq!(swapped.command_hotkey(), "RightControl");
-        assert_eq!(swapped.agent_shortcut(), Some("f8"));
-        assert_eq!(swapped.dictation_hotkey, "ctrl+alt+shift+d");
-
-        let partial = load(
-            r#"{"version":1,"talk_hotkey":"rightctrl","agent_hotkey":"shift+Control+Option+D"}"#,
-        );
-        assert_eq!(partial.command_hotkey(), "rightctrl");
-        assert_eq!(partial.agent_hotkey, "shift+Control+Option+D");
-        assert_ne!(partial.dictation_hotkey, "rightctrl");
-        assert_ne!(partial.dictation_hotkey, "ctrl+alt+shift+d");
-
-        let mut custom = load(
-            r#"{"talk_hotkey":"ctrl+alt+space","agent_hotkey":"LeftAlt","dictation_hotkey":"f7","paste_hotkey":"f8","kill_hotkey":"f9"}"#,
-        );
-        assert_eq!(custom.command_hotkey(), "ctrl+alt+space");
-        assert_eq!(custom.agent_hotkey, "LeftAlt");
-        assert_eq!(custom.dictation_hotkey, "f7");
-        assert_eq!(custom.paste_hotkey, "f8");
-        assert_eq!(custom.kill_hotkey, "f9");
-
-        custom.activation_behavior = ActivationBehavior::Smart;
-        custom.agent_hotkey = "rightctrl".into();
-        custom.dictation_hotkey = "ctrl+alt+shift+d".into();
-        custom.save_to(&path).unwrap();
-        let restored = Settings::load_from(&path);
-        assert_eq!(restored.command_hotkey(), "rightctrl");
-        assert_eq!(restored.dictation_hotkey, "ctrl+alt+shift+d");
+        settings.save_to(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["talk_hotkey"], "RightControl");
+        for key in ["activation_behavior", "agent_hotkey", "dictation_hotkey"] {
+            assert!(saved.get(key).is_none(), "{key}");
+        }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dictations_list_the_newest_and_delete_only_the_chosen_one() {
+        let dir = std::env::temp_dir().join(format!("haste-dictated-{}", HistoryEntry::new_id()));
+        let store = DictationStore::at(dir.join("dictations.jsonl"));
+        for n in 0..KEEP + 2 {
+            store
+                .append(&DictationEntry {
+                    id: n.to_string(),
+                    timestamp_unix_ms: n as u64,
+                    text: format!("line {n}\n“quoted”"),
+                    app: "brave".into(),
+                    duration_ms: 900,
+                    inserted: n % 2 == 0,
+                })
+                .unwrap();
+        }
+        let list = store.list();
+        assert_eq!(list.len(), KEEP);
+        assert_eq!(list[0].text, "line 501\n“quoted”");
+        assert!(!list[0].inserted);
+        store.delete("501").unwrap();
+        let left = store.list();
+        assert_eq!(left, list[1..]);
+        store.clear().unwrap();
+        assert!(store.list().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

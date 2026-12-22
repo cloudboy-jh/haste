@@ -18,6 +18,6 @@
   <key>NSLocalNetworkUsageDescription</key><string>Let your paired iPhone find this Mac and send commands to Haste.</string>
   <key>NSBonjourServices</key><array><string>_haste._tcp</string></array>
   <key>NSAccessibilityUsageDescription</key><string>Haste uses Accessibility to dictate into the focused field and control apps you ask it to.</string>
-  <key>NSAppleEventsUsageDescription</key><string>Haste controls playback in Spotify or Music and opens privacy settings only when you ask.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Haste controls browser tabs, works with Grok and ChatGPT, controls music, shares playback with your paired iPhone and opens privacy settings when you ask.</string>
 </dict>
 </plist>

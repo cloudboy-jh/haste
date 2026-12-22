@@ -46,7 +46,7 @@ Copy-Item -Force target/haste-tabs.zip "dist/release/haste-$tag-tabs-extension.z
 .\target\release\haste.exe doctor
 ```
 
-The Windows ZIP must contain only `haste.exe` at its root. Extract to a disposable writable folder outside `target`. Check the tray, Left Alt command shortcut and [browser pairing](../README.md#pair-a-browser). Verify that three new tabs leave the current tab and foreground app unchanged.
+The Windows ZIP must contain only `haste.exe` at its root. Extract to a disposable writable folder outside `target`. Check the tray, Left Alt Talk shortcut and [browser pairing](../README.md#pair-a-browser). Verify that three new tabs leave the current tab and foreground app unchanged.
 
 ### macOS arm64 (`thedeck`, zsh)
 
@@ -64,7 +64,7 @@ mkdir -p dist/release
 ditto -c -k --sequesterRsrc --keepParent "$app" "dist/release/haste-$tag-macos-arm64.zip"
 ```
 
-The [packaging script](../tools/package-macos.sh) stamps the bundle version from the binary before signing. Preserve the `Haste.app` root and signing resources. The [installer](../crates/haste-ui/src/settings/updates/install.rs) checks the archive layout; test any new bundled resource against it before shipping. Extract the ZIP and check the menu bar, Accessibility status, Left Option command shortcut and microphone access.
+The [packaging script](../tools/package-macos.sh) stamps the bundle version from the binary before signing. Preserve the `Haste.app` root and signing resources. The [installer](../crates/haste-ui/src/settings/updates/install.rs) checks the archive layout; test any new bundled resource against it before shipping. Extract the ZIP and check the menu bar, Accessibility status, Left Option Talk shortcut and microphone access.
 
 For a public Mac build, use a Developer ID Application identity, hardened runtime with the required entitlements, secure timestamp and notarization. Submit the signed archive with `xcrun notarytool submit` using a configured keychain profile. After approval, staple the ticket to the app with `xcrun stapler staple`, recreate the ZIP and verify the extracted bundle with `spctl --assess --type execute --verbose`. These steps still need to be part of the publishing workflow. Never remove quarantine as a release test.
 

@@ -8,17 +8,9 @@ use rune::ScrollSpec;
 use rune_kit::{Button, ButtonVariant, SegmentedControl, Select, SelectOption};
 
 fn shortcut_hint(cfg: &Settings) -> String {
-    let primary = shortcut_label(&cfg.talk_hotkey);
-    let dictate = shortcut_label(&cfg.dictation_hotkey);
+    let key = shortcut_label(&cfg.talk_hotkey);
     let gesture = if cfg.tap_to_talk { "Tap" } else { "Hold" };
-    match cfg.activation_behavior {
-        ActivationBehavior::CommandFirst => {
-            format!("{gesture} {primary} for commands or {dictate} to dictate.")
-        }
-        ActivationBehavior::Smart => {
-            format!("{gesture} {primary} for Smart routing or {dictate} to dictate.")
-        }
-    }
+    format!("{gesture} {key} to type by voice in a field or ask Haste elsewhere. Try “Haste, open Spotify” anywhere.")
 }
 
 enum Voice<'a> {
@@ -100,7 +92,7 @@ pub(super) fn voice_card(s: &SettingsState, p: Paint) -> El {
     let hint;
     let (message, action, color) = match voice {
         Voice::Paused => (
-            "Voice shortcuts are off. Existing tasks can keep running.",
+            "Voice is paused. Existing tasks can keep running.",
             p.button("Resume Haste", |s| s.pause_voice(false)),
             k.c.text_muted,
         ),
@@ -134,19 +126,19 @@ pub(super) fn voice_card(s: &SettingsState, p: Paint) -> El {
         }
         Voice::Unavailable(error) => (
             error,
-            p.button("Review", |s| s.navigate(Tab::Dictation)),
+            p.button("Review", |s| s.navigate(Tab::Voice)),
             k.c.danger.fg,
         ),
         Voice::Setup => (
             "Locate an existing model or download one for offline use.",
-            p.button("Set up voice", |s| s.navigate(Tab::Dictation)),
+            p.button("Set up voice", |s| s.navigate(Tab::Voice)),
             k.c.text_accent,
         ),
         Voice::Ready if !home && !s.signed_in() && !s.openrouter_configured => {
             status = "Local commands ready";
             (
                 "Connect a model for tasks that need reasoning.",
-                p.button("Connect", |s| s.navigate(Tab::Model)),
+                p.button("Connect", |s| s.navigate(Tab::Intelligence)),
                 k.c.text_muted,
             )
         }
@@ -185,70 +177,30 @@ fn review_shortcuts(p: Paint, home: bool) -> El {
     }
 }
 
-pub(super) fn general(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
+pub(super) fn general(s: &SettingsState, p: Paint) -> El {
     let k = p.k;
-    let mode = SegmentedControl::new(&["Hold", "Tap"], Some(usize::from(s.settings.tap_to_talk)))
-        .label("Shortcut mode")
+    let gesture = SegmentedControl::new(&["Hold", "Tap"], Some(usize::from(s.settings.tap_to_talk)))
+        .label("Shortcut gesture")
         .width(Some(136.0))
         .on_pick(|s: &mut SettingsState, i, _| {
             s.settings.tap_to_talk = i == 1;
             s.save();
         })
         .build(k);
-    let smart = s.settings.activation_behavior == ActivationBehavior::Smart;
-    let behavior = p.select(
-        s,
-        layer,
-        "Activation behavior",
-        Select::options(
-            "activation-behavior",
-            [
-                SelectOption::new("command_first", "Command first"),
-                SelectOption::new("smart", "Smart"),
-            ],
-        ),
-        if smart { "smart" } else { "command_first" },
-        |cfg, v| {
-            cfg.activation_behavior = if v == "smart" {
-                ActivationBehavior::Smart
-            } else {
-                ActivationBehavior::CommandFirst
-            };
-        },
-    );
-    let mut primary = col().child(p.shortcut(s, Binding::Talk));
-    if smart || !s.settings.agent_hotkey.is_empty() {
-        primary = primary.child(
-            col().key("agent-shortcut")
-                .child(p.divider())
-                .child(p.shortcut(s, Binding::Agent)),
-        );
-    }
     let activation = p.group(
         "activation",
         [
-            p.item(
-                &SPEECH,
-                "Activation behavior",
-                if smart {
-                    "Use the focused field to choose between dictation and commands."
-                } else {
-                    "The primary shortcut always starts a command, even in a text field."
-                },
-                behavior,
-            ),
-            primary,
+            p.shortcut(s, Binding::Talk),
             p.item(
                 &HAND,
-                "Shortcut mode",
+                "Shortcut gesture",
                 if s.settings.tap_to_talk {
-                    "Tap once to start and again to send."
+                    "Tap once to start and again to finish."
                 } else {
-                    "Release to send. Double-tap to talk hands-free."
+                    "Release to finish. Double-tap to talk hands-free."
                 },
-                mode,
+                gesture,
             ),
-            p.shortcut(s, Binding::Dictate),
             p.shortcut(s, Binding::Paste),
             p.shortcut(s, Binding::Stop),
         ],
@@ -273,7 +225,53 @@ pub(super) fn general(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
     page.child(p.section("Shortcuts", activation))
         .child(updates::section(s, p))
         .child(p.section("Startup", desktop))
-        .child(data::diagnostics(p))
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub(super) enum Pasteboard {
+    #[default]
+    Needed,
+    Checking,
+    Allowed,
+    Denied,
+}
+
+#[cfg(target_os = "macos")]
+impl SettingsState {
+    pub(super) fn read_pasteboard(&mut self, prompt: bool) {
+        if !self.preview && !matches!(self.pasteboard, Pasteboard::Checking) {
+            self.pasteboard = Pasteboard::Checking;
+            self.emit(UiAction::PasteboardAccess { prompt });
+        }
+    }
+
+    pub(crate) fn finish_pasteboard(&mut self, prompt: bool, result: Option<bool>) {
+        self.pasteboard = match result {
+            Some(true) => Pasteboard::Allowed,
+            Some(false) if prompt => Pasteboard::Denied,
+            _ => Pasteboard::Needed,
+        };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pasteboard(s: &SettingsState, p: Paint) -> El {
+    let detail = match s.pasteboard {
+        Pasteboard::Denied => "Choose Always Allow for Haste in System Settings → Privacy & Security → Paste from Other Apps. If Haste isn’t listed, copy text in another app and try again.",
+        Pasteboard::Needed if !s.preview => "Choose Always Allow so Haste can save and restore your clipboard when pasting into web editors. No extension needed.",
+        _ => "For web editors that need paste, Haste saves and restores your clipboard. No extension needed.",
+    };
+    let control = match s.pasteboard {
+        _ if s.preview => p.value("Unavailable in preview"),
+        Pasteboard::Checking => p.value("Checking…"),
+        Pasteboard::Allowed => p.value("Allowed"),
+        Pasteboard::Needed | Pasteboard::Denied => {
+            p.button("Allow clipboard access", |s| s.read_pasteboard(true))
+        }
+    };
+    p.item(&icons::LOCK, "Clipboard for dictation", detail, control)
+        .role("status")
 }
 
 pub(super) fn dictation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
@@ -290,28 +288,12 @@ pub(super) fn dictation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El 
         s.settings.microphone.as_deref().unwrap_or(""),
         |cfg, v| cfg.microphone = (!v.is_empty()).then(|| v.to_owned()),
     );
-    let device = p.select(
-        s,
-        layer,
-        "Speech device",
-        Select::options(
-            "speech-device",
-            [
-                SelectOption::new("auto", "Automatic"),
-                SelectOption::new("cpu", "CPU"),
-                SelectOption::new("gpu", "GPU"),
-            ],
-        ),
-        &s.settings.speech_device,
-        |cfg, v| cfg.speech_device = v.into(),
-    );
     let audio = p.group("audio", [
         p.item(&MIC, "Microphone", "", mic),
         p.switch(&SPEECH, "Use another mic instead of Bluetooth",
             "Automatic uses the only verified wired or built-in mic if the default isn’t safe. Turn this off to use a Bluetooth mic.",
             s.settings.avoid_bluetooth, |cfg| cfg.avoid_bluetooth ^= true),
         microphone::level(s, p),
-        p.item(&icons::CUBE, "Speech device", "Automatic can fall back to CPU. GPU requires a supported build and graphics device.", device),
     ]);
     let mode = p.select(
         s,
@@ -334,7 +316,7 @@ pub(super) fn dictation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El 
         "polished" => "Apply Smart rules and send the text to the local Ollama model for editing.",
         _ => "Adjust spacing, punctuation and spoken line breaks. Apply your vocabulary.",
     };
-    p.page("dictation")
+    p.page("voice")
         .child(p.section("Haste Voice", speech(s, p)))
         .child(p.section(
             "Voice input",
@@ -342,7 +324,16 @@ pub(super) fn dictation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El 
         ))
         .child(p.section(
             "Text insertion",
-            p.group("insert", [p.item(&BOOK, "Dictation style", detail, mode)]),
+            col().gap(10.0)
+                .child(p.caption("Click a field and speak to type without sending. Say “Haste, open Spotify” to run a command or “Dictate Haste, open Spotify” to type it instead."))
+                .child(p.group(
+                    "insert",
+                    [
+                        #[cfg(target_os = "macos")]
+                        pasteboard(s, p),
+                        p.item(&BOOK, "Dictation style", detail, mode),
+                    ],
+                )),
         ))
         .child(data::vocabulary(s, p))
 }
@@ -521,62 +512,23 @@ pub(super) fn sound(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
         .child(p.section("Indicators", indicators))
 }
 
-pub(super) fn automation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
+pub(super) fn advanced(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
     let cfg = &s.settings;
-    let browser = p.select(
+    let device = p.select(
         s,
         layer,
-        "Preferred browser",
+        "Speech device",
         Select::options(
-            "browser",
+            "speech-device",
             [
-                SelectOption::new("brave", "Brave"),
-                SelectOption::new("chrome", "Chrome"),
+                SelectOption::new("auto", "Automatic"),
+                SelectOption::new("cpu", "CPU"),
+                SelectOption::new("gpu", "GPU"),
             ],
         ),
-        &cfg.browser,
-        |cfg, v| {
-            if cfg.browser != v {
-                cfg.browser = v.into();
-                cfg.browser_access = false;
-            }
-        },
+        &cfg.speech_device,
+        |cfg, v| cfg.speech_device = v.into(),
     );
-    let mut rows = vec![
-        p.item(&icons::GLOBE, "Preferred browser", "Used when a command doesn’t name a browser.", browser),
-        p.switch(&icons::LOCK, "Allow existing profile access",
-            "Use Haste Tabs or an approved debugging connection. Changing browsers turns access off.",
-            cfg.browser_access, |cfg| cfg.browser_access ^= true),
-    ];
-    if cfg.browser_access {
-        let status = s
-            .browser_status
-            .as_ref()
-            .filter(|(browser, _)| *browser == cfg.browser)
-            .map(|(_, status)| status.as_str())
-            .unwrap_or("Check whether this profile is connected.");
-        rows.push(p.item(
-            &icons::GLOBE,
-            "Connection",
-            status,
-            if s.browser_busy {
-                p.value("Checking…")
-            } else {
-                p.button("Refresh", |s| s.browser(BrowserAction::Check))
-            },
-        ));
-        rows.push(col().padding(16.0).gap(8.0)
-            .child(p.value("Pair Haste Tabs"))
-            .child(p.caption("In your browser’s Extensions page, enable Developer mode and load the unpacked Haste Tabs folder. Paste its extension ID here, then reload the extension after pairing."))
-            .child(row().center_y().gap(8.0)
-                .child(p.field("Extension ID", &s.extension_id, |s| &mut s.extension_id).grow(1.0).min_w(0.0))
-                .child(p.button("Pair extension", |s| {
-                    s.browser(BrowserAction::Pair(s.extension_id.text.trim().to_owned()));
-                }))));
-        rows.push(p.item(&ROUTE, "Connect via debugging instead",
-            "Enable remote debugging at brave://inspect/#remote-debugging or chrome://inspect/#remote-debugging, then connect and approve in the browser.",
-            p.button("Connect", |s| s.browser(BrowserAction::Connect))));
-    }
     let limits = (1..=16).map(|n| {
         let value = n.to_string();
         SelectOption::new(value.clone(), value)
@@ -593,12 +545,22 @@ pub(super) fn automation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El
             }
         },
     );
-    p.page("automation")
-        .child(p.section("Browser control", p.group("browsers", rows)))
-        .child(projects::roots(s, p))
-        .child(projects::aliases(s, p))
+    let limits = &cfg.limits;
+    p.page("advanced")
         .child(p.section(
-            "Background work",
+            "Automation",
+            p.group(
+                "automation",
+                [
+                    p.item(&BOOK, "Skills", "Save a sequence of commands to run by name.",
+                        p.button("Manage skills", |s| s.navigate(Tab::Skills))),
+                    p.item(&ROUTE, "Projects", "Add project folders and spoken repository names.",
+                        p.button("Manage projects", |s| s.navigate(Tab::Projects))),
+                ],
+            ),
+        ))
+        .child(p.section(
+            "Processing",
             p.group(
                 "work",
                 [
@@ -609,14 +571,25 @@ pub(super) fn automation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El
                         tasks,
                     ),
                     p.item(
-                        &icons::SHIELD,
-                        "Permissions",
-                        "Manage approvals and excluded apps.",
-                        p.button("Review", |s| s.navigate(Tab::Safety)),
+                        &SLIDERS,
+                        "Per-task limits",
+                        "",
+                        p.value(&format!(
+                            "{} turns · {} s · {} tokens",
+                            limits.max_turns, limits.max_wall_secs, limits.max_output_tokens
+                        )),
+                    ),
+                    p.item(
+                        &icons::CUBE,
+                        "Speech device",
+                        "Automatic can fall back to CPU. GPU requires a supported build and graphics device.",
+                        device,
                     ),
                 ],
             ),
         ))
+        .child(data::prices(s, p))
+        .child(data::diagnostics(p))
 }
 
 pub(super) fn theme_picker(s: &SettingsState, p: Paint) -> El {
@@ -669,7 +642,7 @@ pub(super) fn appearance(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El
             p.switch(
                 &PIN,
                 "Always show pill",
-                "Click to start or stop listening. Right-click for Settings or Auto-hide.",
+                "Click to start or stop listening. Click the chevron or right-click for Settings or Auto-hide.",
                 cfg.pinned,
                 |c| c.pill.pinned ^= true,
             ),
@@ -894,26 +867,9 @@ pub(super) fn models(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
         "Optional Ollama model for dictation cleanup. Voice commands use Haste’s built-in model.",
         local,
     ));
-    let limits = &cfg.limits;
     p.page("models")
         .child(p.section("Accounts", accounts(s, p)))
         .child(p.section("Model selection", p.group("selection", rows)))
-        .child(data::prices(s, p))
-        .child(p.section(
-            "Per-task limits",
-            p.group(
-                "limits",
-                [p.item(
-                    &SLIDERS,
-                    "Usage limits",
-                    "",
-                    p.value(&format!(
-                        "{} turns · {} s · {} tokens",
-                        limits.max_turns, limits.max_wall_secs, limits.max_output_tokens
-                    )),
-                )],
-            ),
-        ))
 }
 
 pub(super) fn safety(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
@@ -1019,7 +975,7 @@ fn apps(s: &SettingsState, p: Paint, excluded: bool) -> El {
     p.section(title, group)
 }
 
-// Activation and routing errors intentionally carry no transcript.
+// Private phone tasks and voice errors from older versions carry no transcript.
 pub(super) fn history_title(e: &HistoryEntry) -> &str {
     if e.transcript.is_empty() {
         &e.summary
@@ -1028,17 +984,185 @@ pub(super) fn history_title(e: &HistoryEntry) -> &str {
     }
 }
 
-pub(super) fn history(s: &SettingsState, p: Paint) -> El {
-    let k = p.k;
-    let query = s.search.text.trim().to_lowercase();
-    let mut list = col()
-        .key("runs")
+fn history_list(key: &'static str) -> El {
+    col()
+        .key(key)
         .grow(1.0)
         .min_h(0.0)
         .gap(4.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        });
+        })
+}
+
+fn history_item(
+    p: Paint,
+    id: &str,
+    title: &str,
+    caption: &str,
+    selected: bool,
+    pick: impl Fn(&mut SettingsState) + 'static,
+) -> El {
+    let k = p.k;
+    let item = col()
+        .key(id)
+        .gap(3.0)
+        .padding(10.0)
+        .radius(k.radius.md)
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .focus_ring(1.5, -1.0, k.c.border_focus)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .on_press(move |s: &mut SettingsState, _: &mut Tx| pick(s))
+        .child(
+            text(title)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .truncate(),
+        )
+        .child(p.caption(caption));
+    if selected {
+        item.fill(k.c.layer_02)
+    } else {
+        item
+    }
+}
+
+fn history_nav(s: &SettingsState, p: Paint, list: El) -> El {
+    let kind = SegmentedControl::new(&["Tasks", "Dictation"], Some(usize::from(s.show_dictated)))
+        .label("History type")
+        .width(Some(248.0))
+        .on_pick(|s: &mut SettingsState, index, _| {
+            s.show_dictated = index == 1;
+            s.clear_pending = false;
+        })
+        .build(p.k);
+    col()
+        .w(248.0)
+        .gap(12.0)
+        .child(kind)
+        .child(
+            p.field("Search history", &s.search, |s| &mut s.search)
+                .w_full(),
+        )
+        .child(list)
+}
+
+fn history_page(p: Paint, nav: El, detail: El) -> El {
+    row()
+        .key("history")
+        .grow(1.0)
+        .min_h(0.0)
+        .px(28.0)
+        .pb(24.0)
+        .gap(12.0)
+        .child(nav)
+        .child(el().w(p.hair).fill(p.k.c.border_muted))
+        .child(detail)
+}
+
+fn dictated(s: &SettingsState, p: Paint) -> El {
+    let k = p.k;
+    let query = s.search.text.trim().to_lowercase();
+    let matches = |e: &&haste_core::storage::DictationEntry| {
+        query.is_empty()
+            || e.text.to_lowercase().contains(&query)
+            || e.app.to_lowercase().contains(&query)
+    };
+    let selected = s
+        .dictated
+        .iter()
+        .filter(matches)
+        .find(|e| Some(&e.id) == s.selected_dictation.as_ref())
+        .or_else(|| s.dictated.iter().find(matches));
+    let now = haste_core::storage::now_unix_ms();
+    let caption = |e: &haste_core::storage::DictationEntry| {
+        let mut label = home::age_label(now, e.timestamp_unix_ms);
+        if !e.app.is_empty() {
+            label = format!("{} · {label}", e.app);
+        }
+        if !e.inserted {
+            label.push_str(" · Not inserted");
+        }
+        label
+    };
+    let mut list = history_list("dictated");
+    for e in s.dictated.iter().filter(matches) {
+        let id = e.id.clone();
+        list = list.child(history_item(
+            p,
+            &e.id,
+            &e.text,
+            &caption(e),
+            selected.is_some_and(|current| current.id == e.id),
+            move |s| s.selected_dictation = Some(id.clone()),
+        ));
+    }
+    let mut nav = history_nav(s, p, list);
+    if !s.dictated.is_empty() {
+        nav = nav
+            .child(if s.clear_pending {
+                row()
+                    .gap(8.0)
+                    .child(p.button("Cancel", |s| s.clear_pending = false))
+                    .child(p.button("Delete all", |s| {
+                        s.clear_pending = false;
+                        s.emit(UiAction::ClearDictations);
+                    }))
+            } else {
+                p.button("Clear dictation", |s| s.clear_pending = true)
+            })
+            .child(p.button("Export dictation", data::export_dictated))
+            .child(p.caption("Kept only on this device. Clearing also forgets the last dictation."));
+    }
+    let detail = col().grow(1.0).min_w(0.0).gap(14.0).padding(12.0);
+    let detail = if let Some(e) = selected {
+        let (words, id) = (e.text.clone(), e.id.clone());
+        detail
+            .key(e.id.as_str())
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(
+                row()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(p.button("Copy", move |s| {
+                        s.notice = Some(match haste_core::clipboard::copy_text(&words) {
+                            Ok(()) => "Copied dictation.".into(),
+                            Err(e) => e.message,
+                        });
+                    }))
+                    .child(p.button("Delete", move |s| {
+                        s.emit(UiAction::DeleteDictation(id.clone()))
+                    })),
+            )
+            .child(
+                text(&e.text)
+                    .font(k.ty.body_medium)
+                    .color(k.c.text_base)
+                    .wrap(),
+            )
+            .child(p.caption(&caption(e)))
+    } else {
+        detail.center().child(p.caption(if s.dictated.is_empty() {
+            "Your dictated words will appear here."
+        } else {
+            "No matching dictation."
+        }))
+    };
+    history_page(p, nav, detail)
+}
+
+pub(super) fn history(s: &SettingsState, p: Paint) -> El {
+    if s.show_dictated {
+        return dictated(s, p);
+    }
+    let k = p.k;
+    let query = s.search.text.trim().to_lowercase();
+    let mut list = history_list("runs");
     let mut selected = None;
     let matches = |e: &&HistoryEntry| {
         query.is_empty()
@@ -1060,45 +1184,17 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
         selected = Some(entry);
         for e in std::iter::once(first).chain(filtered) {
             let id = e.id.clone();
-            let mut item = col()
-                .key(id.as_str())
-                .gap(3.0)
-                .padding(10.0)
-                .radius(k.radius.md)
-                .role("button")
-                .label(history_title(e))
-                .focusable(true)
-                .focus_ring(1.5, -1.0, k.c.border_focus)
-                .hover(k.c.hover)
-                .press(k.c.pressed)
-                .on_press(move |s: &mut SettingsState, _: &mut Tx| {
-                    s.selected_history_id = Some(id.clone())
-                })
-                .child(
-                    text(history_title(e))
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .truncate(),
-                )
-                .child(p.caption(&format!(
-                    "{} · {:.1} s",
-                    e.status,
-                    e.duration_ms as f32 / 1000.0
-                )));
-            if entry.id == e.id {
-                item = item.fill(k.c.layer_02);
-            }
-            list = list.child(item);
+            list = list.child(history_item(
+                p,
+                &e.id,
+                history_title(e),
+                &format!("{} · {:.1} s", e.status, e.duration_ms as f32 / 1000.0),
+                entry.id == e.id,
+                move |s| s.selected_history_id = Some(id.clone()),
+            ));
         }
     }
-    let mut nav = col()
-        .w(248.0)
-        .gap(12.0)
-        .child(
-            p.field("Search history", &s.search, |s| &mut s.search)
-                .w_full(),
-        )
-        .child(list);
+    let mut nav = history_nav(s, p, list);
     if !s.history.is_empty() {
         nav = nav.child(if s.clear_pending {
             row()
@@ -1112,7 +1208,7 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
             p.button("Clear history", |s| s.clear_pending = true)
         });
         nav = nav.child(p.button("Export history", data::export_history))
-            .child(p.caption("JSON includes task text and artifact details. Clearing history also forgets the last dictation."));
+            .child(p.caption("JSON includes task text and artifact details."));
     }
     let mut detail = col().grow(1.0).min_w(0.0).gap(14.0).padding(12.0);
     if let Some(e) = selected {
@@ -1210,16 +1306,7 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
             "No matching tasks."
         }));
     }
-    row()
-        .key("history")
-        .grow(1.0)
-        .min_h(0.0)
-        .px(28.0)
-        .pb(24.0)
-        .gap(12.0)
-        .child(nav)
-        .child(el().w(p.hair).fill(k.c.border_muted))
-        .child(detail)
+    history_page(p, nav, detail)
 }
 
 #[cfg(target_os = "macos")]

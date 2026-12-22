@@ -318,7 +318,7 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
         p.caption(if s.settings.learning {
             "Repeated successful commands can appear here. Review and name a suggestion to save it."
         } else {
-            "Learning is off. Enable it in Privacy & Safety to get suggestions."
+            "Learning is off. Enable it in Privacy to get suggestions."
         })
     } else {
         p.group(

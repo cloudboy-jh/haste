@@ -60,6 +60,24 @@ glyph!(
     "M6 3h13v18H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm-2 16a2 2 0 0 1 2-2h13M9 8h6m-6 4h4"
 );
 glyph!(CHART, "M4 4v16h17M9 15v-4m5 4V5m5 10V8");
+glyph!(
+    BRAVE,
+    "M3 7l1-4 4 1 4-2 4 2 4-1 1 4-2 10-7 5-7-5ZM6 8l3 1 1 4-2 2 4 3 4-3-2-2 1-4 3-1M10 13h4"
+);
+glyph!(
+    CHROME,
+    "M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20ZM12 8a4 4 0 1 0 0 8 4 4 0 1 0 0-8ZM12 8h9M8.5 14 4 6.2M15.5 14l-4.6 7.9"
+);
+#[cfg(target_os = "macos")]
+glyph!(
+    SPOTIFY,
+    "M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20ZM5.8 9q6.4-2 12.6 1M6.5 12q5.7-1.8 11 .9M7.5 15q4.6-1.3 8.6.8"
+);
+#[cfg(target_os = "macos")]
+glyph!(
+    MUSIC,
+    "M9 17.5a3.5 2.5 0 1 1-7 0 3.5 2.5 0 1 1 7 0ZM21 15.5a3.5 2.5 0 1 1-7 0 3.5 2.5 0 1 1 7 0ZM9 17.5V5l12-2v12.5M9 9l12-2"
+);
 #[cfg(target_os = "macos")]
 glyph!(
     PHONE,
@@ -69,48 +87,23 @@ glyph!(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Binding {
     Talk,
-    Agent,
-    Dictate,
     Paste,
     Stop,
 }
 
 impl Binding {
-    pub const ALL: [Self; 5] = [
-        Self::Talk,
-        Self::Agent,
-        Self::Dictate,
-        Self::Paste,
-        Self::Stop,
-    ];
+    pub const ALL: [Self; 3] = [Self::Talk, Self::Paste, Self::Stop];
 
     fn value(self, cfg: &Settings) -> &str {
         match self {
             Self::Talk => &cfg.talk_hotkey,
-            Self::Agent => &cfg.agent_hotkey,
-            Self::Dictate => &cfg.dictation_hotkey,
             Self::Paste => &cfg.paste_hotkey,
             Self::Stop => &cfg.kill_hotkey,
         }
     }
 
-    fn active(self, cfg: &Settings) -> Option<&str> {
-        match self {
-            Self::Agent => cfg.agent_shortcut(),
-            _ => Some(self.value(cfg)),
-        }
-    }
-
-    fn recorder(self, cfg: &Settings) -> ShortcutRecorderState {
-        ShortcutRecorderState::new(self.active(cfg).and_then(|key| key.parse().ok()))
-    }
-
     pub fn recorders(cfg: &Settings) -> [ShortcutRecorderState; Self::ALL.len()] {
-        Self::ALL.map(|b| b.recorder(cfg))
-    }
-
-    fn voice(self) -> bool {
-        matches!(self, Self::Talk | Self::Agent | Self::Dictate)
+        Self::ALL.map(|b| ShortcutRecorderState::new(b.value(cfg).parse().ok()))
     }
 }
 
@@ -328,12 +321,7 @@ impl Paint {
             .on_close(|s: &mut SettingsState| s.menu = None)
             .on_choose(move |s: &mut SettingsState, v: &str, _: &mut Tx| {
                 s.menu = None;
-                let previous = s.settings.activation_behavior;
                 apply(&mut s.settings, v);
-                if previous != s.settings.activation_behavior {
-                    s.cancel_recording();
-                    s.shortcuts[Binding::Agent as usize] = Binding::Agent.recorder(&s.settings);
-                }
                 s.save();
             })
             .build(self.k, layer)
@@ -373,22 +361,9 @@ impl Paint {
         let (glyph, title, hint) = match binding {
             Binding::Talk => (
                 &KEYS,
-                "Primary shortcut",
-                match s.settings.activation_behavior {
-                    ActivationBehavior::CommandFirst => {
-                        "Give a command or reply after choosing Steer."
-                    }
-                    ActivationBehavior::Smart => {
-                        "Dictate in a text field or give a command elsewhere."
-                    }
-                },
+                "Talk shortcut",
+                "Speak to type in a field. For commands or questions there, start with “Haste”.",
             ),
-            Binding::Agent => (
-                &ROUTE,
-                "Command only",
-                "Give a command even when typing, or reply after choosing Steer.",
-            ),
-            Binding::Dictate => (&MIC, "Dictate only", "Speak into the current text field."),
             Binding::Paste => (
                 &BOOK,
                 "Paste last dictation",
@@ -478,7 +453,7 @@ impl SettingsState {
         let index = binding as usize;
         let recording = self.shortcuts[index].is_recording();
         // A modifier may start a chord. Only bind it after a clean release.
-        if recording && binding.voice() {
+        if recording && binding == Binding::Talk {
             if let PhysicalInput::Key {
                 key,
                 mods,
@@ -534,25 +509,18 @@ impl SettingsState {
         let chord = parse_chord(key).map_err(|e| ShortcutError::InvalidAccelerator(e.message))?;
         if Binding::ALL.into_iter().any(|other| {
             other != binding
-                && other
-                    .active(&self.settings)
-                    .and_then(|key| parse_chord(key).ok())
-                    .is_some_and(|existing| existing.same_key(&chord))
+                && parse_chord(other.value(&self.settings))
+                    .is_ok_and(|existing| existing.same_key(&chord))
         }) {
             return Err(ShortcutError::Conflict);
         }
         let cfg = &mut self.settings;
         let slot = match binding {
             Binding::Talk => &mut cfg.talk_hotkey,
-            Binding::Agent => &mut cfg.agent_hotkey,
-            Binding::Dictate => &mut cfg.dictation_hotkey,
             Binding::Paste => &mut cfg.paste_hotkey,
             Binding::Stop => &mut cfg.kill_hotkey,
         };
         *slot = chord.label();
-        if cfg.agent_hotkey.is_empty() && cfg.activation_behavior == ActivationBehavior::Smart {
-            self.shortcuts[Binding::Agent as usize] = Binding::Agent.recorder(cfg);
-        }
         self.save();
         Ok(())
     }

@@ -33,6 +33,8 @@ fn attach(tasks: &mut Tasks, transcript: &str) -> Worker {
         approval: None,
         #[cfg(target_os = "macos")]
         phone: None,
+        #[cfg(target_os = "macos")]
+        chat: false,
         state: PillState::Thinking,
     });
     tasks.selected = Some(id);
@@ -54,7 +56,6 @@ fn prompt(tasks: &mut Tasks, run: u64, action: &str) -> (u64, oneshot::Receiver<
 #[cfg(target_os = "macos")]
 mod iphone {
     use super::*;
-    use futures_util::FutureExt;
 
     struct Client {
         cancel: CancellationToken,
@@ -159,26 +160,63 @@ mod iphone {
     }
 
     #[tokio::test]
-    async fn approval_is_per_request_and_never_substitutes_for_tool_approval() {
+    async fn desktop_chat_does_not_send_private_questions_to_the_provider() {
+        let (mut s, _) = desktop();
+        s.deps.settings.write().unwrap().browser_access = false;
+        for phrase in [
+            "Ask Grok what’s happening today?",
+            "Ask ChatGPT about this code",
+            "Send that",
+            "Clear the message",
+            "Read me the response",
+        ] {
+            s.start(
+                phrase.into(),
+                WindowContext::unknown(),
+                Instant::now(),
+                None,
+            );
+            assert!(!s.answers.busy());
+            assert!(
+                matches!(next(&mut s).await, Some(PillState::Error { message })
+                    if message.contains("Settings → Browser") && !message.contains(phrase)),
+                "{phrase}"
+            );
+        }
+        assert!(s.deps.history.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn disconnected_chat_never_uses_a_planner_or_records_the_prompt() {
+        let (mut s, _) = desktop();
+        s.deps.settings.write().unwrap().browser_access = false;
+        let (request, client) = request("Ask Grok about my private code");
+        s.tasks.remote(&s.deps, &s.updates, request, |_| {
+            panic!("unexpected capture")
+        });
+        assert!(!s.tasks.views()[0].title.contains("private code"));
+        assert!(matches!(next(&mut s).await, Some(PillState::Error { .. })));
+        let error = client.result.await.unwrap().unwrap_err();
+        assert!(error.contains("Settings → Browser"));
+        assert!(!error.contains("private code"));
+        assert!(s.deps.history.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_named_close_asks_once_for_the_specific_action_without_desktop_context() {
         let (mut s, path) = desktop();
         let text = "Close the last two tabs in Brave";
         let (request, client) = request(text);
         s.tasks.remote(&s.deps, &s.updates, request, |_| {
-            Ok(WindowContext::unknown())
+            panic!("unexpected context capture")
         });
-        let view = s.tasks.views().pop().unwrap();
-        let prompt = view.approval.unwrap();
-        assert!(prompt.contains("iPhone") && prompt.contains(text));
-        s.command(Approve(true));
-        assert!(s.tasks.next(&s.deps).now_or_never().is_none());
-        assert!(*client.approval.borrow());
-        s.command(Decide(view.id, true));
-        assert!(!*client.approval.borrow());
+        let original = s.tasks.views()[0].id;
         assert!(next(&mut s).await.is_none());
         let tool = s.tasks.views().pop().unwrap();
-        assert_ne!(view.id, tool.id);
-        assert!(tool.approval.unwrap().contains("last 2 tabs"));
-        s.command(Decide(view.id, true));
+        assert_ne!(original, tool.id);
+        let prompt = tool.approval.unwrap();
+        assert!(prompt.contains("iPhone") && prompt.contains("last 2 tabs"));
+        s.command(Decide(original, true));
         assert!(*client.approval.borrow());
         client.cancel.cancel();
         assert!(matches!(next(&mut s).await, Some(PillState::Cancelled)));
@@ -188,6 +226,27 @@ mod iphone {
         std::fs::remove_file(path).unwrap();
         assert_eq!(history[0].model, "Haste Direct");
         assert!(history[0].first_action_ms.is_none());
+    }
+
+    #[test]
+    fn only_a_single_explicit_destructive_request_can_skip_the_general_prompt() {
+        use super::remote_task::confirmation_only;
+        for text in [
+            "Close Spotify",
+            "Quit Spotify",
+            "Close the last two tabs in Brave",
+        ] {
+            assert!(confirmation_only(text).is_some(), "{text}");
+        }
+        for text in [
+            "Close this window",
+            "Close Spotify then open Notes",
+            "Open Spotify",
+            "Read my clipboard",
+            "Publish changes",
+        ] {
+            assert!(confirmation_only(text).is_none(), "{text}");
+        }
     }
 
     #[tokio::test]
@@ -476,6 +535,9 @@ fn session(overlay: Arc<Display>, history: HistoryStore) -> Session {
         settings: Arc::new(RwLock::new(settings)),
         artifacts: Arc::new(Mutex::new(DevArtifacts::default())),
         history: Arc::new(history),
+        dictations: Arc::new(DictationStore::at(
+            std::env::temp_dir().join(format!("{}-dictations.jsonl", HistoryEntry::new_id())),
+        )),
     };
     Session {
         deps,
@@ -559,19 +621,19 @@ fn pill_clicks_lock_and_submit_without_changing_the_shortcut_gesture() {
         s.command(StopListening);
         s.command(StopListening);
         assert!(!s.mic.listening());
-        assert!(matches!(overlay.states.lock().unwrap().last(), Some(PillState::Thinking)));
+        assert!(matches!(
+            overlay.states.lock().unwrap().last(),
+            Some(PillState::Thinking)
+        ));
         assert_eq!(s.deps.settings.read().unwrap().tap_to_talk, tap);
     }
 }
 
 #[test]
-fn click_uses_the_smart_shortcut_and_does_not_submit_held_speech() {
+fn shortcut_can_submit_a_pill_recording_but_click_cannot_submit_a_hold() {
     let mut s = session(Arc::new(Display::default()), HistoryStore::default_store());
-    s.deps.settings.write().unwrap().activation_behavior = crate::storage::ActivationBehavior::Smart;
     s.start_from_pill(None);
     s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
-    assert!(s.mic.listening());
-    s.hotkey(HotkeyEvent::Down(Talk::Smart), None);
     assert!(!s.mic.listening());
 
     let mut held = session(Arc::new(Display::default()), HistoryStore::default_store());
@@ -601,12 +663,10 @@ fn pause_drops_hands_free_speech_but_keeps_approvals_controls_and_kill() {
         overlay.states.lock().unwrap().last(),
         Some(PillState::NeedsApproval { .. })
     ));
-    for key in [Talk::Smart, Talk::Agent, Talk::Dictation] {
-        s.hotkey(HotkeyEvent::Down(key), None);
-        s.hotkey(HotkeyEvent::Up(key), None);
-        s.hotkey(HotkeyEvent::SoloDown(key), None);
-        assert!(!s.mic.owns_pill());
-    }
+    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    assert!(!s.mic.owns_pill());
     s.hotkey(HotkeyEvent::PasteLast, None);
     assert!(!s.mic.owns_pill() && !path.exists());
     assert!(!worker.cancel.is_cancelled());
@@ -625,15 +685,14 @@ fn pause_preserves_submitted_voice_and_resume_accepts_a_fresh_press() {
     let _worker = attach(&mut s.tasks, "Review");
     let (id, mut decision) = prompt(&mut s.tasks, 1, "Post?");
     s.command(SteerTask(id));
-    let reply = s.tasks.armed.unwrap();
     s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
     s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
     s.command(PauseVoice(true));
     assert!(s.mic.owns_pill() && !s.mic.listening());
-    s.input(mic::Input::Final(Ok((
-        mic::Route::Reply(reply),
-        StopOutcome::Transcript("yes".into()),
-    ))));
+    s.input(mic::Input::Final(Ok(Some(mic::Spoken::Request(
+        "yes".into(),
+        None,
+    )))));
     assert_eq!(decision.try_recv(), Ok(true));
     s.command(SteerTask(id));
     s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
@@ -642,6 +701,84 @@ fn pause_preserves_submitted_voice_and_resume_accepts_a_fresh_press() {
     assert!(!s.mic.busy());
     s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
     assert!(s.mic.listening());
+}
+
+#[tokio::test]
+async fn an_unresponsive_editor_does_not_delay_addressed_questions_or_steering() {
+    let overlay = Arc::new(Display::default());
+    let mut s = session(overlay.clone(), HistoryStore::default_store());
+    let mut worker = attach(&mut s.tasks, "Review page");
+    for (text, steer) in [
+        ("Haste, what are you doing?", false),
+        ("check the archive instead", true),
+    ] {
+        if steer {
+            s.command(SteerTask(1));
+        }
+        s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+        let origin = mic::Origin {
+            window: (!steer).then(WindowContext::unknown),
+            field: mic::Probe::Checking(tokio::spawn(std::future::pending())),
+        };
+        let result = origin
+            .resolve(StopOutcome::Transcript(text.into()), steer)
+            .await;
+        s.input(mic::Input::Final(result));
+        assert!(!s.mic.owns_pill());
+        if !steer {
+            assert!(matches!(
+                overlay.states.lock().unwrap().last(),
+                Some(PillState::Answer { text }) if text.contains("Review page")
+            ));
+        }
+    }
+    assert!(
+        matches!(worker.steer.try_recv(), Ok(SteerMsg::Steer(s)) if s == "check the archive instead")
+    );
+}
+
+#[tokio::test]
+async fn failed_dictation_is_never_a_task_steering_message_or_approval() {
+    let path = std::env::temp_dir().join(format!("{}.jsonl", HistoryEntry::new_id()));
+    let overlay = Arc::new(Display::default());
+    let mut s = session(overlay.clone(), HistoryStore::at(&path));
+    let mut worker = attach(&mut s.tasks, "Review");
+    let (id, mut decision) = prompt(&mut s.tasks, 1, "Send?");
+    for (text, steer) in [
+        ("Dictation test.", false),
+        ("What is a mutex?", false),
+        ("Open Spotify", false),
+        ("Dictate open Spotify", false),
+        ("Dictate yes", true),
+        ("Dictate", true),
+    ] {
+        if steer {
+            s.command(SteerTask(id));
+        }
+        s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+        let origin = mic::Origin {
+            window: (!steer).then(WindowContext::unknown),
+            field: mic::Probe::Checking(tokio::spawn(async { Err(Error::new("Protected field")) })),
+        };
+        s.input(mic::Input::Final(
+            origin
+                .resolve(StopOutcome::Transcript(text.into()), steer)
+                .await,
+        ));
+        assert!(matches!(
+            overlay.states.lock().unwrap().last(),
+            Some(PillState::Error { message }) if message.contains(
+                if text == "Dictate" { "followed by" } else { "Protected field" }
+            )
+        ));
+        assert!(matches!(
+            decision.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(worker.steer.try_recv().is_err());
+        assert!(!s.answers.busy());
+    }
+    assert!(!path.exists(), "dictation problems are not tasks");
 }
 
 #[test]
@@ -757,7 +894,6 @@ fn an_active_mic_owns_the_pill_across_selection_task_end_and_new_approval() {
     let _one = attach(&mut session.tasks, "one");
     let _two = attach(&mut session.tasks, "two");
     session.command(SteerTask(1));
-    // Explicit steering never probes the foreground; no I/O futures are polled.
     session.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
     session.input(mic::Input::Update(VoiceUpdate::Partial(
         "still talking".into(),
@@ -766,7 +902,6 @@ fn an_active_mic_owns_the_pill_across_selection_task_end_and_new_approval() {
     session.command(Select(id));
     session.tasks.remove(1);
     session.refresh(Some(PillState::Cancelled));
-    session.hotkey(HotkeyEvent::Up(Talk::Smart), None);
     assert!(
         matches!(overlay.states.lock().unwrap().last(), Some(PillState::Listening { partial, .. }) if partial == "still talking")
     );
@@ -780,21 +915,6 @@ fn an_active_mic_owns_the_pill_across_selection_task_end_and_new_approval() {
     ));
 
     session.command(SteerTask(id));
-    for key in [Talk::Smart, Talk::Dictation] {
-        session.hotkey(HotkeyEvent::SoloDown(key), None);
-        session.hotkey(HotkeyEvent::Discard(key), None);
-        assert_eq!(
-            session.tasks.armed,
-            Some(Reply {
-                id,
-                answering: true
-            })
-        );
-        assert!(matches!(
-            decision.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-    }
     session.hotkey(HotkeyEvent::Down(Talk::Agent), None);
     assert!(session.tasks.armed.is_none());
     session.kill();
@@ -836,7 +956,7 @@ fn listener_loss_discards_pending_speech_but_not_work_or_submitted_speech() {
 }
 
 #[test]
-fn voice_failures_save_only_the_stage_and_advice_even_after_recognition() {
+fn voice_failures_stay_out_of_history_even_after_recognition() {
     let path = std::env::temp_dir().join(format!("{}.jsonl", HistoryEntry::new_id()));
     let overlay = Arc::new(Display::default());
     let mut session = session(overlay.clone(), HistoryStore::at(&path));
@@ -848,7 +968,9 @@ fn voice_failures_save_only_the_stage_and_advice_even_after_recognition() {
         Failure::Access(private()),
         Failure::Field(private()),
         Failure::Recognition(private()),
+        Failure::Delivery(private()),
     ] {
+        assert!(!failure.summary().contains("secret"));
         session.command(SteerTask(1));
         session.hotkey(HotkeyEvent::Down(Talk::Agent), None);
         session.input(mic::Input::Update(VoiceUpdate::Partial(
@@ -857,57 +979,55 @@ fn voice_failures_save_only_the_stage_and_advice_even_after_recognition() {
         session.input(mic::Input::Final(Err(failure)));
     }
 
-    session.command(SteerTask(1));
     session.hotkey(HotkeyEvent::Down(Talk::Agent), None);
-    session.input(mic::Input::Final(Ok((
-        mic::Route::Task(WindowContext {
+    session.input(mic::Input::Final(Ok(Some(mic::Spoken::Request(
+        "secret speech".into(),
+        Some(WindowContext {
             title: "secret title".into(),
             process_name: "secret app".into(),
             ..WindowContext::unknown()
         }),
-        StopOutcome::Transcript("secret speech".into()),
-    ))));
+    )))));
     assert!(matches!(
         overlay.states.lock().unwrap().last(),
         Some(PillState::Error { message }) if message.contains("stop a task")
     ));
-    let entries = session.deps.history.list();
-    std::fs::remove_file(path).unwrap();
-    assert_eq!(entries.len(), 5);
-    assert_eq!(*overlay.history_changes.lock().unwrap(), 5);
-    assert!(entries[0].summary.contains("Task limit"));
-    assert!(entries[1].summary.contains("Transcription"));
-    assert!(entries[2].summary.contains("text box"));
-    assert!(entries[3].summary.contains("allowed app"));
-    assert!(entries[4].summary.contains("microphone"));
-    for entry in entries {
-        assert_eq!(entry.status, "error");
-        assert!(entry.transcript.is_empty() && entry.target_window.is_empty());
-        assert!(entry.first_action_ms.is_none());
-        assert!(!serde_json::to_string(&entry).unwrap().contains("secret"));
-    }
+    assert!(!path.exists());
+    assert_eq!(*overlay.history_changes.lock().unwrap(), 0);
 }
 
 #[test]
 fn failed_history_write_does_not_notify_home() {
     let overlay = Arc::new(Display::default());
     // A directory cannot be opened as an append-only history file.
-    let mut s = session(overlay.clone(), HistoryStore::at(std::env::temp_dir()));
-    s.error(Failure::NothingToPaste, Instant::now());
+    let s = session(overlay.clone(), HistoryStore::at(std::env::temp_dir()));
+    let entry = HistoryEntry {
+        id: HistoryEntry::new_id(),
+        timestamp_unix_ms: now_unix_ms(),
+        transcript: "one".into(),
+        target_window: String::new(),
+        model: String::new(),
+        status: "done".into(),
+        summary: String::new(),
+        duration_ms: 0,
+        first_action_ms: None,
+        steps: Vec::new(),
+        artifacts: DevArtifacts::default(),
+    };
+    assert!(s.deps.append_history(&entry).is_err());
     assert_eq!(*overlay.history_changes.lock().unwrap(), 0);
 }
 
 #[tokio::test]
 async fn a_fast_denial_waits_for_a_confirmed_modifier_not_a_discarded_chord() {
-    let path = std::env::temp_dir().join(format!("{}.jsonl", HistoryEntry::new_id()));
-    let mut session = session(Arc::new(Display::default()), HistoryStore::at(&path));
+    let overlay = Arc::new(Display::default());
+    let mut session = session(overlay.clone(), HistoryStore::default_store());
     let _worker = attach(&mut session.tasks, "one");
     session.command(SteerTask(1));
     session.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
     let denial = || mic::Input::Final(Err(Failure::Access(Error::new("protected"))));
     session.input(denial());
     session.hotkey(HotkeyEvent::Discard(Talk::Agent), None);
-    assert!(!path.exists());
     assert!(session.notice.is_none());
 
     session.command(SteerTask(1));
@@ -918,11 +1038,11 @@ async fn a_fast_denial_waits_for_a_confirmed_modifier_not_a_discarded_chord() {
         let event = session.mic.next().await;
         session.input(event);
     }
-    let entries = session.deps.history.list();
-    std::fs::remove_file(path).unwrap();
-    assert_eq!(entries.len(), 1);
-    assert!(entries[0].summary.contains("Routing"));
     assert!(session.notice.is_some());
+    assert!(matches!(
+        overlay.states.lock().unwrap().last(),
+        Some(PillState::Error { message }) if message.contains("protected")
+    ));
 }
 
 #[tokio::test]

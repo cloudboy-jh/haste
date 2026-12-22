@@ -63,7 +63,8 @@ struct AppTile: View {
                     if app.frontmost {
                         Text("In front").font(.caption.weight(.semibold)).foregroundStyle(Color.mercury)
                     }
-                    Text(group.count).font(inline ? .caption : .subheadline).foregroundStyle(.secondary)
+                    Text(group.windows.count == 1 && group.windows[0].minimized ? "Minimized" : group.count)
+                        .font(inline ? .caption : .subheadline).foregroundStyle(.secondary)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 if !inline && !typeSize.isAccessibilitySize {
@@ -85,23 +86,36 @@ struct AppTile: View {
     }
 }
 
-let braveCommand = "Open one new tab in Brave"
-
-func reviewButton(_ title: String, symbol: String, command: String,
-                  compose: @escaping (String) -> Void) -> some View {
-    Button { compose(command) } label: {
+func commandButton(_ title: String, symbol: String, command: String,
+                   run: @escaping (String) -> Void) -> some View {
+    Button { run(command) } label: {
         Label(title, systemImage: symbol)
     }
     .accessibilityLabel(command)
-    .accessibilityHint("Review before sending")
-    .accessibilityIdentifier("review-\(command)")
+    .accessibilityHint("Run on your Mac")
+    .accessibilityIdentifier("run-\(command)")
+}
+
+struct LayoutCommands: View {
+    let app: String
+    let runCommand: (String) -> Void
+
+    var body: some View {
+        Group {
+            commandButton("Left", symbol: "rectangle.lefthalf.filled", command: "Split \(app) left", run: runCommand)
+            commandButton("Right", symbol: "rectangle.righthalf.filled", command: "Split \(app) right", run: runCommand)
+            commandButton("Center", symbol: "rectangle.center.inset.filled", command: "Center \(app)", run: runCommand)
+            commandButton("Maximize", symbol: "arrow.up.left.and.arrow.down.right", command: "Maximize \(app)", run: runCommand)
+            commandButton("Restore", symbol: "arrow.uturn.backward", command: "Restore \(app)", run: runCommand)
+        }
+    }
 }
 
 struct AppDetails: View {
-    @ScaledMetric(relativeTo: .caption) private var controlWidth: CGFloat = 86
+    @EnvironmentObject private var remote: Remote
     let group: AppGroup
     let truncated: Bool
-    let compose: (String) -> Void
+    let runCommand: (String) -> Void
 
     private var app: MacSnapshot.App { group.app }
 
@@ -110,10 +124,12 @@ struct AppDetails: View {
             if group.instances == 1 {
                 switch group.id {
                 case "brave", "brave browser":
-                    reviewButton("New tab", symbol: "plus.rectangle", command: braveCommand, compose: compose)
-                        .buttonStyle(.glass).controlSize(.large)
+                    if remote.canOpenBraveTab {
+                        commandButton("New tab", symbol: "plus.rectangle", command: braveCommand, run: runCommand)
+                            .buttonStyle(.glass).controlSize(.large)
+                    }
                 case "spotify", "music", "apple music":
-                    MediaCard(player: group.id == "spotify" ? "Spotify" : "Apple Music", compose: compose)
+                    MediaCard(player: group.id == "spotify" ? "Spotify" : "Apple Music", runCommand: runCommand)
                 default:
                     EmptyView()
                 }
@@ -124,38 +140,48 @@ struct AppDetails: View {
             }
             if group.instances > 1 {
                 Text("\(group.instances) running copies share this name. Window controls are unavailable.")
-            } else if group.windows.isEmpty {
-                Text(truncated ? "No shared windows." : "No visible windows.")
-            } else if !truncated {
-                if group.windows.count != 1 || group.windows[0].minimized {
-                    Text("Window controls need one visible window.")
-                } else if app.frontmost {
-                    Text("Only background windows can be arranged.")
-                } else {
-                    windowControls
+            } else {
+                AppActions(group: group, truncated: truncated, runCommand: runCommand)
+                if group.windows.isEmpty {
+                    Text(truncated ? "No shared windows." : "No visible windows.")
+                } else if group.windows.count > 1 && !truncated {
+                    Text("To arrange or minimize \(app.name), leave one window open.")
                 }
             }
         }
         .font(.footnote)
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.obsidian.opacity(0.48), in: .rect(cornerRadius: 18))
+        .inventoryTile()
+        .disabled(remote.busy)
     }
+}
 
-    private var windowControls: some View {
-        GlassEffectContainer(spacing: 4) {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: controlWidth))], spacing: 8) {
-                layout("Left", "rectangle.lefthalf.filled", "Split \(app.name) left")
-                layout("Right", "rectangle.righthalf.filled", "Split \(app.name) right")
-                layout("Center", "rectangle.center.inset.filled", "Center \(app.name)")
-                layout("Maximize", "arrow.up.left.and.arrow.down.right", "Maximize \(app.name)")
-                layout("Restore", "arrow.uturn.backward", "Restore \(app.name)")
+struct AppActions: View {
+    @EnvironmentObject private var remote: Remote
+    @ScaledMetric(relativeTo: .caption) private var controlWidth: CGFloat = 84
+    let group: AppGroup
+    let truncated: Bool
+    let runCommand: (String) -> Void
+
+    var body: some View {
+        let name = group.app.name
+        let singleWindow = !truncated && group.windows.count == 1
+        if remote.apps || singleWindow {
+            GlassEffectContainer(spacing: 4) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: controlWidth))], spacing: 8) {
+                    if remote.apps {
+                        commandButton("Show", symbol: "macwindow.on.rectangle", command: "Show \(name)", run: runCommand)
+                        if singleWindow && !group.windows[0].minimized {
+                            commandButton("Minimize", symbol: "minus.rectangle", command: "Minimize \(name)", run: runCommand)
+                        }
+                    }
+                    if singleWindow {
+                        LayoutCommands(app: name, runCommand: runCommand)
+                    }
+                }
+                .labelStyle(VerticalControl()).buttonStyle(.plain)
             }
         }
-    }
-
-    private func layout(_ title: String, _ symbol: String, _ command: String) -> some View {
-        reviewButton(title, symbol: symbol, command: command, compose: compose)
-            .labelStyle(VerticalControl()).buttonStyle(.plain)
     }
 }
 

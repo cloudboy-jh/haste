@@ -229,7 +229,7 @@ impl Index {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn add_bundle(&mut self, path: PathBuf) {
+    pub(super) fn add_bundle(&mut self, path: PathBuf, installed: bool) {
         let Some(label) = path.file_stem().and_then(|s| s.to_str()) else {
             return;
         };
@@ -252,13 +252,18 @@ impl Index {
                 e.insert(Some(App {
                     path,
                     display,
-                    installed: true,
+                    installed,
                 }));
             }
-            Entry::Occupied(mut e) if e.get().as_ref().is_some_and(|a| a.path != path) => {
-                *e.get_mut() = None;
+            Entry::Occupied(mut e) => {
+                if let Some(old) = e.get_mut() {
+                    if old.path != path {
+                        *e.get_mut() = None;
+                    } else {
+                        old.installed |= installed;
+                    }
+                }
             }
-            _ => {}
         }
     }
 
@@ -278,8 +283,10 @@ impl Index {
 
     fn executable<'a>(&'a self, name: &'a str, window: bool) -> Result<&'a str> {
         let builtin = application(name).map(|(exe, _)| exe);
-        let copy = window && name == "copy" && self.images.contains_key("compi.exe");
-        let expected = builtin.or(copy.then_some("compi.exe"));
+        // Speech recognition often hears "Compi" as one of these words.
+        let misheard =
+            window && matches!(name, "copy" | "compete") && self.images.contains_key("compi.exe");
+        let expected = builtin.or(misheard.then_some("compi.exe"));
         if let Some(alias) = self.aliases.get(name) {
             let exe = alias.as_deref().ok_or_else(ambiguous)?;
             if expected.is_some_and(|other| other != exe) {
@@ -366,8 +373,10 @@ mod tests {
         );
         assert_eq!(index.resolve_target("Compy", false).unwrap(), "compi.exe");
         assert_eq!(index.resolve_target("copy", true).unwrap(), "compi.exe");
+        assert_eq!(index.resolve_target("compete", true).unwrap(), "compi.exe");
         for name in [
             "copy",
+            "compete",
             "copi",
             "comp",
             "campy",

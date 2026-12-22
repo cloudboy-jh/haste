@@ -54,6 +54,21 @@ pub(super) fn classify(tool: &str, args: &Value) -> Result<Action, &'static str>
                     "mute" | "unmute" | "volume" | "pause" | "playback" => {
                         return Err("Haste leaves playback and meeting audio alone")
                     }
+                    "quit" | "exit" if matches!(tool, "click" | "double_click" | "invoke_menu") => {
+                        "Quit"
+                    }
+                    "close" | "axclose"
+                        if matches!(tool, "click" | "double_click" | "invoke_menu")
+                            && (matches!(
+                                normalized.trim(),
+                                "close" | "close button" | "axclose button"
+                            ) || normalized.contains("close window")
+                                || normalized.contains("close all window")
+                                || normalized.contains("close document")
+                                || normalized.contains("close tab")) =>
+                    {
+                        "Close in"
+                    }
                     "delete" | "remove" | "destroy" | "purge" | "trash" | "erase" | "wipe" => {
                         "Delete items in"
                     }

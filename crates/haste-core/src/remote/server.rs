@@ -3,8 +3,9 @@
 mod store;
 mod transport;
 
+use super::command::BraveTabs;
 use super::desktop::{Access, Desktop};
-use super::{snapshot, Control, Device, Outcome, Status};
+use super::{dictation, snapshot, Control, Device, Outcome, Status};
 use crate::session::PhoneConversation;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -22,6 +23,22 @@ use uuid::Uuid;
 const PAIRING_WINDOW: Duration = Duration::from_secs(120);
 const MAX_HANDSHAKES: usize = 12;
 type Result<T, E = &'static str> = std::result::Result<T, E>;
+
+enum Input {
+    Command(String),
+    Dictate(String),
+}
+
+struct Preparing {
+    id: Uuid,
+    capture: BoxFuture<'static, Result<Option<dictation::Target>, String>>,
+}
+
+struct Prepared {
+    id: Uuid,
+    expires: Instant,
+    target: dictation::Target,
+}
 
 struct Running {
     id: Uuid,
@@ -61,9 +78,12 @@ struct Server {
     trust: Option<[u8; 32]>,
     desktop: Arc<Desktop>,
     conversation: PhoneConversation,
+    tabs: Option<watch::Receiver<BraveTabs>>,
     inventory: Option<tokio::task::JoinHandle<Result<Vec<Value>, String>>>,
     attachments: std::vec::IntoIter<Value>,
     next_capture: Instant,
+    preparing: Option<Preparing>,
+    prepared: Option<Prepared>,
     running: Option<Running>,
     latest: Option<(Uuid, Outcome)>,
 }
@@ -86,9 +106,12 @@ impl Server {
             trust: None,
             desktop: Arc::new(desktop),
             conversation: PhoneConversation::default(),
+            tabs: None,
             inventory: None,
             attachments: Default::default(),
             next_capture: Instant::now(),
+            preparing: None,
+            prepared: None,
             running: None,
             latest: None,
         })
@@ -101,7 +124,7 @@ impl Server {
     ) {
         if self.status.enabled && self.endpoint.is_none() {
             self.status.enabled = false;
-            if let Err(message) = self.enable().await {
+            if let Err(message) = self.enable(true).await {
                 self.status.error = Some(message.into());
             }
         }
@@ -124,16 +147,43 @@ impl Server {
                 }
                 _ = async { sleep_until(expires.unwrap().into()).await }, if expires.is_some() => {
                     self.conversation = PhoneConversation::default();
-                    if matches!(self.latest, Some((_, Outcome::Answer(_)))) {
+                    if matches!(self.latest, Some((_, Outcome::Answer(_) | Outcome::Chat { .. }))) {
                         self.latest = None;
                     }
                     Ok(())
+                }
+                _ = async { sleep_until(self.prepared.as_ref().unwrap().expires).await }, if self.prepared.is_some() => {
+                    self.prepared = None;
+                    Ok(())
+                }
+                capture = async { self.preparing.as_mut().unwrap().capture.as_mut().await }, if self.preparing.is_some() => {
+                    let id = self.preparing.take().unwrap().id;
+                    let reply = self.finish_preparation(id, capture);
+                    if self.peer.as_mut().unwrap().reply(reply).await {
+                        Ok(())
+                    } else {
+                        self.disconnect()
+                    }
                 }
                 (outcome, conversation) = async { self.running.as_mut().unwrap().execution.as_mut().await }, if self.running.is_some() => {
                     let running = self.running.take().unwrap();
                     self.conversation = conversation;
                     self.latest = Some((running.id, outcome));
                     Ok(())
+                }
+                changed = async { self.tabs.as_mut().unwrap().changed().await }, if self.tabs.is_some() => {
+                    let status = if changed.is_ok() {
+                        *self.tabs.as_mut().unwrap().borrow_and_update()
+                    } else {
+                        self.tabs = None;
+                        BraveTabs::Offline
+                    };
+                    let frame = json!({"type":"braveTabs", "braveTabs":status});
+                    if self.peer.as_mut().unwrap().reply(frame).await {
+                        Ok(())
+                    } else {
+                        self.disconnect()
+                    }
                 }
                 reply = async { self.inventory.as_mut().unwrap().await }, if self.inventory.is_some() => {
                     self.inventory = None;
@@ -188,16 +238,40 @@ impl Server {
         }
     }
 
+    fn finish_preparation(
+        &mut self,
+        id: Uuid,
+        capture: Result<Option<dictation::Target>, String>,
+    ) -> Value {
+        let mut reply = json!({"type":"prepared","id":id.to_string()});
+        match capture {
+            Ok(Some(target)) => {
+                self.prepared = Some(Prepared {
+                    id,
+                    target,
+                    expires: Instant::now() + Duration::from_secs(180),
+                })
+            }
+            Ok(None) => {
+                // Older phones require a message to distinguish this from a ready field.
+                reply["message"] = "No text field selected on your Mac.".into();
+                reply["noField"] = true.into();
+            }
+            Err(message) => reply["message"] = message.into(),
+        }
+        reply
+    }
+
     async fn control(&mut self, control: Control) -> Result<()> {
         self.status.error = None;
         match control {
-            Control::Enable => self.enable().await?,
+            Control::Enable => self.enable(false).await?,
             Control::Disable => self.disable()?,
             Control::StartPairing => {
                 if self.status.device.is_some() {
                     return Err("Forget the paired iPhone before pairing another.");
                 }
-                self.enable().await?;
+                self.enable(false).await?;
                 self.cancel_pairing();
                 self.handshakes = JoinSet::new();
                 self.status.pairing = true;
@@ -212,15 +286,20 @@ impl Server {
                     }
                 }
             }
-            Control::SetAccess(grant) | Control::SetIntelligence(grant) => {
+            Control::SetAccess(_)
+            | Control::SetIntelligence(_)
+            | Control::SetApps(_)
+            | Control::SetDictation(_) => {
                 let Some(device) = &mut self.status.device else {
                     return Ok(());
                 };
                 let mut next = device.clone();
-                if matches!(control, Control::SetAccess(_)) {
-                    next.expanded = grant;
-                } else {
-                    next.intelligence = grant;
+                match control {
+                    Control::SetAccess(grant) => next.expanded = grant,
+                    Control::SetIntelligence(grant) => next.intelligence = grant,
+                    Control::SetApps(grant) => next.apps = grant,
+                    Control::SetDictation(grant) => next.dictation = grant,
+                    _ => unreachable!(),
                 }
                 if next != *device {
                     self.store.remember(&next)?;
@@ -234,17 +313,19 @@ impl Server {
         Ok(())
     }
 
-    async fn enable(&mut self) -> Result<()> {
+    async fn enable(&mut self, restoring: bool) -> Result<()> {
         if self.endpoint.is_none() {
-            let identity = self.store.identity().await?;
+            let identity = self.store.identity(restoring).await?;
             self.status.device = self.store.load()?.device;
             self.trust = if self.status.device.is_some() {
-                Some(self.store.trust().await?)
+                Some(self.store.trust(restoring).await?)
             } else {
                 None
             };
             let endpoint = (self.publish)(identity)?;
-            self.store.enable(true)?;
+            if !restoring {
+                self.store.enable(true)?;
+            }
             self.endpoint = Some(endpoint);
             self.status.enabled = true;
         }
@@ -270,7 +351,7 @@ impl Server {
     }
 
     async fn revoke(&mut self) -> Result<()> {
-        self.drop_inventory();
+        self.drop_peer_state();
         self.trust = None;
         self.peer = None;
         self.handshakes = JoinSet::new();
@@ -297,7 +378,7 @@ impl Server {
     }
 
     fn disconnect(&mut self) -> Result<()> {
-        self.drop_inventory();
+        self.drop_peer_state();
         self.peer = None;
         if self.candidate.is_some() {
             self.cancel_pairing();
@@ -318,7 +399,7 @@ impl Server {
             Request::Pair { name, model, nonce } => {
                 if !self.status.pairing || self.candidate.is_some() || self.status.device.is_some()
                 {
-                    peer.reject("Start pairing in Haste Settings → Devices on the Mac.")
+                    peer.reject("Choose Pair iPhone in Haste → Settings → iPhone on your Mac.")
                         .await;
                     return Ok(());
                 }
@@ -359,10 +440,11 @@ impl Server {
                 }
                 let access = self.access();
                 if peer
-                    .reply(json!({"type":"ready","expanded":access.expanded,"intelligence":access.intelligence}))
+                    .reply(json!({"type":"ready","expanded":access.expanded,"intelligence":access.intelligence,
+                        "apps":access.apps,"dictation":access.dictation,"braveTabs":"checking"}))
                     .await
                 {
-                    self.drop_inventory();
+                    self.drop_peer_state();
                     self.peer = Some(peer);
                     let device = self.status.device.as_mut().unwrap();
                     device.connected = true;
@@ -404,7 +486,10 @@ impl Server {
         }
         self.trust = Some(digest);
         device.connected = peer
-            .reply(json!({"type":"paired", "token":token,"expanded":false,"intelligence":false}))
+            .reply(
+                json!({"type":"paired", "token":token,"expanded":false,"intelligence":false,
+                "apps":false,"dictation":false,"braveTabs":"checking"}),
+            )
             .await;
         if device.connected {
             self.peer = Some(peer);
@@ -420,10 +505,36 @@ impl Server {
             .map_or_else(Access::default, |device| Access {
                 expanded: device.expanded,
                 intelligence: device.intelligence,
+                apps: device.apps,
+                dictation: device.dictation,
+                brave_tabs: self.tabs.as_ref().map(|tabs| *tabs.borrow() == BraveTabs::Ready),
             })
     }
 
-    fn drop_inventory(&mut self) {
+    // Older apps reject unexpected frames. Only start after an authenticated
+    // subscription, independent of inventory access and command execution.
+    fn watch_tabs(&mut self) {
+        if self.tabs.is_some() {
+            return;
+        }
+        let (tx, rx) = watch::channel(BraveTabs::Offline);
+        self.tabs = Some(rx);
+        let desktop = self.desktop.clone();
+        tokio::spawn(async move {
+            while tx.send(desktop.brave_tabs().await).is_ok() {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => (),
+                }
+            }
+        });
+    }
+
+    fn drop_peer_state(&mut self) {
+        // A replacement connection cannot inherit the previous field or draft.
+        self.tabs = None;
+        self.preparing = None;
+        self.prepared = None;
         self.attachments = Default::default();
         if let Some(capture) = self.inventory.take() {
             capture.abort();
@@ -453,7 +564,47 @@ impl Server {
             return Ok(());
         }
         let reply = match request {
-            Request::Command { id, text } => self.answer(&id, Some(text)),
+            Request::WatchTabs => {
+                self.watch_tabs();
+                return Ok(());
+            }
+            Request::Discard { id } => {
+                let id = Uuid::parse_str(&id).map_err(|_| "Invalid dictation ID.")?;
+                if self.preparing.as_ref().is_some_and(|p| p.id == id) {
+                    self.preparing = None;
+                }
+                if self.prepared.as_ref().is_some_and(|p| p.id == id) {
+                    self.prepared = None;
+                }
+                return Ok(());
+            }
+            Request::Prepare { id } => {
+                let key = Uuid::parse_str(&id).map_err(|_| "Invalid dictation ID.")?;
+                self.prepared = None;
+                self.preparing = None;
+                if !self.access().dictation || self.running.is_some() {
+                    let message = if self.running.is_some() {
+                        "Wait for the current request to finish."
+                    } else {
+                        "Enable Dictation in Haste → Settings → iPhone on your Mac."
+                    };
+                    Some(json!({"type":"prepared","id":id,"message":message}))
+                } else {
+                    self.preparing = Some(Preparing {
+                        id: key,
+                        capture: Box::pin(async {
+                            tokio::time::timeout(Duration::from_secs(5), dictation::prepare())
+                                .await
+                                .unwrap_or_else(|_| {
+                                    Err("The Mac took too long to check the text field.".into())
+                                })
+                        }),
+                    });
+                    return Ok(());
+                }
+            }
+            Request::Command { id, text } => self.answer(&id, Some(Input::Command(text))),
+            Request::Dictate { id, text } => self.answer(&id, Some(Input::Dictate(text))),
             Request::Lookup { id } => self.answer(&id, None),
             Request::Snapshot { icons, players } if self.access().expanded => {
                 if self.inventory.is_none() {
@@ -471,7 +622,7 @@ impl Server {
                 return Ok(());
             }
             Request::Snapshot { .. } => {
-                Some(json!({"type":"snapshot","message":"Enable Remote controls on the Mac."}))
+                Some(json!({"type":"snapshot","message":"Enable Remote controls in Haste → Settings → iPhone on your Mac."}))
             }
             _ => None,
         };
@@ -486,7 +637,7 @@ impl Server {
         Ok(())
     }
 
-    fn answer(&mut self, raw: &str, text: Option<String>) -> Option<Value> {
+    fn answer(&mut self, raw: &str, input: Option<Input>) -> Option<Value> {
         let id = Uuid::parse_str(raw).ok()?;
         let result = |status: &str, message: &str| {
             Some(json!({"type":"result", "id":raw, "status":status, "message":message}))
@@ -503,6 +654,11 @@ impl Server {
                             "answer"
                         }
                         .into();
+                        Some(frame)
+                    }
+                    Outcome::Chat { text, aloud } => {
+                        let mut frame = result("verified", text)?;
+                        frame["kind"] = if *aloud { "chatAloud" } else { "chat" }.into();
                         Some(frame)
                     }
                     Outcome::Discover(examples) => {
@@ -534,24 +690,43 @@ impl Server {
                 },
             );
         }
-        if let Some(text) = text {
+        if let Some(input) = input {
             match self.store.reserve(id) {
                 Ok(true) if self.running.is_none() => {
                     let (notify, approval) = watch::channel(false);
+                    if matches!(self.latest, Some((_, Outcome::Chat { .. }))) {
+                        self.latest = None;
+                    }
                     let mut conversation = std::mem::take(&mut self.conversation);
                     let desktop = self.desktop.clone();
                     let access = self.access();
+                    let prepared = self.prepared.take();
+                    self.preparing = None;
                     let execution = Box::pin(async move {
-                        let outcome = tokio::time::timeout(
-                            Duration::from_secs(300),
-                            desktop.respond(&mut conversation, text, access, notify),
-                        )
-                        .await
-                        .unwrap_or_else(|_| {
-                            Outcome::Unknown(
-                                "Request timed out. Check your Mac before trying again.".into(),
-                            )
-                        });
+                        let run = async {
+                            match input {
+                                Input::Command(text) => {
+                                    desktop
+                                        .respond(&mut conversation, text, access, notify)
+                                        .await
+                                }
+                                Input::Dictate(text) => {
+                                    conversation = PhoneConversation::default();
+                                    match prepared {
+                                        Some(field) if access.dictation && field.id == id && Instant::now() < field.expires =>
+                                            dictation::insert(field.target, text).await,
+                                        _ => Outcome::Blocked("Start dictation again with a text field selected on your Mac.".into()),
+                                    }
+                                }
+                            }
+                        };
+                        let outcome = tokio::time::timeout(Duration::from_secs(300), run)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Outcome::Unknown(
+                                    "Request timed out. Check your Mac before trying again.".into(),
+                                )
+                            });
                         (outcome, conversation)
                     });
                     self.running = Some(Running {

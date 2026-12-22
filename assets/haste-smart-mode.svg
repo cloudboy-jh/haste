@@ -1,46 +1,53 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="388" viewBox="0 0 900 388" role="img" aria-labelledby="title desc">
-  <title id="title">Haste Smart mode: one sentence, two outcomes</title>
-  <desc id="desc">Say “Open three new tabs in Brave” with a verified text field focused and Haste inserts the words. Say it from the desktop and Haste requests three background tabs in a connected Brave window, checking each new tab ID. Neither example needs a remote model.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1000" height="354" viewBox="0 0 1000 354" role="img" aria-labelledby="title desc">
+  <title id="title">One shortcut for speech</title>
+  <desc id="desc">In a text field, say the sentence to type it. Start with “Haste” to open a background tab with the Haste Tabs extension instead.</desc>
   <defs>
-    <linearGradient id="foil" x1="0" y1="0" x2="1" y2="0.3">
-      <stop stop-color="#99e7e1"/><stop offset=".18" stop-color="#f5f4fa"/>
-      <stop offset=".36" stop-color="#ae97fa"/><stop offset=".62" stop-color="#efbadc"/>
-      <stop offset=".8" stop-color="#c4d5ff"/><stop offset="1" stop-color="#95e7e0"/>
-    </linearGradient>
-    <g id="tab">
-      <path d="M0 0v-17q0-7 7-7h49q7 0 7 7V0" fill="#343045" stroke="#9881d7" stroke-width="1.5"/>
-      <path d="m26-12 4 4 8-9" stroke="#d6c5ff" stroke-width="2.5" fill="none"/>
-    </g>
     <style>
-      text { font-family: 'Segoe UI', Arial, sans-serif; text-anchor: middle; fill: #f5f3fb; font-size: 20px }
-      .heading { font-size: 24px; font-weight: 600 }
-      .note { fill: #c4c2d2; font-size: 18px }
+      text { font-family: 'Helvetica Neue', Arial, sans-serif; fill: #f7f7ff; font-size: 20px; text-anchor: middle }
+      .label { fill: #c1c2d5; font-size: 17px }
+      .heading { font-size: 23px; font-weight: 600 }
     </style>
+    <radialGradient id="stage" cy="0" r=".9">
+      <stop stop-color="#302c45"/><stop offset="1" stop-color="#09090e"/>
+    </radialGradient>
+    <linearGradient id="foil" x2="1" y2=".35">
+      <stop stop-color="#80f1e8"/><stop offset=".19" stop-color="#f2ffff"/><stop offset=".4" stop-color="#a590ff"/><stop offset=".63" stop-color="#ffbde2"/><stop offset=".8" stop-color="#fff1ce"/><stop offset="1" stop-color="#7fe6ef"/>
+    </linearGradient>
+    <g id="outline">
+      <rect width="430" height="115" rx="14" fill="#191a24" stroke="#505164"/>
+      <circle cx="21" cy="20" r="4" fill="#f4757b"/><circle cx="35" cy="20" r="4" fill="#f3c56a"/><circle cx="49" cy="20" r="4" fill="#60d7a1"/>
+    </g>
   </defs>
-  <rect width="900" height="388" rx="19" fill="#101015"/>
-  <text x="450" y="37" class="note">Haste Smart mode · Hold Left Alt and say</text>
-  <rect x="207" y="57" width="486" height="64" rx="32" fill="#191921" stroke="url(#foil)" stroke-width="3"/>
-  <path d="M237 86v6m7-11v16m7-23v30m7-24v18m7-14v10m7-16v22m7-15v8" stroke="url(#foil)" stroke-width="4" stroke-linecap="round"/>
-  <text x="477" y="97" class="heading">Open three new tabs in Brave</text>
-  <g fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M450 123v7q0 17-20 17H246q-16 0-16 16v11m-7-7 7 7 7-7" stroke="#89e2d6"/>
-    <path d="M450 123v7q0 17 20 17h184q16 0 16 16v11m-7-7 7 7 7-7" stroke="#c1a4ff"/>
+  <rect width="1000" height="354" rx="22" fill="url(#stage)"/>
+  <g fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M500 78v8q0 14-14 14H274q-14 0-14 14v4m-6-6 6 6 6-6" stroke="#85ded7"/>
+    <path d="M500 78v8q0 14 14 14H726q14 0 14 14v4m-6-6 6 6 6-6" stroke="#bea4fb"/>
   </g>
-  <circle cx="450" cy="130" r="4" fill="#f4f2fa"/>
-  <text x="230" y="207" class="heading">In a text field</text>
-  <text x="670" y="207" class="heading">On the desktop</text>
-  <rect x="35" y="231" width="390" height="77" rx="10" stroke="#89e2d6" stroke-width="2" fill="#1c1c24"/>
-  <text x="230" y="276">Open three new tabs in Brave</text>
-  <path d="M371 255v28" stroke="#89e2d6" stroke-width="2"/>
-  <rect x="475" y="231" width="390" height="77" rx="10" fill="#1c1c24" stroke="#5b576d" stroke-width="1.5"/>
-  <path d="M487 266v-18q0-7 7-7h114q7 0 7 7v18" fill="#444451"/>
-  <text x="551" y="260" style="font-size:17px">Current tab</text>
-  <use href="#tab" x="623" y="265"/><use href="#tab" x="694" y="265"/><use href="#tab" x="765" y="265"/>
-  <path d="M476 266h388v32q0 9-9 9H485q-9 0-9-9Z" fill="#444451"/>
-  <rect x="518" y="275" width="330" height="22" rx="11" fill="#24242d"/>
-  <path d="M504 286h-16m7-7-7 7 7 7" fill="none" stroke="#d4d1e0" stroke-width="2"/>
-  <text x="230" y="342" style="fill:#89e2d6;font-weight:600">Dictation</text>
-  <text x="230" y="368" class="note">Insert the words. Leave Brave alone.</text>
-  <text x="670" y="342" style="fill:#cbb3ff;font-weight:600">Direct command</text>
-  <text x="670" y="368" class="note">Open and verify three background tabs.</text>
+  <rect x="273" y="24" width="454" height="60" rx="30" fill="#07070d" stroke="url(#foil)" stroke-width="2"/>
+  <path d="M300 53v2m6-7v12m6-17v22m6-27v32m6-25v18m6-12v6m6-16v26m6-20v14m6-10v6" fill="none" stroke="url(#foil)" stroke-width="4" stroke-dasharray=".1 5.9" stroke-linecap="round"/>
+  <text x="529" y="62" class="heading">Open one new tab in Brave</text>
+  <text x="260" y="148" class="heading" style="fill:#9cece3">Dictation</text>
+  <text x="740" y="148" class="heading" style="fill:#d1bdff">Command</text>
+  <text x="260" y="175" class="label">Speak in a text field</text>
+  <text x="740" y="175" class="label">Start with “Haste” anywhere</text>
+  <g transform="translate(45 196)">
+    <use xlink:href="#outline"/>
+    <text x="215" y="26" class="label">Notes.txt</text>
+    <path d="M1 40h428" stroke="#393947"/>
+    <text x="24" y="84" style="text-anchor:start">Open one new tab in Brave<tspan dx="2" style="fill:#9cece3;font-size:24px">|</tspan></text>
+  </g>
+  <g transform="translate(525 196)">
+    <use xlink:href="#outline"/>
+    <path d="M243 41V19q0-9 9-9h109q9 0 9 9v22" stroke="#c4a5fc" stroke-width="1.8" fill="#33294b"/>
+    <text x="306" y="32" style="font-size:16px;fill:#dfcaff">New tab</text>
+    <path d="M393 25h14m-7-7v14" stroke="#cbcbd7" stroke-width="2"/>
+    <path d="M1 42h63q8 0 8-8V19q0-10 10-10h138q10 0 10 10v15q0 8 8 8h191v59q0 13-13 13H14q-13 0-13-13Z" fill="#414252"/>
+    <text x="151" y="33" style="font-size:17px">Current tab</text>
+    <rect x="79" y="60" width="332" height="35" rx="17.5" fill="#21212b"/>
+    <path d="M34 77H18m7-7-7 7 7 7m24-7h16m-7-7 7 7-7 7" fill="none" stroke="#c5c6da" stroke-width="2"/>
+    <path d="M96 76v-3a4 4 0 0 1 8 0v3m-10 0h12v9H94Z" stroke="#b5b6c9" stroke-width="1.5" fill="none"/>
+    <path d="M123 80h100" stroke="#525365" stroke-width="6" stroke-linecap="round"/>
+  </g>
+  <text x="260" y="337" class="label">Your words appear at the cursor.</text>
+  <text x="740" y="337" class="label">Haste Tabs opens a tab in the background.</text>
 </svg>

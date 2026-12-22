@@ -7,6 +7,7 @@ struct Pairing: View {
     @Environment(\.scenePhase) private var scenePhase
     let wide: Bool
     let height: CGFloat
+    @Binding var reviewBeforeSending: Bool
 
     var body: some View {
         let layout = wide ? AnyLayout(HStackLayout(spacing: 36)) : AnyLayout(VStackLayout(spacing: 28))
@@ -14,8 +15,7 @@ struct Pairing: View {
             layout {
                 VStack(spacing: 10) {
                     if !showingDiscovery {
-                        VoicePill(speech: microphone, status: nil, test: true,
-                                  width: wide ? 304 : 312, compact: height < 440) {}
+                        VoicePill(speech: microphone, status: nil, width: wide ? 304 : 312, compact: height < 440)
                             .padding(.bottom, 12)
                         if let message = microphone.error {
                             Notice(message: message, identifier: "micCheck")
@@ -71,10 +71,19 @@ struct Pairing: View {
             }
             .multilineTextAlignment(.center)
             .padding(24)
+            .padding(.top, showingDiscovery ? 0 : 36)
             .frame(maxWidth: wide ? 920 : 480, minHeight: height)
             .frame(maxWidth: .infinity)
         }
         .scrollBounceBehavior(.basedOnSize)
+        .overlay(alignment: .topTrailing) {
+            if !showingDiscovery {
+                SettingsButton(reviewBeforeSending: $reviewBeforeSending)
+                    .disabled(microphone.listening || microphone.finalizing)
+                    .padding(.horizontal, wide ? 24 : 18)
+                    .padding(.top, height < 440 ? 4 : 10)
+            }
+        }
         .onDisappear { microphone.cancel() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { microphone.cancel() }
@@ -84,7 +93,7 @@ struct Pairing: View {
     @ViewBuilder private var discovery: some View {
         VStack(spacing: 8) {
             Text("Pair a Mac").font(.title2.weight(.semibold))
-            Text("In Haste on your Mac, open Settings → Devices, turn on Share this Mac and choose Pair iPhone.")
+            Text("On your Mac, open Haste → Settings → iPhone. Turn on Share this Mac and choose Pair iPhone.")
                 .font(.subheadline).foregroundStyle(.secondary)
         }
         if remote.computers.isEmpty {
@@ -102,6 +111,21 @@ struct Pairing: View {
             .accessibilityLabel("Pair with \(name)")
             .accessibilityIdentifier("pair")
         }
+        VStack(alignment: .leading, spacing: 12) {
+            #if targetEnvironment(simulator)
+            Label("You’re pairing Simulator, not a physical iPhone. Each has its own pairing and permissions.",
+                  systemImage: "iphone.gen3")
+            #endif
+            Label("Testing Haste Dev? Start pairing there, not in Haste. A Simulator pairing doesn’t connect your iPhone. Check existing pairings in Settings → iPhone on your Mac.",
+                  systemImage: "laptopcomputer.and.iphone")
+            if remote.notice == nil {
+                Label(Remote.networkHelp, systemImage: "wifi")
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .font(.footnote).foregroundStyle(.secondary)
+        .padding(14).inventoryTile()
+        .accessibilityIdentifier("pairingHelp")
     }
 
     @ViewBuilder private func confirm(_ computer: String) -> some View {

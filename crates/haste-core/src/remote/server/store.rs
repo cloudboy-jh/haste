@@ -29,9 +29,7 @@ impl Identity {
 
 pub(super) struct Store {
     db: Connection,
-    // A rebuilt dev executable has a new Keychain identity. Restore the
-    // pairing metadata, but only unlock credentials on an explicit enable.
-    persist_sharing: bool,
+    dev: bool,
     #[cfg(test)]
     ephemeral: Option<std::collections::HashMap<&'static str, String>>,
 }
@@ -43,7 +41,7 @@ impl Store {
         let db = Connection::open(dir.join("remote.sqlite3")).map_err(|_| DB_ERROR)?;
         Ok(Self {
             db,
-            persist_sharing: std::env::var_os("HASTE_INSTANCE").is_none(),
+            dev: std::env::var_os("HASTE_INSTANCE").is_some(),
             #[cfg(test)]
             ephemeral: None,
         })
@@ -53,8 +51,18 @@ impl Store {
     pub fn ephemeral() -> Self {
         Self {
             db: Connection::open_in_memory().unwrap(),
-            persist_sharing: true,
+            dev: false,
             ephemeral: Some(Default::default()),
+        }
+    }
+
+    // Older dev builds ignored the switch on disk, even when turning it off.
+    // Never publish from that stale flag; require one new explicit opt-in.
+    fn sharing_id(&self) -> i32 {
+        if self.dev {
+            2
+        } else {
+            1
         }
     }
 
@@ -63,11 +71,12 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS sharing (id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS phone (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
                  model TEXT NOT NULL, last_seen INTEGER NOT NULL, expanded INTEGER NOT NULL DEFAULT 0,
-                 intelligence INTEGER NOT NULL DEFAULT 0);
+                 intelligence INTEGER NOT NULL DEFAULT 0, apps INTEGER NOT NULL DEFAULT 0,
+                 dictation INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS requests (id BLOB PRIMARY KEY) WITHOUT ROWID;",
         ).map_err(|_| DB_ERROR)?;
         // Never extend an existing pairing's permissions on upgrade.
-        for column in ["expanded", "intelligence"] {
+        for column in ["expanded", "intelligence", "apps", "dictation"] {
             if !self
                 .db
                 .prepare("SELECT * FROM phone")
@@ -85,17 +94,20 @@ impl Store {
                     .map_err(|_| DB_ERROR)?;
             }
         }
-        let enabled = self.persist_sharing
-            && self
-                .db
-                .query_row("SELECT enabled FROM sharing WHERE id=1", [], |r| r.get(0))
-                .optional()
-                .map_err(|_| DB_ERROR)?
-                .unwrap_or(false);
+        let enabled = self
+            .db
+            .query_row(
+                "SELECT enabled FROM sharing WHERE id=?",
+                [self.sharing_id()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| DB_ERROR)?
+            .unwrap_or(false);
         let device = self
             .db
             .query_row(
-                "SELECT name, model, last_seen, expanded, intelligence FROM phone WHERE id=1",
+                "SELECT name, model, last_seen, expanded, intelligence, apps, dictation FROM phone WHERE id=1",
                 [],
                 |r| {
                     Ok(Device {
@@ -105,6 +117,8 @@ impl Store {
                         connected: false,
                         expanded: r.get(3)?,
                         intelligence: r.get(4)?,
+                        apps: r.get(5)?,
+                        dictation: r.get(6)?,
                     })
                 },
             )
@@ -118,11 +132,11 @@ impl Store {
     }
 
     pub fn enable(&self, enabled: bool) -> Result<()> {
-        if !self.persist_sharing {
-            return Ok(());
-        }
         self.db
-            .execute("INSERT OR REPLACE INTO sharing VALUES (1, ?)", [enabled])
+            .execute(
+                "INSERT OR REPLACE INTO sharing VALUES (?, ?)",
+                (self.sharing_id(), enabled),
+            )
             .map(|_| ())
             .map_err(|_| DB_ERROR)
     }
@@ -130,8 +144,10 @@ impl Store {
     pub fn remember(&self, device: &Device) -> Result<()> {
         self.db
             .execute(
-                "INSERT OR REPLACE INTO phone (id,name,model,last_seen,expanded,intelligence) VALUES (1, ?, ?, ?, ?, ?)",
-                (&device.name, &device.model, device.last_seen, device.expanded, device.intelligence),
+                "INSERT OR REPLACE INTO phone (id,name,model,last_seen,expanded,intelligence,apps,dictation)
+                 VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
+                (&device.name, &device.model, device.last_seen, device.expanded, device.intelligence,
+                    device.apps, device.dictation),
             )
             .map(|_| ())
             .map_err(|_| DB_ERROR)
@@ -149,9 +165,12 @@ impl Store {
             .map_err(|_| "Could not safely record this request. Nothing was sent.")
     }
 
-    pub async fn identity(&mut self) -> Result<Identity> {
-        if let Some(value) = self.read(IDENTITY).await? {
+    pub async fn identity(&mut self, restoring: bool) -> Result<Identity> {
+        if let Some(value) = self.read(IDENTITY, restoring).await? {
             return serde_json::from_str(&value).map_err(|_| KEY_ERROR);
+        }
+        if restoring || self.load()?.device.is_some() {
+            return Err("Missing Mac identity. Check Keychain before pairing again.");
         }
         let identity = Identity::create()?;
         self.set(
@@ -162,9 +181,9 @@ impl Store {
         Ok(identity)
     }
 
-    pub async fn trust(&mut self) -> Result<[u8; 32]> {
+    pub async fn trust(&mut self, restoring: bool) -> Result<[u8; 32]> {
         let value = self
-            .read(PHONE)
+            .read(PHONE, restoring)
             .await?
             .ok_or("Missing phone credential. Forget the phone and pair again.")?;
         serde_json::from_str(&value).map_err(|_| KEY_ERROR)
@@ -193,15 +212,17 @@ impl Store {
         Ok(())
     }
 
-    async fn read(&mut self, account: &'static str) -> Result<Option<String>> {
+    async fn read(&mut self, account: &'static str, restoring: bool) -> Result<Option<String>> {
         #[cfg(test)]
         if let Some(items) = &self.ephemeral {
             return Ok(items.get(account).cloned());
         }
-        keychain(account, |entry| match entry.get_password() {
-            Ok(secret) => Ok(Some(secret)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(e),
+        keychain(account, self.dev && restoring, |entry| {
+            match entry.get_password() {
+                Ok(secret) => Ok(Some(secret)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(e),
+            }
         })
         .await
     }
@@ -216,7 +237,7 @@ impl Store {
             }
             return Ok(());
         }
-        keychain(account, move |entry| match value {
+        keychain(account, false, move |entry| match value {
             Some(value) => entry.set_password(&value),
             None => match entry.delete_credential() {
                 Err(keyring::Error::NoEntry) => Ok(()),
@@ -241,14 +262,16 @@ mod tests {
              INSERT INTO phone VALUES (1, 'Phone', 'iPhone', 42, 1);"
         ).unwrap();
         let mut device = store.load().unwrap().device.unwrap();
-        assert!(device.expanded && !device.intelligence);
+        assert!(device.expanded && !device.intelligence && !device.apps && !device.dictation);
         device.intelligence = true;
+        device.apps = true;
+        device.dictation = true;
         store.remember(&device).unwrap();
         assert_eq!(store.load().unwrap().device, Some(device));
     }
 
     #[tokio::test]
-    async fn dev_restart_keeps_the_pairing_without_unlocking_or_publishing() {
+    async fn stale_dev_preference_keeps_pairing_without_unlocking_or_publishing() {
         let mut store = Store::ephemeral();
         store.load().unwrap();
         let device = Device {
@@ -259,15 +282,14 @@ mod tests {
         // An older dev build saved the same enabled flag as an installed app.
         store.enable(true).unwrap();
         assert!(store.load().unwrap().enabled);
-        store.persist_sharing = false;
+        store.dev = true;
         let mut server = Server::new(store, Desktop::test().0).unwrap();
         server.publish = |_| panic!("sharing started without user action");
         let (controls, rx) = mpsc::unbounded_channel();
         let (state, status) = watch::channel(Status::default());
         drop(controls);
         server.serve(rx, state).await;
-        // No credential is present. An attempted restore would report a
-        // missing phone credential, even before starting the listener.
+        // No credentials are present. An attempted restore would report an error.
         assert_eq!(
             *status.borrow(),
             Status {
@@ -276,10 +298,96 @@ mod tests {
             }
         );
     }
+
+    #[tokio::test]
+    async fn missing_identity_does_not_replace_a_paired_mac_on_restart() {
+        let mut store = Store::ephemeral();
+        store.dev = true;
+        store.load().unwrap();
+        let device = Device {
+            name: "Duo".into(),
+            ..Default::default()
+        };
+        store.pair(&[42; 32], &device).await.unwrap();
+        store.enable(true).unwrap();
+        let mut server = Server::new(store, Desktop::test().0).unwrap();
+        server.publish = |_| panic!("a replacement identity would break the phone pin");
+        let (_, rx) = mpsc::unbounded_channel();
+        let (state, status) = watch::channel(Status::default());
+        server.serve(rx, state).await;
+        let status = status.borrow();
+        assert!(status.error.is_some() && !status.enabled);
+        assert_eq!(status.device, Some(device));
+    }
+
+    #[tokio::test]
+    async fn dev_restart_restores_opt_in_and_original_permissions_until_disabled() {
+        let mut store = Store::ephemeral();
+        store.dev = true;
+        store.load().unwrap();
+        let cert = store.identity(false).await.unwrap().cert;
+        let device = Device {
+            name: "Duo".into(),
+            expanded: true,
+            ..Default::default()
+        };
+        store.pair(&[42; 32], &device).await.unwrap();
+        store.enable(true).unwrap();
+        let mut server = Server::new(store, Desktop::test().0).unwrap();
+        assert!(server.status.enabled);
+        server.publish = |identity| {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            super::super::Endpoint::new(identity, socket.into())
+        };
+        server.enable(true).await.unwrap();
+        assert_eq!(server.store.identity(true).await.unwrap().cert, cert);
+        assert_eq!(server.trust, Some([42; 32]));
+        assert_eq!(server.status.device.as_ref(), Some(&device));
+        server.disable().unwrap();
+        let status = server.store.load().unwrap();
+        assert!(!status.enabled);
+        assert_eq!(status.device, Some(device));
+    }
+}
+
+// Login Keychain prompts belong to explicit settings actions, never a hot
+// reload. The dev remote actor is the only dev login-Keychain client. Scope
+// the process-wide setting to one synchronous read, including on unwind.
+#[link(name = "Security", kind = "framework")]
+extern "C" {
+    fn SecKeychainGetUserInteractionAllowed(allowed: *mut u8) -> i32;
+    fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> i32;
+}
+
+struct SilentRead(u8);
+
+impl SilentRead {
+    fn begin() -> Result<Self> {
+        let mut previous = 0;
+        // SAFETY: the output byte is writable for the duration of the call.
+        unsafe {
+            if SecKeychainGetUserInteractionAllowed(&mut previous) != 0
+                || SecKeychainSetUserInteractionAllowed(0) != 0
+            {
+                return Err(KEY_ERROR);
+            }
+        }
+        Ok(Self(previous))
+    }
+}
+
+impl Drop for SilentRead {
+    fn drop(&mut self) {
+        unsafe {
+            SecKeychainSetUserInteractionAllowed(self.0);
+        }
+    }
 }
 
 async fn keychain<T: Send + 'static>(
     account: &'static str,
+    silent: bool,
     operation: impl FnOnce(keyring::Entry) -> std::result::Result<T, keyring::Error> + Send + 'static,
 ) -> Result<T> {
     tokio::task::spawn_blocking(move || {
@@ -287,8 +395,15 @@ async fn keychain<T: Send + 'static>(
         if service == "haste" && std::env::var_os("HASTE_INSTANCE").is_some() {
             return Err(KEY_ERROR);
         }
+        let _silent = silent.then(SilentRead::begin).transpose()?;
         let entry = keyring::Entry::new(&service, account).map_err(|_| KEY_ERROR)?;
-        operation(entry).map_err(|_| KEY_ERROR)
+        operation(entry).map_err(|_| {
+            if silent {
+                "Turn on Share this Mac to allow this build to use the existing pairing."
+            } else {
+                KEY_ERROR
+            }
+        })
     })
     .await
     .map_err(|_| KEY_ERROR)?

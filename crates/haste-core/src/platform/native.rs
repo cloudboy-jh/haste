@@ -13,10 +13,12 @@ pub use win::{execute, focused_with, insert, verify_window, window_for};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
+pub(crate) use macos::insert_checked;
+#[cfg(target_os = "macos")]
 pub use macos::{execute, focused_with, insert, verify_window, window_for};
 
 /// A capture is not a license to type into whatever has focus later. The field,
-/// document and selection must all still match when insertion starts.
+/// document and all available selection evidence must still match at insertion.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Field {
     pub pid: u32,
@@ -25,7 +27,9 @@ pub struct Field {
     focus_handle: u64,
     runtime_id: Vec<i32>,
     digest: [u8; 32],
-    selection: std::ops::Range<usize>,
+    selection: Option<std::ops::Range<usize>>,
+    #[cfg(target_os = "macos")]
+    original: Option<crate::platform::macos::AxIdentity>,
     adjacent: (Option<char>, Option<char>),
     window_fallback: bool,
 }
@@ -33,6 +37,10 @@ pub struct Field {
 impl Field {
     pub fn adjacent(&self) -> (Option<char>, Option<char>) {
         self.adjacent
+    }
+
+    pub(crate) fn has_selection(&self) -> bool {
+        self.selection.is_some()
     }
 
     pub(crate) fn matches_press(&self, press: crate::context::Press) -> bool {

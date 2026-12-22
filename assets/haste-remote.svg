@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1000" height="440" viewBox="0 0 1000 440" role="img" aria-labelledby="title desc">
+  <title id="title">One Mac, two ways to speak to Haste</title>
+  <desc id="desc">On an unfolded iPhone Duo, Haste Remote transcribes “Haste, split Calendar left”. The paired Mac shows the result: Calendar fills the left half and the editor on the right still has the cursor.</desc>
+  <defs>
+    <style>
+      text { font-family: 'Helvetica Neue', Arial, sans-serif; fill: #f7f7ff; font-size: 16px }
+      .mid { text-anchor: middle }
+      .muted { fill: #b9bbce; font-size: 14px }
+      .bold { font-weight: 600 }
+    </style>
+    <radialGradient id="stage" cx="45%" cy="55%" r="60%">
+      <stop stop-color="#444062"/><stop offset=".65" stop-color="#201f32"/><stop offset="1" stop-color="#09090e"/>
+    </radialGradient>
+    <linearGradient id="rim" x2=".8" y2="1">
+      <stop stop-color="#e1ebfc"/><stop offset=".23" stop-color="#555764"/><stop offset=".45" stop-color="#a4a6be"/><stop offset=".69" stop-color="#393a49"/><stop offset=".9" stop-color="#b5b3c2"/><stop offset="1" stop-color="#545461"/>
+    </linearGradient>
+    <linearGradient id="base" x2="0" y2="1">
+      <stop stop-color="#b4b3be"/><stop offset=".35" stop-color="#686877"/><stop offset="1" stop-color="#191a22"/>
+    </linearGradient>
+    <linearGradient id="sky" x2="1" y2=".8">
+      <stop stop-color="#294a60"/><stop offset=".32" stop-color="#756497"/><stop offset=".56" stop-color="#e4aead"/><stop offset=".78" stop-color="#6c6cac"/><stop offset="1" stop-color="#476574"/>
+    </linearGradient>
+    <linearGradient id="foil" x2="1" y2=".35">
+      <stop stop-color="#80f1e8"/><stop offset=".19" stop-color="#f2ffff"/><stop offset=".4" stop-color="#a590ff"/><stop offset=".63" stop-color="#ffbde2"/><stop offset=".8" stop-color="#fff1ce"/><stop offset="1" stop-color="#7fe6ef"/>
+    </linearGradient>
+    <radialGradient id="glass" cx="66%" cy="52%" r="58%">
+      <stop stop-color="#282739"/><stop offset=".65" stop-color="#12131e"/><stop offset="1" stop-color="#0d0d15"/>
+    </radialGradient>
+    <path id="hare" fill="url(#foil)" d="M26.5 11.8C24.1 9.8 21 8.4 18.8 6.9C17.2 5.8 17.8 4.1 19.7 4.5C24 5.4 26.4 8.2 28.1 11.6C31 11.2 33.2 13.1 35.2 16C36.3 17.7 34.8 19.2 32.6 19.3C30.8 19.4 29.8 18.9 28.7 20.4C31.5 20.7 33.9 21.8 35 23.6C35.9 25.1 34.5 26.1 33 25.3C30.5 23.8 28 23.5 25.5 23.5C28.5 25.1 31.7 26.6 32.2 29C32.5 30.4 30.8 30.7 29.5 29.7C26.4 27.2 23.3 27 20.9 24.7C19.1 24.7 17.4 23.7 15.7 23.1C14.6 26.5 11 26.4 9.2 28.8C7.8 30.6 6.5 31.5 5.3 31.2C3.5 30.6 5.8 28.6 6.8 27.2C8.2 25.2 10.7 25.2 12 23.3C9.5 24.5 7.2 23.4 5.8 25C4.2 26.8 3 28.5 1.2 28.4C0 28.3 0.1 27.1 1.3 25.7C3 23.8 3.6 21.6 6.4 21.2C8.2 20.9 8.4 19.8 9.1 18.3C5.6 18.1 5.5 13.7 8.1 13.4C9.5 13.2 10.4 14.2 10.8 15.7C15.7 11.5 20.3 18.9 25 14.5C20.9 14.1 16.6 13.8 13.7 11.1C12.5 10 13.2 8.8 15 8.9C20.1 9.1 22.6 10.9 26.5 11.8Z"/>
+    <path id="week" d="M0 0h236M0 34h236M0 68h236M0 102h236M0 136h236M0 170h236M34 0v170M68 0v170M102 0v170M136 0v170M170 0v170M204 0v170" stroke="#424251"/>
+    <path id="row" d="M0 0h133" stroke-dasharray=".1 4.9"/>
+  </defs>
+  <rect width="1000" height="440" rx="22" fill="url(#stage)"/>
+  <!-- Mac, after the command -->
+  <rect x="56" y="32" width="570" height="350" rx="19" fill="#060608" stroke="url(#rim)" stroke-width="2"/>
+  <rect x="65" y="41" width="552" height="326" rx="11" fill="url(#sky)"/>
+  <path d="M65 319Q159 367 338 326T617 192V356q0 11-11 11H76q-11 0-11-11Z" fill="#23254f" opacity=".6"/>
+  <path d="M296 40h90v10q0 7-7 7h-76q-7 0-7-7Z" fill="#060608"/>
+  <path d="M15 379h652q0 17-33 17H48q-33 0-33-17Z" fill="url(#base)"/>
+  <path d="M281 379h120q-2 7-14 7h-92q-12 0-14-7Z" fill="#40404c"/>
+  <rect x="75" y="65" width="262" height="259" rx="11" fill="#1d1e28" stroke="#9090a3"/>
+  <path d="M76 99h260" stroke="#40414c"/>
+  <path d="M93 82h30" stroke="#70707d" stroke-width="8" stroke-linecap="round" stroke-dasharray=".1 11.9"/>
+  <text x="206" y="88" class="mid bold">Calendar</text>
+  <text x="89" y="124" class="bold">December</text>
+  <path d="m286 114-5 5 5 5m21-10 5 5-5 5" fill="none" stroke="#bfc0ce" stroke-width="2"/>
+  <use xlink:href="#week" x="88" y="138"/>
+  <g fill="#746aa6"><rect x="126" y="157" width="58" height="10" rx="4"/><rect x="229" y="224" width="58" height="10" rx="4"/><rect x="160" y="258" width="24" height="10" rx="4"/></g>
+  <g fill="#488988"><rect x="195" y="190" width="57" height="10" rx="4"/><rect x="92" y="258" width="58" height="10" rx="4"/></g>
+  <circle cx="139" cy="223" r="12" fill="#ff707f"/><text x="139" y="228" class="mid bold" style="font-size:14px">21</text>
+  <rect x="345" y="65" width="262" height="259" rx="11" fill="#101119" stroke="#b1aabf"/>
+  <g><circle cx="363" cy="82" r="4" fill="#fa706e"/><circle cx="375" cy="82" r="4" fill="#ffc05a"/><circle cx="387" cy="82" r="4" fill="#63d591"/></g>
+  <text x="476" y="88" class="mid muted">main.rs</text>
+  <path d="M346 99h260M381 99v224" stroke="#2e303f"/>
+  <g fill="none" stroke-linecap="round" stroke-width="6">
+    <path stroke="#55596c" d="M362 121h4m-4 22h4m-4 22h4m-4 22h4m-4 22h4m-4 22h4m-4 22h4m-4 22h4"/>
+    <path stroke="#c0a2ff" d="M397 121h15m2 22h29m-29 44h29m-46 88h7"/>
+    <path stroke="#86dadb" d="M424 121h44m-13 22h41m-66 66h42m-58 44h8"/>
+    <path stroke="#ced1ea" d="M481 121h24m-91 44h69m-27 22h30m-56 44h28"/>
+  </g>
+  <path d="M470 222v18" stroke="#adfbf6" stroke-width="2"/>
+  <rect x="305" y="333" width="72" height="28" rx="14" fill="#06060a" stroke="#79768e"/>
+  <use xlink:href="#hare" transform="translate(328 334) scale(.72)"/>
+  <!-- Unfolded iPhone Duo, while speaking -->
+  <rect x="512" y="99" width="457" height="320" rx="39" fill="#060609" stroke="url(#rim)" stroke-width="3"/>
+  <rect x="521" y="108" width="439" height="302" rx="31" fill="url(#glass)"/>
+  <rect x="531" y="119" width="125" height="280" rx="23" fill="#1b1c28" stroke="#30303b"/>
+  <use xlink:href="#hare" transform="translate(544 137) scale(.85)"/>
+  <text x="579" y="158" class="bold" style="font-style:italic;fill:url(#foil)">HASTE</text>
+  <rect x="539" y="186" width="109" height="38" rx="12" fill="#33354d" stroke="#494b67"/>
+  <g stroke="#babccc" fill="none" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M550 203v4m4-7v10m4-14v18m4-13v8m4-6v4" stroke="#a3f1ed"/>
+    <path d="M551 242h5v5h-5zM560 242h5v5h-5zM551 251h5v5h-5zM560 251h5v5h-5z"/>
+    <rect x="550" y="286" width="16" height="11" rx="2"/><path d="M558 297v4m-4 0h8"/>
+    <path d="m550 333 2 2 3-4m3 2h8m-16 8 2 2 3-4m3 2h8"/>
+  </g>
+  <text x="576" y="211" class="bold">Remote</text><text x="576" y="255">Apps</text><text x="576" y="299">Displays</text><text x="576" y="343">Tasks</text>
+  <g stroke="#bfc9fe" stroke-width="2" fill="none"><rect x="681" y="139" width="22" height="15" rx="2"/><path d="M677 157h30"/></g>
+  <text x="720" y="145" class="bold">MacBook Pro</text>
+  <circle cx="724" cy="161" r="3" fill="#7df2cb"/><text x="733" y="166" class="muted">Connected</text>
+  <g transform="translate(921 149)">
+    <circle r="16" fill="#242432" stroke="#414152"/>
+    <g fill="none" stroke="#b9bbce" stroke-width="1.6" stroke-linejoin="round">
+      <path d="M-2-9h4l.6 2.4 2.2 1.3 2.4-.6 2 3.5-1.8 1.7v2l1.8 1.7-2 3.5-2.4-.6-2.2 1.3L2 9h-4l-.6-2.4-2.2-1.3-2.4.6-2-3.5L-7.4 1v-2l-1.8-1.7 2-3.5 2.4.6 2.2-1.3Z"/>
+      <circle r="3"/>
+    </g>
+  </g>
+  <text x="808" y="218" class="mid bold" style="font-size:18px">Haste, split Calendar left</text>
+  <rect x="691" y="239" width="234" height="66" rx="33" fill="#050508" stroke="url(#foil)" stroke-width="2"/>
+  <use xlink:href="#hare" transform="translate(707 251) scale(1.16)"/>
+  <g transform="translate(766 272)" stroke-width="3.3" stroke-linecap="round">
+    <use xlink:href="#row" stroke="#b3defe"/>
+    <path d="M10-5h20.1m10 0h25.1m10 0h10.1m10 0h25.1M5 5h25.1m10 0h25.1m10 0h10.1m10 0h25.1" stroke="url(#foil)" stroke-dasharray=".1 4.9"/>
+    <path d="M15-10h10.1m20 0h15.1m40 0h10.1M15 10h10.1m20 0h15.1m40 0h10.1M20-15h.1m30 0h5.1m50 0h.1M20 15h.1m30 0h5.1m50 0h.1" stroke="url(#foil)" stroke-dasharray=".1 4.9"/>
+  </g>
+  <text x="808" y="332" class="mid">Release to send</text>
+  <rect x="763" y="353" width="90" height="34" rx="17" fill="#252530" stroke="#43434f"/>
+  <path d="M776 366l8 8m0-8-8 8" stroke="#f7f7ff" stroke-width="1.7" stroke-linecap="round"/>
+  <text x="818" y="376" class="mid">Cancel</text>
+</svg>

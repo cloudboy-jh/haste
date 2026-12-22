@@ -78,16 +78,45 @@ struct Task {
     approval: Option<Approval>,
     #[cfg(target_os = "macos")]
     phone: Option<remote_task::Phone>,
+    #[cfg(target_os = "macos")]
+    chat: bool,
     state: PillState,
 }
 
 impl Task {
-    fn launch(&mut self, deps: &SessionDeps, launch: Launch, context: WindowContext) {
+    #[cfg(target_os = "macos")]
+    fn launch_chat(&mut self, deps: &SessionDeps, launch: Launch, command: chat::Command) {
+        self.chat = true;
+        self.transcript = Some("Browser chat".into());
+        let settings = deps.settings.read().unwrap();
+        let browser = crate::integrations::browser::check_access(&settings.browser, &settings)
+            .map(|()| settings.browser.clone());
+        tokio::spawn(chat::run(
+            command,
+            browser,
+            self.phone.is_some(),
+            launch.channels,
+            launch.paused,
+            launch.config.max_wall,
+        ));
+    }
+
+    fn launch(
+        &mut self,
+        deps: &SessionDeps,
+        launch: Launch,
+        context: WindowContext,
+        plan: Option<crate::brain::Plan>,
+    ) {
         if self.transcript.is_some() {
             self.target_window = context.summary();
         }
-        let run = AgentRun::new(
-            deps.model.read().unwrap().clone(),
+        let run = AgentRun::with_direct_plan(
+            if plan.is_none() {
+                deps.model.read().unwrap().clone()
+            } else {
+                None
+            },
             deps.tools.for_task(self.artifacts.clone()),
             deps.gate.clone(),
             Arc::new(TaskOverlay {
@@ -99,6 +128,7 @@ impl Task {
             launch.transcript,
             context,
             launch.channels,
+            plan,
         )
         .with_artifacts(self.artifacts.clone())
         .with_pause(launch.paused);
@@ -293,7 +323,12 @@ impl Tasks {
             voice_warm,
             CancellationToken::new(),
         )?;
-        task.launch(deps, launch, context);
+        #[cfg(target_os = "macos")]
+        if let Some(command) = chat::parse(&launch.transcript) {
+            task.launch_chat(deps, launch, command);
+            return Ok(());
+        }
+        task.launch(deps, launch, context, None);
         Ok(())
     }
 
@@ -334,6 +369,8 @@ impl Tasks {
             approval: None,
             #[cfg(target_os = "macos")]
             phone: None,
+            #[cfg(target_os = "macos")]
+            chat: false,
             state: PillState::Thinking,
         });
         self.selected = Some(id);
@@ -379,6 +416,30 @@ impl Tasks {
                     return false;
                 }
             };
+        if let Some(command) = chat::parse(&launch.transcript) {
+            task.phone = Some(remote_task::Phone {
+                approval,
+                result,
+                pending: None,
+            });
+            task.launch_chat(deps, launch, command);
+            if armed_selection.is_some() {
+                self.selected = armed_selection;
+            }
+            return true;
+        }
+        if let Some(plan) = remote_task::confirmation_only(&launch.transcript) {
+            task.phone = Some(remote_task::Phone {
+                approval,
+                result,
+                pending: None,
+            });
+            task.launch(deps, launch, WindowContext::unknown(), Some(plan));
+            if armed_selection.is_some() {
+                self.selected = armed_selection;
+            }
+            return true;
+        }
         let run = task.run;
         let action = format!(
             "Run this iPhone request on your Mac? Haste may use desktop context and your model.\n{:?}",
@@ -427,7 +488,7 @@ impl Tasks {
                         };
                         phone.pending = None;
                         match ready {
-                            Ok((launch, context)) => task.launch(_deps, launch, context),
+                            Ok((launch, context)) => task.launch(_deps, launch, context, None),
                             Err(outcome) => {
                                 return Poll::Ready((
                                     task.run,
@@ -474,13 +535,47 @@ impl Tasks {
         deps: &SessionDeps,
     ) -> Option<PillState> {
         match event {
-            RunEvent::NeedsApproval { action, respond } => self.ask(run, action, respond),
+            RunEvent::NeedsApproval { action, respond } => {
+                #[cfg(target_os = "macos")]
+                let action = if self
+                    .live
+                    .iter()
+                    .any(|task| task.run == run && task.phone.is_some())
+                {
+                    format!("iPhone: {action}")
+                } else {
+                    action
+                };
+                self.ask(run, action, respond)
+            }
             RunEvent::Finished {
                 outcome,
                 steps,
                 first_action,
             } => {
                 let task = self.remove(run)?;
+                #[cfg(target_os = "macos")]
+                if task.chat {
+                    // Only this fixed, approved command can share a site response.
+                    // Never put prompts, drafts or replies into task history.
+                    if let Some(phone) = task.phone {
+                        phone.approval.send_replace(false);
+                        match &outcome {
+                            RunOutcome::Done { summary, .. } => {
+                                let _ = phone.result.send(Ok(summary.clone()));
+                            }
+                            _ if first_action.is_some() => drop(phone.result),
+                            _ => {
+                                let _ = phone.result.send(Err(outcome.summary_text()));
+                            }
+                        }
+                        return self.is_empty().then(|| outcome.pill());
+                    }
+                    return self.is_empty().then(|| match outcome {
+                        RunOutcome::Done { summary, .. } => PillState::Answer { text: summary },
+                        other => other.pill(),
+                    });
+                }
                 let mut terminal = self.is_empty().then(|| outcome.pill());
                 let entry = task.into_entry(outcome, steps, first_action);
                 if let Some(PillState::Error { message } | PillState::Stuck { note: message }) =
@@ -592,7 +687,7 @@ impl Tasks {
             });
         }
         if self.armed == Some(task.reply()) {
-            let key = crate::hotkey::shortcut_label(settings.command_hotkey());
+            let key = crate::hotkey::shortcut_label(&settings.talk_hotkey);
             let gesture = if settings.tap_to_talk { "Tap" } else { "Hold" };
             return Some(PillState::ToolRunning {
                 tool: "steer".into(),

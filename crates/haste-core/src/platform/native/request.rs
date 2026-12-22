@@ -138,6 +138,12 @@ pub(super) fn check_invocation(label: &str) -> Result<()> {
             "activate",
             "focus",
             "open",
+            "show window",
+            "bring to front",
+            "quit",
+            "exit",
+            "close window",
+            "minimize",
             "new window",
             "switch window",
             "restore",
@@ -188,7 +194,10 @@ mod tests {
     #[test]
     fn no_fallback_for_activation_or_clipboard() {
         assert!(permitted_shortcut("Ctrl+S"));
-        for label in ["Copy link", "&Paste", "Save As…", "Open", "Focus editor"] {
+        for label in [
+            "Copy link", "&Paste", "Save As…", "Open", "Focus editor",
+            "Show Window", "Bring to Front", "Quit Slack", "Close Window", "Minimize",
+        ] {
             let err = Request::parse(&json!({"pid":1,"op":"invoke","label":label}))
                 .err()
                 .unwrap();

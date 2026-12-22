@@ -1,7 +1,13 @@
-//! Explicitly paired existing browsers. No launcher, port probe, page attachment
-//! or implicit reconnect: a WebSocket handshake can itself request consent.
+//! Existing browsers only. Native macOS commands target a verified running PID.
+//! Optional WebSocket connections require explicit pairing: a handshake can prompt.
 
 mod display;
+#[cfg(target_os = "macos")]
+mod native;
+#[cfg(target_os = "macos")]
+pub use native::automation_access;
+#[cfg(target_os = "macos")]
+pub(crate) use native::{browser_in_front, native_action, native_tabs, run_chat_script, NativeTab};
 #[cfg(windows)]
 mod owner;
 mod tabs;
@@ -47,8 +53,13 @@ impl Browser {
             return Err(Error::new(format!("blocked: {} is excluded.", self.name())));
         }
         if !settings.browser_access || !settings.browser.eq_ignore_ascii_case(self.name()) {
+            let page = if cfg!(target_os = "macos") {
+                "Browser"
+            } else {
+                "Connections"
+            };
             return Err(Error::new(format!(
-                "blocked: Enable access to {} in Settings.",
+                "blocked: Connect {} in Haste Settings → {page}.",
                 self.name()
             )));
         }
@@ -88,7 +99,7 @@ pub(crate) fn check_access(browser: &str, settings: &crate::storage::Settings) -
     browser.check_access(settings)
 }
 
-/// Both transports use the same live permission and revocation signal.
+/// All transports use the same live permission and revocation signal.
 pub(super) fn extension_access(browser: &str) -> Result<watch::Receiver<()>> {
     let browser = Browser::parse(browser)?;
     let stop = browser.pairing().stop.subscribe();
@@ -127,19 +138,29 @@ impl Pairing {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Tabs,
+    Debugging,
+    NotPaired,
+    NeedsAttention(&'static str),
+}
+
 /// Inspect existing transports only. No tab metadata, discovery or consent.
-pub async fn status(browser: &str) -> Result<String> {
+pub async fn status(browser: &str) -> Result<Status> {
     let selected = Browser::parse(browser)?;
-    let access = selected.check_access(&crate::storage::Settings::load());
+    selected.check_access(&crate::storage::Settings::load())?;
     let (cdp, extension) = tokio::join!(
         selected.pairing().connection_status(),
         super::extension::status(browser)
     );
-    let access = match &access {
-        Ok(()) => "Access enabled",
-        Err(error) => error.message.trim_start_matches("blocked: "),
-    };
-    Ok(format!("{access} · Haste Tabs {extension} · CDP {cdp}"))
+    Ok(match (extension, cdp) {
+        ("connected", _) => Status::Tabs,
+        (_, "connected") => Status::Debugging,
+        (_, "busy") => Status::NeedsAttention("Browser busy. Refresh when the current task ends."),
+        ("not paired", _) => Status::NotPaired,
+        (detail, _) => Status::NeedsAttention(detail),
+    })
 }
 
 /// For an explicit user pairing action only, never a tool or startup hook.

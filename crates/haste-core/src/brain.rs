@@ -1,6 +1,8 @@
 //! Validate the entire instruction before returning any executable actions.
 mod desktop;
 pub(crate) use desktop::Plan;
+#[cfg(target_os = "macos")]
+pub(crate) use desktop::application_name;
 mod grammar;
 mod intent;
 pub(crate) mod local;
@@ -227,6 +229,9 @@ pub(crate) fn activity(name: &str, args: &Value) -> String {
         "clipboard_read" => "Reading the clipboard…",
         "clipboard_write" => "Copying to the clipboard…",
         "native_action" if args["op"] == "move" => "Moving the window…",
+        "native_action" if args["op"] == "minimize" => "Minimizing the window…",
+        "native_action" if args["op"] == "close" => "Closing the window…",
+        "native_action" if args["op"] == "quit" => "Quitting the app…",
         "native_action" => "Checking the window control…",
         "cdp_tabs" => "Checking browser tabs…",
         "cdp_navigate" => {

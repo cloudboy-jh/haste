@@ -437,7 +437,7 @@ fn listen(
 mod tests {
     use super::*;
     use crate::hotkey::{configured, parse_chord};
-    use crate::storage::{ActivationBehavior, Settings};
+    use crate::storage::Settings;
     use HotkeyEvent::*;
 
     const ALT: u16 = VK_LMENU;
@@ -446,7 +446,7 @@ mod tests {
     fn pair(talk: &str, kill: &str) -> Bindings {
         vec![
             (
-                Role::Voice(Talk::Smart),
+                Role::Voice(Talk::Agent),
                 Key::from(&parse_chord(talk).unwrap()),
             ),
             (Role::Kill, Key::from(&parse_chord(kill).unwrap())),
@@ -481,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn rebind_changes_both_taps_and_discards_the_old_provisional_press() {
+    fn rebind_moves_voice_and_discards_the_old_provisional_press() {
         let (mut kb, mut rx) = listener();
         let mut settings = Settings::default();
         rebind(&mut kb, &settings);
@@ -492,7 +492,7 @@ mod tests {
             drain(&mut rx),
             [SoloDown(Talk::Agent), Up(Talk::Agent), SoloDown(Talk::Agent)]
         );
-        settings.activation_behavior = ActivationBehavior::Smart;
+        settings.talk_hotkey = "rightctrl".into();
         rebind(&mut kb, &settings);
         key(&mut kb, ALT, LLKHF_UP);
         key(&mut kb, ALT, 0);
@@ -501,49 +501,25 @@ mod tests {
         key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED | LLKHF_UP);
         assert_eq!(
             drain(&mut rx),
-            [
-                Discard(Talk::Agent),
-                SoloDown(Talk::Smart),
-                Up(Talk::Smart),
-                SoloDown(Talk::Dictation),
-                Up(Talk::Dictation),
-            ]
+            [Discard(Talk::Agent), SoloDown(Talk::Agent), Up(Talk::Agent)]
         );
     }
 
     #[test]
-    fn different_standalone_command_keys_do_not_bypass_chord_grace() {
+    fn old_voice_keys_do_not_activate_after_rebinding() {
         let (mut kb, mut rx) = listener();
-        let settings = Settings {
-            agent_hotkey: "rightctrl".into(),
-            dictation_hotkey: "f8".into(),
-            ..Settings::default()
-        };
+        let settings: Settings = serde_json::from_str(
+            r#"{"talk_hotkey":"f8","agent_hotkey":"f9","dictation_hotkey":"rightctrl"}"#,
+        )
+        .unwrap();
         rebind(&mut kb, &settings);
-        key(&mut kb, ALT, 0);
-        key(&mut kb, ALT, LLKHF_UP);
-        key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED);
-        key(&mut kb, b'C' as u16, 0);
-        key(&mut kb, b'C' as u16, LLKHF_UP);
-        key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED | LLKHF_UP);
-        assert_eq!(drain(&mut rx), [SoloDown(Talk::Agent), Up(Talk::Agent)]);
-    }
-
-    #[test]
-    fn releasing_a_second_command_key_does_not_end_the_first_hold() {
-        let (mut kb, mut rx) = listener();
-        let settings = Settings {
-            talk_hotkey: "f8".into(),
-            agent_hotkey: "f9".into(),
-            ..Settings::default()
-        };
-        rebind(&mut kb, &settings);
-        key(&mut kb, 0x77, 0);
         key(&mut kb, 0x78, 0);
         key(&mut kb, 0x78, LLKHF_UP);
-        assert_eq!(drain(&mut rx), [Down(Talk::Agent)]);
+        key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED);
+        key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED | LLKHF_UP);
+        key(&mut kb, 0x77, 0);
         key(&mut kb, 0x77, LLKHF_UP);
-        assert_eq!(drain(&mut rx), [Up(Talk::Agent)]);
+        assert_eq!(drain(&mut rx), [Down(Talk::Agent), Up(Talk::Agent)]);
     }
 
     #[test]
@@ -556,14 +532,14 @@ mod tests {
         assert_eq!(
             drain(&mut rx),
             [
-                SoloDown(Talk::Smart),
-                Up(Talk::Smart),
-                SoloDown(Talk::Smart)
+                SoloDown(Talk::Agent),
+                Up(Talk::Agent),
+                SoloDown(Talk::Agent)
             ]
         );
         kb.start_solo();
         key(&mut kb, ALT, LLKHF_UP);
-        assert_eq!(drain(&mut rx), [Up(Talk::Smart)]);
+        assert_eq!(drain(&mut rx), [Up(Talk::Agent)]);
     }
 
     #[test]
@@ -584,7 +560,7 @@ mod tests {
                 if delayed {
                     assert_eq!(
                         drain(&mut rx),
-                        [SoloDown(Talk::Smart), Discard(Talk::Smart)]
+                        [SoloDown(Talk::Agent), Discard(Talk::Agent)]
                     );
                 } else {
                     assert!(drain(&mut rx).is_empty());
@@ -642,7 +618,7 @@ mod tests {
         key(&mut kb, ALT, LLKHF_UP);
         assert_eq!(
             drain(&mut rx),
-            [SoloDown(Talk::Smart), Discard(Talk::Smart)]
+            [SoloDown(Talk::Agent), Discard(Talk::Agent)]
         );
 
         key(&mut kb, ALT, 0);
@@ -657,27 +633,24 @@ mod tests {
         assert_eq!(
             drain(&mut rx),
             [
-                SoloDown(Talk::Smart),
-                Discard(Talk::Smart),
-                Down(Talk::Smart),
-                Up(Talk::Smart),
+                SoloDown(Talk::Agent),
+                Discard(Talk::Agent),
+                Down(Talk::Agent),
+                Up(Talk::Agent),
                 Kill
             ]
         );
     }
 
     #[test]
-    fn right_control_can_be_an_agent_press_or_part_of_a_dictation_chord() {
+    fn right_control_can_activate_voice_or_be_part_of_a_paste_chord() {
         let (mut kb, mut rx) = listener();
-        let mut keys = pair("leftalt", "ctrl+alt+k");
-        for (role, chord) in [
-            (Role::Voice(Talk::Agent), "rightctrl"),
-            (Role::Voice(Talk::Dictation), "ctrl+shift+d"),
-            (Role::Paste, "ctrl+shift+v"),
-        ] {
-            keys.push((role, Key::from(&parse_chord(chord).unwrap())));
-        }
-        kb.bind(keys);
+        let settings = Settings {
+            talk_hotkey: "rightctrl".into(),
+            paste_hotkey: "ctrl+shift+v".into(),
+            ..Settings::default()
+        };
+        rebind(&mut kb, &settings);
         key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED);
         key(&mut kb, VK_RCONTROL, LLKHF_UP | LLKHF_EXTENDED);
         assert_eq!(drain(&mut rx), [SoloDown(Talk::Agent), Up(Talk::Agent)]);
@@ -685,22 +658,13 @@ mod tests {
         key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED);
         kb.start_solo();
         key(&mut kb, VK_LSHIFT, 0);
-        key(&mut kb, b'D' as u16, 0);
+        key(&mut kb, b'V' as u16, 0);
+        key(&mut kb, b'V' as u16, 0);
         key(&mut kb, VK_RCONTROL, LLKHF_UP | LLKHF_EXTENDED);
-        key(&mut kb, b'D' as u16, LLKHF_UP);
+        key(&mut kb, b'V' as u16, LLKHF_UP);
         assert_eq!(
             drain(&mut rx),
-            [
-                SoloDown(Talk::Agent),
-                Discard(Talk::Agent),
-                Down(Talk::Dictation),
-                Up(Talk::Dictation),
-            ]
+            [SoloDown(Talk::Agent), Discard(Talk::Agent), PasteLast]
         );
-        key(&mut kb, VK_LCONTROL, 0);
-        key(&mut kb, b'V' as u16, 0);
-        key(&mut kb, b'V' as u16, 0);
-        key(&mut kb, b'V' as u16, LLKHF_UP);
-        assert_eq!(drain(&mut rx), [PasteLast]);
     }
 }

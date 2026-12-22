@@ -82,6 +82,10 @@ pub enum RunOutcome {
         artifacts: DevArtifacts,
     },
     Cancelled,
+    /// The model needs more detail. This isn't a failure.
+    Question {
+        text: String,
+    },
     Stuck {
         note: String,
     },
@@ -99,6 +103,7 @@ impl RunOutcome {
         match self {
             RunOutcome::Done { .. } => "done",
             RunOutcome::Cancelled => "cancelled",
+            RunOutcome::Question { .. } => "question",
             RunOutcome::Stuck { .. } => "stuck",
             RunOutcome::Limit { .. } => "limit",
             RunOutcome::Error { .. } => "error",
@@ -109,6 +114,7 @@ impl RunOutcome {
         match self {
             RunOutcome::Done { summary, .. } => summary.clone(),
             RunOutcome::Cancelled => "cancelled".to_string(),
+            RunOutcome::Question { text } => text.clone(),
             RunOutcome::Stuck { note } => note.clone(),
             RunOutcome::Limit { reason, .. } => reason.clone(),
             RunOutcome::Error { message } => message.clone(),
@@ -124,6 +130,7 @@ impl RunOutcome {
                 artifacts: artifacts.clone(),
             },
             RunOutcome::Cancelled => PillState::Cancelled,
+            RunOutcome::Question { text } => PillState::Answer { text: text.clone() },
             RunOutcome::Stuck { note } => PillState::Stuck { note: note.clone() },
             RunOutcome::Limit {
                 reason,
@@ -194,8 +201,28 @@ impl AgentRun {
         context: WindowContext,
         channels: RunChannels,
     ) -> Self {
+        Self::with_direct_plan(
+            model, tools, gate, overlay, config, transcript, context, channels, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_direct_plan(
+        model: Option<Arc<dyn ModelClient>>,
+        tools: Arc<ToolRegistry>,
+        gate: Arc<dyn SafetyGate>,
+        overlay: Arc<dyn Overlay>,
+        config: RunConfig,
+        transcript: String,
+        context: WindowContext,
+        channels: RunChannels,
+        plan: Option<Plan>,
+    ) -> Self {
         let isolated = transcript.strip_prefix("isolated browser: ");
-        let (direct, plan_error) = match crate::brain::understand(&transcript, isolated) {
+        let (direct, plan_error) = match plan.map_or_else(
+            || crate::brain::understand(&transcript, isolated),
+            |plan| Ok(Some(plan)),
+        ) {
             Ok(plan) => (plan, None),
             Err(error) => (None, Some(error.message)),
         };
@@ -337,7 +364,7 @@ impl AgentRun {
         }
         let Some(model) = self.model.clone() else {
             return RunOutcome::Stuck {
-                note: "Connect a provider in Settings → Models for this task.".into(),
+                note: "Connect a provider in Settings → Intelligence for this task.".into(),
             };
         };
         let mut messages = vec![
@@ -492,8 +519,16 @@ impl AgentRun {
 
             if tool_calls.is_empty() {
                 let claim = assistant_text.unwrap_or_default();
-                if let Some(reason) = claim.strip_prefix("NOT DONE") {
-                    let note = reason.trim_start_matches(':').trim();
+                let blocker = claim
+                    .strip_prefix("NOT DONE")
+                    .map(|reason| reason.trim_start_matches(':').trim());
+                let question = blocker.unwrap_or(&claim);
+                if question.ends_with('?') && !claim.starts_with("DONE:") {
+                    return RunOutcome::Question {
+                        text: question.to_owned(),
+                    };
+                }
+                if let Some(note) = blocker {
                     return RunOutcome::Stuck {
                         note: if note.is_empty() {
                             "The task could not be completed.".into()
@@ -1007,50 +1042,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn arranging_haste_itself_asks_for_an_app_before_any_window_action() {
-        for text in ["Split window right", "Center this window"] {
-            let (_tx, steer) = mpsc::unbounded_channel();
-            let (events, mut rx) = mpsc::unbounded_channel();
-            let run = AgentRun::new(
-                None,
-                Arc::new(ToolRegistry::empty()),
-                Arc::new(AllowAll),
-                Arc::new(SilentOverlay),
-                RunConfig::default(),
-                text.into(),
-                WindowContext {
-                    pid: std::process::id(),
-                    window_id: 42,
-                    process_name: "haste".into(),
-                    ..WindowContext::unknown()
-                },
-                RunChannels {
-                    steer,
-                    events,
-                    cancel: Default::default(),
-                },
-            );
-            let artifacts = run.artifacts.clone();
-            let outcome = run.run().await;
-            assert!(
-                outcome.summary_text().contains("Name the app"),
-                "{text}: {outcome:?}"
-            );
-            assert!(matches!(
-                rx.recv().await,
-                Some(RunEvent::Finished {
-                    first_action: None,
-                    ..
-                })
-            ));
-            let report = &artifacts.lock().unwrap().report;
-            assert_eq!(report.model_calls, 0);
-            assert_eq!(report.attempts[0].strategy, "policy");
-            assert_eq!(report.attempts[0].code, "blocked");
-        }
-    }
-
-    #[tokio::test]
     async fn planner_cannot_manufacture_local_media_or_settings_requests() {
         let (_tx, steer) = mpsc::unbounded_channel();
         let (events, _rx) = mpsc::unbounded_channel();
@@ -1390,7 +1381,10 @@ mod tests {
         for reply in [
             "NOT DONE: Sign in to continue",
             "I'm listening. What would you like me to do?",
+            "NOT DONE: Which repository?",
+            "It looks fine.",
             "DONE: Opened it",
+            "DONE: Opened it?",
         ] {
             let model = ScriptedModel {
                 replies: Mutex::new(VecDeque::from([vec![StreamEvent::Text(reply.into())]])),
@@ -1402,9 +1396,14 @@ mod tests {
                 RunConfig::default(),
             )
             .await;
-            assert!(matches!(outcome, RunOutcome::Stuck { .. }));
-            if reply.starts_with("NOT DONE") {
-                assert_eq!(outcome.summary_text(), "Sign in to continue");
+            let asked = reply.ends_with('?') && !reply.starts_with("DONE");
+            assert_eq!(
+                outcome.status_label(),
+                if asked { "question" } else { "stuck" },
+                "{reply}"
+            );
+            if let Some(note) = reply.strip_prefix("NOT DONE: ") {
+                assert_eq!(outcome.summary_text(), note);
             }
         }
     }

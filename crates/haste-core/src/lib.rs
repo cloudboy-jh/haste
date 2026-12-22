@@ -2,7 +2,7 @@
 //! hotkeys, OS keychain auth (ChatGPT Responses API + OpenRouter PKCE),
 //! CDP/Compi/Cua background loop, safety gate, and persisted history.
 
-mod actions;
+pub mod actions;
 pub mod agent;
 pub mod auth;
 pub mod brain;

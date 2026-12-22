@@ -967,7 +967,18 @@ mod tests {
                 contain_host: false, origin: (0, 0), scale: 1.0,
             });
             s.drag_offset.1 = offset;
-            s.expand(true);
+            let mut rt = runtime(s);
+            // Click the painted wing, not the center of a named control.
+            let [left, top, width, height] = rt.state.drawn.get();
+            let x = left + width * 0.5 + 4.0;
+            let y = if above { top + 6.0 } else { top + height - 6.0 };
+            rt.pointer_move(x, y);
+            rt.frame(0.0);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            let s = &mut rt.state;
+            assert!(s.expanded && s.panel == Panel::Menu);
             s.settle_geometry();
             let [_, y, _, h] = s.drawn.get();
             let top = s.panel_top();

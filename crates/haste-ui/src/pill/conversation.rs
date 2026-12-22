@@ -121,13 +121,16 @@ fn answer_content(body: &str) -> El {
 }
 
 fn discover() -> El {
-    let mut examples = col().w_full().px(10.0).pt(18.0).pb(12.0).child(
-        text(PROMPT)
-            .pl(12.0)
-            .pb(14.0)
-            .font(HEADING)
-            .color(TITLE_INK),
-    );
+    let mut examples = col().w_full().px(10.0).py(10.0)
+        .child(text(PROMPT).pl(12.0).font(HEADING).color(TITLE_INK))
+        .child(
+            text("In a text field, speak to type. Say “Haste” first to ask or run a command.")
+                .px(12.0)
+                .py(4.0)
+                .font(LABEL)
+                .color(PEARL_TEXT)
+                .wrap(),
+        );
     for (key, icon, phrase) in [
         ("example-app", Glyph::Settings, "Open Haste Settings"),
         ("example-browser", Glyph::Browser, "Open GitHub in a new tab"),

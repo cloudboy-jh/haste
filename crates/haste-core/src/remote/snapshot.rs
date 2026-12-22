@@ -126,8 +126,7 @@ fn revalidate(excluded: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Commands must check the actual foreground process, even if it is Haste
-/// or a non-regular app that would not appear in the phone's inventory.
+/// Resolve “this window” against the actual front app, including non-regular apps.
 pub(super) fn foreground_pid(settings: &Settings) -> Result<u32, String> {
     if !workspace::interactive() {
         return Err("Unlock your Mac to access the desktop.".into());

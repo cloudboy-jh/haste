@@ -3,6 +3,7 @@
 
 mod command;
 mod desktop;
+mod dictation;
 mod server;
 mod snapshot;
 
@@ -29,6 +30,8 @@ pub struct Device {
     pub connected: bool,
     pub expanded: bool,
     pub intelligence: bool,
+    pub apps: bool,
+    pub dictation: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +43,8 @@ pub enum Control {
     Confirm(String),
     SetAccess(bool),
     SetIntelligence(bool),
+    SetApps(bool),
+    SetDictation(bool),
     Revoke,
 }
 
@@ -47,6 +52,7 @@ pub enum Control {
 enum Outcome {
     Reply(String),
     Answer(String),
+    Chat { text: String, aloud: bool },
     Discover(Vec<Example>),
     Card(String, Card),
     Verified(String),

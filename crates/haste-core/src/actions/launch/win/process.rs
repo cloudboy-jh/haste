@@ -144,8 +144,10 @@ fn inspect(exe: &str, path: &Path) -> Result<Option<(Presence, Option<HWND>)>> {
             GetWindowThreadProcessId(hwnd, &mut pid);
             if search.pids.contains(&pid) {
                 if search.hwnd.is_some() {
+                    // EnumWindows visits the topmost normal window first.
+                    // Showing an app may use that window; background actions
+                    // still reject Multiple rather than choose a document.
                     search.found = Presence::Multiple;
-                    search.hwnd = None;
                     return 0;
                 }
                 search.found = if IsIconic(hwnd) == 0 {
@@ -163,6 +165,140 @@ fn inspect(exe: &str, path: &Path) -> Result<Option<(Presence, Option<HWND>)>> {
         return Err(Error::new("Could not verify the application's windows."));
     }
     Ok(Some((search.found, search.hwnd)))
+}
+
+pub(in super::super) fn preflight_show(exe: &str, app: &App) -> Result<()> {
+    match inspect(exe, &app.path)? {
+        Some((_, Some(_))) => Ok(()),
+        _ => trust::verify(exe, app).map(drop),
+    }
+}
+
+fn owner(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    pid
+}
+
+fn owns_window(hwnd: HWND, path: &Path, buffer: &mut [u16]) -> bool {
+    let pid = owner(hwnd);
+    pid != 0
+        && image(pid, buffer).is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(path))
+        && owner(hwnd) == pid
+}
+
+pub(in super::super) fn show(
+    exe: &str,
+    app: &App,
+    before_write: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+    };
+    let mut buffer = vec![0u16; 32768];
+    let window = || Ok::<_, Error>(inspect(exe, &app.path)?.and_then(|(_, hwnd)| hwnd));
+    let mut target = window()?;
+    if target.is_none() {
+        // A native launch also lets a single-instance app reopen from the tray.
+        let _image = trust::verify(exe, app)?;
+        target = window()?;
+        if target.is_none() {
+            before_write()?;
+            spawn(&app.path, Mode::Visible)?;
+        }
+    }
+    if let Some(hwnd) = target {
+        before_write()?;
+        if !owns_window(hwnd, &app.path, &mut buffer) {
+            return Err(Error::new("stale: The target window changed."));
+        }
+        if unsafe { IsIconic(hwnd) } != 0 {
+            unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
+        }
+        before_write()?;
+        if !owns_window(hwnd, &app.path, &mut buffer) {
+            return Err(Error::new("stale: The target window changed."));
+        }
+        // Respect Windows' foreground lock. Never attach input queues,
+        // simulate a keystroke, or repeatedly pull focus back.
+        unsafe { SetForegroundWindow(hwnd) };
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        let front = unsafe { GetForegroundWindow() };
+        if !front.is_null()
+            && unsafe { IsWindowVisible(front) } != 0
+            && unsafe { IsIconic(front) } == 0
+            && owns_window(front, &app.path, &mut buffer)
+        {
+            return Ok(format!("Showing {}.", app.display));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(Error::new(format!(
+        "unverified: I couldn't confirm a visible {} window in front.",
+        app.display
+    )))
+}
+
+pub(in super::super) fn running_pid(exe: &str, app: &App) -> Result<u32> {
+    let (_, Some(hwnd)) = inspect(exe, &app.path)?
+        .ok_or_else(|| Error::new(format!("{} is not running.", app.display)))?
+    else {
+        return Err(Error::new(
+            "No application window is available for a normal quit.",
+        ));
+    };
+    let pid = owner(hwnd);
+    if pid == 0
+        || crate::platform::workspace::windows()
+            .iter()
+            .any(|window| window.pid != pid && window.process_name.eq_ignore_ascii_case(exe))
+    {
+        return Err(ambiguous(&app.display));
+    }
+    Ok(pid)
+}
+
+pub(in super::super) fn quit(
+    pid: u32,
+    name: &str,
+    before_write: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    use crate::platform::workspace::{self, WindowCommand};
+    use windows_sys::Win32::Foundation::STILL_ACTIVE;
+    use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return Err(Error::new("Cannot verify the application to quit."));
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let exited = || {
+        let mut status = 0;
+        unsafe {
+            GetExitCodeProcess(process.as_raw_handle(), &mut status) != 0
+                && status != STILL_ACTIVE as u32
+        }
+    };
+    // Ask the application to close normally. A save prompt or an app that
+    // stays in the tray is not a successful quit, and never merits a kill.
+    for window in workspace::windows().into_iter().filter(|w| w.pid == pid) {
+        if exited() {
+            break;
+        }
+        workspace::control_window(pid, window.window_id, WindowCommand::Close, before_write)?;
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        if exited() {
+            return Ok(format!("Quit {}.", name.trim_end_matches(".exe")));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(Error::new(
+        "unverified: The app is still running. Check for a save prompt or tray icon.",
+    ))
 }
 
 fn check_focus(before: HWND, exe: &str) -> Result<()> {

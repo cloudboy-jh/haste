@@ -82,27 +82,7 @@ int main(int argc, char **argv) {
 }
 "#;
 
-const PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key><string>Haste Dev</string>
-  <key>CFBundleDisplayName</key><string>Haste Dev</string>
-  <key>CFBundleIdentifier</key><string>dev.haste.app.dev</string>
-  <key>CFBundleExecutable</key><string>launcher</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleIconName</key><string>AppIcon</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
-  <key>LSUIElement</key><true/>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>NSAccessibilityUsageDescription</key><string>Haste Dev uses Accessibility for local hotkeys, dictation and background app control.</string>
-  <key>NSMicrophoneUsageDescription</key><string>Haste transcribes your voice on this Mac. Audio never leaves the device.</string>
-</dict>
-</plist>
-"#;
+pub(super) const PLIST_PATH: &str = "tools/haste-dev/Info.plist";
 
 fn fnv(parts: &[&[u8]]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -115,25 +95,76 @@ fn fnv(parts: &[&[u8]]) -> u64 {
     hash
 }
 
+// `security find-identity` prints `1) <SHA-1> "Apple Development: Name (ID)"`.
+// Two certificates are ambiguous, so the developer chooses with the env var.
+fn only_development_identity(listing: &str) -> Option<&str> {
+    let mut found = listing
+        .lines()
+        .filter(|line| line.contains("\"Apple Development: "))
+        .filter_map(|line| line.split_whitespace().nth(1));
+    found.next().filter(|_| found.next().is_none())
+}
+
+// The login Keychain checks the executable doing the read, not the launcher.
+// An ad-hoc signature changes on every build, which discards “Always Allow”
+// and prompts again. A development certificate keeps one identity.
+pub(super) fn sign_companion(path: &Path, instance: &str) -> io::Result<()> {
+    if let Some(identity) = std::env::var_os("HASTE_DEV_SIGN_IDENTITY") {
+        return sign(path, instance, &identity);
+    }
+    let listing = Command::new("/usr/bin/security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    let Some(identity) = only_development_identity(&listing) else {
+        eprintln!(
+            "haste-dev: no single Apple Development certificate found; Keychain may ask again after each build"
+        );
+        return Ok(());
+    };
+    if let Err(error) = sign(path, instance, identity.as_ref()) {
+        eprintln!("haste-dev: {error}; Keychain may ask again after this build");
+    }
+    Ok(())
+}
+
+fn sign(path: &Path, instance: &str, identity: &std::ffi::OsStr) -> io::Result<()> {
+    let status = Command::new("/usr/bin/codesign")
+        .args(["--force", "--timestamp=none", "--identifier"])
+        .arg(format!("dev.haste.app.{instance}"))
+        .arg("--sign")
+        .arg(identity)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("could not sign the Haste Dev companion"));
+    }
+    Ok(())
+}
+
 fn bundle_path(layout: &Layout) -> PathBuf {
     layout.root.join("Haste Dev.app")
 }
 
-fn ensure_bundle(layout: &Layout) -> io::Result<PathBuf> {
+pub(super) fn ensure_bundle(layout: &Layout) -> io::Result<PathBuf> {
     let bundle = bundle_path(layout);
-    let icon_src = layout.workspace.join("assets/app-icon/icon.icns");
-    let icon = fs::read(&icon_src).unwrap_or_default();
+    // The watcher outlives builds of the companion. Read its responsible
+    // app's privacy declarations on each launch, not at watcher compile time.
+    let manifest = fs::read(layout.workspace.join(PLIST_PATH))?;
     // Only a launcher/plist change re-signs Haste Dev.app. Haste binary or
     // icon updates must never change the bundle signature: TCC keys the dev
     // Accessibility grant to it, and re-signing would drop the grant.
-    let version = format!("{:016x}", fnv(&[LAUNCHER_C.as_bytes(), PLIST.as_bytes()]));
+    let version = format!("{:016x}", fnv(&[LAUNCHER_C.as_bytes(), &manifest]));
     let version_file = layout.root.join("dev-app.version");
     let launcher = bundle.join("Contents/MacOS/launcher");
     let plist = bundle.join("Contents/Info.plist");
     let icon_dst = bundle.join("Contents/Resources/AppIcon.icns");
-    if launcher.is_file() && plist.is_file() && icon_dst.is_file() {
+    if launcher.is_file() && icon_dst.is_file() && plist.is_file() && fs::read(&plist)? == manifest
+    {
         if !version_file.is_file() {
-            // Adopt an existing bundle without touching its signature.
+            // Adopt only a current bundle; older plists lack required privacy keys.
             fs::write(&version_file, &version)?;
             let _ = fs::remove_file(layout.root.join("dev-app.stamp"));
             return Ok(bundle);
@@ -152,14 +183,17 @@ fn ensure_bundle(layout: &Layout) -> io::Result<PathBuf> {
         .arg(&source)
         .stdin(std::process::Stdio::null())
         .status()
-        .map_err(|e| io::Error::new(e.kind(), format!("could not run clang for Haste Dev.app: {e}")))?;
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("could not run clang for Haste Dev.app: {e}"),
+            )
+        })?;
     if !status.success() {
         return Err(io::Error::other("could not compile Haste Dev.app launcher"));
     }
-    fs::write(&plist, PLIST)?;
-    if !icon.is_empty() {
-        fs::write(&icon_dst, &icon)?;
-    }
+    fs::write(&plist, manifest)?;
+    fs::copy(layout.workspace.join("assets/app-icon/icon.icns"), icon_dst)?;
     let status = Command::new("/usr/bin/codesign")
         .args(["--force", "--deep", "--sign", "-"])
         .arg(&bundle)
@@ -263,7 +297,10 @@ impl BundleApp {
 
     pub(crate) fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         let Some(file) = self.control.as_mut() else {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "app control pipe closed"));
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "app control pipe closed",
+            ));
         };
         file.write_all(bytes)?;
         file.flush()
@@ -346,17 +383,32 @@ pub(crate) fn launch(layout: &Layout, args: &Args, background: bool) -> io::Resu
         .env_remove("HASTE_PREVIEW")
         .env_remove("HASTE_DEV_AUTH_INSTANCE")
         .env_remove("HASTE_DEV_AUTH_DIR");
-    if background {
+    if background || args.settings == Some(false) {
         cmd.arg("-g");
     }
     let mut envs: Vec<(String, String)> = vec![
-        ("HASTE_DATA_DIR".into(), layout.data_dir.display().to_string()),
+        (
+            "HASTE_DATA_DIR".into(),
+            layout.data_dir.display().to_string(),
+        ),
         ("HASTE_INSTANCE".into(), layout.instance.clone()),
         ("HASTE_DEV_RUNNER".into(), "1".into()),
-        ("HASTE_DEV_BIN".into(), layout.staged_exe().display().to_string()),
-        ("HASTE_DEV_WORKSPACE".into(), layout.workspace.display().to_string()),
-        ("HASTE_DEV_LAUNCHER_PID_FILE".into(), pid_file.display().to_string()),
-        ("HASTE_DEV_EXIT_FILE".into(), exit_file.display().to_string()),
+        (
+            "HASTE_DEV_BIN".into(),
+            layout.staged_exe().display().to_string(),
+        ),
+        (
+            "HASTE_DEV_WORKSPACE".into(),
+            layout.workspace.display().to_string(),
+        ),
+        (
+            "HASTE_DEV_LAUNCHER_PID_FILE".into(),
+            pid_file.display().to_string(),
+        ),
+        (
+            "HASTE_DEV_EXIT_FILE".into(),
+            exit_file.display().to_string(),
+        ),
     ];
     if args.preview {
         envs.push(("HASTE_PREVIEW".into(), "1".into()));
@@ -426,4 +478,21 @@ pub(crate) fn launch(layout: &Layout, args: &Args, background: bool) -> io::Resu
         logs,
         finished: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signs_only_with_an_unambiguous_development_certificate() {
+        let one = "  1) AAAA \"Apple Development: Dev (T1)\"\n  2) CCCC \"Developer ID Application: Dev (T1)\"\n     2 valid identities found\n";
+        assert_eq!(only_development_identity(one), Some("AAAA"));
+        let two = format!("{one}  3) BBBB \"Apple Development: Other (T2)\"\n");
+        assert_eq!(only_development_identity(&two), None);
+        assert_eq!(
+            only_development_identity("     0 valid identities found\n"),
+            None
+        );
+    }
 }

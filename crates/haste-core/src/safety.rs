@@ -338,7 +338,23 @@ impl DefaultGate {
                 if !args["window_id"].as_u64().is_some_and(|id| id != 0) {
                     return Err("Choose a specific window");
                 }
-                (app, Action::Routine("Arrange"), false)
+                (app, Action::Routine("Arrange"), true)
+            }
+            // Only local dispatch can bind an explicit desktop command. A
+            // planner's native_action never inherits these permissions.
+            "window_control" => {
+                let app = process.ok_or(NEED_PID)?;
+                if args["op"] != "quit" && !args["window_id"].as_u64().is_some_and(|id| id != 0) {
+                    return Err("Choose a specific window");
+                }
+                let action = match args["op"].as_str() {
+                    Some("move") => Action::Routine("Move"),
+                    Some("minimize") => Action::Routine("Minimize"),
+                    Some("close") => Action::Confirm("Close the window in"),
+                    Some("quit") => Action::Confirm("Quit"),
+                    _ => return Err("Unsupported window command"),
+                };
+                (app, action, true)
             }
             "haste_settings" => ("Haste".into(), Action::Routine("Show settings in"), true),
             "media_control" => {
@@ -386,10 +402,14 @@ impl DefaultGate {
                 ("clipboard".into(), Action::Routine("Replace the"), true)
             }
             "clipboard_read" | "clipboard_write" => return Err("Invalid clipboard request"),
-            "launch_app" => {
+            "launch_app" | "show_app" => {
                 let name = launch_name(args)?;
                 self.check_app(name)?;
-                (name.to_string(), Action::Routine("Open"), false)
+                (
+                    name.to_string(),
+                    Action::Routine("Open"),
+                    tool == "show_app",
+                )
             }
             "run_steps" => {
                 let (app, action) = self.batch(args, pid, process, policy)?;

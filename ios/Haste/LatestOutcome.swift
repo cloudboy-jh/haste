@@ -10,8 +10,14 @@ struct LatestOutcome: View {
     let request: String
     let wide: Bool
     let readingHeight: CGFloat
-    let compose: (String) -> Void
+    let runCommand: (String) -> Void
+    let edit: () -> Void
     let dismiss: () -> Void
+
+    private var isDictation: Bool {
+        if case .dictation = remote.requestTarget { return true }
+        return false
+    }
 
     private var section: RemoteSection? {
         switch remote.card?.type {
@@ -34,8 +40,8 @@ struct LatestOutcome: View {
         }
         switch remote.status {
         case "discover": return "Discover"
-        case "pending": return "Request"
-        case "blocked": return "Blocked"
+        case "pending": return isDictation ? "Dictation" : "Request"
+        case "blocked": return isDictation ? "Dictation blocked" : "Blocked"
         case "unknown": return "Check your Mac"
         case "answer": return request
         default: return ""
@@ -47,7 +53,9 @@ struct LatestOutcome: View {
     }
 
     private var hasDetails: Bool {
-        expandable || !title.isEmpty || remote.card != nil
+        if isDictation { return !title.isEmpty }
+        if remote.card?.type == "browser" { return remote.canOpenBraveTab }
+        return expandable || !title.isEmpty || remote.card != nil
     }
 
     var body: some View {
@@ -66,7 +74,7 @@ struct LatestOutcome: View {
                     }
                     .scrollBounceBehavior(.basedOnSize)
                     .frame(height: min(contentHeight ?? readingHeight, readingHeight))
-                    .transition(reduced ? .identity : .scale(scale: 0.92, anchor: .top).combined(with: .opacity))
+                    .transition(reduced ? .identity : .scale(scale: 0.97, anchor: .top).combined(with: .opacity))
                 }
             }
             .multilineTextAlignment(.leading)
@@ -75,8 +83,15 @@ struct LatestOutcome: View {
             .overlay(RoundedRectangle(cornerRadius: 28).strokeBorder(
                 .linearGradient(colors: [.white.opacity(0.22), .mercury.opacity(0.32), .clear],
                                 startPoint: .topLeading, endPoint: .bottomTrailing)))
-            .animation(reduced ? nil : .smooth(duration: 0.36), value: remote.status)
-            .animation(reduced ? nil : .smooth(duration: 0.28), value: collapsed)
+            .animation(reduced ? nil : .smooth(duration: 0.24), value: remote.status)
+            .animation(reduced ? nil : .smooth(duration: 0.22), value: collapsed)
+            .onChange(of: remote.busy) { _, busy in
+                if busy {
+                    collapsed = false
+                    copied = false
+                    contentHeight = nil
+                }
+            }
         }
         .privacySensitive()
     }
@@ -99,8 +114,8 @@ struct LatestOutcome: View {
             }
             Spacer(minLength: 0)
             if !remote.busy {
-                if remote.status == "blocked" {
-                    Button("Edit", systemImage: "pencil") { compose(request) }
+                if remote.status == "blocked" && !isDictation {
+                    Button("Edit", systemImage: "pencil", action: edit)
                         .frame(minHeight: 44).accessibilityIdentifier("editRequest")
                 }
                 if remote.status == "answer", let result = remote.result {
@@ -143,7 +158,7 @@ struct LatestOutcome: View {
             if let app = targetApp {
                 AppIcon(app: app, size: 38)
             } else if remote.status == "verified" {
-                Image(systemName: remote.card?.type == "browser" ? "plus.rectangle" : "checkmark.circle.fill")
+                Image(systemName: isDictation ? "text.badge.plus" : remote.card?.type == "browser" ? "plus.rectangle" : "checkmark.circle.fill")
                     .foregroundStyle(.mint).accessibilityHidden(true)
             }
             Text(remote.result ?? "").font(.headline).foregroundStyle(Color.porcelain)
@@ -154,7 +169,7 @@ struct LatestOutcome: View {
     @ViewBuilder private var contents: some View {
         if let section {
             if let snapshot = remote.snapshot {
-                InventoryCard(section: section, snapshot: snapshot, wide: wide, compose: compose)
+                InventoryCard(section: section, snapshot: snapshot, wide: wide, runCommand: runCommand)
             } else {
                 Text(remote.snapshotError ?? "Checking Mac…").foregroundStyle(.secondary)
             }
@@ -162,18 +177,21 @@ struct LatestOutcome: View {
             players
         } else if let card = remote.card {
             actions(card)
-        } else if remote.status == "discover" {
-            examples
+        } else if let discover = remote.discover {
+            examples(discover)
         } else if remote.status == "answer", let result = remote.result {
             VStack(alignment: .leading, spacing: 14) {
                 Text(result).font(.body).lineSpacing(4).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("result")
-                reviewButton("Tell me more", symbol: "arrow.turn.down.right", command: "Tell me more", compose: compose)
-                    .buttonStyle(.glass).controlSize(.large).font(.subheadline.weight(.medium))
+                if !remote.webReply {
+                    commandButton("Tell me more", symbol: "arrow.turn.down.right", command: "Tell me more", run: runCommand)
+                        .buttonStyle(.glass).controlSize(.large).font(.subheadline.weight(.medium))
+                }
             }
         } else if !title.isEmpty, let result = remote.result {
             VStack(alignment: .leading, spacing: 6) {
-                Text(request).font(.footnote).foregroundStyle(.secondary).accessibilityIdentifier("request")
+                Text(request).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
+                    .accessibilityIdentifier("request")
                 Text(result).font(.body).accessibilityIdentifier("result")
             }
         }
@@ -191,7 +209,10 @@ struct LatestOutcome: View {
             let layout = wide && !typeSize.isAccessibilitySize ? AnyLayout(HStackLayout(alignment: .top, spacing: 12))
                 : AnyLayout(VStackLayout(spacing: 14))
             layout {
-                ForEach(visible, id: \.self) { player in MediaCard(player: player, compose: compose) }
+                ForEach(visible, id: \.self) { player in
+                    MediaCard(player: player, runCommand: runCommand)
+                        .padding(12).inventoryTile()
+                }
             }
         }
     }
@@ -201,15 +222,19 @@ struct LatestOutcome: View {
             switch card.type {
             case "speakers":
                 let muted = card.muted == true
-                reviewButton(muted ? "Unmute" : "Mute", symbol: muted ? "speaker.wave.2" : "speaker.slash",
-                             command: muted ? "Unmute speakers" : "Mute speakers", compose: compose)
-            case "browser":
-                reviewButton("Another tab", symbol: "plus", command: braveCommand, compose: compose)
-            case "window":
-                if let app = targetApp, !app.frontmost, let snapshot = remote.snapshot, !snapshot.truncated,
-                   let group = snapshot.appGroups.first(where: { $0.id == app.groupID }),
-                   group.instances == 1, group.windows.count == 1, !group.windows[0].minimized {
-                    reviewButton("Restore", symbol: "arrow.uturn.backward", command: "Restore \(app.name)", compose: compose)
+                commandButton(muted ? "Unmute" : "Mute", symbol: muted ? "speaker.wave.2" : "speaker.slash",
+                              command: muted ? "Unmute speakers" : "Mute speakers", run: runCommand)
+            case "browser" where remote.canOpenBraveTab:
+                commandButton("Another tab", symbol: "plus", command: braveCommand, run: runCommand)
+            case "app", "window":
+                if let app = targetApp, let snapshot = remote.snapshot,
+                   let group = snapshot.appGroups.first(where: { $0.id == app.groupID }), group.instances == 1 {
+                    AppActions(group: group, truncated: snapshot.truncated, runCommand: runCommand)
+                } else if remote.apps, !remote.expanded, let name = card.target {
+                    HStack {
+                        commandButton("Show", symbol: "macwindow.on.rectangle", command: "Show \(name)", run: runCommand)
+                        commandButton("Minimize", symbol: "minus.rectangle", command: "Minimize \(name)", run: runCommand)
+                    }
                 }
             default: EmptyView()
             }
@@ -217,10 +242,9 @@ struct LatestOutcome: View {
         .buttonStyle(.glass).controlSize(.large).font(.subheadline.weight(.medium))
     }
 
-    private var examples: some View {
-        // Lazy cells can finish rendering after the next reply clears Discover.
-        let phrases = remote.examples
-        let groups = remote.groups
+    private func examples(_ discover: Discovery) -> some View {
+        let phrases = discover.phrases
+        let groups = discover.groups
         let grouped = groups.count == phrases.count
         let headings = grouped ? groups.reduce(into: [String]()) { if $0.last != $1 { $0.append($1) } } : ["Try asking"]
         let columns = wide && !typeSize.isAccessibilitySize ? 2 : 1
@@ -233,17 +257,18 @@ struct LatestOutcome: View {
                         ForEach(phrases.indices, id: \.self) { index in
                             if !grouped || groups[index] == heading {
                                 let phrase = phrases[index]
-                                Button { compose(phrase) } label: {
+                                Button { runCommand(phrase) } label: {
                                     HStack {
                                         Text(phrase).font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
                                         Spacer(minLength: 2)
-                                        Image(systemName: "arrow.up.left").font(.caption).foregroundStyle(Color.mercury)
+                                        Image(systemName: "arrow.up.right").font(.caption.weight(.semibold)).foregroundStyle(Color.mercury)
                                             .accessibilityHidden(true)
                                     }
-                                    .padding(.horizontal, 12).padding(.vertical, 8).frame(minHeight: 46)
-                                    .background(.white.opacity(0.065), in: .rect(cornerRadius: 14)).contentShape(.rect)
+                                    .padding(.horizontal, 14).padding(.vertical, 10).frame(minHeight: 48)
+                                    .inventoryTile().contentShape(.rect(cornerRadius: 18))
                                 }
-                                .buttonStyle(.plain).accessibilityHint("Review before sending").accessibilityIdentifier("example-\(index)")
+                                .buttonStyle(.plain).accessibilityLabel(phrase)
+                                .accessibilityHint("Run on your Mac").accessibilityIdentifier("example-\(index)")
                             }
                         }
                     }

@@ -133,6 +133,7 @@ impl Answers {
 #[derive(Default)]
 pub(crate) struct PhoneConversation {
     memory: AnswerMemory,
+    chat_until: Option<Instant>,
 }
 
 #[cfg(target_os = "macos")]
@@ -148,10 +149,15 @@ pub(crate) enum PhoneIntent {
 #[cfg(target_os = "macos")]
 impl PhoneConversation {
     pub(crate) fn expires(&self) -> Option<Instant> {
-        self.memory.expires
+        self.chat_until.or(self.memory.expires)
+    }
+
+    pub(crate) fn expire_chat_reply(&mut self) {
+        self.chat_until = Some(Instant::now() + MEMORY);
     }
 
     pub(crate) fn classify(&mut self, text: &str, model: &Provider) -> PhoneIntent {
+        self.chat_until = None;
         let (intent, spoken) = self.memory.classify(text, model);
         match intent {
             Intent::Local(Local::Reply(text)) => PhoneIntent::Reply(text),

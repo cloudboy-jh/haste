@@ -14,7 +14,7 @@ use haste_core::integrations::cua::CuaClient;
 use haste_core::overlay::ConsoleOverlay;
 use haste_core::safety::DefaultGate;
 use haste_core::session::{self, SessionDeps};
-use haste_core::storage::{ActivationBehavior, DevArtifacts, HistoryStore, ProviderKind, Settings};
+use haste_core::storage::{DevArtifacts, HistoryStore, ProviderKind, Settings};
 use haste_core::voice::{self, ensure_model_downloaded, model_status, LocalVoiceEngine};
 use serde_json::json;
 use std::path::PathBuf;
@@ -57,9 +57,9 @@ enum Cmd {
         #[arg(long, default_value = "target/haste-snaps")]
         out: PathBuf,
     },
-    /// Run headless (console overlay + hotkeys + embedded voice + agent loop)
+    /// Run headless. Speak to type in a text field, or address Haste for a command.
     Run {
-        /// Override the primary command or Smart shortcut
+        /// Override the talk shortcut
         #[arg(long)]
         hotkey: Option<String>,
         #[arg(long)]
@@ -77,7 +77,7 @@ enum Cmd {
         #[command(subcommand)]
         action: ModelCmd,
     },
-    /// Interpret quoted commands without a microphone or executing any action
+    /// Interpret quoted transcripts without a microphone or executing any action
     Replay {
         /// One or more quoted transcripts
         #[arg(required_unless_present = "failed", conflicts_with = "failed")]
@@ -199,25 +199,33 @@ fn main() {
     }
 }
 
+fn replay_result(text: &str) -> serde_json::Value {
+    let start = std::time::Instant::now();
+    let mut result = session::replay(text);
+    result["elapsed_us"] = json!(start.elapsed().as_micros());
+    if result["route"] != "dictation" && !text.to_ascii_lowercase().contains("clipboard") {
+        result["transcript"] = json!(text);
+    }
+    result
+}
+
 fn cmd_replay(json_out: bool, text: Vec<String>, failed: bool) -> Result<()> {
     let mut results = Vec::new();
     let mut interpret = |text: &str, previous: Option<(&str, &str)>| {
-        let start = std::time::Instant::now();
-        let mut result = session::replay(text);
-        result["elapsed_us"] = json!(start.elapsed().as_micros());
+        let mut result = replay_result(text);
         if let Some((id, status)) = previous {
             result["id"] = json!(id);
             result["previous_status"] = json!(status);
-        }
-        if !text.to_ascii_lowercase().contains("clipboard") {
-            result["transcript"] = json!(text);
         }
         if json_out {
             results.push(result);
         } else {
             let detail = result.get("actions").or_else(|| result.get("names"));
-            let label = result["transcript"].as_str().unwrap_or("Clipboard action");
             let route = result["route"].as_str().unwrap();
+            let label = result["transcript"].as_str().unwrap_or(match route {
+                "dictation" => "Dictation",
+                _ => "Clipboard action",
+            });
             let reason = result["reason"].as_str().unwrap_or("");
             let detail = detail.map(|v| v.to_string()).unwrap_or_default();
             println!(
@@ -252,6 +260,14 @@ fn cmd_replay(json_out: bool, text: Vec<String>, failed: bool) -> Result<()> {
         println!("Replayed local History. No actions ran.");
     }
     Ok(())
+}
+
+#[test]
+fn replay_keeps_dictated_commands_private() {
+    let result = replay_result("Dictate open Spotify");
+    assert_eq!(result["route"], "dictation");
+    assert!(!result.to_string().contains("Spotify"));
+    assert_eq!(replay_result("open Spotify")["transcript"], "open Spotify");
 }
 
 fn cmd_snap(json_out: bool, out: PathBuf) -> Result<()> {
@@ -483,9 +499,6 @@ async fn cmd_run(
             json!({
                 "event": "started",
                 "talk": settings.talk_hotkey,
-                "activation_behavior": settings.activation_behavior,
-                "command": settings.command_hotkey(),
-                "dictation": settings.dictation_hotkey,
                 "kill": settings.kill_hotkey,
                 "model": model_id,
                 "tools": tools.specs().len(),
@@ -495,18 +508,12 @@ async fn cmd_run(
     } else {
         let gesture = if settings.tap_to_talk { "tap" } else { "hold" };
         println!(
-            "haste: {gesture} {} for commands, {} to dictate (kill: {}), model {model_id}, {} tools",
-            shortcut_label(settings.command_hotkey()),
-            shortcut_label(&settings.dictation_hotkey),
+            "haste: {gesture} {} for commands or questions (kill: {}), model {model_id}, {} tools",
+            shortcut_label(&settings.talk_hotkey),
             shortcut_label(&settings.kill_hotkey),
             tools.specs().len()
         );
-        if settings.activation_behavior == ActivationBehavior::Smart {
-            println!(
-                "haste: {gesture} {} for Smart routing",
-                shortcut_label(&settings.talk_hotkey)
-            );
-        }
+        println!("haste: speak in a text field to type. Say “Haste, open Spotify” for a command there.");
         println!("haste: Haste Voice (NVIDIA Parakeet, on device); Ctrl+C to quit");
     }
 
@@ -519,6 +526,7 @@ async fn cmd_run(
         settings: Arc::new(RwLock::new(settings)),
         artifacts,
         history,
+        dictations: Arc::new(HistoryStore::dictations()),
     };
     let result = session::run(deps, rx, None).await;
     drop(hotkeys);

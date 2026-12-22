@@ -14,13 +14,29 @@ mod shell;
 mod win;
 #[cfg(target_os = "macos")]
 pub(crate) use mac::{
-    arrange, arrange_checked, command_press, display_for, interactive, move_window, pointer_display,
-    voice_press,
+    arrange, arrange_checked, command_press, control_window, display_for, interactive, move_checked,
+    move_window, pointer_display, voice_press, windows_for_pid,
 };
 #[cfg(windows)]
 pub(crate) use shell::{command_press, interactive, voice_press};
 #[cfg(windows)]
-pub(crate) use win::{arrange, display_for, move_window};
+pub(crate) use win::{arrange, control_window, display_for, move_window};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowCommand {
+    Minimize,
+    Close,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn control_window(
+    _: u32,
+    _: u64,
+    _: WindowCommand,
+    _: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    Err(Error::new("unsupported: window control requires macOS or Windows."))
+}
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn arrange(
@@ -80,12 +96,21 @@ pub(crate) fn window_snapshot(
     #[cfg(windows)]
     return win::windows(only, displays);
     #[cfg(target_os = "macos")]
-    return mac::windows(only, displays);
+    return mac::windows(only, displays, None);
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (only, displays);
         Vec::new()
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn command_snapshot(
+    pid: u32,
+    only: Option<(u32, u64)>,
+    displays: Option<&mut Vec<Display>>,
+) -> Vec<Window> {
+    mac::windows(only, displays, Some(pid))
 }
 
 #[cfg(any(target_os = "macos", test))]

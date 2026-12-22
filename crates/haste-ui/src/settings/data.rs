@@ -11,6 +11,7 @@ pub(super) enum Erase {
     Suggestions,
     Vocabulary,
     History,
+    Dictations,
 }
 
 impl Erase {
@@ -43,6 +44,10 @@ impl Erase {
                     }
                     Self::History => {
                         s.emit(UiAction::ClearHistory);
+                        return;
+                    }
+                    Self::Dictations => {
+                        s.emit(UiAction::ClearDictations);
                         return;
                     }
                 };
@@ -92,6 +97,10 @@ pub(super) fn export_history(s: &mut SettingsState) {
     s.notice = Some(export_json("history", &s.history));
 }
 
+pub(super) fn export_dictated(s: &mut SettingsState) {
+    s.notice = Some(export_json("dictation", &s.dictated));
+}
+
 fn export_stats(s: &mut SettingsState) {
     s.notice = Some(match events::export() {
         Ok(json) => export("statistics", |out| out.write_all(json.as_bytes())),
@@ -118,7 +127,6 @@ fn diagnostics_json(
         "speech_device": cfg.speech_device,
         "avoid_bluetooth": cfg.avoid_bluetooth,
         "custom_mic": cfg.microphone.is_some(),
-        "activation_behavior": cfg.activation_behavior,
         "dictation_mode": cfg.dictation_mode,
         "shortcut_error": shortcut_error,
         "sound_enabled": cfg.sound.enabled,
@@ -310,14 +318,23 @@ pub(super) fn privacy(s: &SettingsState, p: Paint) -> El {
             cfg.statistics, |cfg| cfg.statistics ^= true),
         p.switch(&BOOK, "Learn from successful tasks", "Suggest repeated commands as skills. With statistics on, prefer strategies that worked before.",
             cfg.learning, |cfg| cfg.learning ^= true),
-        p.item(&HISTORY, "Retention in days", "Applies to statistics and suggestions, not task history or saved skills.", retention),
+        p.item(&HISTORY, "Retention in days", "Applies to statistics and suggestions, not history or saved skills.", retention),
         p.item(&CHART, "Statistics", "Includes strategy records.", stats_actions(s,p)),
         p.item(&BOOK, "Skill suggestions", "Saved skills stay in your library.", Erase::Suggestions.button(s,p,"Clear suggestions")),
-        p.item(&HISTORY, "Task history", "Includes task text and artifact details. Clearing also forgets the last dictation.",
-            row().gap(8.0).flex_wrap().child(p.button("Review", |s| s.navigate(Tab::History)))
+        p.item(&HISTORY, "Task history", "Includes task text and artifact details.",
+            row().gap(8.0).flex_wrap().child(p.button("Review", |s| s.open_history(false)))
                 .child(Erase::History.button(s,p,"Clear history"))),
+        p.item(&HISTORY, "Dictation history", "Your last 500 dictations, kept only on this device. Clearing also forgets the last dictation.",
+            row().gap(8.0).flex_wrap().child(p.button("Review", |s| s.open_history(true)))
+                .child(Erase::Dictations.button(s,p,"Clear dictation"))),
         p.item(&MIC, "Personal vocabulary", "Manage, export or remove saved terms and corrections.",
-            p.button("Manage", |s| s.navigate(Tab::Dictation))),
+            rune_kit::Button::new("Manage")
+                .variant(rune_kit::ButtonVariant::Neutral)
+                .on_press(|s: &mut SettingsState, tx: &mut Tx| {
+                    s.navigate(Tab::Voice);
+                    tx.scroll_into_view("vocabulary");
+                })
+                .build(p.k)),
     ]))
 }
 
@@ -508,7 +525,7 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
             .gap(8.0)
             .child(p.caption(&status).grow(1.0).min_w(0.0))
             .child(refresh)
-            .child(p.button("Privacy & Safety", |s| s.navigate(Tab::Safety))),
+            .child(p.button("Privacy", |s| s.navigate(Tab::Privacy))),
     );
     if s.system.loading && s.system.profile.is_none() {
         return page
@@ -518,7 +535,7 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
     match &s.system.profile {
         Some(Ok(profile)) if profile.tasks == 0 && profile.dictations == 0 => {
             page = page
-                .child(p.caption("No activity recorded. With usage statistics enabled, dictate into a text field or give Haste a command to start tracking activity."))
+                .child(p.caption("No activity recorded. With usage statistics enabled, try a command or say “hello” in a text field."))
                 .child(stats_actions(s, p));
         }
         Some(Ok(profile)) => {

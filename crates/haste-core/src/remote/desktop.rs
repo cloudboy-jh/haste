@@ -1,7 +1,8 @@
 //! The Mac owns interpretation. A phone gets its own short answer memory, never
 //! the Mac microphone's armed reply, dictation target, or previous questions.
+use super::command::BraveTabs;
 use super::{command, Card, Example, ModelClient, Outcome, SessionCommand, Settings, TaskInfo};
-use crate::integrations::browser;
+use crate::integrations::extension;
 use crate::platform::workspace;
 use crate::session::{PhoneConversation, PhoneIntent, RemoteTask};
 use std::sync::{Arc, RwLock};
@@ -19,6 +20,10 @@ pub(super) struct Desktop {
 pub(super) struct Access {
     pub expanded: bool,
     pub intelligence: bool,
+    pub apps: bool,
+    pub dictation: bool,
+    // None for clients that don't subscribe. Never an authorization to write.
+    pub brave_tabs: Option<bool>,
 }
 
 impl Desktop {
@@ -32,9 +37,13 @@ impl Desktop {
         if text.trim().is_empty() {
             return Outcome::Blocked("Say something or type a request.".into());
         }
+        // Older clients can send the literal prefix without preparing a field.
+        if crate::session::dictated(&text).is_some() {
+            return Outcome::Blocked("Start dictation again with the latest iPhone app and a text field selected on your Mac.".into());
+        }
         match conversation.classify(&text, &self.model) {
             PhoneIntent::Reply(message) => Outcome::Reply(message),
-            PhoneIntent::Discover => self.discover(access),
+            PhoneIntent::Discover => self.discover(access).await,
             PhoneIntent::Status if access.expanded => self.task_status(),
             PhoneIntent::Status => controls_disabled(),
             PhoneIntent::Question(_) if !access.intelligence => intelligence_disabled(),
@@ -47,21 +56,53 @@ impl Desktop {
             PhoneIntent::Command(command) => {
                 // Recognize restricted controls even when unavailable: never ask a
                 // planner to reinterpret a refused control or retry a failed write.
-                if let Some(request) = command::parse(&command) {
-                    if !request.allowed(access.expanded) {
-                        return controls_disabled();
+                // “Show the response” is a chat read, not an app named “the response”.
+                let chat = crate::session::chat::parse(&command);
+                if let Some(request) = chat.is_none().then(|| command::parse(&command)).flatten() {
+                    if !request.allowed(access) {
+                        return if matches!(request, command::Request::App { .. }) {
+                            Outcome::Blocked(
+                                "Enable App control in Haste → Settings → iPhone on your Mac.".into(),
+                            )
+                        } else {
+                            controls_disabled()
+                        };
                     }
                     return command::execute(request).await;
                 }
                 if !access.intelligence {
                     return intelligence_disabled();
                 }
-                self.submit(command, approval).await
+                let reading = chat.and_then(|c| c.reading());
+                match (reading, self.submit(command, approval).await) {
+                    (Some(aloud), Outcome::Verified(text)) => {
+                        conversation.expire_chat_reply();
+                        Outcome::Chat { text, aloud }
+                    }
+                    (_, outcome) => outcome,
+                }
             }
         }
     }
 
-    fn discover(&self, access: Access) -> Outcome {
+    pub(super) async fn brave_tabs(&self) -> BraveTabs {
+        let allowed = || command::brave_policy(&self.settings.read().unwrap());
+        if let Err(status) = allowed() {
+            return status;
+        }
+        if !workspace::interactive() {
+            return BraveTabs::Locked;
+        }
+        // Only the authenticated extension can create an inactive tab. Native
+        // Automation and a debugging connection are not substitutes.
+        match extension::status("brave").await {
+            "connected" => allowed().err().unwrap_or(BraveTabs::Ready),
+            "not paired" => BraveTabs::NotPaired,
+            _ => BraveTabs::Offline,
+        }
+    }
+
+    async fn discover(&self, access: Access) -> Outcome {
         let mut examples = Vec::new();
         let mut add = |group, phrase| examples.push(Example { group, phrase });
         add("Voice", "Can you hear me?");
@@ -74,15 +115,18 @@ impl Desktop {
             add("Sound", "Mute speakers");
         }
         let can_answer = access.intelligence && self.model.read().unwrap().is_some();
-        let settings = self.settings.read().unwrap();
-        if browser::check_access("brave", &settings).is_ok() {
+        let tabs = match access.brave_tabs {
+            Some(ready) => ready,
+            None => self.brave_tabs().await == BraveTabs::Ready,
+        };
+        if tabs {
             add("Browser", "Open one new tab in Brave");
         }
         if can_answer {
             add("Questions", "What is a mutex?");
         }
-        if access.intelligence && !settings.is_excluded("Safari") {
-            add("With Mac approval", "Open Safari");
+        if access.apps && !self.settings.read().unwrap().is_excluded("Safari") {
+            add("Apps", "Open Safari");
         }
         Outcome::Discover(examples)
     }
@@ -147,9 +191,9 @@ impl Desktop {
 }
 
 fn controls_disabled() -> Outcome {
-    Outcome::Blocked("Enable Remote controls in Settings → Devices on the Mac.".into())
+    Outcome::Blocked("Enable Remote controls in Haste → Settings → iPhone on your Mac.".into())
 }
 
 fn intelligence_disabled() -> Outcome {
-    Outcome::Blocked("Enable Desktop intelligence in Settings → Devices on the Mac.".into())
+    Outcome::Blocked("Enable Desktop intelligence in Haste → Settings → iPhone on your Mac.".into())
 }
