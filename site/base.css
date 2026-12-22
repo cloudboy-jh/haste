@@ -27,6 +27,7 @@ svg { width: 1.25em; height: 1.25em; fill: none; stroke: currentColor; stroke-wi
 .brand, .btn, .text-link, .label { display: inline-flex; align-items: center; gap: 10px }
 .brand { font-size: 27px; letter-spacing: -.065em; font-weight: 620; line-height: 1 }
 .brand img { object-fit: contain }
+.brand .wordmark { width: clamp(78px, 23vw, 115px); height: auto }
 .btn {
   justify-content: center;
   background: #ffffff09;

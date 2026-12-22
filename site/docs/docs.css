@@ -65,6 +65,11 @@ main button:hover { color: white; border-color: #ffffff50 }
   .top { gap: 14px }
   .brand { font-size: 22px; gap: 6px }
   .brand img { width: 35px }
+  @media (max-width: 350px) {
+    .top { gap: 9px }
+    .home { padding-left: 9px }
+    .compact { padding-inline: 11px }
+  }
   .home { padding-left: 14px }
   .repo, label kbd { display: none }
   aside { z-index: 2; background: var(--bg); padding: 12px 0; border-bottom: 1px solid var(--line) }
