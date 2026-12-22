@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#050507">
+  <meta name="description" content="Haste is a voice companion for developers on macOS and Windows. Dictate locally, control apps and run background tasks without leaving your editor.">
+  <title>Haste — Voice control for developers</title>
+  <link rel="icon" href="assets/icon.png">
+  <link rel="preload" as="font" href="assets/Geist.ttf" type="font/ttf" crossorigin>
+  <link rel="stylesheet" href="base.css">
+  <link rel="stylesheet" href="home.css">
+  <script src="home.js" defer></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></symbol>
+    <symbol id="apple" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M17.1 1c.1 1.3-.5 2.6-1.3 3.6-.9 1-2.3 1.9-3.7 1.8-.2-1.3.5-2.8 1.3-3.6.9-1.1 2.4-1.8 3.7-1.8Zm3.6 7.4c-3.8 2.4-3.2 7.1.6 8.6-.4 1.2-1 2.4-1.8 3.5-1.1 1.5-2 2.5-3.5 2.5-1.4 0-2.1-1-3.9-1s-2.6 1-3.9 1c-1.4 0-2.4-1.2-3.5-2.7C1.4 15.6 1.5 9.4 5.5 7.1 8 5.7 10.2 7.3 12 7.3c1.6 0 5.5-2.8 8.7 1.1Z"/></symbol>
+    <symbol id="windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M2 2h9.3v9.3H2zm10.7 0H22v9.3h-9.3zM2 12.7h9.3V22H2zm10.7 0H22V22h-9.3z"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M7 4.8a.8.8 0 0 1 1.2-.7L20 11.3q.8.7 0 1.4L8.2 20a.8.8 0 0 1-1.2-.7Z"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+  </svg>
+  <header class="wrap masthead">
+    <a class="brand" href="index.html"><img src="assets/hare.webp" alt="" width="44" height="30">Haste</a>
+    <nav id="nav" aria-label="Main">
+      <a href="#demo">Demo</a><a href="#remote">iPhone</a><a href="#privacy">Privacy</a><a href="docs/index.html">Docs</a>
+    </nav>
+    <div class="tools">
+      <a class="github" href="https://github.com/cloudboy-jh/haste" aria-label="Haste on GitHub"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M12 .7a11.6 11.6 0 0 0-3.67 22.61c.58.11.79-.25.79-.56v-2.16c-3.24.7-3.92-1.37-3.92-1.37-.53-1.35-1.3-1.71-1.3-1.71-1.05-.72.08-.71.08-.71 1.17.08 1.78 1.2 1.78 1.2 1.04 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.74-1.55-2.58-.29-5.29-1.29-5.29-5.74 0-1.27.45-2.31 1.2-3.12-.12-.29-.52-1.47.11-3.07 0 0 .98-.32 3.2 1.19a11.1 11.1 0 0 1 5.82 0c2.22-1.51 3.2-1.19 3.2-1.19.63 1.6.23 2.78.11 3.07.75.81 1.2 1.85 1.2 3.12 0 4.46-2.72 5.44-5.31 5.73.42.36.79 1.07.79 2.16v3.19c0 .31.21.68.8.56A11.6 11.6 0 0 0 12 .7Z"/></svg></a>
+      <a class="btn compact" href="#download">Download <svg><use href="#down"/></svg></a>
+      <button class="menu" aria-expanded="false" aria-controls="nav" aria-label="Navigation"><svg viewBox="0 0 24 24"><path d="M2 8h20M2 16h20"/></svg></button>
+    </div>
+  </header>
+  <main>
+    <section class="hero" aria-labelledby="title">
+      <div class="wrap hero-inner">
+        <div class="copy">
+          <div class="label"><span class="signal" aria-hidden="true"></span>Voice control for developers</div>
+          <h1 id="title">Keep coding.<br><span class="foil">Just speak.</span></h1>
+          <p>Dictate text, control apps, and run tasks in the background without leaving your editor.</p>
+          <div class="actions">
+            <a class="btn primary" href="#download"><svg><use href="#down"/></svg>Download Haste</a>
+            <a class="btn" href="#demo"><svg class="play"><use href="#play"/></svg>Try the demo</a>
+          </div>
+          <div class="platforms"><svg><use href="#apple"/></svg>macOS <span></span><svg><use href="#windows"/></svg>Windows</div>
+        </div>
+        <div class="scene">
+          <div class="sky"></div>
+          <div class="leap"><img src="assets/hare.webp" alt="" width="1224" height="846" fetchpriority="high"></div>
+          <a class="pill" href="#demo" aria-label="Try the Mercury voice pill demo"><img src="assets/icon.png" alt=""><span class="matrix"></span></a>
+        </div>
+        <div class="hero-bottom">
+          <a href="#demo"><svg viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></svg>Scroll to explore</a>
+          <button class="motion" aria-label="Pause motion" title="Pause motion"><svg class="pause" viewBox="0 0 24 24"><path d="M9 6v12m6-12v12"/></svg><svg class="play"><use href="#play"/></svg></button>
+        </div>
+      </div>
+    </section>
+    <section class="wrap demo section" id="demo" aria-labelledby="demo-title">
+      <div class="label">Interactive demo</div>
+      <h2 id="demo-title">One shortcut. <span class="foil">No switching.</span></h2>
+      <p>Hold Left Option on Mac or Left Alt on Windows, speak, then release. <br>Try a sample below. No microphone needed.</p>
+      <div class="samples" role="group" aria-label="Play a sample voice command">
+        <button data-sample="tab" aria-pressed="true">Background tab</button>
+        <button data-sample="dictate" aria-pressed="false">Dictation</button>
+        <button data-sample="music" aria-pressed="false">Playback</button>
+        <button data-sample="split" aria-pressed="false">Window layout</button>
+      </div>
+      <div class="desktop" data-mode="tab">
+        <div class="utterance"><span class="matrix"></span><span id="phrase">“Haste, open one new tab in Brave.”</span><button aria-label="Replay command" title="Replay command"><svg viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8 8 0 1 1 1 7"/></svg></button></div>
+        <div class="workspace" aria-hidden="true">
+          <div class="window editor">
+            <div class="bar"><i></i>main.rs</div>
+            <pre><em>use</em> axum::{routing::get, Router};
+
+<small>#[tokio::main]</small>
+<em>async fn</em> <b>main</b>() {
+    <em>let</em> app = Router::new()
+        .route(<q>/</q>, get(index));
+
+    <em>let</em> addr = <q>127.0.0.1:3000</q>;
+    <span class="typed">serve(addr, app).await;</span>
+}</pre>
+            <div class="commit"><span>Commit message</span><strong>Add a local development server</strong></div>
+            <div class="status">⑂ main <span>Rust</span></div>
+          </div>
+          <div class="window browser">
+            <div class="bar"><i></i><span>Localhost</span><span class="new-tab">New Tab</span>+</div>
+            <div class="url">localhost:3000</div>
+            <div class="preview"><img src="assets/hare.webp" alt="">Hello, world.</div>
+          </div>
+          <div class="track"><div class="album"></div><div>Night Drive<small>Spotify</small></div><svg class="pause" viewBox="0 0 24 24"><path d="M9 6v12m6-12v12"/></svg><svg class="play"><use href="#play"/></svg></div>
+        </div>
+      </div>
+      <p id="result" aria-live="polite">Haste Tabs opens a new tab. Your current tab stays selected.</p>
+      <a class="text-link" href="docs/index.html#commands">Explore voice commands <svg><use href="#arrow"/></svg></a>
+    </section>
+    <section class="wrap section remote" id="remote" aria-labelledby="remote-title">
+      <div class="devices" role="img" aria-label="Haste Remote sends ‘Haste, split Calendar left’ to a Mac, placing Calendar beside the editor."></div>
+      <div>
+        <div class="label">Haste Remote <span>In development</span></div>
+        <h2 id="remote-title">Your Mac,<br><span class="foil">from your iPhone.</span></h2>
+        <p>Arrange windows, control music, or dictate into a Mac app from across the room. Your iPhone transcribes your voice. Your Mac decides what’s allowed.</p>
+        <a class="text-link" href="docs/index.html#iphone">Pair with Haste Dev <svg><use href="#arrow"/></svg></a>
+      </div>
+    </section>
+    <section class="wrap section privacy" id="privacy" aria-labelledby="privacy-title">
+      <div class="label">Privacy</div>
+      <h2 id="privacy-title">Your voice <span class="foil">stays yours.</span></h2>
+      <div class="boundaries">
+        <div><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg><h3>On your device</h3><p>Parakeet turns speech into text locally. Your audio never leaves the device you speak into. Dictation and built-in commands need no account.</p></div>
+        <div><svg viewBox="0 0 24 24"><path d="M2 7h5m4 0h11M2 17h11m4 0h5"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg><h3>AI when you choose</h3><p>Connect ChatGPT or OpenRouter for questions and agent tasks. Tasks can share your transcript, window context, screenshots, and tool results with your provider.</p></div>
+      </div>
+      <a class="text-link" href="docs/index.html#permissions">Review permissions <svg><use href="#arrow"/></svg></a>
+    </section>
+    <section class="section download" id="download" aria-labelledby="download-title">
+      <div class="wrap">
+        <img loading="lazy" src="assets/hare.webp" width="110" height="76" alt="">
+        <h2 id="download-title">Download <span class="foil">Haste.</span></h2>
+        <p>Desktop v0.1.0 · Download the speech model during setup.</p>
+        <div class="actions">
+          <a class="btn primary" href="https://github.com/cloudboy-jh/haste/releases/download/v0.1.0/haste-v0.1.0-macos-arm64.zip"><svg><use href="#apple"/></svg>macOS <small>Apple silicon</small></a>
+          <a class="btn primary" href="https://github.com/cloudboy-jh/haste/releases/download/v0.1.0/haste-v0.1.0-windows-x86_64.zip"><svg><use href="#windows"/></svg>Windows <small>x64</small></a>
+        </div>
+        <p class="note">The Mac build is ad-hoc signed, not notarized. <a href="docs/index.html#install">Setup guide</a></p>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap"><a class="brand" href="index.html"><img src="assets/hare.webp" width="44" height="30" alt="">Haste</a><a href="docs/index.html">Docs</a><a href="https://github.com/cloudboy-jh/haste/releases">Releases</a><a href="https://github.com/cloudboy-jh/haste">GitHub ↗</a></footer>
+</body>
+</html>
