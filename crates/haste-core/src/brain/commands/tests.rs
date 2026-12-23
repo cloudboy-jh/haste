@@ -88,10 +88,23 @@ fn explicit_playback_does_not_turn_into_app_launch_or_mic_controls() {
         ("media_control", json!({"op":"pause", "player":"spotify"}))
     );
     assert_eq!(command("Resume Apple Music").1["player"], "apple music");
+    for (text, op) in [
+        ("Spotify pause.", "pause"),
+        ("Spotify play", "play"),
+        ("spotify next", "next"),
+    ] {
+        assert_eq!(
+            command(text),
+            ("media_control", json!({"op":op, "player":"spotify"}))
+        );
+    }
     assert_eq!(command("Skip track on Spotify").1["op"], "next");
     assert_eq!(
         command("Next track in Apple Music"),
-        ("media_control", json!({"op":"next", "player":"apple music"}))
+        (
+            "media_control",
+            json!({"op":"next", "player":"apple music"})
+        )
     );
     assert_eq!(command("Previous track").1["op"], "previous");
     for (text, volume) in [

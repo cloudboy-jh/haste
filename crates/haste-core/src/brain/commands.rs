@@ -37,6 +37,15 @@ pub(crate) enum Media {
     Quieter,
 }
 
+/// Read-only facts Haste can state without a planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Report {
+    Apps,
+    Displays,
+    Playing,
+}
+
 #[derive(Debug)]
 pub(crate) enum Command {
     Arrange {
@@ -46,6 +55,7 @@ pub(crate) enum Command {
     },
     Playback(Media, Option<String>),
     Settings(SettingsPage),
+    Report(Report),
 }
 
 impl Command {
@@ -68,6 +78,7 @@ impl Command {
             Self::Playback(action, Some(player)) => format!("{action:?}: {player}"),
             Self::Playback(action, None) => format!("Audio: {action:?}"),
             Self::Settings(page) => format!("Haste Settings: {page:?}"),
+            Self::Report(report) => format!("Check: {report:?}"),
         }
     }
 
@@ -85,6 +96,7 @@ impl Command {
                 ("media_control", json!({"op":action, "player":player}))
             }
             Self::Settings(page) => ("haste_settings", json!({"page":page})),
+            Self::Report(report) => ("desktop_report", json!({"about":report})),
         }
     }
 }
@@ -106,7 +118,54 @@ pub(super) fn settings_page(name: &str) -> Option<SettingsPage> {
     }
 }
 
+/// Match the whole request. "List apps and mute speakers" is not a report.
+pub(crate) fn report(text: &str) -> Option<Report> {
+    let text = text.replace(['\'', '’'], "");
+    if let Some(mut rest) = ["list ", "show me ", "show "]
+        .iter()
+        .find_map(|verb| text.strip_prefix(verb))
+    {
+        while let Some(noun) = ["all ", "my ", "the ", "running ", "open "]
+            .iter()
+            .find_map(|filler| rest.strip_prefix(filler))
+        {
+            rest = noun;
+        }
+        return match rest {
+            "apps" | "applications" => Some(Report::Apps),
+            "displays" | "monitors" => Some(Report::Displays),
+            _ => None,
+        };
+    }
+    match text.as_str() {
+        "whats running"
+        | "what is running"
+        | "what apps are running"
+        | "which apps are running"
+        | "what applications are running"
+        | "what apps are open"
+        | "which apps are open" => Some(Report::Apps),
+        "how many displays"
+        | "how many displays are connected"
+        | "how many monitors"
+        | "how many monitors are connected" => Some(Report::Displays),
+        "whats playing"
+        | "what is playing"
+        | "now playing"
+        | "what song is playing"
+        | "what song is this"
+            if cfg!(target_os = "macos") =>
+        {
+            Some(Report::Playing)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn parse(text: &str) -> Option<Command> {
+    if let Some(report) = report(text) {
+        return Some(Command::Report(report));
+    }
     if let Some(name) = launch_target(text) {
         return settings_page(name).map(Command::Settings);
     }
@@ -115,6 +174,17 @@ pub(super) fn parse(text: &str) -> Option<Command> {
 
 fn playback(text: &str) -> Option<Command> {
     use Media::*;
+    // People also name the player first: "Spotify pause".
+    if let Some((player, verb)) = text.rsplit_once(' ') {
+        if matches!(player, "spotify" | "apple music" | "itunes")
+            && matches!(
+                verb,
+                "play" | "resume" | "pause" | "next" | "skip" | "previous"
+            )
+        {
+            return playback(&format!("{verb} {player}"));
+        }
+    }
     let action = match text {
         "mute" | "mute sound" | "mute audio" | "mute volume" | "mute speakers" => Mute,
         "unmute" | "unmute sound" | "unmute audio" | "unmute volume" | "unmute speakers" => Unmute,

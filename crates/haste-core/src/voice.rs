@@ -112,6 +112,8 @@ struct ActiveCapture {
     stop: std_mpsc::Sender<()>,
     cancel: CancelToken,
     done: oneshot::Receiver<Result<StopOutcome>>,
+    #[cfg(target_os = "macos")]
+    duck: Option<crate::actions::Duck>,
 }
 
 impl ActiveCapture {
@@ -137,9 +139,21 @@ impl ActiveCapture {
             })
             .map_err(|e| Error::new(format!("could not spawn STT worker: {e}")))?;
 
-        let mut capture = Self { stop, cancel, done };
+        let mut capture = Self {
+            stop,
+            cancel,
+            done,
+            #[cfg(target_os = "macos")]
+            duck: None,
+        };
         match tokio::time::timeout(START_TIMEOUT, started).await {
-            Ok(Ok(())) => Ok(capture),
+            Ok(Ok(())) => {
+                #[cfg(target_os = "macos")]
+                {
+                    capture.duck = crate::actions::Duck::begin();
+                }
+                Ok(capture)
+            }
             Ok(Err(_)) => {
                 // The session or microphone failed before it signalled readiness.
                 capture.result().await?;
@@ -212,7 +226,8 @@ impl LocalVoiceEngine {
         if active.is_some() {
             return Ok(());
         }
-        let (decoder, avoid_bluetooth, isolate) = self.model.prepare(self.model_path.clone()).await?;
+        let (decoder, avoid_bluetooth, isolate) =
+            self.model.prepare(self.model_path.clone()).await?;
         *active = Some(
             ActiveCapture::begin(updates, move |mut recorder| {
                 recorder.isolate = isolate;
@@ -249,6 +264,10 @@ impl VoiceEngine for LocalVoiceEngine {
             let Some(mut cap) = active.take() else {
                 return Ok(StopOutcome::NoSpeech);
             };
+            #[cfg(target_os = "macos")]
+            {
+                cap.duck = None;
+            }
             let _ = cap.stop.send(());
             cap.result().await
         })
@@ -258,6 +277,10 @@ impl VoiceEngine for LocalVoiceEngine {
         Box::pin(async move {
             let mut active = self.active.lock().await;
             if let Some(mut cap) = active.take() {
+                #[cfg(target_os = "macos")]
+                {
+                    cap.duck = None;
+                }
                 cap.cancel.cancel();
                 let _ = cap.stop.send(());
                 cap.result().await?;

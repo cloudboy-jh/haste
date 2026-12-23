@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#050507">
+  <meta name="description" content="Install Haste, set up local voice recognition, learn voice commands, pair a browser, and choose what Haste can access.">
+  <title>Haste Docs — Start here</title>
+  <link rel="icon" href="../assets/icon.png">
+  <link rel="stylesheet" href="../base.css">
+  <link rel="stylesheet" href="docs.css">
+  <script src="docs.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="wrap top">
+      <a class="brand" href="../index.html"><img src="../assets/hare.webp" alt="" width="44" height="30"><img class="wordmark" src="../assets/wordmark.png" alt="Haste" width="660" height="121"></a>
+      <a class="home" href="#install">Docs</a>
+      <a class="repo" href="https://github.com/cloudboy-jh/haste">GitHub ↗</a>
+      <a class="btn compact" href="../index.html#download">Download</a>
+    </div>
+  </header>
+  <div class="wrap layout">
+    <aside>
+      <div class="controls">
+        <label>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <input type="search" aria-label="Search docs" placeholder="Search docs" aria-controls="topics" aria-keyshortcuts="/">
+          <kbd>/</kbd>
+        </label>
+        <button id="toggle" aria-expanded="false" aria-controls="topics">Guides <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+      </div>
+      <nav id="topics" aria-label="Documentation">
+        <div>
+          <h2>Getting started</h2>
+          <a href="#install">Installation</a>
+          <a href="#voice">Set up voice</a>
+          <a href="#commands">Voice commands</a>
+        </div>
+        <div>
+          <h2>Connections</h2>
+          <a href="#browser">Browser control</a>
+          <a href="#intelligence">Intelligence</a>
+          <a href="#iphone">Haste Remote for iPhone</a>
+        </div>
+        <div>
+          <h2>Reference</h2>
+          <a href="#permissions">Privacy &amp; permissions</a>
+          <a href="#troubleshooting">Troubleshooting</a>
+        </div>
+        <p id="matches" role="status"></p>
+      </nav>
+    </aside>
+    <main>
+      <section id="install">
+        <div class="label">Getting started</div>
+        <h1>Install <span class="foil">Haste.</span></h1>
+        <p class="lead">Hold a shortcut, say what you need, and release. You can dictate and run built-in commands without signing in.</p>
+        <p class="notice">These guides show the current development build. In the <a href="https://github.com/cloudboy-jh/haste/releases/tag/v0.1.0">v0.1.0 release</a>, look for <strong>Dictation</strong> instead of Voice and <strong>Automation</strong> for browser setup. Haste Remote requires Haste Dev.</p>
+        <h3>1. Get the desktop app</h3>
+        <p><a href="../index.html#download">Download the ZIP for your computer</a> and extract it before opening the app. The speech model is a separate download.</p>
+        <ul>
+          <li><strong>macOS · Apple silicon.</strong> Move <code>Haste.app</code> to Applications and open it. This build is ad-hoc signed, not notarized. If macOS blocks it, see <a href="#troubleshooting">Troubleshooting</a>.</li>
+          <li><strong>Windows · x64.</strong> Extract the archive to a folder you can write to, then open <code>haste.exe</code>. Look for the hare in the system tray.</li>
+        </ul>
+        <h3>2. Allow voice input</h3>
+        <p>Allow microphone access. On Mac, open <strong>System Settings → Privacy &amp; Security → Accessibility</strong> and enable Haste for the global shortcut and text insertion. Screen Recording is optional.</p>
+        <figure><img src="../assets/onboarding-local.webp" width="980" height="760" alt="Mac first-run screen with local recognition ready, permission controls, and optional provider setup."><figcaption>First run on macOS, after the speech model is ready.</figcaption></figure>
+      </section>
+      <section id="voice">
+        <h2>Set up voice</h2>
+        <ol>
+          <li>In setup or <strong>Settings → Voice</strong>, select <strong>Download model</strong> for Parakeet Unified English (about 731 MB). Already have a compatible model? Choose <strong>Locate model</strong>.</li>
+          <li>Choose your input under <strong>Microphone</strong>. Select <strong>Test microphone</strong> and speak. The dots should respond to your voice.</li>
+          <li>Hold <kbd>Left Option</kbd> on Mac or <kbd>Left Alt</kbd> on Windows. Say the phrase below and release to see examples.</li>
+        </ol>
+        <p class="example"><code>Haste, what can you do?</code></p>
+        <figure><img loading="lazy" src="../assets/settings-voice.webp" width="980" height="760" alt="Voice settings showing model download, microphone selection, voice isolation and clipboard access."></figure>
+        <h3>Longer recordings</h3>
+        <p>Double-tap your talk shortcut to keep recording. Press it again to finish. To cancel a recording or active task, press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>K</kbd>. Check <strong>General</strong> if you changed your shortcuts.</p>
+      </section>
+      <section id="commands">
+        <h2>Voice commands</h2>
+        <p>In a text field, ordinary speech becomes text. Elsewhere, speak a command or ask a question. Start with <strong>Haste</strong> to give a command even while typing. Start with <strong>Dictate</strong> to insert the rest literally.</p>
+        <div class="compare">
+          <div class="label">With a text field selected</div>
+          <div role="group" aria-label="Simulate a phrase">
+            <button aria-pressed="true">Open Spotify</button>
+            <button aria-pressed="false">Haste, open Spotify</button>
+          </div>
+          <div class="response" role="status"><span>Draft</span><strong>Open Spotify</strong></div>
+        </div>
+        <p>Haste never submits your draft. If the selected field changes or Haste can’t safely insert text, it stops instead of turning your dictation into an agent request.</p>
+        <h3>Try these anywhere</h3>
+        <p class="example"><code>Haste, split Brave right</code></p>
+        <p>Move Brave to the right half of your display.</p>
+        <p class="example"><code>Haste, pause Spotify</code></p>
+        <p>Pause music without switching windows. On Mac, start Spotify and choose <strong>Settings → Media → Spotify → Request access</strong> first.</p>
+        <p class="example"><code>Dictate Haste, open Spotify</code></p>
+        <p>Insert “Haste, open Spotify” into the original field without launching the app.</p>
+        <a class="text-link" href="../index.html#demo">Try the interactive demo →</a>
+      </section>
+      <section id="browser">
+        <div class="label">Connections</div>
+        <h2>Browser control</h2>
+        <p>Dictation in a website needs no browser connection. To work with tabs, open Brave or Chrome in a normal, non-private window.</p>
+        <ul>
+          <li><strong>Mac:</strong> In Haste, select <strong>Browser</strong>, choose Brave or Chrome, then <strong>Connect</strong>. Allow macOS Automation. Haste can now list, switch, reload and navigate tabs across normal profiles.</li>
+          <li><strong>Windows:</strong> Go to <strong>Settings → Connections → Brave &amp; Chrome → Connect</strong>. Choose the browser and enable <strong>Allow tab control</strong>.</li>
+        </ul>
+        <p class="example"><code>Haste, list my tabs in Brave</code></p>
+        <figure><img loading="lazy" src="../assets/settings-browser.webp" width="980" height="760" alt="Brave connected through macOS Automation. Background tabs are under Advanced."></figure>
+        <h3>Open a tab in the background</h3>
+        <ol>
+          <li>Download and extract <a href="https://github.com/cloudboy-jh/haste/releases/download/v0.1.0/haste-v0.1.0-tabs-extension.zip">Haste Tabs</a>. On Mac, expand <strong>Browser → Advanced → Background tabs</strong>. On Windows, follow the browser setup guide.</li>
+          <li>Visit <code>brave://extensions</code> or <code>chrome://extensions</code>. Enable <strong>Developer mode</strong>, choose <strong>Load unpacked</strong>, and select the extracted folder.</li>
+          <li>Copy the extension ID. Choose <strong>Continue</strong> in Haste, paste the ID, and select <strong>Pair extension</strong>. Reload the extension in the browser and select <strong>Refresh</strong> in Haste.</li>
+        </ol>
+        <p class="example"><code>Haste, open one new tab in Brave</code></p>
+        <p>The new tab should appear without changing the selected tab.</p>
+        <h3>Website chat on Mac</h3>
+        <p>To use an open ChatGPT or Grok tab rather than Haste’s AI provider, enable <strong>View → Developer → Allow JavaScript from Apple Events</strong> in your connected browser. This also allows other apps with Automation access to run scripts on pages. Leave it off for ordinary dictation.</p>
+        <p class="example"><code>Haste, ask ChatGPT how a mutex works</code></p>
+        <p>Choose the conversation if asked. Review the text on your Mac before approving a send or clear action. To hear the latest finished reply, say “Haste, read me the response from ChatGPT.”</p>
+      </section>
+      <section id="intelligence">
+        <h2>Intelligence</h2>
+        <p>Open <strong>Settings → Intelligence</strong>. Choose ChatGPT or OpenRouter and complete sign-in. Wait for Haste to confirm the connection. Credentials stay in the OS keychain.</p>
+        <h3>Ask a general question</h3>
+        <p class="example"><code>Haste, what does HTTP 429 mean?</code></p>
+        <p>Your provider receives the question without desktop context or tools.</p>
+        <h3>Give the agent a task</h3>
+        <p class="example"><code>Haste, check my local app for console errors</code></p>
+        <p>Tasks use available background tools and may send app context to your provider. Review requested actions before choosing <strong>Approve</strong> or <strong>Deny</strong>. Choose <strong>Steer</strong> to give more instructions. Open <strong>History</strong> for attempted steps and available results.</p>
+      </section>
+      <section id="iphone">
+        <div class="label">In development</div>
+        <h2>Haste Remote for iPhone</h2>
+        <p>Pair one iPhone with one Mac. Use the same <a href="https://github.com/cloudboy-jh/haste">source checkout</a> for both builds. The desktop ZIP does not include Remote.</p>
+        <ol>
+          <li>On the Mac, install Rust and CMake. From the checkout, start Haste Dev:</li>
+        </ol>
+        <p class="example"><code>cargo dev --settings</code></p>
+        <ol start="2">
+          <li>Open <strong>iPhone</strong>, enable <strong>Share this Mac</strong>, then select <strong>Pair iPhone</strong>.</li>
+          <li>Open <code>ios/Haste.xcodeproj</code> in Xcode with the iOS 27.1 SDK or later and the Metal Toolchain. Choose a signing team, turn on Developer Mode on your iPhone, and run the Haste scheme.</li>
+          <li>Use the same Wi-Fi, allow incoming connections for Haste Dev on the Mac, and grant Local Network access on iPhone. Tap <strong>Pair a Mac</strong>, select the Mac, and confirm matching codes on both devices.</li>
+        </ol>
+        <figure><img loading="lazy" src="../assets/settings-iphone-setup.webp" width="980" height="760" alt="Haste Dev iPhone setup with the Share this Mac toggle and pairing status."></figure>
+        <p>In Simulator on the same Mac, select <strong>Haste Dev (Simulator)</strong> instead. Forget the simulator pairing before connecting a physical iPhone.</p>
+        <h3>Choose what to allow</h3>
+        <p>On Mac, open <strong>iPhone → Allowed on this iPhone</strong>. Enable only the controls you need. Remote controls handles playback and window layout. Dictation, App control, and Desktop intelligence are separate permissions.</p>
+        <p class="example"><code>Haste, split Calendar left</code></p>
+        <p>With Calendar open, Remote controls enabled and Accessibility granted, hold the phone’s pill, speak and release. For a transcript check first, enable <strong>Review before sending</strong> on the phone.</p>
+      </section>
+      <section id="permissions">
+        <div class="label">Reference</div>
+        <h2>Privacy &amp; permissions</h2>
+        <p>Speech recognition runs on the device you speak into. Audio stays there. A paired iPhone sends submitted text to your Mac. Dictation is inserted locally and never sent to an AI provider by Haste.</p>
+        <ul>
+          <li><strong>Microphone:</strong> capture speech and display input levels.</li>
+          <li><strong>Accessibility on Mac:</strong> use global shortcuts, insert text, and arrange windows.</li>
+          <li><strong>Clipboard on Mac:</strong> optional for editors that need Paste. Haste restores the previous clipboard unless you copy something else.</li>
+          <li><strong>Automation on Mac:</strong> allow specific connections such as Brave, Chrome, or Spotify.</li>
+          <li><strong>Screen Recording on Mac:</strong> optional for tasks that need window titles or screenshots.</li>
+        </ul>
+        <p>Agent tasks can share your transcript, screenshots, window context, and tool results with the provider you connect. Desktop tasks requested from an iPhone require approval on the Mac before accessing context or starting work.</p>
+      </section>
+      <section id="troubleshooting">
+        <h2>Troubleshooting</h2>
+        <h3>macOS won’t open the app</h3>
+        <p>The Mac ZIP is not notarized. Verify the source and compare the archive checksum with <code>SHA256SUMS.txt</code> on the <a href="https://github.com/cloudboy-jh/haste/releases">release page</a>. If you trust the build, follow <a href="https://support.apple.com/en-us/102445">Apple’s instructions for opening an app</a>. Don’t disable system protections.</p>
+        <h3>The pill doesn’t respond</h3>
+        <p>Check your shortcut in General. Confirm Microphone permission and, on Mac, Accessibility for the app you launched. In Voice, test the selected input and check that the speech model is ready.</p>
+        <h3>Speech isn’t inserted</h3>
+        <p>Click the text field before recording and leave the selection unchanged. In Mac editors that require Paste, choose <strong>Settings → Voice → Text insertion → Allow clipboard access</strong>, then <strong>Always Allow</strong>.</p>
+        <h3>Browser commands stopped working</h3>
+        <p>Check that the connected browser matches the one you’re using. Changing browsers disables tab access. Reconnect and use a normal window. For background tabs, reload Haste Tabs and refresh the connection.</p>
+        <h3>Check local setup from a terminal</h3>
+        <p>If the Haste CLI is on your PATH, run this to check microphones, the model, shortcuts, provider sign-in and background tools:</p>
+        <p class="example"><code>haste doctor</code></p>
+        <a class="text-link" href="#install">Back to installation ↑</a>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

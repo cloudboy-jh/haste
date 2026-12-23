@@ -1,8 +1,8 @@
 //! Validate the entire instruction before returning any executable actions.
 mod desktop;
-pub(crate) use desktop::Plan;
 #[cfg(target_os = "macos")]
 pub(crate) use desktop::application_name;
+pub(crate) use desktop::Plan;
 mod grammar;
 mod intent;
 pub(crate) mod local;
@@ -13,7 +13,7 @@ mod plan_tests;
 use crate::actions::launch;
 use crate::error::{Error, Result};
 use commands::Command;
-pub(crate) use commands::{Layout, Media};
+pub(crate) use commands::{report, Layout, Media, Report};
 use serde_json::{json, Value};
 use url::Url;
 
@@ -54,6 +54,11 @@ pub(crate) fn understand(text: &str, isolated: Option<&str>) -> Result<Option<Pl
         return Err(Error::new("The workflow has no actions."));
     }
     Ok(Some(Plan::Steps(steps)))
+}
+
+/// The whole request is something Haste can run without a planner.
+pub(crate) fn known(text: &str) -> bool {
+    matches!(understand(text, None), Ok(Some(_)))
 }
 
 impl Direct {
@@ -203,6 +208,7 @@ impl Direct {
 pub(crate) fn activity(name: &str, args: &Value) -> String {
     let label = match name {
         "haste_settings" => "Showing Haste settings…",
+        "desktop_report" => "Checking your desktop…",
         "media_control" => "Adjusting playback…",
         "arrange_window" => "Arranging the window…",
         "launch_app" if args["project"] == true => "Opening the project in VS Code…",

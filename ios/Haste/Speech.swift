@@ -34,6 +34,40 @@ final class Speech: ObservableObject {
     private var timeout: Task<Void, Never>?
     private var deadline: ContinuousClock.Instant?
     private var generation = 0
+    private var tapped = false
+    var canContinue: Bool { tapped && !meteringOnly && (microphone != nil || finalizing) }
+
+    func allowBackground() {
+        tapped = listening && !meteringOnly
+    }
+
+    #if DEBUG
+    private(set) var demonstrating = false
+    func demonstrate(listening: Bool, send: Bool) {
+        demonstrating = true
+        sendOnStop = send
+        tapped = true
+        meteringOnly = false
+        error = nil
+        self.listening = listening
+        finalizing = !listening
+        timeout = Task { [weak self] in
+            for frame in 0..<300 {
+                guard let self, !Task.isCancelled else { return }
+                if listening {
+                    for i in 0..<VoiceSpectrum.columns {
+                        let wave = sin(Float(frame) * 0.28 + Float(i) * 0.4)
+                        let envelope = cos(Float(frame) * 0.08 + Float(i) * 0.14)
+                        bands[i] = (0.2 + 0.75 * abs(wave)) * (0.65 + 0.35 * envelope)
+                    }
+                    level = Double(bands[10])
+                }
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            }
+            self?.cancel()
+        }
+    }
+    #endif
     private let endedInput = OSAllocatedUnfairLock(initialState: 0)
 
     private var localSpeechAvailable: Bool {
@@ -64,7 +98,12 @@ final class Speech: ObservableObject {
         meteringOnly = test
         listening = true
         Task {
-            let microphone = await AVAudioApplication.requestRecordPermission()
+            let microphone: Bool
+            switch AVAudioApplication.shared.recordPermission {
+            case .undetermined: microphone = await AVAudioApplication.requestRecordPermission()
+            case .granted: microphone = true
+            default: microphone = false
+            }
             guard id == generation else { return }
             guard microphone else {
                 finish("In the iPhone Settings app, open Privacy & Security → Microphone and allow Haste.")
@@ -73,8 +112,11 @@ final class Speech: ObservableObject {
             #if !(targetEnvironment(simulator) && canImport(HasteVoice))
             if !test {
                 if localSpeechAvailable {
-                    let permission = await withCheckedContinuation { continuation in
-                        SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+                    var permission = SFSpeechRecognizer.authorizationStatus()
+                    if permission == .notDetermined {
+                        permission = await withCheckedContinuation { continuation in
+                            SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+                        }
                     }
                     guard id == generation else { return }
                     guard permission == .authorized else {
@@ -136,6 +178,7 @@ final class Speech: ObservableObject {
             request.contextualStrings = ["Haste", "Dictate", "Brave", "Spotify", "Apple Music"]
             self.request = request
             recognize(request, using: recognizer, id: id)
+            limit(id: id, seconds: 60)
         } else {
             limit(id: id)
         }
@@ -158,6 +201,10 @@ final class Speech: ObservableObject {
     }
 
     func interrupt() {
+        #if DEBUG
+        if demonstrating { return }
+        #endif
+        if canContinue { return }
         // A permission sheet can deactivate the scene before audio starts.
         if microphone != nil || finalizing { cancel() } else { requireReview() }
     }
@@ -215,6 +262,12 @@ final class Speech: ObservableObject {
 
     func stop() {
         guard listening else { return }
+        #if DEBUG
+        if demonstrating {
+            finish(result: Transcription(text: "Haste, what’s running?", send: sendOnStop))
+            return
+        }
+        #endif
         guard microphone != nil else { return finish() }
         if meteringOnly {
             #if targetEnvironment(simulator)
@@ -281,6 +334,10 @@ final class Speech: ObservableObject {
     }
 
     private func finish(_ message: String? = nil, result: Transcription? = nil) {
+        #if DEBUG
+        demonstrating = false
+        #endif
+        tapped = false
         generation += 1
         timeout?.cancel()
         timeout = nil

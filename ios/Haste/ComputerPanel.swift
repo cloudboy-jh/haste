@@ -29,6 +29,7 @@ struct ComputerSidebar: View {
     @EnvironmentObject var remote: Remote
     @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var section: RemoteSection
+    let openProfile: () -> Void
 
     private var snapshot: MacSnapshot? {
         guard remote.connected, remote.expanded, remote.snapshotError == nil else { return nil }
@@ -45,7 +46,7 @@ struct ComputerSidebar: View {
                         Wordmark(connected: remote.connected).frame(maxWidth: 116)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 13)
+                    .padding(.vertical, 8)
                     ForEach(RemoteSection.allCases) { item in
                         let selected = item == section
                         Button {
@@ -85,14 +86,14 @@ struct ComputerSidebar: View {
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .accessibilityIdentifier("section-\(item.rawValue)")
                     }
-                    Spacer(minLength: 18)
                     if let snapshot {
+                        Divider().padding(.horizontal, 12).padding(.vertical, 6)
                         if snapshot.tasks.contains(where: { $0.state == "approval" }) {
                             Button { section = .tasks } label: {
                                 Label("Needs approval on Mac", systemImage: "hand.raised.fill")
                                     .font(.subheadline.weight(.medium)).foregroundStyle(.orange)
                                     .multilineTextAlignment(.leading)
-                                    .padding(12).contentShape(.rect)
+                                    .padding(.horizontal, 12).frame(minHeight: 44).contentShape(.rect)
                             }
                             .buttonStyle(.plain)
                             .accessibilityHint("Show task status")
@@ -108,7 +109,7 @@ struct ComputerSidebar: View {
                                     }
                                 }
                                 .multilineTextAlignment(.leading)
-                                .padding(14).contentShape(.rect)
+                                .padding(.horizontal, 12).frame(minHeight: 52).contentShape(.rect)
                             }
                             .buttonStyle(.plain)
                             .privacySensitive()
@@ -123,11 +124,26 @@ struct ComputerSidebar: View {
                                 Text("\(String(display.width)) × \(String(display.height))")
                                     .font(.subheadline.monospacedDigit().weight(.medium))
                             }
-                            .padding(14).contentShape(.rect)
+                            .padding(.horizontal, 12).frame(minHeight: 52).contentShape(.rect)
                         }
                         .buttonStyle(.plain)
                         .privacySensitive()
                     }
+                    Spacer(minLength: 12)
+                    Button(action: openProfile) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "person.crop.circle.fill")
+                                .font(.title2).foregroundStyle(Color.mercury)
+                            Text("Profile").font(.body.weight(.medium))
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 14).frame(minHeight: 50)
+                        .background(.white.opacity(0.065), in: .rect(cornerRadius: 17))
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sidebarProfile")
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .topLeading)
@@ -184,7 +200,7 @@ struct ComputerPanel: View {
                 ContentUnavailableView {
                     Label("Remote controls are off", systemImage: "lock")
                 } description: {
-                    Text("To see \(section.title.lowercased()), turn on Remote controls in Haste → Settings → iPhone on your Mac.")
+                    Text("Turn on Remote controls in Mac Settings → iPhone.")
                         .accessibilityIdentifier("remoteControlsHint")
                 } actions: {
                     if section == .apps && remote.apps {
@@ -336,7 +352,7 @@ struct InventoryCard: View {
         } set: { topApp = $0 }
         return page(position: position) {
             if !inline && !remote.apps {
-                Label("For Show and Minimize, turn on App control in Haste → Settings → iPhone on your Mac.",
+                Label("Turn on App control in Mac Settings → iPhone.",
                       systemImage: "lock")
                     .font(.footnote).foregroundStyle(.secondary)
                     .accessibilityIdentifier("appControlHint")
@@ -392,16 +408,15 @@ struct InventoryEmpty: View {
 }
 
 private struct TaskRow: View {
-    @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.dynamicTypeSize) private var typeSize
     let task: MacSnapshot.TaskInfo
     let inline: Bool
 
-    private var status: (title: String, symbol: String, color: Color) {
+    private var status: (title: String, symbol: String?, color: Color) {
         switch task.state {
         case "approval": ("Awaiting approval on Mac", "hand.raised.fill", .orange)
         case "paused": ("Paused", "pause.circle", .porcelain.opacity(0.72))
-        case "running": ("Running", "waveform.path", .mercury)
+        case "running": ("Running", nil, .mercury)
         default: (task.state, "circle", .porcelain.opacity(0.72))
         }
     }
@@ -412,10 +427,10 @@ private struct TaskRow: View {
             : AnyLayout(HStackLayout(spacing: inline ? 10 : 14))
         layout {
             Group {
-                if task.state == "running", !reduced {
-                    ProgressView().tint(status.color)
+                if let symbol = status.symbol {
+                    Image(systemName: symbol).font(.title3).foregroundStyle(status.color)
                 } else {
-                    Image(systemName: status.symbol).font(.title3).foregroundStyle(status.color)
+                    MercuryMorph(size: 24)
                 }
             }
             .frame(minWidth: 26, minHeight: 26).accessibilityHidden(true)

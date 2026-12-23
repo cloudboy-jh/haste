@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="800" height="612" viewBox="0 0 800 612" role="img" aria-labelledby="title desc">
+  <title id="title">Haste roadmap</title>
+  <desc id="desc">0.2.1 brings Mercury cards and Dynamic Island mic controls. 0.3.0 lets you start, resume and approve work on Mac or PC over cellular. 0.4.0 adds Lock Screen widgets, the Action button and task alerts.</desc>
+  <defs>
+    <style>
+      text { font-family: 'Helvetica Neue', Arial, sans-serif; fill: #c9c9d8; font-size: 25px }
+      .name { fill: #faf9ff; font-size: 38px; font-weight: 700; letter-spacing: -1px }
+      .version { font: bold 23px Menlo, Consolas, monospace; letter-spacing: 1px }
+    </style>
+    <clipPath id="frame"><rect width="800" height="612" rx="24"/></clipPath>
+    <pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="9" cy="9" r="1" fill="#c7cbff" opacity=".15"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="#0a0a10" stop-opacity="0"/><stop offset="1" stop-color="#0a0a10"/>
+    </linearGradient>
+    <radialGradient id="violet">
+      <stop stop-color="#8261ff" stop-opacity=".45"/><stop offset="1" stop-color="#8261ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="blue">
+      <stop stop-color="#168fbc" stop-opacity=".45"/><stop offset="1" stop-color="#168fbc" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="pink">
+      <stop stop-color="#a54386" stop-opacity=".45"/><stop offset="1" stop-color="#a54386" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="foil" x1="0" y1=".2" x2=".95" y2=".65">
+      <stop stop-color="#80f1e8"/><stop offset=".17" stop-color="#f2ffff"/><stop offset=".39" stop-color="#a590ff"/>
+      <stop offset=".6" stop-color="#ffbde2"/><stop offset=".8" stop-color="#fff1ce"/><stop offset="1" stop-color="#7fe6ef"/>
+    </linearGradient>
+    <linearGradient id="bevel" x2=".35" y2="1">
+      <stop stop-color="#ffffff"/><stop offset=".32" stop-color="#6b678d"/><stop offset=".53" stop-color="#212434"/>
+      <stop offset=".78" stop-color="#53547b"/><stop offset="1" stop-color="#edeaff"/>
+    </linearGradient>
+    <linearGradient id="glass" x2=".35" y2="1">
+      <stop stop-color="#37354e"/><stop offset=".5" stop-color="#11111e"/><stop offset="1" stop-color="#04050b"/>
+    </linearGradient>
+    <linearGradient id="trail" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="612">
+      <stop stop-color="#afa1ff" stop-opacity="0"/><stop offset=".23" stop-color="#b5a6ff"/>
+      <stop offset=".5" stop-color="#78ecff"/><stop offset=".82" stop-color="#ffa4cf"/><stop offset="1" stop-color="#ffb6da" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="ocean" cx=".3" cy=".23" r=".82">
+      <stop stop-color="#64c2dc"/><stop offset=".32" stop-color="#276587"/><stop offset=".66" stop-color="#102445"/>
+      <stop offset=".94" stop-color="#130f2b"/><stop offset="1" stop-color="#62528f"/>
+    </radialGradient>
+    <linearGradient id="rose" x2=".7" y2="1">
+      <stop stop-color="#fff0db"/><stop offset=".4" stop-color="#ffbada"/><stop offset="1" stop-color="#bc99ff"/>
+    </linearGradient>
+    <path id="hare" fill="url(#foil)" d="M26.5 11.8C24.1 9.8 21 8.4 18.8 6.9C17.2 5.8 17.8 4.1 19.7 4.5C24 5.4 26.4 8.2 28.1 11.6C31 11.2 33.2 13.1 35.2 16C36.3 17.7 34.8 19.2 32.6 19.3C30.8 19.4 29.8 18.9 28.7 20.4C31.5 20.7 33.9 21.8 35 23.6C35.9 25.1 34.5 26.1 33 25.3C30.5 23.8 28 23.5 25.5 23.5C28.5 25.1 31.7 26.6 32.2 29C32.5 30.4 30.8 30.7 29.5 29.7C26.4 27.2 23.3 27 20.9 24.7C19.1 24.7 17.4 23.7 15.7 23.1C14.6 26.5 11 26.4 9.2 28.8C7.8 30.6 6.5 31.5 5.3 31.2C3.5 30.6 5.8 28.6 6.8 27.2C8.2 25.2 10.7 25.2 12 23.3C9.5 24.5 7.2 23.4 5.8 25C4.2 26.8 3 28.5 1.2 28.4C0 28.3 0.1 27.1 1.3 25.7C3 23.8 3.6 21.6 6.4 21.2C8.2 20.9 8.4 19.8 9.1 18.3C5.6 18.1 5.5 13.7 8.1 13.4C9.5 13.2 10.4 14.2 10.8 15.7C15.7 11.5 20.3 18.9 25 14.5C20.9 14.1 16.6 13.8 13.7 11.1C12.5 10 13.2 8.8 15 8.9C20.1 9.1 22.6 10.9 26.5 11.8Z"/>
+    <rect id="tile" x="-55" y="-55" width="110" height="110" rx="30" fill="url(#glass)"/>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="800" height="612" fill="#0a0a10"/>
+    <rect width="350" height="612" fill="url(#grid)"/>
+    <rect width="350" height="612" fill="url(#fade)"/>
+    <ellipse cx="135" cy="104" rx="201" ry="150" fill="url(#violet)"/>
+    <ellipse cx="135" cy="306" rx="188" ry="154" fill="url(#blue)"/>
+    <ellipse cx="135" cy="510" rx="185" ry="154" fill="url(#pink)"/>
+    <path d="M58 -12C58 58 207 43 207 141S62 195 62 280C62 369 209 344 209 426S68 524 68 629" stroke="url(#trail)" stroke-width="3" stroke-linecap="round" stroke-dasharray="1 10" fill="none"/>
+    <path d="M274 203H764M274 409H764" stroke="#292934"/>
+
+    <!-- Mercury pill and voice matrix -->
+    <g transform="translate(135 106) rotate(-10)">
+      <rect x="-106" y="-40" width="212" height="84" rx="42" fill="#04040c" stroke="url(#bevel)" stroke-width="3"/>
+      <rect x="-105" y="-41" width="210" height="80" rx="40" fill="url(#glass)" stroke="url(#foil)" stroke-width="4"/>
+      <rect x="-100" y="-36" width="200" height="70" rx="35" fill="none" stroke="url(#bevel)" opacity=".65"/>
+      <use xlink:href="#hare" transform="translate(-82 -30) scale(1.62)"/>
+      <g fill="none" stroke="url(#foil)" stroke-width="4.2" stroke-linecap="round" stroke-dasharray=".1 6.9">
+        <path d="M-12 -1h98M-5 -8h21m7 0h42m7 0h7M-5 6h21m7 0h42m7 0h7M2 -15h7m21 0h14m14 0h7M2 13h7m21 0h14m14 0h7M37 -22h.1M37 20h.1"/>
+      </g>
+    </g>
+
+    <!-- The same connection away from home -->
+    <g transform="translate(135 306) rotate(-22)">
+      <ellipse rx="104" ry="29" stroke="#89cafc" stroke-width="2" fill="none" opacity=".5"/>
+      <circle r="66" fill="url(#ocean)" stroke="#a4f7ff" stroke-width="2"/>
+      <g fill="none" stroke="#b2f6ff" stroke-width="1.6" opacity=".66">
+        <ellipse rx="35" ry="66"/><ellipse rx="57" ry="66"/>
+        <path d="M0 -66V66M-66 0H66M-58 -31Q0 -20 58 -31M-58 31Q0 20 58 31M-40 -52Q0 -42 40 -52M-40 52Q0 42 40 52"/>
+      </g>
+      <path d="M-104 0a104 29 0 0 0 208 0" stroke="url(#foil)" stroke-width="4" fill="none"/>
+      <circle cx="81" cy="18" r="16" fill="#76edff" opacity=".19"/><circle cx="81" cy="18" r="8" fill="#fff" stroke="#75ebff" stroke-width="3"/>
+    </g>
+
+    <!-- Lock Screen widget and notification -->
+    <g transform="translate(136 509)">
+      <use xlink:href="#tile" transform="translate(-16 4) rotate(-17)" stroke="url(#bevel)" stroke-width="2"/>
+      <use xlink:href="#tile" transform="translate(6 0) rotate(9)" stroke="url(#rose)" stroke-width="3"/>
+      <g transform="translate(6 0) rotate(9)">
+        <rect x="-14" y="-33" width="28" height="45" rx="14" fill="url(#rose)"/>
+        <path d="M-24 -3v3a24 24 0 0 0 48 0v-3M0 24v10M-11 34h22" fill="none" stroke="#ffe3ec" stroke-width="5" stroke-linecap="round"/>
+      </g>
+      <circle cx="53" cy="-44" r="25" fill="url(#rose)" stroke="#1b1122" stroke-width="3"/>
+      <path d="M42 -39q3 -4 3 -9a8 8 0 0 1 16 0q0 5 3 9v2H42Zm7 4a4 4 0 0 0 8 0" fill="#281630"/>
+    </g>
+
+    <g transform="translate(274 0)">
+      <text class="version" y="66" style="fill:#c1aeff">0.2.1 · CURRENT</text>
+      <text class="name" y="114">Dynamic Island</text>
+      <text y="154">Live mic controls and Mercury cards.</text>
+      <text class="version" y="249" style="fill:#85e3f6">0.3.0 · NEXT</text>
+      <text class="name" y="297">Haste Anywhere</text>
+      <text y="337">Start, resume and approve work on</text>
+      <text y="369">your Mac or PC over cellular.</text>
+      <text class="version" y="454" style="fill:#ffbada">0.4.0 · PLANNED</text>
+      <text class="name" y="502">Lock Screen widgets</text>
+      <text y="542">Talk with the Action button.</text>
+      <text y="574">Get notified when work finishes.</text>
+    </g>
+  </g>
+</svg>

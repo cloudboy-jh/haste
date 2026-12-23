@@ -455,6 +455,25 @@ pub(crate) fn now_playing(
     })
 }
 
+/// One line per open player that Haste may already read. Never prompts.
+pub(crate) fn playing(settings: &Settings) -> Vec<String> {
+    PLAYERS
+        .iter()
+        .filter_map(|player| now_playing(player.label, settings, None))
+        .map(|track| {
+            let mut line = format!("{}: {}", track.player, track.title);
+            if !track.artist.trim().is_empty() {
+                line.push_str(" by ");
+                line.push_str(&track.artist);
+            }
+            if !track.playing {
+                line.push_str(" (paused)");
+            }
+            line
+        })
+        .collect()
+}
+
 pub(super) fn playback(
     command: Media,
     target: Option<&'static Player>,
@@ -588,6 +607,74 @@ fn output_address(mute: bool) -> Address {
     }
 }
 
+// An external display may expose mute but no adjustable volume, or vice versa.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Speakers {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
+}
+
+pub(crate) fn speakers() -> Speakers {
+    let Ok(device) = default_output() else {
+        return Speakers::default();
+    };
+    let volume = read(device, &output_address(false))
+        .ok()
+        .map(f32::from_bits)
+        .filter(|v| (0.0..=1.0).contains(v))
+        .map(|v| (v * 100.0).round() as u8);
+    let muted = read(device, &output_address(true)).ok().map(|v| v != 0);
+    Speakers { volume, muted }
+}
+
+/// Temporarily lowers Mac speaker output while the talk shortcut is held and
+/// restores it on drop unless the user, output device, or a command changed it.
+pub(crate) struct Duck {
+    device: u32,
+    original: f32,
+    ducked: f32,
+}
+
+fn duck_level(original: f32) -> Option<f32> {
+    let target = (original * 0.2).min(0.15);
+    (original > target + 0.01).then_some(target)
+}
+
+impl Duck {
+    pub(crate) fn begin() -> Option<Self> {
+        let device = default_output().ok()?;
+        if read(device, &output_address(true)).ok()? != 0 {
+            return None;
+        }
+        let address = output_address(false);
+        let original = f32::from_bits(read(device, &address).ok()?);
+        let ducked = duck_level(original)?;
+        set_output(device, &address, ducked.to_bits()).ok()?;
+        Some(Self {
+            device,
+            original,
+            ducked,
+        })
+    }
+}
+
+impl Drop for Duck {
+    fn drop(&mut self) {
+        if default_output().ok() != Some(self.device) {
+            return;
+        }
+        let address = output_address(false);
+        let Ok(current) = read(self.device, &address).map(f32::from_bits) else {
+            return;
+        };
+        if (current - self.ducked).abs() <= 0.02 {
+            let _ = set_output(self.device, &address, self.original.to_bits());
+        }
+    }
+}
+
 pub(super) fn output(command: Media) -> Result<String> {
     let device = default_output()?;
     let mute = matches!(command, Media::Mute | Media::Unmute);
@@ -622,22 +709,40 @@ pub(crate) fn verified(
     settings: &Settings,
     before_write: impl FnOnce() -> Result<()>,
 ) -> Result<String> {
-    if matches!(command, Media::Mute | Media::Unmute) && target.is_none() {
+    let mute = matches!(command, Media::Mute | Media::Unmute);
+    if target.is_none()
+        && (mute || matches!(command, Media::Louder | Media::Quieter | Media::Volume(0..=100)))
+    {
         let device = default_output()?;
-        let address = output_address(true);
-        let desired = u32::from(command == Media::Mute);
-        if read(device, &address)? != desired {
+        let address = output_address(mute);
+        let current = read(device, &address)?;
+        let desired = if mute {
+            u32::from(command == Media::Mute)
+        } else {
+            level(command, || Ok(f32::from_bits(current)))?.to_bits()
+        };
+        if current != desired {
             if default_output()? != device {
                 return Err(Error::new("The default output device changed."));
             }
             before_write()?;
             set_output(device, &address, desired)?;
         }
+        let mut observed = current;
         verify(
-            || Ok(read(device, &address)? == desired && default_output()? == device),
+            || {
+                observed = read(device, &address)?;
+                // Core Audio can round the requested level to a hardware step.
+                let matched = if mute {
+                    observed == desired
+                } else {
+                    (f32::from_bits(observed) - f32::from_bits(desired)).abs() <= 0.01
+                };
+                Ok(matched && default_output()? == device)
+            },
             || Error::new("Could not verify the audio change."),
         )?;
-        return Ok(output_message(command, 0.0));
+        return Ok(output_message(command, f32::from_bits(observed)));
     }
 
     let player = player_named(target.unwrap_or_default(), settings)?;
@@ -687,6 +792,14 @@ pub(crate) fn verified(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listening_keeps_music_audible_without_raising_quiet_output() {
+        assert_eq!(duck_level(0.0), None);
+        assert_eq!(duck_level(0.01), None);
+        assert_eq!(duck_level(0.5), Some(0.1));
+        assert_eq!(duck_level(1.0), Some(0.15));
+    }
 
     #[test]
     fn consent_recovery_distinguishes_first_use_from_a_denial() {

@@ -472,6 +472,7 @@ impl AgentRun {
             "arrange_window" => format!("Target: {}", self.app),
             "media_control" => "Send playback or speaker command".into(),
             "haste_settings" => "Show Settings without activating Haste".into(),
+            "desktop_report" => "Check the desktop".into(),
             "launch_app" => format!("Open {}", self.app),
             _ => name.to_owned(),
         });

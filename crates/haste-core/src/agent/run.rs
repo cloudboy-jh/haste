@@ -567,6 +567,13 @@ impl AgentRun {
                 continue;
             }
 
+            let single_lookup = turns == 1
+                && assistant_text.is_none()
+                && tool_calls.len() == 1
+                && matches!(
+                    tool_calls[0].function.name.as_str(),
+                    "list_apps" | "list_displays" | "browser_tabs"
+                );
             let mut calls = tool_calls.into_iter();
             while let Some(tool_call) = calls.next() {
                 let name = tool_call.function.name.clone();
@@ -589,6 +596,12 @@ impl AgentRun {
                         proof.record(&name, &args, &result);
                         if let Some(t) = next_target {
                             target = Some(t);
+                        }
+                        if single_lookup
+                            && !result.trim().is_empty()
+                            && (name != "browser_tabs" || args["op"].as_str() == Some("list"))
+                        {
+                            return self.done(result);
                         }
                         result
                     }

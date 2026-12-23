@@ -255,6 +255,7 @@ fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
                 intelligence: false,
                 apps: true,
                 dictation: false,
+                profile: false,
             }),
             ..Default::default()
         });

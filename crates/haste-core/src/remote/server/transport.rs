@@ -13,6 +13,7 @@ use tokio::time::timeout;
 use tokio_rustls::{rustls, server::TlsStream, TlsAcceptor};
 
 const LIMIT: usize = 8192;
+pub(super) const REPLY_LIMIT: usize = 64 * 1024;
 const VERSION: u32 = 1;
 const LISTEN_ERROR: &str = "Could not listen for iPhones on the local network.";
 const TLS_ERROR: &str = "Could not start a secure connection for iPhone.";
@@ -39,6 +40,8 @@ pub(super) enum Request {
     Command {
         id: String,
         text: String,
+        #[serde(default)]
+        automatic: bool,
     },
     Prepare {
         id: String,
@@ -54,7 +57,17 @@ pub(super) enum Request {
         id: String,
     },
     WatchTabs,
+    Profile {
+        id: String,
+    },
+    Speakers {
+        id: String,
+        volume: Option<u8>,
+        muted: Option<bool>,
+    },
     Snapshot {
+        #[serde(default)]
+        read_speakers: bool,
         icons: Option<Vec<u32>>,
         #[serde(default)]
         players: std::collections::HashMap<String, String>,
@@ -198,7 +211,7 @@ impl Peer {
         };
         // Incoming commands stay limited to 8 KiB. A desktop inventory can
         // include many visible windows and needs a larger reply budget.
-        if bytes.len() > 64 * 1024 {
+        if bytes.len() > REPLY_LIMIT {
             // Escaping control characters can expand even a bounded answer.
             // Don't force a reconnect loop looking up the same oversized result.
             if frame["type"] != "result" {

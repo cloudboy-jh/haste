@@ -134,6 +134,9 @@ fn request(phrase: &str, has_context: bool) -> Intent {
     {
         body = rest;
     }
+    if crate::brain::report(body).is_some() {
+        return Intent::Command;
+    }
     match body {
         "help"
         | "help me"

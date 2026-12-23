@@ -65,14 +65,18 @@ struct Running {
     allowed: bool,
 }
 
+pub(super) fn allowed_name(name: &str, excluded: &[String]) -> bool {
+    let permitted = |s: &str| safety::check_app(s, excluded).is_ok();
+    !name.chars().any(char::is_control)
+        && permitted(name)
+        && (!name.eq_ignore_ascii_case("Music")
+            || (permitted("Apple Music") && permitted("AppleMusic")))
+}
+
 impl Running {
     fn new(pid: u32, name: String, bundle: Option<&str>, excluded: &[String]) -> Self {
-        let permitted = |s: &str| safety::check_app(s, excluded).is_ok();
-        let allowed = !name.chars().any(char::is_control)
-            && permitted(&name)
-            && bundle.is_none_or(permitted)
-            && (!name.eq_ignore_ascii_case("Music")
-                || (permitted("Apple Music") && permitted("AppleMusic")));
+        let allowed = allowed_name(&name, excluded)
+            && bundle.is_none_or(|id| safety::check_app(id, excluded).is_ok());
         Self { pid, name, allowed }
     }
 
@@ -176,6 +180,18 @@ fn running_apps(excluded: &[String]) -> Result<Vec<Running>, String> {
     })
 }
 
+/// Names of permitted running apps, without reading windows or displays.
+pub(crate) fn app_names() -> Result<Vec<String>, String> {
+    let excluded = settings()?.excluded_apps;
+    let apps = running_apps(&excluded)?;
+    revalidate(&excluded)?;
+    Ok(apps
+        .into_iter()
+        .filter(|app| app.allowed)
+        .map(|app| app.name)
+        .collect())
+}
+
 fn resolve(apps: &[Running], name: &str) -> Result<u32, String> {
     let mut matches = apps.iter().filter(|a| a.name.eq_ignore_ascii_case(name));
     let Some(app) = matches.next().filter(|a| a.allowed) else {
@@ -222,6 +238,7 @@ pub(super) fn frames(
     tasks: Vec<TaskInfo>,
     known: Option<Vec<u32>>,
     players: HashMap<String, String>,
+    read_speakers: bool,
 ) -> Result<Vec<Value>, String> {
     let policy = settings()?;
     let data = inventory(tasks, &policy)?;
@@ -246,8 +263,12 @@ pub(super) fn frames(
             }
         }
     }
+    let mut frame = json!({"type":"snapshot","snapshot":data});
+    if read_speakers {
+        frame["speakers"] = json!(crate::actions::speakers());
+    }
     revalidate(&policy.excluded_apps)?;
-    frames.push(json!({"type":"snapshot","snapshot":data}));
+    frames.push(frame);
     Ok(frames)
 }
 

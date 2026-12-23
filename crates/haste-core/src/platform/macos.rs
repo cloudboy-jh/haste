@@ -35,6 +35,7 @@ extern "C" {}
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXUIElementCreateApplication(pid: libc::pid_t) -> CFTypeRef;
+    fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
     fn AXUIElementCopyAttributeValue(
         element: CFTypeRef,
@@ -618,6 +619,25 @@ mod tests {
         assert_eq!(
             browser_focus(|| Ok(Some("AXButton")), || panic!(), |_: &()| panic!()),
             Ok("AXButton")
+        );
+    }
+
+    #[test]
+    fn browser_text_descendants_resolve_only_to_the_focused_editor() {
+        for role in ["AXStaticText", "AXGroup", "AXLink"] {
+            assert_eq!(
+                browser_responder(role, "child", |_| Ok(Some("composer"))),
+                Ok(Some("composer"))
+            );
+        }
+        assert_eq!(
+            browser_responder("AXStaticText", "child", |_| Ok(None)),
+            Ok(None)
+        );
+        assert_eq!(browser_responder("AXGroup", "child", |_| Err(())), Err(()));
+        assert_eq!(
+            browser_responder("AXButton", "send", |_| panic!()),
+            Ok(Some("send"))
         );
     }
 
@@ -1356,6 +1376,48 @@ fn web_container(role: &str) -> bool {
     )
 }
 
+// Chromium can put focus on a text fragment inside a rich editor. Only follow
+// its explicit editable relationship, never search the page for a text box.
+fn browser_responder<T>(
+    role: &str,
+    element: T,
+    editor: impl FnOnce(&T) -> Result<Option<T>, ()>,
+) -> Result<Option<T>, ()> {
+    if matches!(role, "AXStaticText" | "AXGroup" | "AXLink") {
+        if let Some(root) = editor(&element)? {
+            return Ok(Some(root));
+        }
+        if role != "AXLink" {
+            return Ok(None);
+        }
+    }
+    Ok((!web_container(role)).then_some(element))
+}
+
+fn browser_editor(element: &Ax, pid: u32) -> Result<Option<Ax>, ()> {
+    if ax_pid(element) != Some(pid) || !ax_unprotected(element) {
+        return Err(());
+    }
+    let Some(root) = ax_attribute(element, "AXEditableAncestor")? else {
+        return Ok(None);
+    };
+    if root.type_id() != unsafe { AXUIElementGetTypeID() } {
+        return Err(());
+    }
+    let root = Ax::from_owned(unsafe { core_foundation_sys::base::CFRetain(root.0) }).ok_or(())?;
+    if !root.same_element(element)
+        && (ax_pid(&root) != Some(pid) || !ax_unprotected(&root) || ax_focused(&root) != Some(true))
+    {
+        return Err(());
+    }
+    match ax_role(&root).as_deref() {
+        Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXGroup") => {
+            Ok(Some(root))
+        }
+        _ => Err(()),
+    }
+}
+
 // A browser can publish its window before its renderer publishes the responder.
 // Only retry that incomplete read, never a failed AX request or a changed window.
 fn browser_focus<T, W>(
@@ -1392,13 +1454,10 @@ pub(crate) fn ax_focused_for_pid(pid: u32) -> Result<Option<Ax>, ()> {
                 return Ok(None);
             };
             let role = ax_role(&element).ok_or(())?;
-            if web_container(&role)
-                && !(role == "AXGroup"
-                    && (ax_editable(&element)? == Some(true) || ax_editable_root(&element)?))
-            {
-                return Ok(None);
+            if role == "AXGroup" && ax_editable(&element)? == Some(true) {
+                return Ok(Some(element));
             }
-            Ok(Some(element))
+            browser_responder(&role, element, |element| browser_editor(element, pid))
         },
         || {
             let window = ax_focused_window(&app).ok_or(())?;

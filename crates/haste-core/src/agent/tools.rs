@@ -118,6 +118,9 @@ impl ToolRegistry {
 
     pub async fn run(&self, name: &str, arguments: Value) -> Result<String> {
         match name {
+            "list_apps" => {
+                return crate::actions::report::read(crate::brain::Report::Apps, &Settings::load());
+            }
             "browser_tabs" => return tabs(arguments).await,
             "native_action" => return self.native(&arguments).await,
             "clipboard_read" => return read_clipboard(),

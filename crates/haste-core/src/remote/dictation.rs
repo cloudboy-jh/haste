@@ -43,6 +43,12 @@ impl Destination {
         }
         let _reservation = control::reserve(pid).map_err(|e| e.message)?;
         let window = macos::frontmost_window(pid).map(|window| window.id);
+        // Ask Chromium to expose its web tree before the first focus read.
+        // Otherwise even a valid browser control can predate the page editor.
+        if macos::process_name_for_pid(pid).is_some_and(|app| macos::chromium(&app)) {
+            let app = macos::ax_application(pid).ok_or(FIELD)?;
+            macos::ax_set_bool(&app, "AXManualAccessibility", true);
+        }
         let Some(original) = macos::ax_focused_for_pid(pid).map_err(|_| FIELD)? else {
             return if snapshot::foreground_pid(&snapshot::settings()?)? == pid {
                 Ok(None)
@@ -208,6 +214,21 @@ mod tests {
                 worker.try_recv(),
                 Err(oneshot::error::TryRecvError::Closed)
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_receipt_after_literal_dispatch_is_not_a_retryable_failure() {
+        for text in ["Dictation test", "Pause Spotify", "What's running?"] {
+            let (sender, worker) = oneshot::channel::<Edit>();
+            let editor = async {
+                let edit = worker.await.unwrap();
+                assert_eq!(edit.text, text);
+                assert!(!edit.cancel.is_cancelled());
+                drop(edit.receipt);
+            };
+            let (outcome, ()) = tokio::join!(insert(Target(sender), text.into()), editor);
+            assert!(matches!(outcome, Outcome::Unknown(_)));
         }
     }
 

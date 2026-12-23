@@ -31,6 +31,7 @@ impl Desktop {
         &self,
         conversation: &mut PhoneConversation,
         text: String,
+        automatic: bool,
         access: Access,
         approval: watch::Sender<bool>,
     ) -> Outcome {
@@ -69,6 +70,17 @@ impl Desktop {
                         };
                     }
                     return command::execute(request).await;
+                }
+                // A missed field must not turn arbitrary speech into a request
+                // for desktop access. Parse built-ins without reading skills.
+                if automatic
+                    && chat.is_none()
+                    && !matches!(crate::brain::Plan::parse(&command), Ok(Some(_)))
+                {
+                    return Outcome::Blocked(
+                        "Click in the Mac text box and speak again. For a task, start with “Haste”."
+                            .into(),
+                    );
                 }
                 if !access.intelligence {
                     return intelligence_disabled();
@@ -113,6 +125,8 @@ impl Desktop {
             add("On your Mac", "What are you doing?");
             add("Sound", "What’s playing?");
             add("Sound", "Mute speakers");
+            add("Sound", "Volume down");
+            add("Sound", "Volume up");
         }
         let can_answer = access.intelligence && self.model.read().unwrap().is_some();
         let tabs = match access.brave_tabs {

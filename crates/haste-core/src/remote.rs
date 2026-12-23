@@ -6,6 +6,7 @@ mod desktop;
 mod dictation;
 mod server;
 mod snapshot;
+pub(crate) use snapshot::app_names;
 
 use crate::agent::model::ModelClient;
 use crate::session::SessionCommand;
@@ -32,6 +33,7 @@ pub struct Device {
     pub intelligence: bool,
     pub apps: bool,
     pub dictation: bool,
+    pub profile: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +47,7 @@ pub enum Control {
     SetIntelligence(bool),
     SetApps(bool),
     SetDictation(bool),
+    SetProfile(bool),
     Revoke,
 }
 
@@ -69,7 +72,7 @@ enum Card {
     Media { target: Option<String> },
     Window { target: String },
     Browser,
-    Speakers { muted: bool },
+    Speakers(crate::actions::Speakers),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

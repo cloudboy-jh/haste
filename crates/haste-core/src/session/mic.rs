@@ -19,17 +19,28 @@ pub(super) struct Origin<T = dictation::Target> {
 pub(super) enum Spoken<T = dictation::Target> {
     Request(String, Option<WindowContext>),
     Insert(Arc<str>, T),
+    /// Words with nowhere to go. Keep them so they can be copied.
+    Unplaced {
+        text: Arc<str>,
+        app: String,
+        failure: Failure,
+    },
+}
+
+const APP_CHANGED: &str = "The active app changed. Speak again.";
+const NO_FIELD: &str = "Click in a text box before dictating.";
+
+// Never keep words aimed at a protected field or an app that refused access.
+fn unplaced(failure: &Failure) -> bool {
+    matches!(failure, Failure::Field(e)
+        if [context::NO_TEXT_BOX, APP_CHANGED, NO_FIELD].contains(&e.message.as_str()))
 }
 
 impl<T> Origin<T> {
     async fn probe(self) -> Result<Option<T>, Failure> {
         let probe = match self.field {
             Probe::Idle => return Ok(None),
-            Probe::Changed => {
-                return Err(Failure::Field(Error::new(
-                    "The active app changed. Speak again.",
-                )))
-            }
+            Probe::Changed => return Err(Failure::Field(Error::new(APP_CHANGED))),
             Probe::Checking(probe) => probe,
         };
         tokio::time::timeout(Duration::from_secs(5), probe)
@@ -57,11 +68,20 @@ impl<T> Origin<T> {
             return Ok(None);
         }
         let address = addressed(&text);
-        if let Some(body) = after_word(address.unwrap_or(&text), "dictate") {
-            let body = dictation_text(body)?;
-            return Ok(Some(Spoken::Insert(body, self.target().await?)));
-        }
         let window = self.window.take();
+        let app = window
+            .as_ref()
+            .map_or_else(String::new, |window| window.process_name.clone());
+        if let Some(body) = after_word(address.unwrap_or(&text), "dictate") {
+            let text = dictation_text(body)?;
+            return match self.target().await {
+                Ok(target) => Ok(Some(Spoken::Insert(text, target))),
+                Err(failure) if unplaced(&failure) => {
+                    Ok(Some(Spoken::Unplaced { text, app, failure }))
+                }
+                Err(failure) => Err(failure),
+            };
+        }
         if reply || address.is_some() {
             // Conversation parsing strips the address for new requests.
             let request = match (reply, address) {
@@ -70,15 +90,53 @@ impl<T> Origin<T> {
             };
             return Ok(Some(Spoken::Request(request, window)));
         }
-        Ok(Some(match self.probe().await? {
-            Some(target) => Spoken::Insert(text.into(), target),
-            None => Spoken::Request(text, window),
+        if let Some(body) = misheard(&text) {
+            return Ok(Some(Spoken::Request(body.to_owned(), window)));
+        }
+        Ok(Some(match self.probe().await {
+            Ok(Some(target)) => Spoken::Insert(text.into(), target),
+            Ok(None) => Spoken::Request(text, window),
+            // A complete local command is safe to run. Anything else might be
+            // private text, so it must not reach a model.
+            Err(Failure::Field(e))
+                if e.message == context::NO_TEXT_BOX && crate::brain::known(&text) =>
+            {
+                Spoken::Request(text, window)
+            }
+            Err(failure) if unplaced(&failure) => Spoken::Unplaced {
+                text: text.into(),
+                app,
+                failure,
+            },
+            Err(failure) => return Err(failure),
         }))
     }
 }
 
 fn no_field() -> Error {
-    Error::new("Click in a text box before dictating.")
+    Error::new(NO_FIELD)
+}
+
+fn keep(
+    dictations: &DictationStore,
+    text: &str,
+    app: String,
+    duration_ms: u64,
+    inserted: bool,
+) -> bool {
+    let entry = DictationEntry {
+        id: HistoryEntry::new_id(),
+        timestamp_unix_ms: now_unix_ms(),
+        text: text.trim().to_owned(),
+        app,
+        duration_ms,
+        inserted,
+    };
+    let saved = dictations.append(&entry).is_ok();
+    if !saved {
+        eprintln!("Haste: could not save dictation history");
+    }
+    saved
 }
 
 fn probe_field(
@@ -487,18 +545,13 @@ impl Mic {
             // Keep words that didn't land too, so they can be copied. Paste
             // Last repeats an earlier entry, and a cancelled one isn't wanted.
             if dictated && !token.is_cancelled() {
-                let entry = DictationEntry {
-                    id: HistoryEntry::new_id(),
-                    timestamp_unix_ms: now_unix_ms(),
-                    text: result.as_deref().unwrap_or(&text).trim().to_owned(),
+                changed = keep(
+                    &dictations,
+                    result.as_deref().unwrap_or(&text),
                     app,
-                    duration_ms: speech.as_ref().map_or(0, |speech| speech.duration_ms),
-                    inserted: result.is_ok(),
-                };
-                match dictations.append(&entry) {
-                    Ok(()) => changed = true,
-                    Err(_) => eprintln!("Haste: could not save dictation history"),
-                }
+                    speech.as_ref().map_or(0, |speech| speech.duration_ms),
+                    result.is_ok(),
+                );
             }
             if let (Some(speech), Ok(inserted)) = (&speech, &result) {
                 timing::record_voice(Metric::Insertion, speech.sent_at.elapsed(), speech.warm);
@@ -639,10 +692,8 @@ impl Session {
             Input::Delivered(result) => {
                 self.mic.delivery = None;
                 match result {
-                    Ok(()) => self.project(Some(PillState::Done {
-                        summary: "Inserted".into(),
-                        artifacts: Default::default(),
-                    })),
+                    // The words appearing in the field are the confirmation.
+                    Ok(()) => self.project(None),
                     Err(e) => self.error(e),
                 }
             }
@@ -671,13 +722,30 @@ impl Session {
                     }
                 };
                 let sent_at = capture.sent_at.unwrap_or_else(Instant::now);
+                let duration_ms = sent_at
+                    .saturating_duration_since(capture.started_at)
+                    .as_millis() as u64;
                 match spoken {
+                    Spoken::Unplaced { text, app, failure } => {
+                        // Paste Last can still put these words where they belong.
+                        let kept = dictation::remember(text).is_ok_and(|text| {
+                            keep(&self.deps.dictations, &text, app, duration_ms, false)
+                        });
+                        if kept {
+                            self.deps.overlay.history_changed();
+                        }
+                        self.error(match failure {
+                            Failure::Field(mut e) if kept => {
+                                e.fix = Some("Your words are saved in History → Dictation.".into());
+                                Failure::Field(e)
+                            }
+                            failure => failure,
+                        });
+                    }
                     Spoken::Insert(text, target) => {
                         let speech = Speech {
                             sent_at,
-                            duration_ms: sent_at
-                                .saturating_duration_since(capture.started_at)
-                                .as_millis() as u64,
+                            duration_ms,
                             warm: capture.warm,
                         };
                         self.mic.deliver(
@@ -839,9 +907,9 @@ mod tests {
             field: Probe::Changed,
         };
         assert!(matches!(
-            lost.resolve(StopOutcome::Transcript("Send that".into()), false)
+            lost.resolve(StopOutcome::Transcript("Open Spotify".into()), false)
                 .await,
-            Err(Failure::Field(_))
+            Ok(Some(Spoken::Unplaced { .. }))
         ));
         for (phrase, expected) in [
             ("Dictate Haste, open Spotify", "Haste, open Spotify"),
@@ -854,9 +922,76 @@ mod tests {
             );
             assert!(matches!(
                 origin(None).resolve(speech, false).await,
-                Err(Failure::Field(_))
+                Ok(Some(Spoken::Unplaced { text, .. })) if &*text == expected
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn a_misheard_name_runs_only_a_complete_command() {
+        let editor = || Origin {
+            window: Some(WindowContext::unknown()),
+            field: Probe::Checking(tokio::spawn(async { Ok(Some(42)) })),
+        };
+        for (phrase, command) in [
+            ("Paste list applications", "list applications"),
+            ("Taste, pause Spotify.", "pause Spotify."),
+            ("Hayes, list my tabs in Brave", "list my tabs in Brave"),
+        ] {
+            let speech = StopOutcome::Transcript(phrase.into());
+            assert!(
+                matches!(editor().resolve(speech, false).await,
+                Ok(Some(Spoken::Request(text, Some(_)))) if text == command),
+                "{phrase}"
+            );
+        }
+        for phrase in [
+            "Paste this into the doc",
+            "Paste",
+            "Hayes wrote the report",
+            "Taste is subjective",
+            "List my tabs in Brave",
+            "List applications",
+        ] {
+            let speech = StopOutcome::Transcript(phrase.into());
+            assert!(
+                matches!(editor().resolve(speech, false).await,
+                Ok(Some(Spoken::Insert(text, 42))) if &*text == phrase),
+                "{phrase}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_text_box_only_known_commands_run_and_other_words_are_kept() {
+        let failed = |message: &'static str| Origin::<u64> {
+            window: Some(WindowContext::unknown()),
+            field: Probe::Checking(tokio::spawn(async move { Err(Error::new(message)) })),
+        };
+        for phrase in ["List my tabs in Brave", "What's running?", "Pause Spotify"] {
+            let speech = StopOutcome::Transcript(phrase.into());
+            assert!(
+                matches!(failed(context::NO_TEXT_BOX).resolve(speech, false).await,
+                Ok(Some(Spoken::Request(text, _))) if text == phrase),
+                "{phrase}"
+            );
+        }
+        for phrase in ["Dictation test", "What is a mutex?", "Tell Sam I'm late"] {
+            let speech = StopOutcome::Transcript(phrase.into());
+            assert!(
+                matches!(failed(context::NO_TEXT_BOX).resolve(speech, false).await,
+                Ok(Some(Spoken::Unplaced { text, .. })) if &*text == phrase),
+                "{phrase}"
+            );
+        }
+        // For example a password field: never run or keep what was said.
+        let speech = StopOutcome::Transcript("Pause Spotify".into());
+        assert!(matches!(
+            failed("This field is protected.")
+                .resolve(speech, false)
+                .await,
+            Err(Failure::Field(_))
+        ));
     }
 
     #[cfg(any(windows, target_os = "macos"))]

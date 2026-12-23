@@ -1,22 +1,38 @@
 # Haste next steps
 
-**First priority: check Mac dictation with both apps rebuilt.** The original Compi chat field did not expose the selection Haste needs. Updating Haste alone cannot add that information to an older Compi build.
+**Current: 0.2.1. Next: Haste Anywhere.** The iPhone remote works on the same network as one Mac. Cellular access, Windows pairing and approvals on the phone are planned, not available today.
 
 [Control behavior](control-layer-plan.md) · [Release runbook](release-runbook.md) · [Product spec](../spec.md)
 
 ## iPhone remote
 
-[Haste for iPhone](haste-remote-ios.md) controls one Mac. Haste Tabs is only needed for the Brave command.
+### In 0.2.1
 
-- [x] Build Home and the voice/text composer in SwiftUI with the iOS 27.1 SDK or later. Check standard iPhone, Duo closed and Duo open in Simulator from the first build.
-- [ ] Pair with one Mac running Haste Dev. In Simulator, choose **Haste Dev (Simulator)**. Check **iPhone** in the Mac sidebar, reconnect and revoke access.
-- [ ] Enable iPhone Dictation and check a selection, changed field and locked Mac. In an editable field, speaking “Open Spotify” should insert text; saying “Haste, open Spotify” or typing “Open Spotify” should request a command. Typing “Dictate open Spotify” should insert text.
-- [ ] Send “Open one new tab in Brave” from Simulator. Verify one inactive tab, unchanged focus and the matching result. Fold mid-request and reconnect without a second tab.
-- [ ] Check Remote controls on and off, app exclusions, display changes and active task status. Verify playback and window layout against the actual Mac without changing focus.
-- [ ] On a signed-in Mac, compare “What is a mutex?” and “Explain that further” on both microphones. Check that phone questions do not include desktop conversations. Approve and decline separate phone tasks on the Mac.
-- [ ] Check blocked requests and lost connections. Verify local speech, permission denial and Wi-Fi pairing on a physical iPhone.
+- The Mercury pill opens into task cards, answers and Mac volume controls. Drag to set volume, tap − or + for 10-point changes, or mute without leaving the drawer.
+- Start recording in Haste. Stop or cancel from the Dynamic Island or Lock Screen. The Island shows levels and progress, not words or replies. Duo uses a steady running symbol to avoid movement on refresh.
+- Profile is optional. The Mac shares activity totals and vocabulary only when you allow it and open Profile on the phone.
+- [Haste Preview](haste-remote-ios.md#testing) runs without a desktop server. Use the [paired device checks](haste-remote-ios.md#testing) for actual commands, dictation and folding during a request.
+
+### 0.3.0 — Haste Anywhere
+
+Use the same voice remote away from home, without a VPN, public desktop port or separate chat client. The computer must be awake, online and running Haste.
+
+- [ ] Add Windows as a pairing target alongside Mac. Pair locally once and explicitly enable away access per computer. Existing pairings gain no new permissions.
+- [ ] Prefer a direct local connection. Switch automatically to an outbound Cloudflare relay on cellular or another network. Encrypt requests and results between the paired devices so the relay cannot read them. Keep microphone audio on the phone.
+- [ ] From Tasks, start work, check progress, continue a supported session or stop it. Keep work running on the computer through a network change. Reconnect to the same task instead of resubmitting it.
+- [ ] Make phone approvals a separate permission. Show the exact proposed action in the unlocked app. Approve or decline only that pending action once. Reject expired, changed or already answered requests. Keep exclusions and desktop-only restrictions in force.
+- [ ] Test a Wi-Fi to cellular handoff and back, lost replies, a sleeping or locked computer, revocation and simultaneous decisions from both devices. Never unlock the desktop remotely or silently replay work.
+
+### 0.4.0 — Talk without opening the app
+
+- [ ] Start the same on-device recording from a Lock Screen widget, Control Center or the Action button. Reuse the Island and Stop and Cancel controls from 0.2.1.
+- [ ] Test a [StandBy](https://support.apple.com/guide/iphone/iph878d77632/ios) widget on Duo in book and tent positions. Try starting a recording after unlocking and expanding the Live Activity for a larger matrix. Check first-word capture, Night Mode and battery use. Never show an old connection as live.
+- [ ] Deliver task progress, approval requests and completion notifications while Haste is suspended. Open the matching task on tap. Keep private content off the Lock Screen and require an unlocked app for decisions.
+- [ ] Verify on a physical Duo over cellular with the app closed, notifications disabled and a revoked pairing. Opening an old notification must never repeat an action.
 
 ## 1. Check Compi chat dictation
+
+The original Compi chat field did not expose the selection Haste needs. Check with both apps rebuilt; updating Haste alone cannot add that information to an older Compi build.
 
 - [ ] In a test chat, focus the composer, hold the configured **Talk** shortcut, say “Dictation test” and release. Repeat with “Review the changes” and “What time is it?” Each should insert text without running a command, asking an agent or submitting the message. Compare with Grok and a plain text field on the same Mac.
 - [ ] Dictate enough words to make the composer grow. Haste should recognize the same field after it resizes and verify the new text and caret. For failures, check [speech routing](../crates/haste-core/src/session/mic.rs), [target capture](../crates/haste-core/src/dictation.rs) and [macOS Accessibility](../crates/haste-core/src/platform/native/macos.rs). Record failure reasons, not message contents.
@@ -46,6 +62,7 @@ Use the candidate desktop app, not a previously downloaded copy. Keep a differen
 
 ## 4. Prove installed upgrades before promising them
 
-- [ ] Add Developer ID signing, required entitlements, notarization and stapling to the Mac publishing process. Verify the final downloaded app with quarantine intact.
+- [x] Add Developer ID signing, required entitlements, notarization and stapling to the Mac publishing process.
+- [ ] Verify the published Mac download with quarantine intact.
 - [ ] Follow the [installed upgrade test](release-runbook.md#5-test-an-installed-upgrade) on both platforms, including failed trust checks, a damaged archive, a read-only installation and a failed restart. Verify the previous version remains usable or can be recovered.
 - [ ] Confirm a successful restart leaves one Haste instance, working shortcuts, saved settings, history and the existing speech model. Record the old and new versions. Archive validation alone does not prove replacement or restart.

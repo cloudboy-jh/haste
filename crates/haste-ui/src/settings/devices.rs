@@ -123,6 +123,17 @@ fn permissions(p: Paint, device: &Device) -> El {
                 }
             },
         ),
+        p.action_switch(
+            &CHART,
+            "Profile",
+            "Let this iPhone view retained word and task counts, your most-used apps and personal vocabulary. No transcripts or task history.",
+            device.profile,
+            |s| {
+                if let Some(phone) = &s.remote.device {
+                    s.emit(UiAction::Remote(Control::SetProfile(!phone.profile)));
+                }
+            },
+        ).key("iphone-profile"),
         p.item(
             &BRAVE,
             "Background tabs in Brave",
@@ -273,29 +284,29 @@ mod tests {
                 device: Some(Device {
                     name: "Home iPhone".into(),
                     model: "iPhone".into(),
-                    connected: false,
                     last_seen: 1_800_000_000,
-                    expanded: false,
-                    intelligence: false,
-                    apps: false,
-                    dictation: false,
+                    ..Device::default()
                 }),
                 ..Status::default()
             });
         });
         rt.frame(0.0);
-        rt.update(|_, tx| tx.scroll_into_view("device-access"));
+        rt.update(|_, tx| tx.scroll_into_view("App control"));
         rt.frame(0.0);
         rt.click("App control");
         assert!(matches!(
             rx.try_recv(),
             Ok(UiAction::Remote(Control::SetApps(true)))
         ));
+        rt.update(|_, tx| tx.scroll_into_view("Dictation"));
+        rt.frame(0.0);
         rt.click("Dictation");
         assert!(matches!(
             rx.try_recv(),
             Ok(UiAction::Remote(Control::SetDictation(true)))
         ));
+        rt.update(|_, tx| tx.scroll_into_view("Desktop intelligence"));
+        rt.frame(0.0);
         rt.click("Desktop intelligence");
         assert!(matches!(
             rx.try_recv(),
@@ -305,6 +316,13 @@ mod tests {
         assert!(matches!(
             rx.try_recv(),
             Ok(UiAction::Remote(Control::SetAccess(true)))
+        ));
+        rt.update(|_, tx| tx.scroll_into_view("iphone-profile"));
+        rt.frame(0.0);
+        rt.click_by_role("switch", "Profile");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(Control::SetProfile(true)))
         ));
         rt.update(|_, tx| tx.scroll_into_view("paired"));
         rt.frame(0.0);

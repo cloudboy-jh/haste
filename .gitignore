@@ -1,3 +1,4 @@
 /target
+.wrangler/
 /ios/**/xcuserdata/
 /ios/DerivedData/

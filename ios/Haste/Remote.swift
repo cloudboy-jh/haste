@@ -40,10 +40,16 @@ struct MacSnapshot: Codable, Equatable {
     let truncated: Bool
 }
 
+struct SpeakerState: Codable, Equatable {
+    var volume: Int?
+    var muted: Bool?
+}
+
 struct ResultCard: Codable {
     let type: String
     var target: String?
     var muted: Bool?
+    var volume: Int?
 }
 
 struct Track: Codable, Equatable {
@@ -75,6 +81,12 @@ final class Remote: ObservableObject {
     @Published private(set) var apps = false
     @Published private(set) var dictation = false
     @Published private(set) var intelligence = false
+    @Published private(set) var profileAccess: Bool?
+    @Published private(set) var profile: MacProfile?
+    @Published private(set) var profileError: String?
+    @Published private var profileID: UUID?
+    var loadingProfile: Bool { profileID != nil }
+    private var profileTimeout: Task<Void, Never>?
     @Published private(set) var preparation: FieldPreparation?
     private(set) var requestTarget: RequestTarget?
     private var preparationTimer: Task<Void, Never>?
@@ -84,6 +96,11 @@ final class Remote: ObservableObject {
     private var tabsExpiry: Task<Void, Never>?
     var canOpenBraveTab: Bool { connected && braveTabs == .ready }
     @Published private(set) var card: ResultCard?
+    @Published private(set) var showingSpeakers = false
+    @Published private(set) var speakers: SpeakerState?
+    @Published private(set) var speakerError: String?
+    private var adjustingSpeakers = false
+    private var queuedVolume: Int?
     @Published private(set) var tracks: [String: Track] = [:]
     @Published private(set) var icons: [Int: UIImage] = [:]
     private var stagedIcons: [Int: UIImage] = [:]
@@ -113,6 +130,11 @@ final class Remote: ObservableObject {
     private var polls = 0
     private var reader: AVSpeechSynthesizer?
     private(set) var webReply = false
+    #if DEBUG
+    private(set) var previewMode = false
+    private var previewReply: Task<Void, Never>?
+    private var previewSpeakers = SpeakerState(volume: 50, muted: false)
+    #endif
 
     func stopReading() {
         reader?.stopSpeaking(at: .immediate)
@@ -120,8 +142,121 @@ final class Remote: ObservableObject {
     }
 
     init() {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-preview-paired") {
+            loadPreview()
+            return
+        }
+        #endif
         restorePairing()
     }
+
+    #if DEBUG
+    private func loadPreview() {
+        previewMode = true
+        paired = true
+        connected = true
+        computer = "Jack’s MacBook Pro"
+        expanded = true
+        apps = true
+        dictation = true
+        intelligence = true
+        profileAccess = true
+        braveTabs = .ready
+        let sampleApps: [MacSnapshot.App] = [
+            .init(pid: 101, name: "Brave Browser", frontmost: true),
+            .init(pid: 102, name: "Compi", frontmost: false),
+            .init(pid: 103, name: "Spotify", frontmost: false),
+            .init(pid: 104, name: "Xcode", frontmost: false),
+            .init(pid: 105, name: "Obsidian", frontmost: false),
+            .init(pid: 106, name: "Discord", frontmost: false),
+        ]
+        for app in sampleApps {
+            icons[app.pid] = UIImage(named: "PreviewApp-\(app.name)")
+        }
+        snapshot = MacSnapshot(
+            apps: sampleApps,
+            windows: [
+                .init(id: 1, pid: 101, display: 1, minimized: false),
+                .init(id: 2, pid: 102, display: 1, minimized: false),
+                .init(id: 3, pid: 103, display: 2, minimized: false),
+                .init(id: 4, pid: 104, display: 2, minimized: false),
+            ],
+            displays: [
+                .init(id: 1, width: 3024, height: 1964, primary: true, x: 0, y: 0, scale: 2, active: true),
+                .init(id: 2, width: 5120, height: 2880, primary: false, x: 1512, y: 0, scale: 2, active: false),
+            ],
+            tasks: [.init(id: 1, state: "running", selected: true),
+                    .init(id: 2, state: "approval", selected: false)],
+            truncated: false
+        )
+        tracks = [
+            "Spotify": Track(player: "Spotify", title: "Midnight City", artist: "M83",
+                             playing: true, artID: nil, artwork: nil, artworkURL: nil)
+        ]
+    }
+
+    func preview(_ status: String?, request: String? = nil, result: String? = nil, card: String? = nil) {
+        guard previewMode else { return }
+        previewReply?.cancel()
+        if status == nil { requestTarget = nil }
+        notice = nil
+        self.request = request
+        self.result = result
+        self.card = card.map { ResultCard(type: $0) }
+        discover = status == "discover" ? Discovery(
+            phrases: ["Can you hear me?", "What’s running?", "How many displays?", "What’s playing?"],
+            groups: ["Voice", "Apps", "Displays", "Media"], tabs: .ready) : nil
+        busy = status == "pending" || status == "approval"
+        self.status = status
+    }
+
+    func previewRunning() {
+        guard previewMode else { return }
+        preview("pending", request: "Arrange my windows", result: "Working on your Mac…")
+        // Simulate the Mac confirming a long-running request until the scene changes.
+        previewReply = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard let self, status == "pending" else { return }
+                status = "pending"
+            }
+        }
+    }
+
+    private func previewSend(_ request: PhoneRequest) {
+        let text = request.original
+        preview("pending", request: text, result: "Working on your Mac…")
+        previewReply = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            let words = text.lowercased()
+            if words.contains("what can you do") {
+                preview("discover", request: text)
+            } else if words.contains("hear me") {
+                preview("reply", request: text, result: "I can hear you.")
+            } else if words == "volume up" || words == "volume down" {
+                let level = min(100, max(0, (previewSpeakers.volume ?? 0) + (words == "volume up" ? 10 : -10)))
+                previewSpeakers.volume = level
+                preview("verified", request: text, result: "System output volume set to \(level)%.", card: "speakers")
+            } else if words == "mute speakers" || words == "unmute speakers" {
+                let muted = words == "mute speakers"
+                preview("verified", request: text, result: muted ? "System output muted." : "System output unmuted.", card: "speakers")
+                previewSpeakers.muted = muted
+            } else if words.contains("playing") || words.contains("spotify") {
+                preview("verified", request: text, card: "media")
+            } else if words.contains("display") {
+                preview("verified", request: text, card: "displays")
+            } else if words.contains("task") {
+                preview("verified", request: text, card: "tasks")
+            } else if words.contains("running") || words.contains("apps") {
+                preview("verified", request: text, card: "apps")
+            } else {
+                preview("verified", request: text, result: "Preview · \(text)")
+            }
+        }
+    }
+    #endif
 
     private func restorePairing() {
         do {
@@ -135,8 +270,15 @@ final class Remote: ObservableObject {
         }
     }
 
-    func setActive(_ active: Bool) {
+    func setActive(_ active: Bool, preservingRecording: Bool) {
         self.active = active
+        if !active {
+            clearProfile()
+            closeSpeakers()
+        }
+        #if DEBUG
+        if previewMode { return }
+        #endif
         if active {
             if keychainUnavailable { restorePairing() }
             if paired { start() }
@@ -144,7 +286,7 @@ final class Remote: ObservableObject {
         } else {
             if paired { stopDiscovery() }
             stopReading()
-            discardPreparation()
+            if !preservingRecording { discardPreparation() }
             refreshTimer?.cancel()
             discardRefresh = refreshing
             clearInventory()
@@ -154,9 +296,46 @@ final class Remote: ObservableObject {
     // Suspended TCP connections can look healthy after the Mac restarts.
     // Keep any outstanding request ID for lookup, never for resubmission.
     func enteredBackground() {
+        #if DEBUG
+        if previewMode { return }
+        #endif
         guard paired, !forgetting else { return }
         stopDiscovery()
         close()
+    }
+
+    // Profile reads are independent of commands and inventory. Closing the
+    // view invalidates even a reply already in flight on this connection.
+    func requestProfile() {
+        guard connected, profileAccess == true, !loadingProfile else { return }
+        #if DEBUG
+        if previewMode {
+            profile = MacProfile(days: 30, statistics: true, words: 8642, tasks: 129, successes: 121,
+                                 apps: [.init(name: "Compi", tasks: 48), .init(name: "Brave Browser", tasks: 34),
+                                        .init(name: "Spotify", tasks: 19), .init(name: "Xcode", tasks: 12)],
+                                 vocabulary: ["Haste", "Compi", "Parakeet", "SwiftUI", "WebKit"], vocabularyCount: 5)
+            return
+        }
+        #endif
+        guard UIApplication.shared.applicationState == .active else { return }
+        let id = UUID()
+        profileID = id
+        profileError = nil
+        write(Frame(type: "profile", id: id), timeout: nil)
+        profileTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            guard let self, profileID == id else { return }
+            clearProfile()
+            profileError = "Your Mac didn’t respond. Try again."
+        }
+    }
+
+    func clearProfile() {
+        profileTimeout?.cancel()
+        profileTimeout = nil
+        profileID = nil
+        profile = nil
+        profileError = nil
     }
 
     private func clearInventory() {
@@ -169,6 +348,9 @@ final class Remote: ObservableObject {
     }
 
     func showPlayer(_ player: String, visible: Bool) {
+        #if DEBUG
+        if previewMode { return }
+        #endif
         if visible {
             visiblePlayers[player, default: 0] += 1
             if visiblePlayers[player] == 1 { refresh() }
@@ -180,13 +362,99 @@ final class Remote: ObservableObject {
         }
     }
 
+    func openSpeakers() {
+        guard expanded, connected, !busy, !showingSpeakers else { return }
+        showingSpeakers = true
+        #if DEBUG
+        if previewMode {
+            speakers = previewSpeakers
+            return
+        }
+        #endif
+        // An older snapshot won't contain the requested output state.
+        discardRefresh = refreshing
+        refresh()
+    }
+
+    func closeSpeakers() {
+        guard showingSpeakers else { return }
+        showingSpeakers = false
+        queuedVolume = nil
+        speakers = nil
+        speakerError = nil
+    }
+
+    func setVolume(_ level: Int) {
+        guard let current = speakers?.volume, current != level else { return }
+        if adjustingSpeakers {
+            // Keep only the latest position, never a backlog of relative steps.
+            queuedVolume = level
+            speakers?.volume = level
+        } else {
+            adjustSpeakers(volume: level)
+        }
+    }
+
+    func toggleMute() {
+        guard let muted = speakers?.muted else { return }
+        adjustSpeakers(muted: !muted)
+    }
+
+    private func adjustSpeakers(volume: Int? = nil, muted: Bool? = nil) {
+        guard active, showingSpeakers, connected, expanded, !busy else { return }
+        speakerError = nil
+        if let volume { speakers?.volume = volume }
+        #if DEBUG
+        if previewMode {
+            if let muted { speakers?.muted = muted }
+            if let speakers { previewSpeakers = speakers }
+            return
+        }
+        #endif
+        let id = UUID()
+        adjustingSpeakers = true
+        pendingID = id
+        polls = 0
+        busy = true
+        write(Frame(type: "speakers", id: id, volume: volume, muted: muted))
+    }
+
+    // Use the command receipt and lookup timers, but never publish a task,
+    // replace the previous answer or start a Live Activity for a slider drag.
+    private func speakerResult(_ frame: Frame) {
+        if frame.status == "pending", polls < 30 {
+            polls += 1
+            after(0.1) { $0.lookup() }
+            return
+        }
+        pendingID = nil
+        adjustingSpeakers = false
+        busy = false
+        let next = queuedVolume
+        queuedVolume = nil
+        guard showingSpeakers else { return }
+        discardRefresh = refreshing
+        guard frame.status == "verified", let card = frame.card, card.type == "speakers" else {
+            speakers = nil
+            speakerError = frame.status == "pending" ? "Check the volume on your Mac." : frame.message
+            refresh()
+            return
+        }
+        speakers = SpeakerState(volume: card.volume, muted: card.muted)
+        if let next { setVolume(next) }
+    }
+
     // Inventory and command responses can interleave. Never reset the command
     // deadline, queue multiple captures or send a command from a refresh.
     func refresh() {
+        #if DEBUG
+        if previewMode { return }
+        #endif
         guard active, connected, expanded else { return }
         refreshTimer?.cancel()
         if !refreshing {
             var query = Frame(type: "snapshot")
+            if showingSpeakers { query.read_speakers = true }
             query.icons = Array(icons.keys)
             query.players = Dictionary(uniqueKeysWithValues: visiblePlayers.keys.lazy.map { ($0, self.tracks[$0]?.artID ?? "") })
             guard let line = query.line else { return }
@@ -208,6 +476,14 @@ final class Remote: ObservableObject {
             return
         }
         guard active else { return }
+        if showingSpeakers && !adjustingSpeakers {
+            if speakers != frame.speakers { speakers = frame.speakers }
+            if frame.speakers == nil {
+                speakerError = frame.message ?? "Update Haste on your Mac to control volume."
+            } else if snapshotError != nil {
+                speakerError = nil
+            }
+        }
         let filledBatch = stagedIcons.count == 8
         if let next = frame.snapshot {
             // Drop icons when a process exits or its PID is reused. Never
@@ -237,6 +513,9 @@ final class Remote: ObservableObject {
 
     // Called on activation as well as by the discovery button. Never replace a live session.
     func start() {
+        #if DEBUG
+        if previewMode { return }
+        #endif
         guard connection == nil, browser == nil else { return }
         if keychainUnavailable {
             restorePairing()
@@ -306,6 +585,13 @@ final class Remote: ObservableObject {
     }
 
     func reconnect() {
+        #if DEBUG
+        if previewMode {
+            connected = true
+            notice = nil
+            return
+        }
+        #endif
         guard !connected, !forgetting, paired || connection == nil else { return }
         // The button must also interrupt a stalled connection attempt.
         if connection != nil { close() }
@@ -334,6 +620,14 @@ final class Remote: ObservableObject {
     }
 
     func forget() {
+        #if DEBUG
+        if previewMode {
+            paired = false
+            connected = false
+            computer = nil
+            return
+        }
+        #endif
         guard paired, !forgetting else { return }
         if connected {
             requestRemoval()
@@ -377,6 +671,12 @@ final class Remote: ObservableObject {
         let id = UUID()
         let expiry = ContinuousClock.now.advanced(by: .seconds(180))
         targetExpiry = expiry
+        #if DEBUG
+        if previewMode {
+            preparation = .ready(id)
+            return id
+        }
+        #endif
         preparation = .waiting(id)
         notice = nil
         preparationTimer?.cancel()
@@ -417,15 +717,22 @@ final class Remote: ObservableObject {
         if preparation != nil { preparation = nil }
     }
 
-    func target(for request: PhoneRequest) -> RequestTarget? {
-        guard active, connected, !busy else { return nil }
+    func target(for request: PhoneRequest, finishingRecording: Bool = false) -> RequestTarget? {
+        guard active || finishingRecording, connected, !busy else { return nil }
         if request.source == .shortcut, request.text == braveCommand, !canOpenBraveTab { return nil }
         let valid = dictation && targetExpiry.map { ContinuousClock.now < $0 } == true
         return request.target(preparation: valid ? preparation : nil)
     }
 
-    func send(_ request: PhoneRequest) -> Bool {
-        guard let target = target(for: request) else { return false }
+    func send(_ request: PhoneRequest, finishingRecording: Bool = false) -> Bool {
+        guard let target = target(for: request, finishingRecording: finishingRecording) else { return false }
+        #if DEBUG
+        if previewMode {
+            requestTarget = target
+            previewSend(request)
+            return true
+        }
+        #endif
         let text = String(request.text)
         let id: UUID
         let type: String
@@ -433,7 +740,10 @@ final class Remote: ObservableObject {
         case .command: id = UUID(); type = "command"
         case .dictation(let capture): id = capture; type = "dictate"
         }
-        guard let line = Frame(type: type, id: id, text: text).line else {
+        // No editor was reported. Don't give an unaddressed recording the
+        // same authority to start a planner task as an explicit request.
+        let automatic = target == .command && request.intent == .automatic
+        guard let line = Frame(type: type, id: id, text: text, automatic: automatic ? true : nil).line else {
             notice = "This request is too long. Shorten it and try again."
             return false
         }
@@ -458,7 +768,7 @@ final class Remote: ObservableObject {
     private func lookup() {
         guard let pendingID, connected else { return }
         busy = true
-        if status != "pending" {
+        if !adjustingSpeakers && status != "pending" && status != "approval" {
             status = "pending"
             result = "Checking the outcome on the Mac…"
         }
@@ -598,6 +908,14 @@ final class Remote: ObservableObject {
             authenticated(frame)
         case "braveTabs" where connected:
             updateTabs(BraveTabs(status: frame.braveTabs))
+        case "profile":
+            guard connected, active, profileAccess == true, let id = profileID, id == frame.id else { return }
+            clearProfile()
+            if let data = frame.profile {
+                profile = data
+            } else {
+                profileError = frame.message ?? "Couldn’t read your profile."
+            }
         case "icon" where connected && expanded && refreshing:
             if active, !discardRefresh, stagedIcons.count < 8, let pid = frame.pid,
                let data = frame.image, let image = thumbnail(data, size: 96) {
@@ -621,7 +939,11 @@ final class Remote: ObservableObject {
                 return
             }
             timer?.cancel()
-            let kind = status == "verified" ? frame.kind : nil
+            if adjustingSpeakers {
+                speakerResult(frame)
+                return
+            }
+            let kind = status == "verified" || (status == "pending" && frame.kind == "approval") ? frame.kind : nil
             webReply = kind == "chat" || kind == "chatAloud"
             self.status = webReply ? "answer" : kind ?? status
             if kind == "chatAloud", active, intelligence, requestTarget == .command,
@@ -660,6 +982,7 @@ final class Remote: ObservableObject {
         apps = frame.apps == true
         dictation = frame.dictation == true
         intelligence = frame.intelligence == true
+        profileAccess = frame.profileAccess
         connected = true
         notice = nil
         // Old Macs reject unknown requests. Only subscribe when advertised.
@@ -759,6 +1082,8 @@ final class Remote: ObservableObject {
         apps = false
         dictation = false
         intelligence = false
+        profileAccess = nil
+        clearProfile()
         tabsExpiry?.cancel()
         tabsExpiry = nil
         braveTabs = .unsupported
@@ -770,6 +1095,11 @@ final class Remote: ObservableObject {
     }
 
     private func close() {
+        closeSpeakers()
+        if adjustingSpeakers {
+            adjustingSpeakers = false
+            pendingID = nil
+        }
         stopSnapshots()
         stopReading()
         timer?.cancel()
@@ -813,12 +1143,19 @@ private struct Frame: Codable {
     var apps: Bool?
     var dictation: Bool?
     var noField: Bool?
+    var automatic: Bool?
     var intelligence: Bool?
+    var profileAccess: Bool?
+    var profile: MacProfile?
     var braveTabs: String?
     var kind: String?
     var examples: [String]?
     var groups: [String]?
     var card: ResultCard?
+    var read_speakers: Bool?
+    var speakers: SpeakerState?
+    var volume: Int?
+    var muted: Bool?
     var icons: [Int]?
     var players: [String: String]?
     var pid: Int?

@@ -1,9 +1,10 @@
 //! A single owner serializes authorization, revocation and request admission.
 //! Handshakes can run concurrently, but no socket task can dispatch a command.
+mod profile;
 mod store;
 mod transport;
 
-use super::command::BraveTabs;
+use super::command::{self, BraveTabs};
 use super::desktop::{Access, Desktop};
 use super::{dictation, snapshot, Control, Device, Outcome, Status};
 use crate::session::PhoneConversation;
@@ -25,8 +26,15 @@ const MAX_HANDSHAKES: usize = 12;
 type Result<T, E = &'static str> = std::result::Result<T, E>;
 
 enum Input {
-    Command(String),
+    Command {
+        text: String,
+        automatic: bool,
+    },
     Dictate(String),
+    Speakers {
+        volume: Option<u8>,
+        muted: Option<bool>,
+    },
 }
 
 struct Preparing {
@@ -38,6 +46,11 @@ struct Prepared {
     id: Uuid,
     expires: Instant,
     target: dictation::Target,
+}
+
+struct ProfileRead {
+    id: Option<String>,
+    task: tokio::task::JoinHandle<Result<Value, String>>,
 }
 
 struct Running {
@@ -80,6 +93,8 @@ struct Server {
     conversation: PhoneConversation,
     tabs: Option<watch::Receiver<BraveTabs>>,
     inventory: Option<tokio::task::JoinHandle<Result<Vec<Value>, String>>>,
+    read_profile: fn() -> Result<Value, String>,
+    profile: Option<ProfileRead>,
     attachments: std::vec::IntoIter<Value>,
     next_capture: Instant,
     preparing: Option<Preparing>,
@@ -108,6 +123,8 @@ impl Server {
             conversation: PhoneConversation::default(),
             tabs: None,
             inventory: None,
+            read_profile: profile::read,
+            profile: None,
             attachments: Default::default(),
             next_capture: Instant::now(),
             preparing: None,
@@ -179,6 +196,20 @@ impl Server {
                         BraveTabs::Offline
                     };
                     let frame = json!({"type":"braveTabs", "braveTabs":status});
+                    if self.peer.as_mut().unwrap().reply(frame).await {
+                        Ok(())
+                    } else {
+                        self.disconnect()
+                    }
+                }
+                result = async { (&mut self.profile.as_mut().unwrap().task).await }, if self.profile.is_some() => {
+                    let Some(id) = self.profile.take().unwrap().id else { continue };
+                    let mut frame = json!({"type":"profile", "id":id});
+                    match result {
+                        Ok(Ok(data)) => frame["profile"] = data,
+                        Ok(Err(message)) => frame["message"] = message.into(),
+                        Err(_) => frame["message"] = profile::UNAVAILABLE.into(),
+                    }
                     if self.peer.as_mut().unwrap().reply(frame).await {
                         Ok(())
                     } else {
@@ -289,7 +320,8 @@ impl Server {
             Control::SetAccess(_)
             | Control::SetIntelligence(_)
             | Control::SetApps(_)
-            | Control::SetDictation(_) => {
+            | Control::SetDictation(_)
+            | Control::SetProfile(_) => {
                 let Some(device) = &mut self.status.device else {
                     return Ok(());
                 };
@@ -299,6 +331,7 @@ impl Server {
                     Control::SetIntelligence(grant) => next.intelligence = grant,
                     Control::SetApps(grant) => next.apps = grant,
                     Control::SetDictation(grant) => next.dictation = grant,
+                    Control::SetProfile(grant) => next.profile = grant,
                     _ => unreachable!(),
                 }
                 if next != *device {
@@ -441,7 +474,8 @@ impl Server {
                 let access = self.access();
                 if peer
                     .reply(json!({"type":"ready","expanded":access.expanded,"intelligence":access.intelligence,
-                        "apps":access.apps,"dictation":access.dictation,"braveTabs":"checking"}))
+                        "apps":access.apps,"dictation":access.dictation,"profileAccess":self.profile_access(),
+                        "braveTabs":"checking"}))
                     .await
                 {
                     self.drop_peer_state();
@@ -488,7 +522,7 @@ impl Server {
         device.connected = peer
             .reply(
                 json!({"type":"paired", "token":token,"expanded":false,"intelligence":false,
-                "apps":false,"dictation":false,"braveTabs":"checking"}),
+                "apps":false,"dictation":false,"profileAccess":false,"braveTabs":"checking"}),
             )
             .await;
         if device.connected {
@@ -496,6 +530,10 @@ impl Server {
         }
         self.status.device = Some(device);
         Ok(())
+    }
+
+    fn profile_access(&self) -> bool {
+        self.status.device.as_ref().is_some_and(|d| d.profile)
     }
 
     fn access(&self) -> Access {
@@ -536,6 +574,12 @@ impl Server {
         self.preparing = None;
         self.prepared = None;
         self.attachments = Default::default();
+        // A started blocking read cannot be aborted. Drain it without sending
+        // its result, keeping at most one read in flight across reconnects.
+        if let Some(read) = &mut self.profile {
+            read.id = None;
+            read.task.abort();
+        }
         if let Some(capture) = self.inventory.take() {
             capture.abort();
         }
@@ -603,10 +647,38 @@ impl Server {
                     return Ok(());
                 }
             }
-            Request::Command { id, text } => self.answer(&id, Some(Input::Command(text))),
+            Request::Command {
+                id,
+                text,
+                automatic,
+            } => self.answer(&id, Some(Input::Command { text, automatic })),
             Request::Dictate { id, text } => self.answer(&id, Some(Input::Dictate(text))),
+            Request::Speakers { id, volume, muted } => {
+                self.answer(&id, Some(Input::Speakers { volume, muted }))
+            }
             Request::Lookup { id } => self.answer(&id, None),
-            Request::Snapshot { icons, players } if self.access().expanded => {
+            Request::Profile { id } => {
+                if Uuid::parse_str(&id).is_err() {
+                    None
+                } else if !self.profile_access() {
+                    Some(json!({"type":"profile", "id":id,
+                        "message":"Enable Profile in Haste → Settings → iPhone on your Mac."}))
+                } else if self.profile.is_some() {
+                    Some(json!({"type":"profile", "id":id,
+                        "message":"Profile is already loading. Try again in a moment."}))
+                } else {
+                    self.profile = Some(ProfileRead {
+                        id: Some(id),
+                        task: tokio::task::spawn_blocking(self.read_profile),
+                    });
+                    return Ok(());
+                }
+            }
+            Request::Snapshot {
+                icons,
+                players,
+                read_speakers,
+            } if self.access().expanded => {
                 if self.inventory.is_none() {
                     let tasks = self.desktop.tasks.clone();
                     let earliest = self.next_capture;
@@ -614,9 +686,11 @@ impl Server {
                     self.inventory = Some(tokio::spawn(async move {
                         sleep_until(earliest).await;
                         let tasks = tasks.borrow().clone();
-                        tokio::task::spawn_blocking(move || snapshot::frames(tasks, icons, players))
-                            .await
-                            .unwrap_or_else(|_| Err("Could not read the Mac.".into()))
+                        tokio::task::spawn_blocking(move || {
+                            snapshot::frames(tasks, icons, players, read_speakers)
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("Could not read the Mac.".into()))
                     }));
                 }
                 return Ok(());
@@ -681,14 +755,12 @@ impl Server {
             }
         }
         if let Some(active) = self.running.as_ref().filter(|active| active.id == id) {
-            return result(
-                "pending",
-                if *active.approval.borrow() {
-                    "Approve or decline this task on your Mac."
-                } else {
-                    "Working on your Mac…"
-                },
-            );
+            if *active.approval.borrow() {
+                let mut frame = result("pending", "Approve or decline this task on your Mac.")?;
+                frame["kind"] = "approval".into();
+                return Some(frame);
+            }
+            return result("pending", "Working on your Mac…");
         }
         if let Some(input) = input {
             match self.store.reserve(id) {
@@ -705,10 +777,17 @@ impl Server {
                     let execution = Box::pin(async move {
                         let run = async {
                             match input {
-                                Input::Command(text) => {
+                                Input::Command { text, automatic } => {
                                     desktop
-                                        .respond(&mut conversation, text, access, notify)
+                                        .respond(&mut conversation, text, automatic, access, notify)
                                         .await
+                                }
+                                Input::Speakers { volume, muted } => {
+                                    match command::Request::speakers(volume, muted) {
+                                        Some(request) if request.allowed(access) => command::execute(request).await,
+                                        Some(_) => Outcome::Blocked("Enable Remote controls on your Mac.".into()),
+                                        None => Outcome::Blocked("Invalid speaker adjustment.".into()),
+                                    }
                                 }
                                 Input::Dictate(text) => {
                                     conversation = PhoneConversation::default();
