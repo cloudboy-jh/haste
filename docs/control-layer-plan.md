@@ -77,7 +77,7 @@ Say these outside a text field, or start with “Haste” while editing.
 
 ## Browser
 
-On **Mac**, use the authorized running Brave or Chrome first for listing, selecting, reloading and navigating tab history. Only check normal windows. Do not substitute a selected new tab for a requested background tab. [Haste Tabs](../README.md#pair-a-browser) remains optional for actions such as background creation and closing. On **Windows**, a verified existing Chromium debugging connection is also available under Advanced in browser setup. The isolated development browser is never a substitute for a signed-in profile.
+On **Mac**, use the authorized running Brave or Chrome first for listing, selecting, reloading and navigating tab history. Only check normal windows. Do not substitute a selected new tab for a requested background tab. [Haste Tabs](browser-setup.md#pair-a-browser) remains optional for actions such as background creation and closing. On **Windows**, a verified existing Chromium debugging connection is also available under Advanced in browser setup. The isolated development browser is never a substitute for a signed-in profile.
 
 **Website commands** target an open HTTPS tab on grok.com or chatgpt.com. An unnamed chat must be in front. Confirm sends and clears against the exact draft, never click twice, and check for a new matching user message before reporting submission. Confirm sharing a reply with iPhone on the Mac. Never forward a website reply to the planner or History. Ordinary dictation requires no website access.
 

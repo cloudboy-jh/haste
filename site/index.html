@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#050507">
-  <meta name="description" content="Haste is a voice companion for developers on macOS and Windows. Dictate locally, control apps and run background tasks without leaving your editor.">
+  <meta name="description" content="Dictate and control apps by voice on macOS and Windows. Use your iPhone or iPhone Duo as a microphone and remote for your Mac. Speech stays on device.">
   <title>Haste — Voice control for developers</title>
   <link rel="icon" href="assets/icon.png">
   <link rel="preload" as="font" href="assets/Geist.ttf" type="font/ttf" crossorigin>
@@ -37,12 +37,12 @@
         <div class="copy">
           <div class="label"><span class="signal" aria-hidden="true"></span>Voice control for developers</div>
           <h1 id="title">Keep coding.<br><span class="foil">Just speak.</span></h1>
-          <p>Dictate text, control apps, and run tasks in the background without leaving your editor.</p>
+          <p>Dictate a commit message, split a window, or pause Spotify without leaving your editor.</p>
           <div class="actions">
             <a class="btn primary" href="#download"><svg><use href="#down"/></svg>Download Haste</a>
             <a class="btn" href="#demo"><svg class="play"><use href="#play"/></svg>Try the demo</a>
           </div>
-          <div class="platforms"><svg><use href="#apple"/></svg>macOS <span></span><svg><use href="#windows"/></svg>Windows</div>
+          <div class="platforms"><svg><use href="#apple"/></svg>macOS <span></span><svg><use href="#windows"/></svg>Windows <span></span><a href="#remote">iPhone remote ↘</a></div>
         </div>
         <div class="scene">
           <div class="sky"></div>
@@ -95,19 +95,23 @@
       <a class="text-link" href="docs/index.html#commands">Explore voice commands <svg><use href="#arrow"/></svg></a>
     </section>
     <section class="wrap section remote" id="remote" aria-labelledby="remote-title">
-      <div class="devices" role="img" aria-label="Haste Remote sends ‘Haste, split Calendar left’ to a Mac, placing Calendar beside the editor."></div>
+      <picture class="devices">
+        <source media="(max-width: 540px)" srcset="assets/duo-closed.webp" width="522" height="760">
+        <img loading="lazy" src="assets/duo-open.webp" width="760" height="534" alt="Haste on iPhone Duo with the Mac volume drawer open under the hare.">
+      </picture>
       <div>
-        <div class="label">Haste Remote <span>In development</span></div>
+        <div class="label">Haste Remote <span>Xcode install</span></div>
         <h2 id="remote-title">Your Mac,<br><span class="foil">from your iPhone.</span></h2>
-        <p>Arrange windows, control music, or dictate into a Mac app from across the room. Your iPhone transcribes your voice. Your Mac decides what’s allowed.</p>
-        <a class="text-link" href="docs/index.html#iphone">Pair with Haste Dev <svg><use href="#arrow"/></svg></a>
+        <p>Speak into your iPhone to type in a Mac app. Tap the speaker to adjust Mac volume, or ask “What’s running?” to see your apps.</p>
+        <p>Start recording in Haste and finish from the Dynamic Island or Lock Screen. Pair one Mac on the same Wi-Fi.</p>
+        <a class="text-link" href="docs/index.html#iphone">Set up iPhone or iPhone Duo <svg><use href="#arrow"/></svg></a>
       </div>
     </section>
     <section class="wrap section privacy" id="privacy" aria-labelledby="privacy-title">
       <div class="label">Privacy</div>
       <h2 id="privacy-title">Your voice <span class="foil">stays yours.</span></h2>
       <div class="boundaries">
-        <div><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg><h3>On your device</h3><p>Parakeet turns speech into text locally. Your audio never leaves the device you speak into. Dictation and built-in commands need no account.</p></div>
+        <div><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg><h3>On your device</h3><p>Parakeet transcribes speech on your computer. Your iPhone does its own transcription and sends text to your Mac, never audio. Dictation and built-in commands need no account.</p></div>
         <div><svg viewBox="0 0 24 24"><path d="M2 7h5m4 0h11M2 17h11m4 0h5"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg><h3>AI when you choose</h3><p>Connect ChatGPT or OpenRouter for questions and agent tasks. Tasks can share your transcript, window context, screenshots, and tool results with your provider.</p></div>
       </div>
       <a class="text-link" href="docs/index.html#permissions">Review permissions <svg><use href="#arrow"/></svg></a>
@@ -116,12 +120,12 @@
       <div class="wrap">
         <img loading="lazy" src="assets/hare.webp" width="110" height="76" alt="">
         <h2 id="download-title">Download <span class="foil">Haste.</span></h2>
-        <p>Desktop v0.1.0 · Download the speech model during setup.</p>
+        <p>Desktop v0.2.1 · Download the speech model during setup.</p>
         <div class="actions">
-          <a class="btn primary" href="https://github.com/cloudboy-jh/haste/releases/download/v0.1.0/haste-v0.1.0-macos-arm64.zip"><svg><use href="#apple"/></svg>macOS <small>Apple silicon</small></a>
-          <a class="btn primary" href="https://github.com/cloudboy-jh/haste/releases/download/v0.1.0/haste-v0.1.0-windows-x86_64.zip"><svg><use href="#windows"/></svg>Windows <small>x64</small></a>
+          <a class="btn primary" href="https://github.com/cloudboy-jh/haste/releases/download/v0.2.1/haste-v0.2.1-macos-arm64.zip"><svg><use href="#apple"/></svg>macOS <small>Apple silicon</small></a>
+          <a class="btn primary" href="https://github.com/cloudboy-jh/haste/releases/download/v0.2.1/haste-v0.2.1-windows-x86_64.zip"><svg><use href="#windows"/></svg>Windows <small>x64</small></a>
         </div>
-        <p class="note">The Mac build is ad-hoc signed, not notarized. <a href="docs/index.html#install">Setup guide</a></p>
+        <p class="note">Mac app signed with Developer ID and notarized by Apple. <a href="docs/index.html#install">Setup guide</a> · <a href="https://github.com/cloudboy-jh/haste/releases/tag/v0.2.1">Release notes</a></p>
       </div>
     </section>
   </main>

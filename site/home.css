@@ -20,6 +20,8 @@ p { color: var(--muted); font-size: 18px; line-height: 1.6; letter-spacing: -.01
 .play { fill: currentColor; stroke: none; width: 1em; height: 1em }
 .platforms { margin-top: 21px; gap: 7px; font-size: 13px; color: #9797a4 }
 .platforms span { margin: 0 7px; border-radius: 50%; background: #575765; width: 3px; height: 3px }
+.platforms a { color: #c8c1f4 }
+.platforms a:hover { color: white }
 .hero-bottom { position: absolute; inset: auto 0 32px; justify-content: space-between }
 .hero-bottom a { gap: 10px; font-size: 13px; color: #92929f }
 .hero-bottom svg { stroke-width: 1.5 }
@@ -103,10 +105,11 @@ pre q { color: #9be1bc; quotes: '"' '"' }
 #result { font-size: 16px; margin: 24px 0 10px }
 .remote, .privacy, footer { border-top: 1px solid var(--line) }
 .remote { display: grid; grid-template-columns: 1.15fr 1fr; gap: 7%; align-items: center; text-align: left }
-.devices { position: relative; aspect-ratio: 1000 / 440; width: 100%; max-width: 600px; margin-inline: auto }
-.devices::before { content: ''; position: absolute; inset: -50% -5%; background: radial-gradient(ellipse,#37314c,transparent 68%); z-index: -1 }
-.devices.visible { background: url('assets/remote.svg') center/contain no-repeat }
+.devices { width: 100%; max-width: 600px; margin-inline: auto; padding: 2px; border-radius: 5% / 7%; background: var(--silver); box-shadow: 0 0 90px #8678fe29 }
+.devices img { display: block; width: 100%; height: auto; border-radius: inherit }
 .devices.visible { animation: arrive .65s both }
+@media (max-width: 540px) { .devices { max-width: 290px; border-radius: 9% / 6% } }
+.remote p + p { margin-top: 14px }
 @keyframes arrive { from { opacity: 0; transform: translateY(20px) } }
 .remote h2 { font-size: clamp(38px, 4.1vw, 64px) }
 .remote .label span { font-size: 10px; color: #d1c2fb; background: #1d192b; border-radius: 25px; padding: 5px 9px }
@@ -202,11 +205,11 @@ footer .brand { margin-right: auto }
   footer .brand img { display: none }
 }
 @media (max-width: 365px) {
+  .platforms { gap: 4px; font-size: 12px }
   .actions .btn { padding-inline: 10px; font-size: 12px }
   .samples button { padding-inline: 6px }
 }
 @media (scripting: none) {
-  .devices { background: url('assets/remote.svg') center/contain no-repeat }
   .motion, .pill, .samples, .utterance button, .menu { display: none }
   nav { display: flex; position: static; transform: none; gap: 12px; width: auto; padding: 0; border: 0; background: none }
   nav a { padding: 0 }

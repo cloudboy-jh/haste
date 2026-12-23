@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#050507">
-  <meta name="description" content="Install Haste, set up local voice recognition, learn voice commands, pair a browser, and choose what Haste can access.">
+  <meta name="description" content="Install Haste on Mac or Windows, set up local dictation, connect a browser, and pair your iPhone or iPhone Duo with your Mac.">
   <title>Haste Docs — Start here</title>
   <link rel="icon" href="../assets/icon.png">
   <link rel="stylesheet" href="../base.css">
@@ -41,7 +41,12 @@
           <h2>Connections</h2>
           <a href="#browser">Browser control</a>
           <a href="#intelligence">Intelligence</a>
-          <a href="#iphone">Haste Remote for iPhone</a>
+        </div>
+        <div>
+          <h2>iPhone &amp; iPhone Duo</h2>
+          <a href="#iphone">Install &amp; pair</a>
+          <a href="#recording">Voice &amp; Dynamic Island</a>
+          <a href="#remote">Mac controls &amp; volume</a>
         </div>
         <div>
           <h2>Reference</h2>
@@ -56,11 +61,11 @@
         <div class="label">Getting started</div>
         <h1>Install <span class="foil">Haste.</span></h1>
         <p class="lead">Hold a shortcut, say what you need, and release. You can dictate and run built-in commands without signing in.</p>
-        <p class="notice">These guides show the current development build. In the <a href="https://github.com/cloudboy-jh/haste/releases/tag/v0.1.0">v0.1.0 release</a>, look for <strong>Dictation</strong> instead of Voice and <strong>Automation</strong> for browser setup. Haste Remote requires Haste Dev.</p>
+        <p class="notice"><a href="https://github.com/cloudboy-jh/haste/releases/tag/v0.2.1">Haste v0.2.1</a> runs on Mac and Windows. To use your iPhone as a Mac microphone and remote, <a href="#iphone">install the companion separately with Xcode</a>.</p>
         <h3>1. Get the desktop app</h3>
         <p><a href="../index.html#download">Download the ZIP for your computer</a> and extract it before opening the app. The speech model is a separate download.</p>
         <ul>
-          <li><strong>macOS · Apple silicon.</strong> Move <code>Haste.app</code> to Applications and open it. This build is ad-hoc signed, not notarized. If macOS blocks it, see <a href="#troubleshooting">Troubleshooting</a>.</li>
+          <li><strong>macOS · Apple silicon.</strong> Move <code>Haste.app</code> to Applications and open it. The app is signed with Developer ID and notarized by Apple.</li>
           <li><strong>Windows · x64.</strong> Extract the archive to a folder you can write to, then open <code>haste.exe</code>. Look for the hare in the system tray.</li>
         </ul>
         <h3>2. Allow voice input</h3>
@@ -76,6 +81,8 @@
         </ol>
         <p class="example"><code>Haste, what can you do?</code></p>
         <figure><img loading="lazy" src="../assets/settings-voice.webp" width="980" height="760" alt="Voice settings showing model download, microphone selection, voice isolation and clipboard access."></figure>
+        <h3>Listening over music on Mac</h3>
+        <p>Haste lowers the volume on supported Mac outputs while you speak. It restores the previous level when you finish unless you changed the volume or switched outputs. Turn on <strong>Voice Isolation</strong> to reduce background noise in the recording.</p>
         <h3>Longer recordings</h3>
         <p>Double-tap your talk shortcut to keep recording. Press it again to finish. To cancel a recording or active task, press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>K</kbd>. Check <strong>General</strong> if you changed your shortcuts.</p>
       </section>
@@ -90,7 +97,9 @@
           </div>
           <div class="response" role="status"><span>Draft</span><strong>Open Spotify</strong></div>
         </div>
-        <p>Haste never submits your draft. If the selected field changes or Haste can’t safely insert text, it stops instead of turning your dictation into an agent request.</p>
+        <p>Dictation never submits your draft. If the field or selection changes, Haste stops instead of asking an agent to act. Find your desktop dictation in <strong>History → Dictation</strong>, separate from tasks.</p>
+        <h3>Check your computer without signing in</h3>
+        <p>Ask “Haste, what’s running?” for a list of apps or “Haste, how many displays?” for a count. On Mac, “Haste, what’s playing?” checks Spotify and Apple Music.</p>
         <h3>Try these anywhere</h3>
         <p class="example"><code>Haste, split Brave right</code></p>
         <p>Move Brave to the right half of your display.</p>
@@ -112,7 +121,7 @@
         <figure><img loading="lazy" src="../assets/settings-browser.webp" width="980" height="760" alt="Brave connected through macOS Automation. Background tabs are under Advanced."></figure>
         <h3>Open a tab in the background</h3>
         <ol>
-          <li>Download and extract <a href="https://github.com/cloudboy-jh/haste/releases/download/v0.1.0/haste-v0.1.0-tabs-extension.zip">Haste Tabs</a>. On Mac, expand <strong>Browser → Advanced → Background tabs</strong>. On Windows, follow the browser setup guide.</li>
+          <li>Download and extract <a href="https://github.com/cloudboy-jh/haste/releases/download/v0.2.1/haste-v0.2.1-tabs-extension.zip">Haste Tabs v0.2.1</a>. On Mac, expand <strong>Browser → Advanced → Background tabs</strong>. On Windows, follow the browser setup guide.</li>
           <li>Visit <code>brave://extensions</code> or <code>chrome://extensions</code>. Enable <strong>Developer mode</strong>, choose <strong>Load unpacked</strong>, and select the extracted folder.</li>
           <li>Copy the extension ID. Choose <strong>Continue</strong> in Haste, paste the ID, and select <strong>Pair extension</strong>. Reload the extension in the browser and select <strong>Refresh</strong> in Haste.</li>
         </ol>
@@ -134,24 +143,45 @@
         <p>Tasks use available background tools and may send app context to your provider. Review requested actions before choosing <strong>Approve</strong> or <strong>Deny</strong>. Choose <strong>Steer</strong> to give more instructions. Open <strong>History</strong> for attempted steps and available results.</p>
       </section>
       <section id="iphone">
-        <div class="label">In development</div>
-        <h2>Haste Remote for iPhone</h2>
-        <p>Pair one iPhone with one Mac. Use the same <a href="https://github.com/cloudboy-jh/haste">source checkout</a> for both builds. The desktop ZIP does not include Remote.</p>
+        <div class="label">iPhone &amp; iPhone Duo · 0.2.1 (10)</div>
+        <h2>Pair your iPhone with a Mac</h2>
+        <p>Use the <a href="#install">released Mac app</a> and one iPhone on the same Wi-Fi. The phone app requires iOS 27.1 or later. You don’t need Haste Dev, a desktop microphone, or a provider account.</p>
         <ol>
-          <li>On the Mac, install Rust and CMake. From the checkout, start Haste Dev:</li>
+          <li>Download and unzip the <a href="https://github.com/cloudboy-jh/haste/archive/refs/tags/v0.2.1.zip">v0.2.1 source</a>. Open <code>ios/Haste.xcodeproj</code> in Xcode with the iOS 27.1 SDK or later and the Metal Toolchain.</li>
+          <li>Choose your signing team for Haste and its Live Activity extension. Enable Developer Mode on your iPhone. Select the phone as the destination and run the <strong>Haste</strong> scheme.</li>
+          <li>On Mac, open Haste Settings → <strong>iPhone</strong>. Turn on <strong>Share this Mac</strong> and click <strong>Pair iPhone</strong>.</li>
+          <li>Allow Local Network access on your iPhone. Tap <strong>Pair a Mac</strong>, select your Mac, and confirm the matching code on both devices.</li>
         </ol>
-        <p class="example"><code>cargo dev --settings</code></p>
-        <ol start="2">
-          <li>Open <strong>iPhone</strong>, enable <strong>Share this Mac</strong>, then select <strong>Pair iPhone</strong>.</li>
-          <li>Open <code>ios/Haste.xcodeproj</code> in Xcode with the iOS 27.1 SDK or later and the Metal Toolchain. Choose a signing team, turn on Developer Mode on your iPhone, and run the Haste scheme.</li>
-          <li>Use the same Wi-Fi, allow incoming connections for Haste Dev on the Mac, and grant Local Network access on iPhone. Tap <strong>Pair a Mac</strong>, select the Mac, and confirm matching codes on both devices.</li>
-        </ol>
-        <figure><img loading="lazy" src="../assets/settings-iphone-setup.webp" width="980" height="760" alt="Haste Dev iPhone setup with the Share this Mac toggle and pairing status."></figure>
-        <p>In Simulator on the same Mac, select <strong>Haste Dev (Simulator)</strong> instead. Forget the simulator pairing before connecting a physical iPhone.</p>
-        <h3>Choose what to allow</h3>
-        <p>On Mac, open <strong>iPhone → Allowed on this iPhone</strong>. Enable only the controls you need. Remote controls handles playback and window layout. Dictation, App control, and Desktop intelligence are separate permissions.</p>
+        <figure><img loading="lazy" src="../assets/settings-iphone-setup.webp" width="980" height="760" alt="Mac iPhone settings with Share this Mac turned off and no iPhone paired."></figure>
+        <p>Already paired with this copy of Haste? Leave sharing on. The phone reconnects when you open the app. Haste Dev has its own pairing.</p>
+        <p class="notice"><strong>Using Simulator?</strong> Run <strong>Haste Preview</strong> for sample data. For real commands, run <code>cargo dev --settings</code> on Mac, enable sharing and pairing in Haste Dev, then select <strong>Haste Dev (Simulator)</strong> in the Haste scheme. <a href="https://github.com/cloudboy-jh/haste/blob/v0.2.1/docs/haste-remote-ios.md#using-the-remote">Simulator microphone setup</a></p>
+      </section>
+      <section id="recording">
+        <h2>Voice &amp; Dynamic Island</h2>
+        <p>Hold the hare, say “Haste, what can you do?” and release. Slide up and release to cancel. Tap a suggested command to run it right away.</p>
+        <h3>Keep speaking outside Haste</h3>
+        <p><strong>Tap</strong> the pill to start recording before switching apps. Long-press the Dynamic Island or use the Lock Screen. Choose <strong>Stop</strong> to finish or <strong>Cancel</strong> to discard. Switching apps during a hold cancels that recording.</p>
+        <p>The Island shows microphone levels and status, not your words or the reply. To edit speech before sending, turn on <strong>Settings → Review before sending</strong> on iPhone. After stopping, return to Haste to review and tap <strong>Send</strong>.</p>
+        <h3>Dictate into a Mac app</h3>
+        <p>On Mac, enable <strong>iPhone → Allowed on this iPhone → Dictation</strong> and grant Haste Accessibility access. Click in a Mac text field, then speak into your phone. Leave the field and selection unchanged. No browser connection is needed.</p>
+        <p>“Open Spotify” types those words. “Haste, open Spotify” opens the app if <strong>App control</strong> is on. Typed requests are commands unless you start with “Dictate”. Haste never presses Return for you.</p>
+      </section>
+      <section id="remote">
+        <h2>Mac controls &amp; volume</h2>
+        <p>On Mac, open <strong>iPhone → Allowed on this iPhone</strong> and enable <strong>Remote controls</strong>. On iPhone Duo, unfold to keep Apps, Displays and Tasks beside the voice pill.</p>
+        <h3>Adjust Mac volume</h3>
+        <p>Tap the speaker on <strong>Remote</strong>. Drag the slider and release, or tap − or + for 10-point steps. Tap the speaker in the drawer to mute or unmute. Tap outside to close. Your phone’s volume stays the same.</p>
+        <figure><img loading="lazy" src="../assets/duo-open.webp" width="760" height="534" alt="The Mac volume drawer on the unfolded Duo with mute, minus, slider and plus controls."><figcaption>Mac volume in Haste Preview on iPhone Duo.</figcaption></figure>
+        <h3>Arrange a window</h3>
+        <p>Open Calendar on your Mac and allow Accessibility for Haste. Hold the pill on your phone and say:</p>
         <p class="example"><code>Haste, split Calendar left</code></p>
-        <p>With Calendar open, Remote controls enabled and Accessibility granted, hold the phone’s pill, speak and release. For a transcript check first, enable <strong>Review before sending</strong> on the phone.</p>
+        <figure><img loading="lazy" src="../assets/remote.svg" width="1000" height="440" alt="Calendar moves to the left half of the paired Mac display while the editor stays active."></figure>
+        <h3>Choose what else to share</h3>
+        <ul>
+          <li><strong>App control</strong> lets you open, show and minimize apps. Open and Show bring the requested app forward.</li>
+          <li><strong>Desktop intelligence</strong> lets you ask questions through the Mac’s provider or request a task. Approve or steer work on the Mac, not the phone.</li>
+          <li><strong>Profile</strong> is off by default. Enable it to see activity totals, top apps and vocabulary under <strong>Settings → Profile</strong> or in the unfolded Duo sidebar. Task and dictation history stay on the Mac.</li>
+        </ul>
       </section>
       <section id="permissions">
         <div class="label">Reference</div>
@@ -169,13 +199,17 @@
       <section id="troubleshooting">
         <h2>Troubleshooting</h2>
         <h3>macOS won’t open the app</h3>
-        <p>The Mac ZIP is not notarized. Verify the source and compare the archive checksum with <code>SHA256SUMS.txt</code> on the <a href="https://github.com/cloudboy-jh/haste/releases">release page</a>. If you trust the build, follow <a href="https://support.apple.com/en-us/102445">Apple’s instructions for opening an app</a>. Don’t disable system protections.</p>
+        <p>Use the Apple silicon ZIP from the <a href="https://github.com/cloudboy-jh/haste/releases/latest">latest release</a>. Compare its SHA-256 checksum with <code>SHA256SUMS.txt</code> before extracting. If it differs, discard the ZIP. Don’t disable macOS security checks.</p>
+        <h3>iPhone can’t find the Mac</h3>
+        <p>Use the same non-guest Wi-Fi. Check <strong>Share this Mac</strong> in Haste and <strong>Settings → Apps → Haste → Local Network</strong> on iPhone. On Mac, allow incoming connections for Haste in <strong>System Settings → Network → Firewall → Options</strong>. Leave the firewall on.</p>
         <h3>The pill doesn’t respond</h3>
         <p>Check your shortcut in General. Confirm Microphone permission and, on Mac, Accessibility for the app you launched. In Voice, test the selected input and check that the speech model is ready.</p>
         <h3>Speech isn’t inserted</h3>
         <p>Click the text field before recording and leave the selection unchanged. In Mac editors that require Paste, choose <strong>Settings → Voice → Text insertion → Allow clipboard access</strong>, then <strong>Always Allow</strong>.</p>
         <h3>Browser commands stopped working</h3>
         <p>Check that the connected browser matches the one you’re using. Changing browsers disables tab access. Reconnect and use a normal window. For background tabs, reload Haste Tabs and refresh the connection.</p>
+        <h3>Terminal reports missing Mac permissions</h3>
+        <p>macOS may check the terminal’s permissions when you launch the executable directly. Check <strong>General</strong> in the installed Haste app before changing permissions.</p>
         <h3>Check local setup from a terminal</h3>
         <p>If the Haste CLI is on your PATH, run this to check microphones, the model, shortcuts, provider sign-in and background tools:</p>
         <p class="example"><code>haste doctor</code></p>

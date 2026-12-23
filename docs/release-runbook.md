@@ -46,7 +46,7 @@ Copy-Item -Force target/haste-tabs.zip "dist/release/haste-$tag-tabs-extension.z
 .\target\release\haste.exe doctor
 ```
 
-The Windows ZIP must contain only `haste.exe` at its root. Extract to a disposable writable folder outside `target`. Check the tray, Left Alt Talk shortcut and [browser pairing](../README.md#pair-a-browser). Verify that three new tabs leave the current tab and foreground app unchanged.
+The Windows ZIP must contain only `haste.exe` at its root. Extract to a disposable writable folder outside `target`. Check the tray, Left Alt Talk shortcut and [browser pairing](browser-setup.md#pair-a-browser). Verify that three new tabs leave the current tab and foreground app unchanged.
 
 ### macOS arm64 (`thedeck`, zsh)
 

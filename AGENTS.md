@@ -9,6 +9,8 @@ Rust workspace (`crates/haste-core`, `crates/haste-ui`, `crates/haste-cli`, `too
 3. `cargo dev --stop` — stop any dev instance for this checkout.
 4. `cargo dev --build-only` — build + stage preview once without launching.
 
+On Mac, `cargo dev` signs each build with your Apple Development certificate from Xcode. Turn on **Share this Mac** and choose **Always Allow** when Keychain asks so iPhone Simulator pairing survives rebuilds. Set `HASTE_DEV_SIGN_IDENTITY` if you have several certificates. Without a certificate, re-enable sharing under **iPhone** after a rebuild (no re-pair).
+
 ## Desktop and iPhone development flow
 
 1. Implement and test in development builds. Leave the installed apps alone during iteration.
@@ -47,6 +49,8 @@ Rust workspace (`crates/haste-core`, `crates/haste-ui`, `crates/haste-cli`, `too
 ## Docs
 
 - `spec.md` — product source of truth.
+- `docs/getting-started.md` — install, voice routing, privacy (user-facing detail moved from README).
+- `docs/browser-setup.md` — Brave/Chrome pairing, Haste Tabs, Grok/ChatGPT chat commands.
 - `docs/control-layer-plan.md` — background-only control contract.
 - `docs/decision-triage-queue.md` — source-agnostic pill decision queue (keyboard + voice triage, NOCA guardrails).
 - `docs/next-steps.md` — versioned roadmap (iPhone remote, Compi dictation checks, desktop follow-ons).
