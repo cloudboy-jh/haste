@@ -151,7 +151,8 @@ impl Separator {
         static RATES: LazyLock<[f64; WIDTH / 2]> = LazyLock::new(|| {
             std::array::from_fn(|i| 10000.0f64.powf(-2.0 * i as f64 / WIDTH as f64))
         });
-        for (i, row) in self.bias.chunks_exact_mut(HISTORY + FRAMES).enumerate() {
+        let (rows, _) = self.bias.as_chunks_mut::<{ HISTORY + FRAMES }>();
+        for (i, row) in rows.iter_mut().enumerate() {
             for (j, rate) in RATES.iter().enumerate() {
                 let (s, c) = ((self.frame + i) as f64 * rate).sin_cos();
                 sin[i * WIDTH / 2 + j] = s as f32;
@@ -174,7 +175,7 @@ impl Separator {
         let mut re = [0.0; FRAMES * BINS];
         let mut im = [0.0; FRAMES * BINS];
         let (mut vowels, mut fricatives) = (0, 0);
-        for (i, hop) in pcm.chunks_exact(HOP).enumerate() {
+        for (i, hop) in pcm.as_chunks::<HOP>().0.iter().enumerate() {
             self.fft.analyze(&self.previous, hop)?;
             self.previous.copy_from_slice(hop);
             // The model can mistake a whisper for hiss. Look for energy
@@ -232,7 +233,7 @@ impl Separator {
         // detail for adjoining consonants without letting hiss start a hold.
         let whisper = suppressed && vowels >= 5;
         let preserve = suppressed && (vowels >= 2 || fricatives >= 5);
-        for (i, hop) in out.chunks_exact_mut(HOP).enumerate() {
+        for (i, hop) in out.as_chunks_mut::<HOP>().0.iter_mut().enumerate() {
             for (j, z) in self.fft.bins.iter_mut().enumerate() {
                 let k = i * BINS + j;
                 *z = Complex32::new(clean_re[k], clean_im[k]);

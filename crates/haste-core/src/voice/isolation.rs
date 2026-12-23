@@ -15,11 +15,11 @@ pub(super) fn compare(samples: &[f32]) -> Result<Vec<f32>> {
         output[start..start + pcm.len()].copy_from_slice(pcm);
         Ok(())
     };
-    let mut chunks = samples.chunks_exact(BLOCK);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = samples.as_chunks::<BLOCK>();
+    for chunk in chunks {
         stream.push(chunk, &mut emit, |_| {})?;
     }
-    stream.finish(chunks.remainder(), &mut emit)?;
+    stream.finish(remainder, &mut emit)?;
     Ok(output)
 }
 

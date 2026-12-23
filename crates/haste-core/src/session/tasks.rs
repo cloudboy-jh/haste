@@ -479,7 +479,7 @@ impl Tasks {
                 )
                 .await?;
                 if launch.channels.cancel.is_cancelled() {
-                    return Err(RunOutcome::Cancelled);
+                    return Err(remote_task::ApprovalError::Cancelled);
                 }
                 launch.config.max_wall = deadline.saturating_duration_since(Instant::now());
                 Ok((launch, context))
@@ -506,11 +506,11 @@ impl Tasks {
                         phone.pending = None;
                         match ready {
                             Ok((launch, context)) => task.launch(_deps, launch, context, None),
-                            Err(outcome) => {
+                            Err(error) => {
                                 return Poll::Ready((
                                     task.run,
                                     RunEvent::Finished {
-                                        outcome,
+                                        outcome: error.into(),
                                         steps: Vec::new(),
                                         first_action: None,
                                     },

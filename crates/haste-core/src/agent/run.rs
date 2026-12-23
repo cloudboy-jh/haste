@@ -605,7 +605,8 @@ impl AgentRun {
                         }
                         result
                     }
-                    Err(Failure::Stop(outcome)) => return outcome,
+                    Err(Failure::Cancelled) => return RunOutcome::Cancelled,
+                    Err(Failure::Stuck(note)) => return RunOutcome::Stuck { note },
                     Err(Failure::Steer(text)) => {
                         for skipped in std::iter::once(tool_call).chain(calls) {
                             messages.push(ChatMessage::tool(

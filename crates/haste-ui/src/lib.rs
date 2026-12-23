@@ -580,7 +580,7 @@ impl Desktop {
                     let old = self.settings.read().unwrap();
                     old.statistics != next.statistics || old.retention_days != next.retention_days
                 };
-                if let Err(msg) = self.save(next) {
+                if let Err(msg) = self.save(*next) {
                     let old = self.settings.read().unwrap().clone();
                     self.app.update(move |s, _| {
                         s.restore_shortcuts(&old);

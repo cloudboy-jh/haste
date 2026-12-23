@@ -137,7 +137,9 @@ pub(crate) const NO_TEXT_BOX: &str = "No text box found.";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Surface {
     App,
+    #[cfg(any(windows, test))]
     Desktop,
+    #[cfg(any(windows, test))]
     Taskbar,
 }
 
@@ -170,7 +172,19 @@ impl Surface {
 pub(crate) enum Focus {
     Idle,
     Control(u64),
+    #[cfg(any(windows, test))]
     Caret(u64),
+}
+
+impl Focus {
+    pub(crate) fn handle(self) -> Option<u64> {
+        match self {
+            Self::Idle => None,
+            Self::Control(handle) => Some(handle),
+            #[cfg(any(windows, test))]
+            Self::Caret(handle) => Some(handle),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

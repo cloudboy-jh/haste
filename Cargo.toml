@@ -20,6 +20,11 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Unoptimized Rune pushes the macOS debug binary past the linker's 16 MiB
+# compact-unwind limit. Keep Haste itself unoptimized for fast rebuilds.
+[profile.dev.package.rune]
+opt-level = 2
+
 # Compi-style preview profile: deps optimized so Rune, the holo wgpu shader,
 # and transcribe-cpp run at full speed while Haste's own crates relink fast.
 [profile.preview]
@@ -62,7 +67,6 @@ transcribe-cpp-sys = { git = "https://github.com/anomalyco/transcribe.cpp", rev 
 transcribe-cpp-types = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "e5570b1e4584eacfb075d245366dc22a940e0f6e" }
 # Rune's workspace patches (same proven rev as Hex 3.8.1).
 winit = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6" }
 parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6" }
 naga = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6" }

@@ -11,7 +11,28 @@ pub struct RemoteTask {
     pub result: oneshot::Sender<std::result::Result<String, String>>,
 }
 
-type Pending = BoxFuture<'static, Result<(tasks::Launch, WindowContext), RunOutcome>>;
+pub(super) enum ApprovalError {
+    Cancelled,
+    Timeout,
+    Capture(&'static str),
+}
+
+impl From<ApprovalError> for RunOutcome {
+    fn from(error: ApprovalError) -> Self {
+        match error {
+            ApprovalError::Cancelled => Self::Cancelled,
+            ApprovalError::Timeout => Self::Limit {
+                reason: "Time limit reached while waiting for Mac approval.".into(),
+                manage_usage_url: None,
+            },
+            ApprovalError::Capture(message) => Self::Error {
+                message: message.into(),
+            },
+        }
+    }
+}
+
+type Pending = BoxFuture<'static, Result<(tasks::Launch, WindowContext), ApprovalError>>;
 
 pub(super) struct Phone {
     pub(super) approval: watch::Sender<bool>,
@@ -62,32 +83,26 @@ pub(super) async fn authorize(
     deadline: Instant,
     settings: Arc<RwLock<Settings>>,
     capture: fn(&[String]) -> Result<WindowContext>,
-) -> Result<WindowContext, RunOutcome> {
+) -> Result<WindowContext, ApprovalError> {
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err(RunOutcome::Cancelled),
-        _ = tokio::time::sleep_until(deadline.into()) => Err(RunOutcome::Limit {
-            reason: "Time limit reached while waiting for Mac approval.".into(),
-            manage_usage_url: None,
-        }),
+        _ = cancel.cancelled() => Err(ApprovalError::Cancelled),
+        _ = tokio::time::sleep_until(deadline.into()) => Err(ApprovalError::Timeout),
         result = async {
             if !decision.await.unwrap_or(false) || paused.wait_for(|p| !*p).await.is_err() {
-                return Err(RunOutcome::Cancelled);
+                return Err(ApprovalError::Cancelled);
             }
             let cancel = cancel.clone();
             tokio::task::spawn_blocking(move || {
                 let settings = settings.read().unwrap();
                 if cancel.is_cancelled() {
-                    return Err(RunOutcome::Cancelled);
+                    return Err(ApprovalError::Cancelled);
                 }
-                capture(&settings.excluded_apps).map_err(|e| RunOutcome::Error {
-                    message: Failure::Access(e).summary().into(),
-                })
+                capture(&settings.excluded_apps)
+                    .map_err(|e| ApprovalError::Capture(Failure::Access(e).summary()))
             })
             .await
-            .unwrap_or_else(|_| Err(RunOutcome::Error {
-                message: "Couldn’t check the active Mac app.".into(),
-            }))
+            .map_err(|_| ApprovalError::Capture("Couldn’t check the active Mac app."))?
         } => result,
     }
 }

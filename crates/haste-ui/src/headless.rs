@@ -115,7 +115,7 @@ fn render_cursor_png(gpu: &Gpu, painter: &CursorPainter, path: &Path, elapsed: f
     gpu.queue.submit([encoder.finish()]);
     let mut pixels = target.read(&gpu.device);
     // Composite premultiplied cursor over a subtle obsidian desktop tint.
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         let a = px[3] as f32 / 255.0;
         let inv = 1.0 - a;
         px[0] = (px[0] as f32 + 14.0 * inv).min(255.0) as u8;
@@ -229,8 +229,10 @@ fn sample_history() -> Vec<HistoryEntry> {
 }
 
 fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
-    let mut settings = Settings::default();
-    settings.first_run_complete = !first_run;
+    let settings = Settings {
+        first_run_complete: !first_run,
+        ..Default::default()
+    };
     let mut st = SettingsState::new(
         settings,
         sample_history(),
@@ -803,7 +805,9 @@ fn speech_lights_both_halves_of_the_matrix_without_touching_the_hare_or_shell() 
     rt.state.advance(0.04, false);
     let loud = render(&rt.state);
     let mut lit = [0; 2];
-    for (i, (a, b)) in silent.chunks_exact(4).zip(loud.chunks_exact(4)).enumerate() {
+    let (silent, _) = silent.as_chunks::<4>();
+    let (loud, _) = loud.as_chunks::<4>();
+    for (i, (a, b)) in silent.iter().zip(loud).enumerate() {
         assert_eq!(a[3], b[3], "speech changed the silhouette");
         if a == b {
             continue;

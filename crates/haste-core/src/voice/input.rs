@@ -8,6 +8,7 @@ use cpal::{Device, DeviceDescription, DeviceId, DeviceType, Host, InterfaceType}
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Transport {
     Wired,
+    #[cfg(any(not(target_os = "macos"), test))]
     Unknown,
     Bluetooth,
 }
@@ -111,7 +112,7 @@ fn transport(id: &DeviceId, desc: &DeviceDescription) -> Transport {
         // CoreAudio does not expose transport to CPAL. Names are the available
         // evidence; a non-Bluetooth name is treated as wired so built-in
         // microphones remain selectable with Bluetooth avoidance on.
-        return Transport::Wired;
+        Transport::Wired
     }
     #[cfg(not(target_os = "macos"))]
     match interface {

@@ -6,11 +6,9 @@ use std::path::Path;
 
 fn read(dir: &Path, name: &str) -> Vec<f32> {
     let bytes = std::fs::read(dir.join(format!("{name}.f32"))).unwrap();
-    assert!(bytes.len().is_multiple_of(4));
-    bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        .collect()
+    let (samples, remainder) = bytes.as_chunks::<4>();
+    assert!(remainder.is_empty(), "incomplete f32le sample");
+    samples.iter().copied().map(f32::from_le_bytes).collect()
 }
 
 async fn transcribe(engine: &LocalVoiceEngine, pcm: Arc<[f32]>, isolate: bool) -> StopOutcome {

@@ -13,7 +13,6 @@ use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -94,7 +93,7 @@ pub fn candidate_endpoints() -> Vec<String> {
             out.push(format!(r"\\.\pipe\compi-daemon-{sid}"));
             // Also probe local dev instances discovered in Compi's data dir.
             if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                let data_dir = PathBuf::from(local).join("Compi");
+                let data_dir = std::path::PathBuf::from(local).join("Compi");
                 if let Ok(entries) = std::fs::read_dir(&data_dir) {
                     for entry in entries.flatten() {
                         let name = entry.file_name().to_string_lossy().to_string();

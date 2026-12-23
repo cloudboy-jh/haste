@@ -383,9 +383,8 @@ pub(super) fn record_resolution_failure(action: &str, count: u32, message: &str)
 
 pub(super) fn interrupted(failure: Failure) -> RunOutcome {
     match failure {
-        Failure::Stop(outcome) => outcome,
-        Failure::Steer(_) => RunOutcome::Cancelled,
-        Failure::Recover(note) => RunOutcome::Stuck { note },
+        Failure::Cancelled | Failure::Steer(_) => RunOutcome::Cancelled,
+        Failure::Stuck(note) | Failure::Recover(note) => RunOutcome::Stuck { note },
     }
 }
 

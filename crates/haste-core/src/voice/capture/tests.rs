@@ -277,11 +277,9 @@ async fn repeated_pcm_transcription() {
     let path = std::env::var_os("HASTE_TEST_PCM").expect("set HASTE_TEST_PCM");
     let expected = std::env::var("HASTE_TEST_EXPECT").expect("set HASTE_TEST_EXPECT");
     let bytes = std::fs::read(path).unwrap();
-    assert_eq!(bytes.len() % 2, 0, "incomplete s16le sample");
-    let pcm: Arc<[i16]> = bytes
-        .chunks_exact(2)
-        .map(|s| i16::from_le_bytes([s[0], s[1]]))
-        .collect();
+    let (samples, remainder) = bytes.as_chunks::<2>();
+    assert!(remainder.is_empty(), "incomplete s16le sample");
+    let pcm: Arc<[i16]> = samples.iter().copied().map(i16::from_le_bytes).collect();
     assert!(
         !pcm.is_empty() && pcm.len() <= PACKETS * PACKET_SAMPLES,
         "use a short (up to 16s) spoken fixture"

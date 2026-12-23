@@ -249,6 +249,64 @@ impl Store {
     }
 }
 
+// Login Keychain prompts belong to explicit settings actions, never a hot
+// reload. The dev remote actor is the only dev login-Keychain client. Scope
+// the process-wide setting to one synchronous read, including on unwind.
+#[link(name = "Security", kind = "framework")]
+extern "C" {
+    fn SecKeychainGetUserInteractionAllowed(allowed: *mut u8) -> i32;
+    fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> i32;
+}
+
+struct SilentRead(u8);
+
+impl SilentRead {
+    fn begin() -> Result<Self> {
+        let mut previous = 0;
+        // SAFETY: the output byte is writable for the duration of the call.
+        unsafe {
+            if SecKeychainGetUserInteractionAllowed(&mut previous) != 0
+                || SecKeychainSetUserInteractionAllowed(0) != 0
+            {
+                return Err(KEY_ERROR);
+            }
+        }
+        Ok(Self(previous))
+    }
+}
+
+impl Drop for SilentRead {
+    fn drop(&mut self) {
+        unsafe {
+            SecKeychainSetUserInteractionAllowed(self.0);
+        }
+    }
+}
+
+async fn keychain<T: Send + 'static>(
+    account: &'static str,
+    silent: bool,
+    operation: impl FnOnce(keyring::Entry) -> std::result::Result<T, keyring::Error> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(move || {
+        let service = crate::storage::keychain_service();
+        if service == "haste" && std::env::var_os("HASTE_INSTANCE").is_some() {
+            return Err(KEY_ERROR);
+        }
+        let _silent = silent.then(SilentRead::begin).transpose()?;
+        let entry = keyring::Entry::new(&service, account).map_err(|_| KEY_ERROR)?;
+        operation(entry).map_err(|_| {
+            if silent {
+                "Turn on Share this Mac to allow this build to use the existing pairing."
+            } else {
+                KEY_ERROR
+            }
+        })
+    })
+    .await
+    .map_err(|_| KEY_ERROR)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,62 +410,4 @@ mod tests {
         assert!(!status.enabled);
         assert_eq!(status.device, Some(device));
     }
-}
-
-// Login Keychain prompts belong to explicit settings actions, never a hot
-// reload. The dev remote actor is the only dev login-Keychain client. Scope
-// the process-wide setting to one synchronous read, including on unwind.
-#[link(name = "Security", kind = "framework")]
-extern "C" {
-    fn SecKeychainGetUserInteractionAllowed(allowed: *mut u8) -> i32;
-    fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> i32;
-}
-
-struct SilentRead(u8);
-
-impl SilentRead {
-    fn begin() -> Result<Self> {
-        let mut previous = 0;
-        // SAFETY: the output byte is writable for the duration of the call.
-        unsafe {
-            if SecKeychainGetUserInteractionAllowed(&mut previous) != 0
-                || SecKeychainSetUserInteractionAllowed(0) != 0
-            {
-                return Err(KEY_ERROR);
-            }
-        }
-        Ok(Self(previous))
-    }
-}
-
-impl Drop for SilentRead {
-    fn drop(&mut self) {
-        unsafe {
-            SecKeychainSetUserInteractionAllowed(self.0);
-        }
-    }
-}
-
-async fn keychain<T: Send + 'static>(
-    account: &'static str,
-    silent: bool,
-    operation: impl FnOnce(keyring::Entry) -> std::result::Result<T, keyring::Error> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(move || {
-        let service = crate::storage::keychain_service();
-        if service == "haste" && std::env::var_os("HASTE_INSTANCE").is_some() {
-            return Err(KEY_ERROR);
-        }
-        let _silent = silent.then(SilentRead::begin).transpose()?;
-        let entry = keyring::Entry::new(&service, account).map_err(|_| KEY_ERROR)?;
-        operation(entry).map_err(|_| {
-            if silent {
-                "Turn on Share this Mac to allow this build to use the existing pairing."
-            } else {
-                KEY_ERROR
-            }
-        })
-    })
-    .await
-    .map_err(|_| KEY_ERROR)?
 }

@@ -76,7 +76,7 @@ pub(super) enum Request {
 }
 
 pub(super) struct Endpoint {
-    pub listener: AsyncFd<Socket>,
+    listener: AsyncFd<Socket>,
     pub tls: TlsAcceptor,
     cert: Sha256,
     _network: Option<Registration>,
@@ -85,10 +85,13 @@ pub(super) struct Endpoint {
 
 impl Endpoint {
     pub fn new(identity: Identity, socket: Socket) -> Result<Self> {
-        let listener = AsyncFd::new(socket).map_err(|_| LISTEN_ERROR)?;
+        // SAFETY: AsyncFd owns the socket and we never replace it or close its
+        // descriptor while registered. Accept only borrows the listener.
+        let listener = unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) }
+            .map_err(|_| LISTEN_ERROR)?;
         let cert = Sha256::new().chain_update(&identity.cert);
         let config = rustls::ServerConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
+            rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| TLS_ERROR)?
@@ -117,14 +120,8 @@ impl Endpoint {
             socket.listen(32)?;
             Ok(socket)
         };
-        let listener = listen().map_err(|_| LISTEN_ERROR)?;
-        let port = listener
-            .local_addr()
-            .map_err(|_| LISTEN_ERROR)?
-            .as_socket()
-            .ok_or(LISTEN_ERROR)?
-            .port();
-        let mut endpoint = Self::new(identity, listener)?;
+        let mut endpoint = Self::new(identity, listen().map_err(|_| LISTEN_ERROR)?)?;
+        let port = endpoint.local_addr()?.port();
         endpoint._network = Some(Registration::new(port, None)?);
         // Simulator shares the Mac's loopback interface. Give it a local-only
         // Bonjour entry even when the firewall blocks incoming LAN connections.
@@ -132,6 +129,15 @@ impl Endpoint {
             endpoint._simulator = Some(Registration::new(port, Some(name))?);
         }
         Ok(endpoint)
+    }
+
+    pub fn local_addr(&self) -> Result<std::net::SocketAddr> {
+        self.listener
+            .get_ref()
+            .local_addr()
+            .map_err(|_| LISTEN_ERROR)?
+            .as_socket()
+            .ok_or(LISTEN_ERROR)
     }
 
     // macOS can supply a non-IP peer address for local Network.framework

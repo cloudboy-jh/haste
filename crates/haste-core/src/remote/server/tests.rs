@@ -48,14 +48,16 @@ impl Mac {
         hash.update(NONCE.as_bytes());
         let digest = hash.finalize();
         let code = digest[..6]
-            .chunks_exact(2)
-            .map(|b| format!("{:04x}", u16::from_be_bytes([b[0], b[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| format!("{:04x}", u16::from_be_bytes(b)))
             .collect::<Vec<_>>()
             .join("-");
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.into()).unwrap();
         let config = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
+            rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -63,16 +65,7 @@ impl Mac {
         .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(config));
         server.enable(false).await.unwrap();
-        let address = server
-            .endpoint
-            .as_ref()
-            .unwrap()
-            .listener
-            .get_ref()
-            .local_addr()
-            .unwrap()
-            .as_socket()
-            .unwrap();
+        let address = server.endpoint.as_ref().unwrap().local_addr().unwrap();
         let (controls, rx) = mpsc::unbounded_channel();
         let (state, status) = watch::channel(Status::default());
         tokio::spawn(server.serve(rx, state));

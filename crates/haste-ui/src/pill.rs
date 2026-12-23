@@ -62,14 +62,17 @@ const AUTO_HIDE: rune::WakeKey = rune::WakeKey::new(1);
 const IDLE_SIZE: (f32, f32) = (96.0, 38.0);
 const MATRIX_SIZE: (f32, f32) = (156.0, 38.0);
 
+type PermissionCallback = Arc<dyn Fn(&str) + Send + Sync>;
+type PositionCallback = Arc<dyn Fn(f32, f32, Option<(i32, i32)>) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct PillCallbacks {
     pub on_command: Arc<dyn Fn(SessionCommand) + Send + Sync>,
     pub preview: bool,
-    pub on_request_permission: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub on_request_permission: Option<PermissionCallback>,
     pub on_open_settings: Arc<dyn Fn() + Send + Sync>,
     pub on_pin_changed: Arc<dyn Fn(bool) + Send + Sync>,
-    pub on_position: Arc<dyn Fn(f32, f32, Option<(i32, i32)>) + Send + Sync>,
+    pub on_position: PositionCallback,
 }
 
 impl Default for PillCallbacks {

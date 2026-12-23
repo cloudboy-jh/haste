@@ -148,13 +148,6 @@ pub(crate) struct WindowInfo {
 }
 
 impl WindowInfo {
-    pub fn intersects(&self, bounds: CGRect) -> bool {
-        self.x < bounds.origin.x + bounds.size.width
-            && self.x + self.width > bounds.origin.x
-            && self.y < bounds.origin.y + bounds.size.height
-            && self.y + self.height > bounds.origin.y
-    }
-
     pub fn center(&self) -> (f64, f64) {
         (self.x + self.width * 0.5, self.y + self.height * 0.5)
     }
@@ -172,19 +165,6 @@ pub(crate) struct Screen {
 }
 
 impl Screen {
-    pub fn bounds(&self) -> CGRect {
-        CGRect {
-            origin: CGPoint {
-                x: self.x,
-                y: self.y,
-            },
-            size: CGSize {
-                width: self.width,
-                height: self.height,
-            },
-        }
-    }
-
     pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.width && y < self.y + self.height
     }
@@ -455,10 +435,6 @@ pub(crate) fn work_area(screen: &Screen) -> Option<CGRect> {
     })
 }
 
-pub(crate) fn screen_index_for_point(x: f64, y: f64) -> Option<usize> {
-    screens().iter().position(|s| s.contains(x, y))
-}
-
 pub(crate) fn pointer_cg_point() -> Option<(f64, f64)> {
     let event = unsafe { CGEventCreate(null()) };
     if event.is_null() {
@@ -522,21 +498,6 @@ pub(crate) fn process_name_for_pid(pid: u32) -> Option<String> {
         return None;
     }
     raw_app_name(pid).map(|name| canonical_app_name(&name))
-}
-
-pub(crate) fn parent_pid(pid: u32) -> Option<u32> {
-    let output = std::process::Command::new("/bin/ps")
-        .args(["-o", "ppid=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|parent| *parent > 1 && *parent != pid)
 }
 
 /// The outermost `.app` bundle containing `path`, if any.
@@ -665,7 +626,10 @@ mod tests {
                 x: -400.0,
                 y: 1080.0,
             },
-            size: screen.bounds().size,
+            size: CGSize {
+                width: screen.width,
+                height: screen.height,
+            },
         };
         let visible = CGRect {
             origin: CGPoint {
@@ -727,10 +691,8 @@ pub(crate) fn app_running(bundle: &std::path::Path) -> bool {
         return false;
     }
     for &pid in pids.iter().take(count as usize) {
-        if pid > 0 {
-            if executable_path(pid as u32).is_some_and(|path| path.starts_with(&prefix)) {
-                return true;
-            }
+        if pid > 0 && executable_path(pid as u32).is_some_and(|path| path.starts_with(&prefix)) {
+            return true;
         }
     }
     false
@@ -818,7 +780,7 @@ impl Cf {
 
     fn array(&self) -> Option<Vec<CFTypeRef>> {
         let count = unsafe { CFArrayGetCount(self.0 as CFArrayRef) };
-        if count < 0 || count > 8192 {
+        if !(0..=8192).contains(&count) {
             return None;
         }
         Some(
@@ -993,10 +955,6 @@ pub(crate) fn ax_value_string(element: &Ax) -> Option<String> {
     ax_copy(element, "AXValue")?.string()
 }
 
-pub(crate) fn ax_value(element: &Ax) -> Option<Cf> {
-    ax_copy(element, "AXValue")
-}
-
 pub(crate) fn ax_bool_value(element: &Ax) -> Option<bool> {
     ax_copy(element, "AXValue")?.bool()
 }
@@ -1007,10 +965,6 @@ pub(crate) fn ax_bool_attr(element: &Ax, attribute: &str) -> Option<bool> {
 
 pub(crate) fn ax_role_description(element: &Ax) -> Option<String> {
     ax_string(element, "AXRoleDescription").filter(|s| !s.is_empty())
-}
-
-pub(crate) fn ax_help(element: &Ax) -> Option<String> {
-    ax_string(element, "AXHelp").filter(|s| !s.is_empty())
 }
 
 pub(crate) fn ax_identifier_string(element: &Ax) -> Option<String> {
@@ -1282,10 +1236,6 @@ pub(crate) fn ax_action(element: &Ax, action: &str) -> bool {
 
 pub(crate) fn ax_identifier(element: &Ax) -> Option<String> {
     ax_string(element, "AXIdentifier")
-}
-
-pub(crate) fn ax_description(element: &Ax) -> Option<String> {
-    ax_string(element, "AXDescription")
 }
 
 pub(crate) fn ax_identity(element: &Ax) -> Option<u64> {

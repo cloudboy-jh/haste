@@ -482,8 +482,10 @@ fn pause_and_stop_are_individual_but_kill_denies_all_waiting_approvals() {
     let first = attach(&mut tasks, "one");
     let second = attach(&mut tasks, "two");
     let third = attach(&mut tasks, "three");
-    let mut settings = Settings::default();
-    settings.max_tasks = 3;
+    let settings = Settings {
+        max_tasks: 3,
+        ..Settings::default()
+    };
     assert!(!tasks.has_room(&settings));
     tasks.command(Pause(1, true));
     assert!(*first.paused.borrow());

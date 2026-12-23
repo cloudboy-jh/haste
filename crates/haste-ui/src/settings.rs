@@ -130,7 +130,7 @@ pub enum BrowserAction {
 }
 
 pub enum UiAction {
-    SaveSettings(Settings),
+    SaveSettings(Box<Settings>),
     PauseVoice(bool),
     TogglePin(bool),
     Position(f32, f32, Option<(i32, i32)>),
@@ -268,9 +268,9 @@ impl SettingsState {
             shortcuts: Binding::recorders(&settings),
             solo_pending: None,
             local_model: TextEdit::new(&settings.local_model),
-            input_price: TextEdit::new(&settings.input_price.to_string()),
-            output_price: TextEdit::new(&settings.output_price.to_string()),
-            retention: TextEdit::new(&settings.retention_days.to_string()),
+            input_price: TextEdit::new(settings.input_price.to_string()),
+            output_price: TextEdit::new(settings.output_price.to_string()),
+            retention: TextEdit::new(settings.retention_days.to_string()),
             vocabulary: TextEdit::new(""),
             library: skills::Library::new(),
             system: data::System::default(),
@@ -397,7 +397,7 @@ impl SettingsState {
     }
     pub(crate) fn save(&mut self) {
         self.stop_preview();
-        self.emit(UiAction::SaveSettings(self.settings.clone()));
+        self.emit(UiAction::SaveSettings(Box::new(self.settings.clone())));
     }
     fn signed_in(&self) -> bool {
         self.chatgpt

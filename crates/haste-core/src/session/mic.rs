@@ -155,17 +155,17 @@ fn probe_field(
     if press != expected {
         return Err(changed());
     }
-    match press.focus {
-        Focus::Idle => return Ok(None),
-        Focus::Control(0) | Focus::Caret(0) => return Err(changed()),
-        _ => {}
+    match press.focus.handle() {
+        None => return Ok(None),
+        Some(0) => return Err(changed()),
+        Some(_) => {}
     }
     let target = capture()?;
     if focus()? != Some(press)
-        || target
-            .as_ref()
-            .is_some_and(|field| !field.matches_press(press))
-        || (target.is_none() && matches!(press.focus, Focus::Caret(_)))
+        || match &target {
+            Some(field) => !field.matches_press(press),
+            None => !matches!(press.focus, Focus::Control(_)),
+        }
     {
         return Err(changed());
     }

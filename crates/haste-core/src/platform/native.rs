@@ -44,14 +44,13 @@ impl Field {
     }
 
     pub(crate) fn matches_press(&self, press: crate::context::Press) -> bool {
-        use crate::context::Focus;
         self.pid != 0
             && self.window_id != 0
             && self.focus_handle != 0
             && self.pid == press.pid
             && self.window_id == press.window_id
             && self.thread == press.thread
-            && matches!(press.focus, Focus::Control(h) | Focus::Caret(h) if h == self.focus_handle)
+            && press.focus.handle() == Some(self.focus_handle)
     }
 }
 

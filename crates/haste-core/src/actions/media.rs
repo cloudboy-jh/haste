@@ -107,8 +107,10 @@ mod tests {
     #[test]
     #[cfg(any(windows, target_os = "macos"))]
     fn cannot_retarget_or_fall_back_to_system_output() {
-        let mut settings = Settings::default();
-        settings.excluded_apps = vec!["Spotify.exe".into(), "Music.app".into()];
+        let settings = Settings {
+            excluded_apps: vec!["Spotify.exe".into(), "Music.app".into()],
+            ..Default::default()
+        };
         assert!(player_named("Spotify", &settings).is_err());
         assert!(player_named("Apple Music", &settings).is_err());
         assert!(player_named("Spotify Helper", &settings).is_err());

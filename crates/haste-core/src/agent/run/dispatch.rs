@@ -30,7 +30,8 @@ struct Prepared {
 
 pub(super) enum Failure {
     Recover(String),
-    Stop(RunOutcome),
+    Cancelled,
+    Stuck(String),
     Steer(String),
 }
 
@@ -94,13 +95,13 @@ impl AgentRun {
                 let (respond, decision) = oneshot::channel();
                 self.events
                     .send(RunEvent::NeedsApproval { action, respond })
-                    .map_err(|_| Failure::Stop(RunOutcome::Cancelled))?;
+                    .map_err(|_| Failure::Cancelled)?;
                 let approved = tokio::select! {
                     biased;
                     msg = self.steer.recv() => {
                         return Err(match msg {
                             Some(SteerMsg::Steer(text)) => Failure::Steer(text),
-                            _ => Failure::Stop(RunOutcome::Cancelled),
+                            _ => Failure::Cancelled,
                         });
                     }
                     result = decision => result.unwrap_or(false),
@@ -109,12 +110,12 @@ impl AgentRun {
                 if !approved {
                     self.record_denial(args);
                     self.steps.push(format!("Denied: {name}"));
-                    return Err(Failure::Stop(RunOutcome::Cancelled));
+                    return Err(Failure::Cancelled);
                 }
                 if !current {
-                    return Err(Failure::Stop(RunOutcome::Stuck {
-                        note: "The target or permissions changed. Please try again.".into(),
-                    }));
+                    return Err(Failure::Stuck(
+                        "The target or permissions changed. Please try again.".into(),
+                    ));
                 }
                 Ok(())
             }
@@ -249,8 +250,8 @@ impl AgentRun {
             |result| match result {
                 Ok(_) => "ok",
                 Err(Failure::Recover(note)) => crate::control::code(note),
-                Err(Failure::Stop(RunOutcome::Cancelled)) | Err(Failure::Steer(_)) => "cancelled",
-                Err(Failure::Stop(_)) => "blocked",
+                Err(Failure::Cancelled | Failure::Steer(_)) => "cancelled",
+                Err(Failure::Stuck(_)) => "blocked",
             },
         )
         .await
@@ -428,9 +429,9 @@ impl AgentRun {
             }
         }
         if assessed != self.gate.assess(policy_name, &policy) {
-            return Err(Failure::Stop(RunOutcome::Stuck {
-                note: "The target or permissions changed while waiting.".into(),
-            }));
+            return Err(Failure::Stuck(
+                "The target or permissions changed while waiting.".into(),
+            ));
         }
         if let Some(app) = match name {
             "browser_tabs" => args["browser"].as_str().map(str::to_owned),
@@ -449,7 +450,7 @@ impl AgentRun {
             args["expected_target"] = token;
         }
         if self.cancel.is_cancelled() {
-            return Err(Failure::Stop(RunOutcome::Cancelled));
+            return Err(Failure::Cancelled);
         }
         // Access can be revoked while waiting for approval or another task.
         #[cfg(target_os = "macos")]
