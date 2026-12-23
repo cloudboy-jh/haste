@@ -51,11 +51,7 @@ pub(crate) fn voice_press(expected: Press) -> Result<Option<Press>> {
         press.focus = match macos::ax_focused_for_pid(press.pid) {
             Ok(None) => Focus::Idle,
             Ok(Some(element)) => Focus::Control(macos::ax_identity(&element).unwrap_or(0)),
-            Err(()) => {
-                return Err(Error::new(
-                    "Couldn't identify the text box. Click in it to dictate, or start a command with “Haste”.",
-                ))
-            }
+            Err(()) => return Err(Error::new(crate::context::NO_TEXT_BOX)),
         };
     }
     Ok(Some(press))

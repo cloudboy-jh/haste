@@ -125,7 +125,7 @@ pub(crate) fn strategy(tool: &str) -> &'static str {
         "native_action" => "uia",
         "arrange_window" => "win32",
         "media_control" => "media",
-        "haste_settings" => "haste",
+        "haste_settings" | "desktop_report" => "haste",
         "browser_tabs" => "cdp",
         "launch_app" => "launcher",
         "clipboard_write" | "clipboard_read" => "clipboard",

@@ -54,6 +54,17 @@ fn addressed(text: &str) -> Option<&str> {
     after_word(text, "haste").filter(|body| !body.is_empty())
 }
 
+/// Speech recognition often hears "Haste" as another word. Only accept one of
+/// those when a complete local command follows, so "Paste this here" is text.
+fn misheard(text: &str) -> Option<&str> {
+    [
+        "paste", "taste", "baste", "chaste", "hast", "haist", "hased", "hayes", "haze",
+    ]
+    .iter()
+    .find_map(|word| after_word(text, word))
+    .filter(|body| !body.is_empty() && crate::brain::known(body))
+}
+
 /// Reserve explicit dictation before any conversation or command parsing.
 /// An empty payload must never reach a provider.
 pub(crate) fn dictated(text: &str) -> Option<&str> {

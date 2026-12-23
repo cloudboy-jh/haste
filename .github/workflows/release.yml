@@ -21,58 +21,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  macos:
-    if: github.event_name == 'push' || !inputs.candidate
-    name: macOS arm64
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
-
-      - name: Resolve release tag
-        id: tag
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-
-      - name: Ensure cmake
-        shell: bash
-        run: |
-          if ! command -v cmake >/dev/null 2>&1; then
-            brew install cmake
-          fi
-          cmake --version
-
-      - name: Build and package Haste.app
-        shell: bash
-        env:
-          CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY || '-' }}
-        run: |
-          uname -m
-          tools/package-macos.sh --release
-          target/Haste.app/Contents/MacOS/haste --version
-          mkdir -p dist/release
-          ditto -c -k --sequesterRsrc --keepParent \
-            target/Haste.app \
-            "dist/release/haste-${{ steps.tag.outputs.tag }}-macos-arm64.zip"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-macos
-          path: dist/release/haste-*-macos-arm64.zip
-          if-no-files-found: error
-
   windows:
     name: Windows x64
     runs-on: windows-latest
@@ -138,8 +86,8 @@ jobs:
     if: github.event_name == 'push' || !inputs.candidate
     permissions:
       contents: write
-    name: Checksums & GitHub Release
-    needs: [macos, windows]
+    name: Draft GitHub Release
+    needs: windows
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -147,7 +95,9 @@ jobs:
           path: dist/release
           merge-multiple: true
 
-      - name: Verify checksums and publish release
+      # The Mac app is signed and notarized locally. tools/publish-macos.sh adds
+      # it with the checksums and publishes, so no blocked download goes public.
+      - name: Create draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -155,32 +105,41 @@ jobs:
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           cd dist/release
-          sha256sum haste-"$TAG"-*.zip > SHA256SUMS.txt
-          cat SHA256SUMS.txt
           NOTES="First-run setup: run \`haste model download\` (or locate/download Parakeet in Settings -> Voice; the ~731 MB speech model is not bundled).
 
           - **Windows x64** (\`haste-${TAG}-windows-x86_64.zip\`): unzip \`haste.exe\` and open it (or run \`haste.exe app\`).
-          - **macOS arm64** (\`haste-${TAG}-macos-arm64.zip\`): unzip \`Haste.app\` (ad-hoc signed unless a Developer ID certificate was supplied) and grant Accessibility in System Settings.
+          - **macOS arm64** (\`haste-${TAG}-macos-arm64.zip\`): unzip \`Haste.app\`, move it to Applications and grant Accessibility in System Settings.
           - **Haste Tabs** (\`haste-${TAG}-tabs-extension.zip\`): unpack and load via Developer mode in Brave or Chrome, then pair in Settings -> Browser -> Advanced on Mac or Settings -> Connections on Windows."
-          if [ "$TAG" = v0.2.0 ]; then
+          if [ "$TAG" = v0.2.1 ]; then
             NOTES="## What's new
+
+          - The Apple silicon Mac app is signed with Developer ID and notarized by Apple. Move it to Applications before opening it.
+          - Ask “What’s running?” or “How many displays?” without an AI account. On Mac, ask “What’s playing?” or keep music playing at a lower volume while Haste listens.
+          - Better detection of Brave text fields helps keep iPhone dictation out of desktop tasks. Haste does not submit your draft.
+          - **iPhone companion 0.2.1 (build 10):** Mercury cards, Mac volume controls, optional Profile and Dynamic Island and Lock Screen controls for recordings started in Haste. [Install from Xcode](https://github.com/cloudboy-jh/haste/tree/v0.2.1#try-haste-for-iphone-development) separately. Pair one Mac on the same network. Approvals stay on the Mac.
+
+          ## New in 0.2
 
           - Use one shortcut for everything. Speak to type in a text field, or give commands and ask questions elsewhere. Start with “Haste” to give a command anywhere.
           - Find your dictated words in History, separate from tasks. They stay on your computer.
           - Use the new desktop Home and tray controls, adjust the Mercury pill and check for updates in Settings.
           - Reduce background noise with local voice isolation. Ask a question, follow up or say “What can you do?” for examples.
           - Open, show, minimize and arrange apps, manage browser tabs and control playback by voice. On Mac, everyday Brave and Chrome tab commands need no extension.
-          - On Mac, pair the development iPhone app in Settings → iPhone. Choose whether to allow dictation, app control, remote controls, or questions and new tasks. Audio stays on the phone. The iPhone app is distributed separately.
+          - Choose what your iPhone can do in Mac Settings → iPhone. Audio stays on the phone.
 
           ## Installation
 
           $NOTES"
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" haste-"$TAG"-*.zip SHA256SUMS.txt --clobber
-            gh release edit "$TAG" --draft=false --title "Haste $TAG"
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" != true ]; then
+              echo "$TAG is already published. Use a new version." >&2
+              exit 1
+            fi
+            gh release upload "$TAG" haste-"$TAG"-*.zip --clobber
           else
-            gh release create "$TAG" haste-"$TAG"-*.zip SHA256SUMS.txt \
+            gh release create "$TAG" haste-"$TAG"-*.zip \
+              --draft --verify-tag \
               --title "Haste $TAG" \
               --notes "$NOTES" \
               --generate-notes

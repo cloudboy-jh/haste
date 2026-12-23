@@ -10,7 +10,7 @@ mod platform;
 #[cfg(target_os = "macos")]
 pub use platform::media_access;
 #[cfg(target_os = "macos")]
-pub(crate) use platform::{now_playing, verified};
+pub(crate) use platform::{now_playing, playing, speakers, verified, Duck, Speakers};
 #[cfg(windows)]
 #[path = "media/windows.rs"]
 mod platform;
@@ -129,7 +129,10 @@ mod tests {
         }
         settings.excluded_apps = vec!["com.spotify.client".into()];
         assert!(player_named("Spotify", &settings).is_err());
-        assert_eq!(player_named("Music", &settings).unwrap().label, "Apple Music");
+        assert_eq!(
+            player_named("Music", &settings).unwrap().label,
+            "Apple Music"
+        );
     }
 
     #[test]
@@ -142,6 +145,8 @@ mod tests {
 
     #[test]
     fn relative_volume_stops_at_endpoint_limits() {
+        assert_eq!(level(Media::Louder, || Ok(0.5)).unwrap(), 0.6);
+        assert_eq!(level(Media::Quieter, || Ok(0.5)).unwrap(), 0.4);
         assert_eq!(level(Media::Quieter, || Ok(0.04)).unwrap(), 0.0);
         assert_eq!(level(Media::Louder, || Ok(0.99)).unwrap(), 1.0);
         assert_eq!(level(Media::Volume(37), || unreachable!()).unwrap(), 0.37);

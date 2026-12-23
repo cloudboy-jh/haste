@@ -1,6 +1,7 @@
 #!/bin/sh
-# Build a local, ad-hoc signed Haste.app bundle.
+# Build Haste.app. Signed ad hoc unless CODESIGN_IDENTITY is set.
 # Usage: tools/package-macos.sh [--release]
+# To notarize, also set NOTARY_PROFILE to a saved notarytool keychain profile.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -26,7 +27,24 @@ for key in CFBundleShortVersionString CFBundleVersion; do
   /usr/bin/plutil -replace "$key" -string "$VERSION" "$APP/Contents/Info.plist"
 done
 
-# Local development sign; set CODESIGN_IDENTITY to a Developer ID for release.
 SIGN=${CODESIGN_IDENTITY:--}
-codesign --force --deep --sign "$SIGN" "$APP" >/dev/null
+if [ "$SIGN" = "-" ]; then
+  codesign --force --sign - "$APP"
+else
+  # Notarization requires the hardened runtime and a secure timestamp. The
+  # entitlements keep the microphone and Apple events working under it.
+  codesign --force --options runtime --timestamp \
+    --entitlements "$ROOT/packaging/macos/Haste.entitlements" --sign "$SIGN" "$APP"
+fi
+codesign --verify --strict -R='identifier "dev.haste.app"' "$APP"
+
+if [ -n "${NOTARY_PROFILE:-}" ]; then
+  UPLOAD="$ROOT/target/Haste-notarize.zip"
+  ditto -c -k --sequesterRsrc --keepParent "$APP" "$UPLOAD"
+  # A rejected app has no ticket, so stapling fails even if submit exits 0.
+  xcrun notarytool submit "$UPLOAD" --keychain-profile "$NOTARY_PROFILE" --wait
+  rm "$UPLOAD"
+  xcrun stapler staple "$APP"
+  spctl --assess --type execute --verbose "$APP"
+fi
 echo "$APP"

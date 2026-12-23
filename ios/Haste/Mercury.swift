@@ -1,21 +1,24 @@
 import QuartzCore
 import SwiftUI
 
-struct Mercury: View {
-    @ObservedObject var speech: Speech
-    let status: String?
+/// The SwiftUI stack owns the natural height, including Dynamic Type and
+/// scroll limits. Interpolate the anchor and neck in the same transaction.
+struct Mercury: View, Animatable {
+    static let neck: CGFloat = 10
 
-    var body: some View {
-        MercuryAnimation(listening: speech.listening, finalizing: speech.finalizing,
-                         spectrum: speech.bands, status: status)
-    }
-}
-
-private struct MercuryAnimation: View {
     let listening: Bool
     let finalizing: Bool
     let spectrum: SIMD32<Float>
     let status: String?
+    let pillWidth: CGFloat
+    var pillHeight: CGFloat
+    var expansion: CGFloat
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { .init(pillHeight, expansion) }
+        set { (pillHeight, expansion) = (newValue.first, newValue.second) }
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.displayScale) private var scale
     @Environment(\.scenePhase) private var scene
@@ -23,15 +26,36 @@ private struct MercuryAnimation: View {
 
     var body: some View {
         let active = listening || finalizing || status == "pending"
+        let layout = SIMD4(Float(pillWidth), Float(pillHeight), Float(expansion), Float(Self.neck))
         TimelineView(.animation(minimumInterval: active ? nil : 1.0 / 30,
                                 paused: reduced || scene != .active)) { _ in
             Rectangle().fill(motion.advance(time: CACurrentMediaTime(), listening: listening,
                                             finalizing: finalizing, spectrum: spectrum,
-                                            status: status, reduced: reduced).shader(scale: scale))
+                                            status: status, reduced: reduced).shader(scale: scale, layout: layout))
         }
         .shadow(color: .black.opacity(0.64), radius: 12, y: 8)
         .shadow(color: .mercury.opacity(active ? 0.23 : 0.10), radius: 24)
+        .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+/// Keep text off the moving shoulders. On reversal it disappears back into
+/// the same lip, while the microphone instructions return below the capsule.
+struct MercuryReveal: ViewModifier, Animatable {
+    var progress: CGFloat
+    var visibleAtRest = false
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let opening = (progress - 0.76) / 0.24
+        let closing = visibleAtRest ? 1 - progress / 0.22 : 0
+        let t = min(1, max(0, opening, closing))
+        content.opacity(Double(t * t * (3 - 2 * t)))
     }
 }
 
@@ -45,11 +69,12 @@ private struct MercuryFrame {
     var reflection: Float = 0
     var bands = [Float](repeating: 0, count: VoiceSpectrum.columns)
 
-    func shader(scale: CGFloat) -> Shader {
+    func shader(scale: CGFloat, layout: SIMD4<Float>) -> Shader {
         ShaderLibrary.hasteMercury(
             .boundingRect, .image(Image("Hare").renderingMode(.original)),
             .float4(transfer, phase, voice, reduced ? 1 : 0),
-            .float4(working, result, reflection, Float(scale)), .floatArray(bands)
+            .float4(working, result, reflection, Float(scale)),
+            .float4(layout.x, layout.y, layout.z, layout.w), .floatArray(bands)
         )
     }
 }
@@ -92,9 +117,10 @@ private final class MercuryMotion: ObservableObject {
         // Desktop pill.rs: the matrix follows the actual peak, not a timer.
         // Only the recognition handoff gets the traveling thinking wave.
         let tau = 2 * Float.pi
-        if !reduced {
-            if finalizing { frame.phase += 4.6 * dt }
-            if frame.working > 0 { frame.phase += 2.78 * dt }
+        if reduced {
+            frame.phase = 0
+        } else if !listening {
+            frame.phase += dt * (finalizing ? 4.6 : frame.working > 0 ? 2.78 : 0.38)
         }
         if frame.transfer > 0 || frame.voice > 0 {
             let attack = pow(Float(10), -dt / 0.025)
@@ -123,9 +149,12 @@ private final class MercuryMotion: ObservableObject {
 #Preview("Mercury · hold and release") {
     @Previewable @State var mode = 0
     VStack(spacing: 30) {
-        MercuryAnimation(listening: mode == 1, finalizing: mode == 2,
-                         spectrum: .zero, status: mode == 3 ? "pending" : nil)
-            .frame(maxWidth: 390, maxHeight: 96)
+        Mercury(listening: mode == 1, finalizing: mode == 2, spectrum: .zero,
+                status: mode == 3 ? "pending" : nil, pillWidth: 360,
+                pillHeight: mode == 3 ? 66 : 96, expansion: mode == 3 ? 1 : 0)
+            .frame(maxWidth: 390)
+            .frame(height: mode == 3 ? 310 : 96)
+            .animation(.smooth(duration: 0.46), value: mode)
         Picker("State", selection: $mode) {
             Text("Idle").tag(0)
             Text("Silence").tag(1)

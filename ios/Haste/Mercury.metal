@@ -84,73 +84,135 @@ float4 hare(float4 base, texture2d<half> icon, float2 uv, float opacity,
     metal = mix(metal, surface.y > 0.0 ? pearl : coral, 0.74 * abs(surface.y));
     return over(base, metal, pixel.a * opacity);
 }
-// Follow the two straight edges and semicircles at constant speed. A polar
-// angle alone would race along the sides as the capsule unfolds.
-float perimeter(float2 p, float straight, float radius) {
-    float arc = M_PI_F * radius;
-    float distance = clamp(p.x, -straight, straight) + straight;
-    if (abs(p.x) > straight) {
-        float angle = atan2(abs(p.x) - straight, abs(p.y));
-        distance += sign(p.x) * radius * angle;
+
+// holo.wgsl: clockwise distance around a rounded rectangle, in turns.
+float perimeter(float2 p, float2 straight, float radius) {
+    float2 q = abs(p) - straight;
+    float quarter = straight.x + 0.5 * M_PI_F * radius + straight.y;
+    float s = abs(p.x);
+    if (q.x > 0.0) {
+        s = q.y > 0.0 ? straight.x + radius * atan2(q.x, q.y) : quarter - abs(p.y);
     }
-    return (p.y < 0.0 ? distance : 4.0 * straight + arc - distance)
-        / (4.0 * straight + 2.0 * arc);
+    if (p.y > 0.0) s = 2.0 * quarter - s;
+    return (p.x < 0.0 ? -s : s) / (4.0 * quarter);
 }
 
-float3 shell(float2 p, float radius, float straight, float edge, float aa,
-             float open, float4 motion, float4 surface) {
-    float y = p.y / radius;
-    float3 top = float3(0.092, 0.092, 0.118);
-    float3 ink = mix(top, float3(0.018, 0.019, 0.030), smoothstep(-1.0, 0.35, y));
-    ink += 0.026 * smoothstep(0.55, 1.0, y);
-    if (edge > 16.0) return ink;
+// Distances are positive inside. Fuse the three distances *before* shading
+// so there is no horizontal lip where the neck meets either surface.
+float rounded(float2 p, float2 extent, float radius) {
+    float2 q = abs(p) - extent + radius;
+    return radius - length(max(q, 0.0)) - min(max(q.x, q.y), 0.0);
+}
 
-    float turn = perimeter(p, straight, radius);
-    float phase = surface.x > 0.0 ? motion.y : surface.z + motion.y * open;
-    float work = 0.5 + 0.5 * cos(turn * 6.283185307 - phase);
-    float beam = surface.x * pow(work, 9.0);
-    float caps = smoothstep(straight - radius * 0.55, straight + radius, abs(p.x));
-    float light = saturate(0.54 + caps * 0.30 + open * 0.18 + beam + abs(surface.y));
-    float width = clamp(radius * 0.09, 3.0, 4.5) + caps * 0.65 + open * 0.45 + beam;
+float fuse(float a, float b, float tension) {
+    float overlap = max(tension - abs(a - b), 0.0);
+    return max(a, b) + 0.25 * overlap * overlap / tension;
+}
+
+float3 chrome(float3 ink, float turn, float edge, float aa, float width,
+              float light, float glow, float4 motion, float4 surface) {
+    float angle = turn * 6.283185307;
+    float beam = surface.x * pow(0.5 + 0.5 * cos(angle - motion.y), 9.0);
+    float pool = 0.5 + 0.5 * sin(2.0 * angle - motion.y + 0.72 * sin(3.0 * angle + motion.y));
+    width += beam + pool * (0.35 + 0.65 * motion.z);
     float depth = saturate(edge / width);
-    float3 film = foil(turn, depth, phase, motion.z);
+    float3 film = foil(turn, depth, motion.y, motion.z);
     film = mix(film, surface.y > 0.0 ? pearl : coral, abs(surface.y) * 0.8);
     film = mix(film, pearl, beam * 0.8);
     // Catch light on the outer lip and roll the inner bevel into the black shell.
     film = mix(film, pearl, 0.38 * (1.0 - smoothstep(0.0, 0.34, depth)));
     float rim = (1.0 - smoothstep(width - aa, width + aa, edge))
               * (1.0 - 0.72 * smoothstep(0.42, 1.0, depth));
-    float shine = (0.06 + 0.12 * caps + 0.18 * beam) * exp2(-max(0.0, edge - width) / 2.5);
-    return mix(ink + film * shine, film, light * rim);
+    float shine = (glow + 0.18 * beam) * exp2(-max(0.0, edge - width) / 2.5);
+    return mix(ink + film * shine, film, saturate(light + beam + abs(surface.y)) * rim);
+}
+
+// Panel width, reach and shoulder highlights are functions of the same
+// reversible reveal as pill.rs::liquid_panel, not independent animations.
+float4 liquid(float2 p, float radius, float straight, float aa, float open,
+              float4 motion, float4 surface, float4 layout, float2 bounds) {
+    float capsule = radius - length(float2(max(abs(p.x) - straight, 0.0), p.y));
+    float edge = capsule;
+    float t = saturate(layout.z);
+    float throat = clamp((straight + radius) * 0.74, 21.0, 72.0);
+    float2 extent = 0.0;
+    float2 local = 0.0;
+    float corner = 0.0;
+    float near = 0.0;
+    if (t > 0.0) {
+        near = 0.5 * layout.y + layout.w * smoothstep(0.0, 0.35, t);
+        extent.x = mix(throat, 0.5 * bounds.x - aa, smoothstep(0.06, 0.82, t));
+        extent.y = 0.5 * max(0.0, bounds.y - layout.y - layout.w - aa) * smoothstep(0.0, 0.93, t);
+        corner = min(26.0, min(extent.x, extent.y));
+        local = p - float2(0.0, near + extent.y);
+        float reach = 0.5 * (near + min(extent.y, 13.0));
+        float bridge = rounded(p - float2(0.0, reach), float2(throat, reach), min(7.0, reach));
+        float tension = smoothstep(0.0, 0.22, t);
+        edge = fuse(edge, bridge, 0.1 + 24.0 * tension);
+        edge = fuse(edge, rounded(local, extent, corner), 0.1 + 26.0 * tension);
+    }
+    if (edge < -aa) return float4(0.0);
+
+    float blend = t > 0.0 ? smoothstep(-5.0, 14.0, -capsule) : 0.0;
+    float3 color = 0.0;
+    if (blend < 1.0) {
+        float y = p.y / radius;
+        color = mix(float3(0.092, 0.092, 0.118), float3(0.018, 0.019, 0.030), smoothstep(-1.0, 0.35, y));
+        color += 0.026 * smoothstep(0.55, 1.0, y);
+        if (edge < 16.0) {
+            float caps = smoothstep(straight - radius * 0.55, straight + radius, abs(p.x));
+            float width = clamp(radius * 0.09, 3.0, 4.5) + caps * 0.65 + open * 0.45;
+            float turn = perimeter(p, float2(straight, 0.0), radius);
+            color = chrome(color, turn, edge, aa, width, 0.54 + 0.30 * caps + 0.18 * open,
+                           0.06 + 0.12 * caps, motion, surface);
+        }
+    }
+    if (blend > 0.0) {
+        float tone = saturate(0.5 - local.y / max(4.0 * extent.y, 1.0));
+        float3 ink = float3(0.031, 0.033, 0.049) + tone * float3(0.027, 0.027, 0.033);
+        if (edge < 16.0) {
+            float2 shoulder = float2(abs(p.x) - throat, p.y - near + 7.0);
+            float lens = 1.0 - smoothstep(4.0, 49.0, length(shoulder));
+            float pulse = 4.0 * t * (1.0 - t);
+            float travel = abs(p.x - (3.8 * t - 1.9) * extent.x);
+            float sweep = pulse * (1.0 - smoothstep(0.0, 98.0, travel));
+            float light = saturate((0.66 + 0.33 * pulse) * lens + 0.66 * sweep);
+            float turn = perimeter(local, extent - corner, corner);
+            ink = chrome(ink, turn, edge, aa, 1.65 + light * (1.7 + 2.0 * pulse),
+                         0.63 + 0.37 * light, 0.06 + 0.15 * light, motion, surface);
+        }
+        color = mix(color, ink, blend);
+    }
+    return float4(color, smoothstep(-aa, aa, edge));
 }
 } // namespace haste
 
 // The Metal frame stays mounted at full width so the shell, mark and dots
 // share a reversible clock, independent of SwiftUI layout and the mic tap.
 [[stitchable]] half4 hasteMercury(float2 position, float4 bounds, texture2d<half> mask,
-                                  float4 motion, float4 surface, device const float *bands, int count) {
-    float2 p = position - bounds.xy - 0.5 * bounds.zw;
+                                  float4 motion, float4 surface, float4 layout, device const float *bands, int count) {
+    float width = min(bounds.z, layout.x);
+    if (width < 8.0 || layout.y < 4.0) return half4(0.0);
+    float2 p = position - bounds.xy - 0.5 * float2(bounds.z, layout.y);
     float aa = 0.60 / surface.w;
-    if (bounds.z < 8.0 || bounds.w < 4.0) return half4(0.0);
     float t = motion.x;
     float gather = smoothstep(0.0, 0.060, t) * (1.0 - smoothstep(0.060, 0.149, t));
     float open = smoothstep(0.025, 0.270, t);
     float glide = smoothstep(0.045, 0.230, t);
     float reveal = smoothstep(0.100, 0.265, t);
-    float radius = min(bounds.w * 0.5, bounds.z * 0.22) - aa;
-    float idle = min(bounds.z * 0.5 - aa, radius * 2.42);
-    float halfWidth = mix(idle, bounds.z * 0.5 - aa, open) - 2.0 * gather;
+    float radius = min(layout.y * 0.5, width * 0.22) - aa;
+    float idle = min(width * 0.5 - aa, radius * 2.42);
+    float halfWidth = mix(idle, width * 0.5 - aa, open) - 2.0 * gather;
     float straight = max(0.0, halfWidth - radius);
-    float edge = radius - length(float2(max(abs(p.x) - straight, 0.0), p.y));
-    if (edge < -aa) return half4(0.0);
-    float3 shell = haste::shell(p, radius, straight, edge, aa, open, motion, surface);
-    float4 result = float4(shell, 1.0);
+    float4 body = haste::liquid(p, radius, straight, aa, open, motion, surface, layout, bounds.zw);
+    if (body.a == 0.0 || p.y > radius) return half4(float4(body.rgb * body.a, body.a));
+    float4 result = float4(body.rgb, 1.0);
     float size = radius * (1.94 - 0.08 * gather - 0.66 * glide);
     float x = -(halfWidth - radius) * glide;
     float2 local = p - float2(x, 0.0);
     if (reveal > 0.0) {
         float inset = radius * 0.55;
-        float pitch = min((bounds.z - 2.0 * radius - inset) / 28.0, radius / 4.5);
+        float pitch = min((width - 2.0 * radius - inset) / 28.0, radius / 4.5);
         float2 matrix = p - float2(radius - inset * 0.5, 0.0);
         float head = mix(-13.0, 13.0, reveal) * pitch;
         float wake = smoothstep(-14.0, -12.0, matrix.x / pitch)
@@ -163,5 +225,5 @@ float3 shell(float2 p, float radius, float straight, float edge, float aa,
         result = haste::dots(result, matrix / pitch, aa / pitch, reveal, motion, bands);
     }
     result = haste::hare(result, mask, local / size + 0.5, 1.0, motion.y, surface);
-    return half4(result * smoothstep(-aa, aa, edge));
+    return half4(result * body.a);
 }

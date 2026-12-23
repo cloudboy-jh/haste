@@ -1,7 +1,7 @@
 //! Narrow, pre-authorized controls. A failed action never falls through to an agent.
 use super::{desktop::Access, snapshot, Card, Outcome};
 use crate::actions::{self, Local};
-use crate::brain::Direct;
+use crate::brain::{Direct, Report};
 use crate::control;
 use crate::error::{Error, Result};
 use crate::integrations::extension::BlankResult;
@@ -25,6 +25,16 @@ pub(super) enum Request {
 }
 
 impl Request {
+    pub(super) fn speakers(volume: Option<u8>, muted: Option<bool>) -> Option<Self> {
+        let op = match (volume, muted) {
+            (Some(percent @ 0..=100), None) => json!({"volume": percent}),
+            (None, Some(true)) => json!("mute"),
+            (None, Some(false)) => json!("unmute"),
+            _ => return None,
+        };
+        Some(Self::Local("media_control", json!({"op":op, "player":null})))
+    }
+
     pub(super) fn allowed(&self, access: Access) -> bool {
         match self {
             Self::Brave(_) => true,
@@ -70,17 +80,12 @@ pub(super) fn parse(text: &str) -> Option<Request> {
             && args["count"] == 1)
             .then_some(Request::Brave(args));
     }
-    match phrase {
-        "what's playing" | "what’s playing" | "what is playing" | "now playing" => {
-            return Some(Request::NowPlaying)
-        }
-        "what's running" | "what’s running" | "what is running" | "list apps" => {
-            return Some(Request::Apps)
-        }
-        "how many displays" | "how many displays are connected" | "list displays" => {
-            return Some(Request::Displays)
-        }
-        _ => (),
+    if let Some(report) = crate::brain::report(phrase) {
+        return Some(match report {
+            Report::Apps => Request::Apps,
+            Report::Displays => Request::Displays,
+            Report::Playing => Request::NowPlaying,
+        });
     }
     let (verb, rest) = phrase.split_once(' ')?;
     if matches!(verb, "open" | "show" | "launch" | "minimize") {
@@ -122,6 +127,8 @@ pub(super) fn parse(text: &str) -> Option<Request> {
             ("media_control", "op", op, Some(player))
         }
         "mute" | "unmute" if rest == "speakers" => ("media_control", "op", verb, None),
+        "volume" if rest == "up" => ("media_control", "op", "louder", None),
+        "volume" if rest == "down" => ("media_control", "op", "quieter", None),
         _ => return None,
     };
     let steps = Direct::plan(phrase)?;
@@ -320,9 +327,7 @@ fn local(request: Request, cancelled: CancellationToken) -> Result<Outcome> {
                     target: Some(player.into()),
                 }
             } else {
-                Card::Speakers {
-                    muted: args["op"] == "mute",
-                }
+                Card::Speakers(actions::speakers())
             };
             Ok(Outcome::Card(message, card))
         }
@@ -400,6 +405,28 @@ mod tests {
     }
 
     #[test]
+    fn drawer_changes_only_one_system_speaker_property() {
+        use crate::brain::Media;
+        for percent in [0, 37, 100] {
+            let request = Request::speakers(Some(percent), None).unwrap();
+            assert!(!request.allowed(Access::default()));
+            let Request::Local(tool, args) = request else {
+                panic!()
+            };
+            assert!(args["player"].is_null());
+            assert!(matches!(
+                Local::bind(tool, &args, None),
+                Ok(Local::Media(Media::Volume(v))) if v == percent
+            ));
+        }
+        assert_eq!(Request::speakers(None, Some(true)), parse("Mute speakers"));
+        assert_eq!(Request::speakers(None, Some(false)), parse("Unmute speakers"));
+        assert!(Request::speakers(Some(101), None).is_none());
+        assert!(Request::speakers(None, None).is_none());
+        assert!(Request::speakers(Some(20), Some(false)).is_none());
+    }
+
+    #[test]
     fn expanded_commands_require_consent_and_an_exact_target() {
         for (text, op, target) in [
             ("Please pause Spotify!", "pause", Some("spotify")),
@@ -410,6 +437,8 @@ mod tests {
             ("Next track in Apple Music", "next", Some("apple music")),
             ("Mute speakers", "mute", None),
             ("Unmute speakers", "unmute", None),
+            ("Volume up", "louder", None),
+            ("Volume down", "quieter", None),
         ] {
             assert!(!parse(text).unwrap().allowed(Access::default()));
             assert_eq!(
@@ -466,6 +495,8 @@ mod tests {
             "Mute microphone",
             "Mute",
             "Mute speakers and pause Spotify",
+            "Volume up in Spotify",
+            "Volume down and pause Spotify",
             "Set volume to 50%",
             "Restore it",
             "Split left",

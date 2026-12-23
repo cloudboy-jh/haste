@@ -1,0 +1,73 @@
+//! Answers about the desktop, read directly from the OS. Excluded apps are left out.
+use crate::brain::Report;
+use crate::error::{Error, Result};
+use crate::platform::workspace;
+use crate::storage::Settings;
+
+pub(crate) fn read(about: Report, settings: &Settings) -> Result<String> {
+    match about {
+        Report::Apps => {
+            let mut names = apps(settings)?;
+            names.sort_unstable_by_key(|name| name.to_lowercase());
+            names.dedup();
+            Ok(match names.len() {
+                0 => "No apps to show.".into(),
+                1 => format!("1 app running: {}.", names[0]),
+                count => format!("{count} apps running: {}.", names.join(", ")),
+            })
+        }
+        Report::Displays => {
+            let displays = workspace::displays();
+            let sizes: Vec<_> = displays
+                .iter()
+                .enumerate()
+                .map(|(i, display)| {
+                    let main = if display.primary { ", main" } else { "" };
+                    format!(
+                        "display {} ({} × {}{main})",
+                        i + 1,
+                        display.width,
+                        display.height
+                    )
+                })
+                .collect();
+            match sizes.len() {
+                0 => Err(Error::new("Could not read the displays.")),
+                1 => Ok(format!("1 display connected: {}.", sizes[0])),
+                count => Ok(format!("{count} displays connected: {}.", sizes.join(", "))),
+            }
+        }
+        Report::Playing => playing(settings),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apps(_: &Settings) -> Result<Vec<String>> {
+    crate::remote::app_names().map_err(Error::new)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apps(settings: &Settings) -> Result<Vec<String>> {
+    Ok(workspace::windows()
+        .into_iter()
+        .map(|window| window.process_name)
+        .filter(|name| crate::safety::check_app(name, &settings.excluded_apps).is_ok())
+        .map(|name| name.strip_suffix(".exe").unwrap_or(&name).to_owned())
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
+fn playing(settings: &Settings) -> Result<String> {
+    let tracks = super::media::playing(settings);
+    Ok(if tracks.is_empty() {
+        "No track found in Spotify or Apple Music. If one is playing, check Settings → Media."
+            .into()
+    } else {
+        tracks.join("\n")
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn playing(_: &Settings) -> Result<String> {
+    Err(Error::new("Track details require macOS."))
+}

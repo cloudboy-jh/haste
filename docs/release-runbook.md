@@ -2,11 +2,11 @@
 
 [Control behavior](control-layer-plan.md) · [Outstanding release work](next-steps.md) · [GitHub Releases](https://github.com/cloudboy-jh/haste/releases)
 
-**Pushing a `v*` tag publishes a release.** The [release workflow](../.github/workflows/release.yml) builds both apps and Haste Tabs, generates checksums and publishes without a manual review step. Test the candidate **before** pushing. Do not create a competing draft or upload local builds while the workflow runs.
+**Pushing a `v*` tag creates a draft, not a public release.** The [release workflow](../.github/workflows/release.yml) builds Windows and Haste Tabs. The Mac app is signed and notarized on your Mac, so the signing key never leaves it. [`tools/publish-macos.sh`](../tools/publish-macos.sh) adds the Mac app and checksums, then publishes. Test the candidate **before** pushing.
 
-**Mac distribution limit:** the default build is ad-hoc signed. The workflow does not notarize it. A valid ZIP and checksum do not mean macOS will allow installation. Do not advertise in-app Mac upgrades until a downloaded release passes macOS assessment and an actual upgrade. A locally signed rehearsal does not change the build that CI publishes.
+**Mac upgrades:** do not advertise in-app Mac upgrades until one works from a published release. The updater requires the same signing team and a notarized app.
 
-**iPhone:** This runbook covers desktop Haste and Haste Tabs only. The [iPhone app](haste-remote-ios.md) has separate Xcode checks and distribution. A desktop tag does not publish an iOS build.
+**iPhone:** A desktop tag does not distribute the [iPhone app](haste-remote-ios.md#testing). Build the **Haste** scheme in Release, not Haste Preview. Match the app and Live Activity marketing versions to desktop and give both the same iOS build number. For 0.2.1 this is **0.2.1 (10)**. After installing on the Duo, check `xcrun devicectl device info apps --device <UDID> --bundle-id dev.haste.iphone` and confirm a real request on the paired Mac.
 
 ## 1. Prepare the candidate
 
@@ -53,20 +53,17 @@ The Windows ZIP must contain only `haste.exe` at its root. Extract to a disposab
 ```sh
 set -e
 version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "haste-cli") | .version')
-tag="v$version"
-tools/package-macos.sh --release
+CODESIGN_IDENTITY="Developer ID Application" NOTARY_PROFILE=haste-notary tools/package-macos.sh --release
 app=target/Haste.app
 "$app/Contents/MacOS/haste" --version
 "$app/Contents/MacOS/haste" doctor
 test "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" = "$version"
 codesign --verify --deep --strict -R='identifier "dev.haste.app"' "$app"
-mkdir -p dist/release
-ditto -c -k --sequesterRsrc --keepParent "$app" "dist/release/haste-$tag-macos-arm64.zip"
 ```
 
 The [packaging script](../tools/package-macos.sh) stamps the bundle version from the binary before signing. Preserve the `Haste.app` root and signing resources. The [installer](../crates/haste-ui/src/settings/updates/install.rs) checks the archive layout; test any new bundled resource against it before shipping. Extract the ZIP and check the menu bar, Accessibility status, Left Option Talk shortcut and microphone access.
 
-For a public Mac build, use a Developer ID Application identity, hardened runtime with the required entitlements, secure timestamp and notarization. Submit the signed archive with `xcrun notarytool submit` using a configured keychain profile. After approval, staple the ticket to the app with `xcrun stapler staple`, recreate the ZIP and verify the extracted bundle with `spctl --assess --type execute --verbose`. These steps still need to be part of the publishing workflow. Never remove quarantine as a release test.
+This needs a **Developer ID Application** certificate in your login Keychain and a notary login saved with `xcrun notarytool store-credentials haste-notary`. The script signs with the hardened runtime and [entitlements](../packaging/macos/Haste.entitlements), waits for Apple, staples the ticket and checks the app with Gatekeeper. Keep `target/Haste.app` for publishing. Test the microphone, Spotify and browser control in that build, since the hardened runtime blocks undeclared access. Never remove quarantine as a release test.
 
 ## 3. Publish once
 
@@ -80,7 +77,13 @@ git tag -a "$tag" -m "Haste $tag"
 git push origin "refs/tags/$tag"
 ```
 
-Watch **Actions → Release** through the publish job. For a Windows rehearsal, run the workflow manually on the candidate branch with the matching version tag and **Rehearse Windows packaging** checked. Download `release-windows` from the run. No tag or release is created. Unchecking that option publishes from an existing tag and can overwrite assets. Never rebuild a published version to deliver a fix; use a new version. A release with a missing asset or wrong checksum is not ready for the updater.
+Watch **Actions → Release** until the draft is ready. Then add the notarized `target/Haste.app` you tested and publish:
+
+```sh
+tools/publish-macos.sh "$tag"
+```
+
+For a Windows rehearsal, run the workflow manually on the candidate branch with the matching version tag and **Rehearse Windows packaging** checked. Download `release-windows` from the run. No tag or release is created. Unchecking that option creates or updates a draft from an existing tag. It refuses to change a published release. Never rebuild a published version to deliver a fix; use a new version. A release with a missing asset or wrong checksum is not ready for the updater.
 
 ## 4. Verify what users download
 
@@ -105,6 +108,18 @@ gh release download "$tag" --dir "$verify"
 ```
 
 Check the downloaded apps on their own OS, not just the local candidates. Confirm the displayed version matches the tag. Confirm release notes explain how to locate or download Parakeet and how to load the extension separately.
+
+On Mac, verify the downloaded app with quarantine intact and compare it with the installed copy. A matching version alone does not distinguish two builds made before publication.
+
+```sh
+ditto -x -k "$verify/haste-$tag-macos-arm64.zip" "$verify"
+download="$verify/Haste.app"
+xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Haste;" "$download"
+codesign --verify --deep --strict "$download"
+xcrun stapler validate "$download"
+spctl --assess --type execute --verbose "$download"
+cmp "$download/Contents/MacOS/haste" /Applications/Haste.app/Contents/MacOS/haste
+```
 
 ## 5. Test an installed upgrade
 

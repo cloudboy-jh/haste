@@ -25,6 +25,18 @@ impl Mac {
     async fn launch() -> Self {
         let (desktop, commands) = Desktop::test();
         let mut server = Server::new(Store::ephemeral(), desktop).unwrap();
+        // Never read the test machine's activity, settings or vocabulary.
+        server.read_profile = || {
+            profile::capture(
+                || {
+                    Ok(crate::storage::Settings {
+                        vocabulary: vec!["local term".into()],
+                        ..Default::default()
+                    })
+                },
+                |_| Ok(Default::default()),
+            )
+        };
         server.publish = |identity| {
             let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             socket.set_nonblocking(true).unwrap();
@@ -179,6 +191,27 @@ async fn tls_disconnect_keeps_execution_and_revoke_ends_access() {
     for text in ["Dictate: quit Safari", "Dictate send that", "Dictate."] {
         assert_eq!(phone.ask(text).await["status"], "blocked");
     }
+    for (n, (text, expected)) in [
+        ("Dictation test", "text box"),
+        ("This is my draft.", "text box"),
+        ("What's running?", "Remote controls"),
+        ("Pause Spotify", "Remote controls"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = Uuid::from_u128(1000 + n as u128).to_string();
+        phone
+            .send(json!({"type":"command","id":id,"text":text,"automatic":true}))
+            .await;
+        assert_eq!(phone.receive().await["status"], "pending");
+        phone.send(json!({"type":"lookup","id":id})).await;
+        let reply = phone.receive().await;
+        assert_eq!(reply["status"], "blocked", "{text}");
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{message}");
+        assert!(mac.commands.try_recv().is_err());
+    }
     let missing = phone.ask("What is a mutex?").await;
     assert_eq!(missing["status"], "blocked");
     assert!(missing["message"].as_str().unwrap().contains("Sign in"));
@@ -209,6 +242,7 @@ async fn tls_disconnect_keeps_execution_and_revoke_ends_access() {
         .await;
     let pending = phone.receive().await;
     assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["kind"], "approval");
     assert!(pending["message"].as_str().unwrap().contains("Approve"));
     assert!(!task.cancel.is_cancelled());
     task.result
@@ -300,6 +334,8 @@ async fn tls_pairing_needs_current_mac_approval_and_phone_can_forget() {
         "What is a mutex?",
         "What are you doing?",
         "What's playing?",
+        "Volume down",
+        "Volume up",
         "Ask Grok about Rust",
         "Send that",
         "Clear the message",
@@ -317,6 +353,15 @@ async fn tls_pairing_needs_current_mac_approval_and_phone_can_forget() {
         .as_str()
         .unwrap()
         .contains("Remote controls"));
+
+    let speaker_id = Uuid::from_u128(9001).to_string();
+    phone
+        .send(json!({"type":"speakers","id":speaker_id,"volume":37}))
+        .await;
+    assert_eq!(phone.receive().await["status"], "pending");
+    phone.send(json!({"type":"lookup","id":speaker_id})).await;
+    assert_eq!(phone.receive().await["status"], "blocked");
+    assert!(mac.commands.try_recv().is_err());
 
     mac.controls.send(Control::SetAccess(true)).unwrap();
     phone.ended().await;
@@ -382,11 +427,58 @@ async fn tls_pairing_needs_current_mac_approval_and_phone_can_forget() {
 }
 
 #[tokio::test]
+async fn profile_requires_its_own_grant_and_never_dispatches_or_reserves_a_command() {
+    let mut mac = Mac::launch().await;
+    let mut phone = mac.compare().await;
+    mac.controls
+        .send(Control::Confirm(mac.code.clone()))
+        .unwrap();
+    phone.send(json!({"type":"confirm"})).await;
+    let paired = phone.receive().await;
+    assert_eq!(paired["profileAccess"], false);
+    let auth = json!({"type":"auth","token":paired["token"]});
+    let request = json!({"type":"profile","id":ID});
+
+    for permission in [
+        Control::SetAccess(true),
+        Control::SetProfile(true),
+        Control::SetProfile(false),
+    ] {
+        let allowed = permission == Control::SetProfile(true);
+        mac.controls.send(permission).unwrap();
+        phone.ended().await;
+        phone = mac.phone().await;
+        phone.send(auth.clone()).await;
+        let ready = phone.receive().await;
+        assert_eq!(ready["type"], "ready");
+        assert_eq!(ready["expanded"], true);
+        assert_eq!(ready["profileAccess"], allowed);
+        phone.send(request.clone()).await;
+        let reply = phone.receive().await;
+        assert_eq!(reply["type"], "profile");
+        assert_eq!(reply["id"], ID);
+        if allowed {
+            assert_eq!(reply["profile"]["vocabulary"], json!(["local term"]));
+            assert!(reply.get("message").is_none());
+        } else {
+            assert!(reply.get("profile").is_none());
+            assert!(reply["message"].as_str().unwrap().contains("Enable Profile"));
+        }
+    }
+    assert!(mac.commands.try_recv().is_err());
+    phone
+        .send(json!({"type":"command","id":ID,"text":"Hello"}))
+        .await;
+    assert_eq!(phone.receive().await["status"], "pending");
+}
+
+#[tokio::test]
 async fn tls_rejects_bad_frames_and_commands_before_authentication() {
     let mac = Mac::launch().await;
     for message in [
         json!({"type":"auth", "version":2, "token":"wrong"}),
         json!({"type":"snapshot"}),
+        json!({"type":"profile","id":ID}),
         json!({"type":"watchtabs"}),
         json!({"type":"prepare","id":ID}),
         json!({"type":"discard","id":ID}),
@@ -412,6 +504,7 @@ async fn chat_reads_use_desktop_intelligence_without_background_tabs() {
     let response = desktop.respond(
         &mut conversation,
         "Show the response from ChatGPT".into(),
+        false,
         Access {
             intelligence: true,
             brave_tabs: Some(false),
@@ -455,6 +548,7 @@ async fn discover_requires_live_tabs_even_when_browser_access_is_enabled() {
             .respond(
                 &mut conversation,
                 "What can you do?".into(),
+                true,
                 mac.access(),
                 watch::channel(false).0,
             )
@@ -520,16 +614,28 @@ fn card_lookup_keeps_the_original_plain_result_and_action_state() {
         Uuid::parse_str(ID).unwrap(),
         Outcome::Card(
             "System output muted.".into(),
-            super::super::Card::Speakers { muted: true },
+            super::super::Card::Speakers(crate::actions::Speakers {
+                volume: Some(37),
+                muted: Some(true),
+            }),
         ),
     ));
     let reply = mac.answer(ID, None).unwrap();
     assert_eq!(reply["status"], "verified");
     assert_eq!(reply["message"], "System output muted.");
-    assert_eq!(reply["card"], json!({"type":"speakers","muted":true}));
     assert_eq!(
-        mac.answer(ID, Some(Input::Command("Unmute speakers".into())))
-            .unwrap(),
+        reply["card"],
+        json!({"type":"speakers","muted":true,"volume":37})
+    );
+    assert_eq!(
+        mac.answer(
+            ID,
+            Some(Input::Command {
+                text: "Unmute speakers".into(),
+                automatic: false,
+            })
+        )
+        .unwrap(),
         reply
     );
 }
@@ -537,17 +643,18 @@ fn card_lookup_keeps_the_original_plain_result_and_action_state() {
 #[test]
 fn interrupted_command_is_not_replayed_after_restart() {
     let mut first = Server::new(Store::ephemeral(), Desktop::test().0).unwrap();
-    assert_eq!(
-        first
-            .answer(ID, Some(Input::Command("one".into())))
-            .unwrap()["status"],
-        "pending"
-    );
+    let command = || {
+        Some(Input::Command {
+            text: "one".into(),
+            automatic: false,
+        })
+    };
+    assert_eq!(first.answer(ID, command()).unwrap()["status"], "pending");
     let mut restarted = Server::new(first.store, Desktop::test().0).unwrap();
     assert_eq!(restarted.answer(ID, None).unwrap()["status"], "unknown");
     assert_eq!(
         restarted
-            .answer(&ID.to_ascii_lowercase(), Some(Input::Command("one".into())))
+            .answer(&ID.to_ascii_lowercase(), command())
             .unwrap()["status"],
         "unknown"
     );

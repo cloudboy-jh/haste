@@ -18,6 +18,23 @@ pub(super) enum Update {
     Click(u64, i64, i64),
 }
 
+// A confirmation can flash by. A list or an explanation cannot, unless the
+// result carries console or network evidence with its own Copy action.
+fn is_reading(summary: &str, artifacts: &DevArtifacts) -> bool {
+    let evidence = !artifacts.console_errors.is_empty()
+        || !artifacts.network_logs.is_empty()
+        || !artifacts.screenshots.is_empty()
+        || !artifacts.repro_steps.is_empty();
+    !evidence
+        && (summary.contains('\n')
+            || summary.chars().count() > 72
+            || artifacts
+                .report
+                .attempts
+                .iter()
+                .any(|attempt| attempt.action == "desktop_report"))
+}
+
 impl Overlay for TaskOverlay {
     fn set(&self, state: PillState) {
         if matches!(state, PillState::Thinking | PillState::ToolRunning { .. }) {
@@ -576,7 +593,15 @@ impl Tasks {
                         other => other.pill(),
                     });
                 }
-                let mut terminal = self.is_empty().then(|| outcome.pill());
+                let mut terminal = self.is_empty().then(|| match &outcome {
+                    // Something to read stays open until it is dismissed.
+                    RunOutcome::Done { summary, artifacts } if is_reading(summary, artifacts) => {
+                        PillState::Answer {
+                            text: summary.clone(),
+                        }
+                    }
+                    outcome => outcome.pill(),
+                });
                 let entry = task.into_entry(outcome, steps, first_action);
                 if let Some(PillState::Error { message } | PillState::Stuck { note: message }) =
                     &mut terminal

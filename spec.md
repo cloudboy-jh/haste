@@ -18,7 +18,7 @@ tags:
 # Haste spec
 
 > [!info] Status
-> Approved for build, December 15, 2026. Updated December 17, 2026 with the macOS port. Haste Voice runs on-device without Hex. The Windows and macOS apps include the voice matrix pill, agent cursor, Settings, tray and first-run setup. ChatGPT and OpenRouter are optional.
+> Haste 0.2.1 · December 22, 2026. Desktop builds run on Windows x64 and Apple silicon Macs. The separately installed iPhone app pairs with one Mac on the same network. Speech stays on the recording device. ChatGPT and OpenRouter are optional.
 
 ## Pitch
 
@@ -61,6 +61,10 @@ The paired phone uses desktop Haste’s greetings, microphone checks and Discove
 
 **App control** allows opening, showing and minimizing named apps. **Dictation** inserts literal text into the field selected on the Mac when dictation starts. Recheck the field, contents, available selection and permissions before inserting. Editors that require Paste can use temporary Mac clipboard access with permission, without a browser connection. Never submit the field, execute the words or send them to a provider. Each permission is independent and starts off.
 
+**Profile** is a separate, off-by-default Mac permission. Show the paired devices in iPhone Settings → Profile and from the unfolded Duo sidebar. Only while viewing Profile, read retained word and task totals, the most-used allowed apps by task count and personal vocabulary. Never share task history, dictated text or provider details. Keep vocabulary editing on the Mac.
+
+**Mercury and Dynamic Island.** Expand the pill into results and controls. With Remote controls enabled, the speaker opens a drawer for Mac volume, 10-point steps and mute without a new task. A tap recording can continue outside the app. Stop or cancel from the Island or Lock Screen. Show status and levels, never private text. Keep approvals on Mac.
+
 **Website chat** is an explicit command, not dictation. Use open Grok or ChatGPT tabs in the authorized Mac browser. Require one Mac approval to send or clear the exact text. Only share a website reply with the iPhone after approval under Desktop intelligence. Keep website content out of Haste History and provider memory.
 
 Build with the **iOS 27.1 SDK or later**. Standard iPhone and both iPhone Duo layouts are required from Phase 1. Folding must preserve the draft and request without repeating the action. Test primarily in Simulator against a real desktop, then verify voice and pairing on hardware.
@@ -69,7 +73,7 @@ Build with the **iOS 27.1 SDK or later**. Standard iPhone and both iPhone Duo la
 
 The goal is very low friction: install once, sign in once, then hold and talk.
 
-1. **Start Haste.** From a source checkout, run `cargo dev --settings` to open Settings with an isolated development profile. On macOS, grant Accessibility for the chosen app (`Haste` or `Haste Dev`); screen recording is optional. Signed installers are planned.
+1. **Start Haste.** Unzip the desktop release. On Mac, move the signed and notarized app to Applications. For an isolated development profile, run `cargo dev --settings` from source. Grant Accessibility for the chosen Mac app (`Haste` or `Haste Dev`); screen recording is optional.
 2. **First run.** Haste Voice verifies and reuses a compatible local NVIDIA Parakeet model. If none is available, locate one or explicitly download it. ChatGPT and OpenRouter are optional for tasks requiring reasoning. Credentials stay in the OS keychain.
 3. **Use it.** Hold Left Alt on Windows (Left Option on macOS). Speak to type in a field or give commands and ask questions elsewhere. Say “Haste, open Spotify” to give a command anywhere. The hare stays visible while the dot matrix responds to the microphone. Live words are optional. Release to finish.
 4. **Long instructions.** Double-tap the hotkey to lock recording on. Press it once more to stop and send.
@@ -85,13 +89,14 @@ The goal is very low friction: install once, sign in once, then hold and talk.
    - Uses window context when available and permitted. A global command does not require a focused app.
    - Shows the non-activating pill on the monitor under the pointer, unless you have saved a position.
    - Starts local microphone capture and streaming recognition. Each column lights up with a band of speech frequencies. Show partial words only when selected in Appearance.
+   - On Mac, lower supported speaker output during recording without muting it. Restore the level when recording ends unless the output or volume changed.
 4. You let go (or, after a double-tap lock, press again).
-5. One shortcut handles commands, questions and dictation. Ordinary speech in an editable field inserts text, including questions and command phrases. Outside a field it requests a command or answer. Explicit steering and approval replies take precedence over automatic dictation. A leading “Haste” (case insensitive) followed by whitespace or `,.:;!?` and a nonempty request routes that request as a command or question, stripping the prefix and separators. Optional “Dictate” reserves the rest for the original verified field, even if it starts with “Haste”. Protected, failed or changed targets block insertion without falling back to commands. Silence takes no action.
-6. Haste handles app requests, window placement, explicit playback and speaker controls, its own Settings, navigation and tab lookup locally. Familiar commands run directly. Haste interprets paraphrases on-device without a sign-in. “This window” and “that app” refer to the window at shortcut press. If Haste is in front, they refer to the last app you were in, except closing or quitting, which needs a name. “Other monitor” is relative to the window being moved. Ambiguous commands ask for clarification. Complex tasks can use the model with the transcript and available context. “Open Spotify” launches, restores or brings Spotify forward. “Split Spotify left” arranges its window even if active or minimized. “Pause Spotify” controls playback without bringing it forward. Confirm before closing a window or quitting an app.
+5. One shortcut handles commands, questions and dictation. Ordinary speech in an editable field inserts text, including questions and command phrases. Outside a field it requests a command or answer. Explicit steering and approval replies take precedence over automatic dictation. A leading “Haste” (case insensitive) followed by whitespace or `,.:;!?` and a nonempty request routes that request as a command or question, stripping the prefix and separators. Optional “Dictate” reserves the rest for the original verified field, even if it starts with “Haste”. Protected, failed or changed targets block insertion without falling back to commands. Two exceptions avoid dead ends. A word that sounds like “Haste”, such as “Paste”, counts as the prefix only when the rest is a complete local command. If a browser reports no text box, a complete local command still runs. Other words are kept in Dictation history and never reach a model. Silence takes no action.
+6. Haste handles app requests, window placement, explicit playback and speaker controls, its own Settings, navigation and tab lookup locally. Familiar commands run directly. Running apps, displays and, on Mac, the current track are read from the system without a model. Haste interprets paraphrases on-device without a sign-in. “This window” and “that app” refer to the window at shortcut press. If Haste is in front, they refer to the last app you were in, except closing or quitting, which needs a name. “Other monitor” is relative to the window being moved. Ambiguous commands ask for clarification. Complex tasks can use the model with the transcript and available context. “Open Spotify” launches, restores or brings Spotify forward. “Split Spotify left” arranges its window even if active or minimized. “Pause Spotify” controls playback without bringing it forward. Confirm before closing a window or quitting an app.
 7. The agent calls the model and runs actions until verified complete, preferring direct control (browser via CDP, Compi via Compi's daemon) and falling back to Cua Driver background tools.
    - When the task ends, History keeps the attempted steps, timing, and available artifacts, even on cancellation. Copy or send results to Compi from History. If Haste needs more detail, it asks and History records a question, not a failure.
    - History lists tasks and dictation separately. Dictation keeps the last 500 entries with their text, app and time on this device, including words that didn’t reach the app. iPhone dictation isn’t saved. Dictation and microphone problems appear briefly in the pill.
-   - Simple actions and dictation confirm briefly. While tasks run, the pill stays visible with a task count. The list opens on the roomier side. Dictation can run alongside tasks.
+   - Simple actions confirm briefly. Dictation shows no message because the words appear in the field. Lists and longer results stay open until dismissed. While tasks run, the pill stays visible with a task count. The list opens on the roomier side. Dictation can run alongside tasks.
    - The agent cursor glides to each action's position.
 
 ## Loop details
@@ -258,6 +263,14 @@ The main Rune window opens with the same hare and Haste wordmark as Settings.
 
 ## Build milestones & next steps
 
+[Desktop and iPhone roadmap](docs/next-steps.md#iphone-remote), in release order:
+
+- [x] **0.2.1 — Mercury and Dynamic Island.** Task and result cards, Mac volume drawer, optional Profile, both Duo displays, standard iPhone and Lock Screen recording controls.
+- [ ] **0.3.0 — Haste Anywhere.** Extend the same remote to Mac and Windows over local networks and cellular. Let trusted phones start and continue work, with separate permission for specific approvals. Keep execution and permission checks on the computer.
+- [ ] **0.4.0 — Talk without opening the app.** Start from the Lock Screen, Control Center or Action button. Notify the phone of task progress, decisions and completion even when the app is suspended.
+
+### Desktop milestones
+
 - [x] **Spec + `cargo dev`** — `spec.md`, `[profile.preview]`, `.cargo/config.toml`, `tools/haste-dev` isolated watch/hot-restart runner.
 - [x] **Rune shell, Mercury pill, agent cursor and tray** — persistent placement, attached idle menu, reactive voice matrix and reversible transitions. Verified with GPU snapshots and Windows preview.
 - [x] **Conversation** — local greetings, microphone checks and Discover, plus provider answers and short follow-ups without desktop tools.
@@ -268,7 +281,8 @@ The main Rune window opens with the same hare and Haste wordmark as Settings.
 - [ ] **Browser extension rollout** — publish/sideload and verify the companion extension (`extension/`) for full multi-window tab control (switch/close/reopen/explicit window targeting).
 - [ ] **Workflow promotion & multi-step recovery** — promote frequent local patterns to skills and harden Cua/UIA fallback recovery on multi-step LLM tasks.
 - [x] **Second platform (macOS)** — native CGEventTap hotkeys, Accessibility onboarding, AX dictation/context/window backends, app launch and Tabs bridge, native menu-bar dropdown tray, rounded app icon, and `tools/package-macos.sh`.
-- [ ] **macOS validation & distribution** — verify real-hardware voice, insertion, focus and extension flows across apps; add Developer ID signing, notarization, and GitHub Actions `v*` releases.
+- [x] **Desktop distribution** — GitHub Actions builds Windows and Haste Tabs. Sign and notarize the Mac app locally, then publish all three archives with checksums.
+- [ ] **Installed upgrades** — verify upgrades from a published release on both platforms, including recovery from a failed restart.
 
 ## Decisions
 

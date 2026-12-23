@@ -4,9 +4,10 @@ mod media;
 #[cfg(target_os = "macos")]
 pub use media::media_access;
 #[cfg(target_os = "macos")]
-pub(crate) use media::{now_playing, verified as verified_media};
+pub(crate) use media::{now_playing, speakers, verified as verified_media, Duck, Speakers};
+pub(crate) mod report;
 
-use crate::brain::{Layout, Media};
+use crate::brain::{Layout, Media, Report};
 use crate::error::{Error, Result};
 use crate::overlay::{Overlay, SettingsPage};
 use crate::platform::workspace::{self, Display};
@@ -18,10 +19,14 @@ pub(crate) enum Local {
     Arrange(Layout, Option<Display>),
     Media(Media),
     Settings(SettingsPage),
+    Report(Report),
 }
 
 pub(crate) fn local_only(name: &str) -> bool {
-    matches!(name, "arrange_window" | "media_control" | "haste_settings")
+    matches!(
+        name,
+        "arrange_window" | "media_control" | "haste_settings" | "desktop_report"
+    )
 }
 
 impl Local {
@@ -32,6 +37,7 @@ impl Local {
             }
             "media_control" => Media::deserialize(&args["op"]).map(Self::Media),
             "haste_settings" => SettingsPage::deserialize(&args["page"]).map(Self::Settings),
+            "desktop_report" => Report::deserialize(&args["about"]).map(Self::Report),
             _ => return Err(Error::new("Unknown local command.")),
         }
         .map_err(|_| Error::new("Invalid local command."))
@@ -58,7 +64,9 @@ impl Local {
                     workspace::arrange(pid, window, layout, destination)
                 })
                 .await
-                .map_err(|_| Error::new("unverified: Check the window's position before retrying."))?;
+                .map_err(|_| {
+                    Error::new("unverified: Check the window's position before retrying.")
+                })?;
                 if let Some(start) = appkit {
                     crate::control::attempt(
                         "appkit",
@@ -72,6 +80,11 @@ impl Local {
                     );
                 }
                 result
+            }
+            Self::Report(about) => {
+                tokio::task::spawn_blocking(move || report::read(about, &Settings::load()))
+                    .await
+                    .map_err(|_| Error::new("Could not check the desktop."))?
             }
             Self::Media(command) => tokio::task::spawn_blocking(move || {
                 media::execute(command, args["player"].as_str(), &Settings::load())

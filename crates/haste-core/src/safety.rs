@@ -357,6 +357,8 @@ impl DefaultGate {
                 (app, action, true)
             }
             "haste_settings" => ("Haste".into(), Action::Routine("Show settings in"), true),
+            // Lists only permitted apps, so there is no target to approve.
+            "desktop_report" => return Ok(read),
             "media_control" => {
                 let player = args["player"].as_str().unwrap_or("system audio");
                 self.check_app(player)?;

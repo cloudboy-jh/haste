@@ -41,6 +41,7 @@ struct LatestOutcome: View {
         switch remote.status {
         case "discover": return "Discover"
         case "pending": return isDictation ? "Dictation" : "Request"
+        case "approval": return "Approval needed"
         case "blocked": return isDictation ? "Dictation blocked" : "Blocked"
         case "unknown": return "Check your Mac"
         case "answer": return request
@@ -59,38 +60,30 @@ struct LatestOutcome: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Rectangle().fill(.linearGradient(colors: [.mercury.opacity(0.65), .white.opacity(0.14)],
-                                             startPoint: .top, endPoint: .bottom))
-                .frame(width: 1, height: 14)
-            VStack(alignment: .leading, spacing: 4) {
-                header
-                if hasDetails && !collapsed {
-                    ScrollView {
-                        contents
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 6).padding(.bottom, 6)
-                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
-                    }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(height: min(contentHeight ?? readingHeight, readingHeight))
-                    .transition(reduced ? .identity : .scale(scale: 0.97, anchor: .top).combined(with: .opacity))
+        VStack(alignment: .leading, spacing: 4) {
+            header
+            if hasDetails && !collapsed {
+                ScrollView {
+                    contents
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 6).padding(.bottom, 6)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                            withAnimation(reduced ? nil : .smooth(duration: 0.24)) { contentHeight = height }
+                        }
                 }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: min(contentHeight ?? 44, readingHeight))
+                .transition(reduced ? .identity : .opacity)
             }
-            .multilineTextAlignment(.leading)
-            .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, collapsed || !hasDetails ? 6 : 12)
-            .glassEffect(.regular.tint(Color.indigo.opacity(0.055)), in: .rect(cornerRadius: 28))
-            .overlay(RoundedRectangle(cornerRadius: 28).strokeBorder(
-                .linearGradient(colors: [.white.opacity(0.22), .mercury.opacity(0.32), .clear],
-                                startPoint: .topLeading, endPoint: .bottomTrailing)))
-            .animation(reduced ? nil : .smooth(duration: 0.24), value: remote.status)
-            .animation(reduced ? nil : .smooth(duration: 0.22), value: collapsed)
-            .onChange(of: remote.busy) { _, busy in
-                if busy {
-                    collapsed = false
-                    copied = false
-                    contentHeight = nil
-                }
+        }
+        .multilineTextAlignment(.leading)
+        .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, collapsed || !hasDetails ? 10 : 14)
+        .clipped()
+        .onChange(of: remote.busy) { _, busy in
+            if busy {
+                collapsed = false
+                copied = false
+                contentHeight = nil
             }
         }
         .privacySensitive()
@@ -99,8 +92,12 @@ struct LatestOutcome: View {
     private var header: some View {
         HStack(spacing: 0) {
             if !title.isEmpty {
-                if remote.busy { ProgressView().controlSize(.small).padding(.trailing, 9) }
-                else if remote.status != "answer" {
+                if remote.status == "pending" {
+                    MercuryMorph(size: 20).padding(.trailing, 8)
+                } else if remote.status == "approval" {
+                    Image(systemName: "hand.raised.fill")
+                        .foregroundStyle(.orange).padding(.trailing, 8).accessibilityHidden(true)
+                } else if remote.status != "answer" {
                     Image(systemName: section?.symbol ?? (remote.status == "discover" ? "sparkles" : "exclamationmark.circle"))
                         .foregroundStyle(remote.status == "blocked" || remote.status == "unknown" ? .orange : Color.mercury)
                         .padding(.trailing, 8).accessibilityHidden(true)
@@ -128,7 +125,9 @@ struct LatestOutcome: View {
                     .accessibilityLabel(copied ? "Copied" : "Copy answer").accessibilityIdentifier("copyAnswer")
                 }
                 if expandable {
-                    Button { collapsed.toggle() } label: {
+                    Button {
+                        withAnimation(reduced ? nil : .smooth(duration: 0.24)) { collapsed.toggle() }
+                    } label: {
                         Image(systemName: collapsed ? "chevron.down" : "chevron.up").frame(width: 44, height: 44).contentShape(.circle)
                     }
                     .accessibilityLabel(collapsed ? "Expand" : "Collapse").accessibilityIdentifier("collapseResult")
@@ -221,9 +220,8 @@ struct LatestOutcome: View {
         Group {
             switch card.type {
             case "speakers":
-                let muted = card.muted == true
-                commandButton(muted ? "Unmute" : "Mute", symbol: muted ? "speaker.wave.2" : "speaker.slash",
-                              command: muted ? "Unmute speakers" : "Mute speakers", run: runCommand)
+                Button("Mac volume", systemImage: "speaker.wave.2.fill", action: remote.openSpeakers)
+                    .accessibilityIdentifier("result-speakers")
             case "browser" where remote.canOpenBraveTab:
                 commandButton("Another tab", symbol: "plus", command: braveCommand, run: runCommand)
             case "app", "window":
@@ -246,34 +244,46 @@ struct LatestOutcome: View {
         let phrases = discover.phrases
         let groups = discover.groups
         let grouped = groups.count == phrases.count
-        let headings = grouped ? groups.reduce(into: [String]()) { if $0.last != $1 { $0.append($1) } } : ["Try asking"]
-        let columns = wide && !typeSize.isAccessibilitySize ? 2 : 1
-        return VStack(alignment: .leading, spacing: 14) {
-            ForEach(headings, id: \.self) { heading in
-                VStack(alignment: .leading, spacing: 7) {
-                    Text(heading).font(.footnote.weight(.semibold)).foregroundStyle(Color.mercury)
-                        .accessibilityAddTraits(.isHeader)
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: columns), spacing: 7) {
-                        ForEach(phrases.indices, id: \.self) { index in
-                            if !grouped || groups[index] == heading {
-                                let phrase = phrases[index]
-                                Button { runCommand(phrase) } label: {
-                                    HStack {
-                                        Text(phrase).font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                                        Spacer(minLength: 2)
-                                        Image(systemName: "arrow.up.right").font(.caption.weight(.semibold)).foregroundStyle(Color.mercury)
-                                            .accessibilityHidden(true)
-                                    }
-                                    .padding(.horizontal, 14).padding(.vertical, 10).frame(minHeight: 48)
-                                    .inventoryTile().contentShape(.rect(cornerRadius: 18))
-                                }
-                                .buttonStyle(.plain).accessibilityLabel(phrase)
-                                .accessibilityHint("Run on your Mac").accessibilityIdentifier("example-\(index)")
+        let paired = wide && !typeSize.isAccessibilitySize
+        let columns = paired ? 2 : 1
+        return Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: paired ? 10 : 6) {
+            ForEach(0..<((phrases.count + columns - 1) / columns), id: \.self) { row in
+                GridRow {
+                    let start = row * columns
+                    let end = min(start + columns, phrases.count)
+                    ForEach(start..<end, id: \.self) { index in
+                        let group = grouped ? groups[index] : nil
+                        VStack(alignment: .leading, spacing: 5) {
+                            if paired, let group {
+                                Text(group).font(.footnote.weight(.semibold)).foregroundStyle(Color.mercury)
+                                    .accessibilityAddTraits(.isHeader)
                             }
+                            example(phrases[index], index: index, caption: paired ? nil : group)
                         }
+                        .gridCellColumns(end - start == 1 ? columns : 1)
                     }
                 }
             }
         }
+    }
+
+    private func example(_ phrase: String, index: Int, caption: String?) -> some View {
+        Button { runCommand(phrase) } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    if let caption {
+                        Text(caption).font(.caption2.weight(.semibold)).foregroundStyle(Color.mercury)
+                    }
+                    Text(phrase).font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 2)
+                Image(systemName: "arrow.up.right").font(.caption.weight(.semibold)).foregroundStyle(Color.mercury)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14).padding(.vertical, caption == nil ? 9 : 5).frame(minHeight: 44)
+            .inventoryTile().contentShape(.rect(cornerRadius: 18))
+        }
+        .buttonStyle(.plain).accessibilityLabel(phrase)
+        .accessibilityHint("Run on your Mac").accessibilityIdentifier("example-\(index)")
     }
 }

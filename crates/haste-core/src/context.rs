@@ -131,6 +131,8 @@ pub(crate) fn capture_allowed(excluded: &[String]) -> Result<WindowContext> {
 }
 
 pub(crate) const HANDOFF: std::time::Duration = std::time::Duration::from_millis(100);
+/// The browser reported a page or window, not the control with the caret.
+pub(crate) const NO_TEXT_BOX: &str = "No text box found.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Surface {

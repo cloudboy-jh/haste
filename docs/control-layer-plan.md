@@ -8,11 +8,15 @@ Haste interprets speech before choosing how to act. **Finding an app, starting i
 
 - Explicit “Open” and “Show” requests bring the named app forward. Other work stays in the background. Never move the real pointer, synthesize global input or briefly take and restore focus. If the requested result can’t be verified, explain why and stop.
 - Respect excluded apps even for reads. Do not enter passwords or use an approval for another task. A browser profile, an isolated browser and an external service are separate targets.
-- Only an explicit local media command may change playback or speaker output. Do not change meeting controls, microphones, audio routing or per-app volume. Do not expose these controls to the planner.
+- Only explicit local controls change playback or set speaker volume. During desktop recording on Mac, temporarily lower supported speaker output and restore it only if the device and lowered level are unchanged. Do not change meeting controls, microphones, audio routing or per-app volume. Do not expose these controls to the planner.
 
 ## iPhone requests
 
-[Haste for iPhone](haste-remote-ios.md) accepts submitted text, not audio, keystrokes or tool calls. Authenticate the phone and check the request ID before acting. Pairing enables local conversation, Discover and one inactive blank tab in an authorized Brave profile. **Remote controls** adds desktop status, window layout, playback and speaker output. **App control** allows opening, showing and minimizing named apps. Never send window titles, task text or approval details.
+[Haste for iPhone](haste-remote-ios.md) sends submitted text and specific control requests, not audio, keystrokes or arbitrary tool calls. Authenticate the phone and check the request ID before acting. Pairing enables local conversation, Discover and one inactive blank tab in an authorized Brave profile. **Remote controls** adds desktop status, window layout, playback and speaker output. **App control** allows opening, showing and minimizing named apps. Never send window titles, task text or approval details.
+
+The volume drawer reads the Mac’s default output while open. A change sets one percentage (0–100) or mute state. Verify it on the Mac and return the actual level. Never turn a slider drag into an agent task.
+
+**Profile** is opt-in separately. Share activity totals, permitted top apps and vocabulary only when requested. Never share raw history. Clear the phone’s copy when leaving Profile, backgrounding or disconnecting.
 
 **Dictation** is a separate permission. When enabled, capture the Mac field when the phone starts recording. Speech types in an editable field unless it starts with “Haste” for a command. Typed requests remain commands unless prefixed with “Dictate”. Recheck the selection, field, text and access before inserting. Never route dictation to commands, steering, approvals or a provider.
 

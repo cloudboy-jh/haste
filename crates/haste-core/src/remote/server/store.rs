@@ -72,11 +72,11 @@ impl Store {
              CREATE TABLE IF NOT EXISTS phone (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
                  model TEXT NOT NULL, last_seen INTEGER NOT NULL, expanded INTEGER NOT NULL DEFAULT 0,
                  intelligence INTEGER NOT NULL DEFAULT 0, apps INTEGER NOT NULL DEFAULT 0,
-                 dictation INTEGER NOT NULL DEFAULT 0);
+                 dictation INTEGER NOT NULL DEFAULT 0, profile INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS requests (id BLOB PRIMARY KEY) WITHOUT ROWID;",
         ).map_err(|_| DB_ERROR)?;
         // Never extend an existing pairing's permissions on upgrade.
-        for column in ["expanded", "intelligence", "apps", "dictation"] {
+        for column in ["expanded", "intelligence", "apps", "dictation", "profile"] {
             if !self
                 .db
                 .prepare("SELECT * FROM phone")
@@ -107,7 +107,7 @@ impl Store {
         let device = self
             .db
             .query_row(
-                "SELECT name, model, last_seen, expanded, intelligence, apps, dictation FROM phone WHERE id=1",
+                "SELECT name, model, last_seen, expanded, intelligence, apps, dictation, profile FROM phone WHERE id=1",
                 [],
                 |r| {
                     Ok(Device {
@@ -119,6 +119,7 @@ impl Store {
                         intelligence: r.get(4)?,
                         apps: r.get(5)?,
                         dictation: r.get(6)?,
+                        profile: r.get(7)?,
                     })
                 },
             )
@@ -144,10 +145,10 @@ impl Store {
     pub fn remember(&self, device: &Device) -> Result<()> {
         self.db
             .execute(
-                "INSERT OR REPLACE INTO phone (id,name,model,last_seen,expanded,intelligence,apps,dictation)
-                 VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO phone (id,name,model,last_seen,expanded,intelligence,apps,dictation,profile)
+                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (&device.name, &device.model, device.last_seen, device.expanded, device.intelligence,
-                    device.apps, device.dictation),
+                    device.apps, device.dictation, device.profile),
             )
             .map(|_| ())
             .map_err(|_| DB_ERROR)
@@ -255,7 +256,7 @@ mod tests {
     use tokio::sync::{mpsc, watch};
 
     #[test]
-    fn upgrade_does_not_grant_provider_or_agent_access() {
+    fn upgrade_preserves_existing_permissions_without_granting_new_ones() {
         let store = Store::ephemeral();
         store.db.execute_batch(
             "CREATE TABLE phone(id INTEGER PRIMARY KEY, name TEXT, model TEXT, last_seen INTEGER, expanded INTEGER);
@@ -263,9 +264,11 @@ mod tests {
         ).unwrap();
         let mut device = store.load().unwrap().device.unwrap();
         assert!(device.expanded && !device.intelligence && !device.apps && !device.dictation);
+        assert!(!device.profile);
         device.intelligence = true;
         device.apps = true;
         device.dictation = true;
+        device.profile = true;
         store.remember(&device).unwrap();
         assert_eq!(store.load().unwrap().device, Some(device));
     }
