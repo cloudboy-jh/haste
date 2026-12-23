@@ -1,10 +1,32 @@
 # Haste for iPhone
 
-[Set up Haste on iPhone](../README.md#try-haste-for-iphone-development) as a microphone and remote for a Mac on the same network. Open it to speak or check the computer, not to choose an agent or start a chat. No provider account, Compi installation or desktop microphone required.
+[Set up Haste on iPhone](#try-haste-for-iphone-development) as a microphone and remote for a Mac on the same network. Open it to speak or check the computer, not to choose an agent or start a chat. No provider account, Compi installation or desktop microphone required.
 
 **0.2.1:** Use the signed Mac app with the matching iPhone app and Live Activity extension (build 10). Install the phone app from Xcode. Updating the Mac does not update the phone. Existing pairings keep their permissions.
 
-[Product spec](../spec.md) · [Desktop control rules](control-layer-plan.md) · [Roadmap](next-steps.md#iphone-remote)
+[Product spec](../spec.md) · [Getting started](getting-started.md) · [Desktop control rules](control-layer-plan.md) · [Roadmap](next-steps.md#iphone-remote)
+
+## Try Haste for iPhone (development)
+
+The iPhone app is a separate Xcode install, not part of the desktop download. Use the [v0.2.1 source](https://github.com/cloudboy-jh/haste/tree/v0.2.1) with Haste 0.2.1 on your Mac. Pair one iPhone with one Mac on the same network.
+
+1. In Haste on Mac, choose **iPhone → Share this Mac → Pair iPhone**. If you’re already paired, leave sharing on. Haste and Haste Dev have separate pairings.
+2. Open `ios/Haste.xcodeproj` in Xcode with the iOS 27.1 SDK or later and the Metal Toolchain. Run the **Haste** scheme:
+   - **Physical iPhone:** Choose a signing team and enable Developer Mode on the phone. Use the same Wi-Fi as the Mac, allow incoming connections to Haste through the Mac firewall and grant Local Network access on iPhone. Tap **Pair a Mac** and select the Mac by name.
+   - **Simulator:** Run `cargo dev --settings` and enable pairing in Haste Dev instead. Choose **Pair a Mac → Haste Dev (Simulator)**. For sample data without a Mac connection, run the **Haste Preview** scheme.
+3. Confirm the matching codes on both devices. Hold the phone’s pill, ask “Haste, what can you do?” and release to send. Tap a suggestion to run it. To check speech first, tap the **Settings** gear on iPhone and turn on **Review before sending**. Typed drafts still need **Send**.
+
+Tap the pill to start a recording that can continue outside Haste. Long-press the Dynamic Island or use the Lock Screen to stop or cancel. You’ll see microphone levels and status there, not your words or the reply.
+
+The Brave tab shortcut appears when [Haste Tabs](browser-setup.md#pair-a-browser) is ready in one Brave profile and the Mac allows the action. Check its status in the iPhone’s **Settings**. Choose what else to allow under **iPhone → Allowed on this iPhone** on the Mac:
+
+- **App control** lets you open, show and minimize apps.
+- **Profile** shares your Mac’s activity totals, most-used apps and personal vocabulary when you open **Settings → Profile** on iPhone or **Profile** in the unfolded Duo sidebar. It’s off by default.
+- **Dictation** makes speech work just like on desktop. Click in a Mac field before recording and speak to type, or start with “Haste” for a command. Haste checks the field and selection again before inserting. It never submits the text. Typed requests stay commands unless you start with “Dictate”.
+- **Remote controls** shows apps, displays and task status. Tap the speaker on Remote to adjust Mac volume with the slider, ±10 points or mute. You can also control playback or arrange a window. Window layout and dictation require Accessibility for the Mac app you paired.
+- **Desktop intelligence** lets you ask questions through the Mac’s provider and request desktop tasks. **Send** submits a request, not an approval. Only the Mac can approve actions or steer running tasks.
+
+![Haste Remote on an unfolded iPhone Duo hears “Haste, split Calendar left.” On the paired Mac, Calendar moves to the left half of the screen while the editor keeps focus.](../assets/haste-remote.svg)
 
 ## Using the remote
 
@@ -41,7 +63,7 @@ The **Brave tab** shortcut and Discover example appear only when the Mac allows 
 **Desktop intelligence** is independent of the other permissions. It adds:
 
 - **Questions.** Ask “What is a mutex?” then speak a follow-up or tap **Tell me more**. Expand, collapse or copy the answer under the pill. Haste uses the provider signed in on the Mac. No phone login, desktop context, tools or History entry. Follow-ups use only this phone’s last three exchanges for up to three minutes. A command clears that context.
-- **Website chat.** After [Mac browser setup](../README.md#pair-a-browser), try “Ask Grok about Rust”, “Send that in ChatGPT”, or “Clear the message in Grok”. Approve the exact text on Mac. “Show me the response from Grok” asks the Mac to share the latest finished answer with the phone. “Read me the response from Grok” also reads it aloud on an active iPhone. These commands don’t need a Haste AI account. Website replies aren’t saved to Haste History or used for follow-up questions.
+- **Website chat.** After [Mac browser setup](browser-setup.md#pair-a-browser), try “Ask Grok about Rust”, “Send that in ChatGPT”, or “Clear the message in Grok”. Approve the exact text on Mac. “Show me the response from Grok” asks the Mac to share the latest finished answer with the phone. “Read me the response from Grok” also reads it aloud on an active iPhone. These commands don’t need a Haste AI account. Website replies aren’t saved to Haste History or used for follow-up questions.
 - **Desktop tasks.** Closing a named window, quitting an app or closing tabs asks for that action on the Mac. Broader tasks ask before checking desktop context or using a model. The Mac’s task limits, exclusions and action approvals still apply. The phone shows when approval is needed and receives a completion notice, not private task details. It cannot approve or steer another task.
 
 A blocked or failed control never retries through an agent. A lost reply is not proof of failure. Check the result before trying again.
