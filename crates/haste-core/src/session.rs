@@ -112,7 +112,9 @@ pub enum Act {
 #[derive(Debug)]
 pub enum SessionCommand {
     Cancel,
-    StartListening,
+    StartListening {
+        command: bool,
+    },
     StopListening,
     /// Suspend global voice shortcuts for this session, not submitted work.
     PauseVoice(bool),
@@ -508,7 +510,9 @@ pub async fn run(
                 if let Some(cmd) = cmd {
                     if !acquire(&mut activity) { break; }
                     match cmd {
-                        SessionCommand::StartListening => session.start_from_pill(activity.clone()),
+                        SessionCommand::StartListening { command } => {
+                            session.start_from_pill(command, activity.clone())
+                        }
                         other => session.command(other),
                     }
                 } else if !hotkeys_open {
@@ -570,6 +574,7 @@ pub async fn run(
             }
             _ = tokio::signal::ctrl_c() => break,
         }
+        crate::hotkey::set_listening(session.mic.recording());
         match (listening, session.mic.listening()) {
             (false, true) => session.cue(Cue::Listen),
             (true, false) if session.mic.owns_pill() => session.cue(Cue::Release),
@@ -588,6 +593,7 @@ pub async fn run(
         }
     }
 
+    crate::hotkey::set_listening(false);
     session.shutdown().await;
     Ok(())
 }

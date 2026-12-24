@@ -27,6 +27,11 @@ fn energy(samples: &[f32]) -> f32 {
     samples.iter().map(|x| x * x).sum()
 }
 
+// Roughly one 16-bit PCM step RMS. Below this even a plausible pitch or
+// model prediction is not enough evidence of speech.
+pub(super) const MIN_POWER: f32 = 1e-9;
+const CONFIRM_HOPS: u8 = 5;
+
 // Detect foreground activity on the filtered signal. Learn residual noise
 // only while the model is confident nobody is speaking. No calibration pause.
 #[derive(Default)]
@@ -43,13 +48,13 @@ impl Activity {
             let rate = if power < self.floor { 0.2 } else { 0.025 };
             self.floor += rate * (power - self.floor);
         }
-        let audible = power > (self.floor * 3.0).max(1e-9);
+        let audible = power > (self.floor * 3.0).max(MIN_POWER);
         if audible && (whisper || probability >= 0.85) {
-            self.confident = (self.confident + 1).min(5);
+            self.confident = (self.confident + 1).min(CONFIRM_HOPS);
         } else {
             self.confident = self.confident.saturating_sub(1);
         }
-        if self.confident == 5 || (self.tail > 0 && audible && probability > 0.4) {
+        if self.confident == CONFIRM_HOPS || (self.tail > 0 && audible && probability > 0.4) {
             self.tail = 30;
         } else {
             self.tail = self.tail.saturating_sub(1);
@@ -117,14 +122,14 @@ impl Stream {
     ) -> Result<()> {
         let mut out = [0.0; BLOCK];
         let (probabilities, whisper) = self.separator.process(pcm, &mut out)?;
-        self.forward(&out, &probabilities, whisper, emit, meter)
+        self.forward(&out, &probabilities, &whisper, emit, meter)
     }
 
     fn forward(
         &mut self,
         out: &[f32; BLOCK],
         probabilities: &[f32],
-        whisper: bool,
+        whisper: &[bool],
         emit: &mut impl FnMut(usize, &[f32]) -> Result<()>,
         meter: impl FnOnce(&[f32]),
     ) -> Result<()> {
@@ -135,18 +140,31 @@ impl Stream {
         let clean = &out[skip * HOP..][..len];
         let start = self.emitted;
         self.emitted += len;
-        let mut heard = false;
-        for (hop, &probability) in clean.chunks(HOP).zip(&probabilities[skip..]) {
-            heard |= self.activity.observe(hop, probability, whisper);
-        }
+        let history = self.onset.len();
         if !self.active {
             self.onset.extend_from_slice(clean);
-            // Bass notes can fool the model. Look for energy above the
-            // fundamental before starting a new utterance.
-            if heard && !has_speech_band(&self.onset) {
-                heard = false;
-                self.activity.tail = 0;
+        }
+        let mut heard = false;
+        for (i, hop) in clean.chunks(HOP).enumerate() {
+            let frame = skip + i;
+            let active = self
+                .activity
+                .observe(hop, probabilities[frame], whisper[frame]);
+            if !active || heard {
+                continue;
             }
+            if !self.active {
+                // Test the confirmation window, not the entire preroll. A
+                // louder bass note before a quiet word mustn't mask it, nor
+                // should an old click lend high frequencies to a steady hum.
+                let end = history + (i * HOP + hop.len());
+                let start = end.saturating_sub(CONFIRM_HOPS as usize * HOP);
+                if !has_speech_band(&self.onset[start..end]) {
+                    self.activity.tail = 0;
+                    continue;
+                }
+            }
+            heard = true;
         }
         meter(if heard { clean } else { &[0.0; BLOCK][..len] });
         if heard {

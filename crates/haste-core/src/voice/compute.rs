@@ -38,7 +38,32 @@ pub(super) struct Decoder {
     pub threads: i32,
 }
 
-#[derive(Default)]
+// Check the local model and settings before requesting microphone access, but
+// don't put native loading or an in-progress preload on the path to first PCM.
+pub(super) struct Plan {
+    request: Request,
+    key: ModelKey,
+    file: std::fs::File,
+    pub avoid_bluetooth: bool,
+    pub isolate: bool,
+}
+
+impl Plan {
+    pub fn resolve(path: Option<PathBuf>) -> Result<Self> {
+        let settings = Settings::load();
+        let request = Request::parse(&settings.speech_device)?;
+        let (key, file) = model::resolve(path)?;
+        Ok(Self {
+            request,
+            key,
+            file,
+            avoid_bluetooth: settings.avoid_bluetooth,
+            isolate: settings.voice_isolation,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
 pub(super) struct Cache(Arc<Mutex<Option<Arc<Decoder>>>>);
 
 impl Cache {
@@ -46,41 +71,47 @@ impl Cache {
         self.0.try_lock().is_ok_and(|slot| slot.is_some())
     }
 
-    pub async fn prepare(&self, path: Option<PathBuf>) -> Result<(Arc<Decoder>, bool, bool)> {
-        let cache = self.0.clone();
-        tokio::task::spawn_blocking(move || {
-            let settings = Settings::load();
-            let request = Request::parse(&settings.speech_device)?;
-            if settings.voice_isolation {
-                super::isolation::warm_up()?;
-            }
-            // Hold through native load/drop even if a caller abandons its start
-            // future. Never have two copies of the model resident on a mode change.
-            let mut slot = cache
-                .lock()
-                .map_err(|_| Error::new("speech model loader panicked"))?;
-            if slot.as_ref().is_some_and(|d| Arc::strong_count(d) > 1) {
-                return Err(Error::new("previous speech session is still closing"));
-            }
-            let resolved = model::resolve(path);
-            if let (Some(decoder), Ok((key, _))) = (slot.as_ref(), &resolved) {
-                if decoder.request == request && decoder.key == *key {
-                    return Ok((
-                        decoder.clone(),
-                        settings.avoid_bluetooth,
-                        settings.voice_isolation,
-                    ));
-                }
-            }
+    pub fn warm_up(&self, path: Option<PathBuf>) -> Result<()> {
+        let plan = Plan::resolve(path)?;
+        if plan.isolate {
+            super::isolation::warm_up()?;
+        }
+        let mut slot = self.lock()?;
+        // A real press can overtake a background model check.
+        if !slot.as_ref().is_some_and(|d| Arc::strong_count(d) > 1) {
+            Self::ensure(&mut slot, plan)?;
+        }
+        Ok(())
+    }
+
+    pub fn acquire(&self, plan: Plan) -> Result<Arc<Decoder>> {
+        let mut slot = self.lock()?;
+        if slot.as_ref().is_some_and(|d| Arc::strong_count(d) > 1) {
+            return Err(Error::new("previous speech session is still closing"));
+        }
+        Self::ensure(&mut slot, plan).cloned()
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Option<Arc<Decoder>>>> {
+        self.0
+            .lock()
+            .map_err(|_| Error::new("speech model loader panicked"))
+    }
+
+    fn ensure(slot: &mut Option<Arc<Decoder>>, plan: Plan) -> Result<&Arc<Decoder>> {
+        // Keep the verified file open through native load. Drop old weights
+        // before allocating new ones, under the same lock as lease acquisition.
+        let Plan {
+            request,
+            key,
+            file: _file,
+            ..
+        } = plan;
+        if slot.as_ref().is_none_or(|d| d.request != request || d.key != key) {
             *slot = None;
-            // Keep the verified file open until the native loader finishes.
-            let (key, _file) = resolved?;
-            let decoder = Arc::new(load(key, request)?);
-            *slot = Some(decoder.clone());
-            Ok((decoder, settings.avoid_bluetooth, settings.voice_isolation))
-        })
-        .await
-        .map_err(|e| Error::new(format!("speech model loader failed: {e}")))?
+            return Ok(slot.insert(Arc::new(load(key, request)?)));
+        }
+        Ok(slot.as_ref().unwrap())
     }
 
     #[cfg(test)]

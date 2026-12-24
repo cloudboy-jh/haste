@@ -1,5 +1,6 @@
 use super::{
-    standalone, Chord, Error, HotkeyEvent, Result, Role, Talk, DOUBLE_TAP_MS, LEFT_ALT, RECORDER,
+    standalone, Chord, Error, HotkeyEvent, Result, Role, Talk, DOUBLE_TAP_MS, LEFT_ALT, LISTENING,
+    RECORDER,
 };
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
@@ -10,8 +11,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
-    VK_RSHIFT, VK_RWIN,
+    MOD_SHIFT, MOD_WIN, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW, SetTimer,
@@ -101,6 +102,7 @@ struct Keyboard {
     keys: Bindings,
     held: [bool; 256],
     pressed: Option<(u32, Talk)>,
+    cancel_held: bool,
     solo: Option<Solo>,
     last_release: Option<(u32, u32)>,
     recorder: usize,
@@ -113,6 +115,7 @@ impl Keyboard {
             keys: Vec::new(),
             held: [false; 256],
             pressed: None,
+            cancel_held: false,
             solo: None,
             last_release: None,
             recorder: 0,
@@ -168,9 +171,11 @@ impl Keyboard {
 
     // Observe physical edges, not WM_HOTKEY: that message loses the side,
     // injection flags and release, and can mistake AltGr for Ctrl+Alt.
-    fn input(&mut self, event: &KBDLLHOOKSTRUCT) {
+    // RegisterHotKey suppresses normal bindings. Only an active Escape
+    // cancellation needs to be consumed directly by the hook.
+    fn input(&mut self, event: &KBDLLHOOKSTRUCT, listening: bool) -> bool {
         if event.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0 {
-            return;
+            return false;
         }
         let vk = if event.vkCode == LEFT_ALT && event.flags & LLKHF_EXTENDED != 0 {
             VK_RMENU as u32
@@ -179,11 +184,12 @@ impl Keyboard {
         };
         let up = event.flags & LLKHF_UP != 0;
         let alone = standalone(vk) && !up && !self.held.contains(&true);
+        let escape = vk == VK_ESCAPE as u32;
         let Some(held) = self.held.get_mut(vk as usize) else {
-            return;
+            return false;
         };
-        if *held == !up {
-            return; // Auto-repeat must not re-arm a cancelled modifier.
+        if *held != up {
+            return escape && self.cancel_held; // Auto-repeat.
         }
         *held = !up;
 
@@ -200,10 +206,24 @@ impl Keyboard {
                 self.last_release = Some((vk, event.time));
                 let _ = self.events.send(HotkeyEvent::Up(talk));
             }
-            return;
+            return escape && std::mem::take(&mut self.cancel_held);
         }
         if self.recorder & 1 != 0 {
-            return;
+            return false;
+        }
+        if escape && listening {
+            let modifiers = self.modifiers();
+            let key = Key { modifiers, vk };
+            if (modifiers == 0 || self.solo.is_some() || self.pressed.is_some())
+                && !self.keys.iter().any(|(_, candidate)| *candidate == key)
+            {
+                self.cancel_held = true;
+                self.solo = None;
+                self.pressed = None;
+                self.last_release = None;
+                let _ = self.events.send(HotkeyEvent::Cancel);
+                return true;
+            }
         }
         self.discard_solo();
         if standalone(vk) {
@@ -225,14 +245,14 @@ impl Keyboard {
                     }
                 }
             }
-            return;
+            return false;
         }
         if !self.keys.iter().any(|(_, key)| key.vk == vk) {
-            return;
+            return false;
         }
         let modifiers = self.modifiers();
         if self.held[VK_RMENU as usize] && modifiers & MOD_CONTROL != 0 {
-            return; // AltGr may synthesize a left Ctrl press.
+            return false; // AltGr may synthesize a left Ctrl press.
         }
         let key = Key { modifiers, vk };
         match self.keys.iter().find(|(_, candidate)| *candidate == key) {
@@ -250,6 +270,7 @@ impl Keyboard {
             }
             _ => {}
         }
+        false
     }
 }
 
@@ -265,10 +286,10 @@ thread_local! {
 }
 
 impl Hook {
-    fn update(&mut self, change: impl FnOnce(&mut Keyboard)) {
+    fn update<T>(&mut self, change: impl FnOnce(&mut Keyboard) -> T) -> T {
         self.keyboard
             .sync_recorder(RECORDER.load(Ordering::Relaxed));
-        change(&mut self.keyboard);
+        let result = change(&mut self.keyboard);
         if self.keyboard.solo.as_ref().is_some_and(|s| !s.listening) {
             if self.timer == 0 {
                 self.timer = unsafe { SetTimer(null_mut(), 0, SOLO_GRACE_MS, None) };
@@ -280,6 +301,7 @@ impl Hook {
             unsafe { KillTimer(null_mut(), self.timer) };
             self.timer = 0;
         }
+        result
     }
 }
 
@@ -287,11 +309,16 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: usize, lparam: isize)
     if code == 0 {
         // HC_ACTION guarantees a KBDLLHOOKSTRUCT for the duration of the call.
         let event = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        HOOK.with_borrow_mut(|slot| {
-            if let Some(hook) = slot {
-                hook.update(|kb| kb.input(event));
-            }
+        let consume = HOOK.with_borrow_mut(|slot| {
+            slot.as_mut().is_some_and(|hook| {
+                let listening =
+                    event.vkCode == VK_ESCAPE as u32 && LISTENING.load(Ordering::Relaxed);
+                hook.update(|kb| kb.input(event, listening))
+            })
         });
+        if consume {
+            return 1;
+        }
     }
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
@@ -461,11 +488,14 @@ mod tests {
     }
 
     fn key(kb: &mut Keyboard, vk: u16, flags: u32) {
-        kb.input(&KBDLLHOOKSTRUCT {
-            vkCode: vk as u32,
-            flags,
-            ..Default::default()
-        })
+        kb.input(
+            &KBDLLHOOKSTRUCT {
+                vkCode: vk as u32,
+                flags,
+                ..Default::default()
+            },
+            false,
+        );
     }
 
     fn drain(rx: &mut UnboundedReceiver<HotkeyEvent>) -> Vec<HotkeyEvent> {
@@ -474,7 +504,11 @@ mod tests {
 
     fn rebind(kb: &mut Keyboard, settings: &Settings) {
         configured(settings, |keys| {
-            kb.bind(keys.iter().map(|&(role, key)| (role, Key::from(key))).collect());
+            kb.bind(
+                keys.iter()
+                    .map(|&(role, key)| (role, Key::from(key)))
+                    .collect(),
+            );
             Ok(())
         })
         .unwrap();
@@ -490,7 +524,11 @@ mod tests {
         key(&mut kb, ALT, 0);
         assert_eq!(
             drain(&mut rx),
-            [SoloDown(Talk::Agent), Up(Talk::Agent), SoloDown(Talk::Agent)]
+            [
+                SoloDown(Talk::Agent),
+                Up(Talk::Agent),
+                SoloDown(Talk::Agent)
+            ]
         );
         settings.talk_hotkey = "rightctrl".into();
         rebind(&mut kb, &settings);
@@ -567,6 +605,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn command_completes_once_on_trigger_release_even_after_modifier_release() {
+        let (mut kb, mut rx) = listener();
+        rebind(&mut kb, &Settings::default());
+        key(&mut kb, VK_LCONTROL, 0);
+        key(&mut kb, VK_LSHIFT, 0);
+        key(&mut kb, 0x20, 0);
+        key(&mut kb, 0x20, 0);
+        key(&mut kb, VK_LCONTROL, LLKHF_UP);
+        key(&mut kb, VK_LSHIFT, LLKHF_UP);
+        assert_eq!(drain(&mut rx), [Down(Talk::Command)]);
+        key(&mut kb, 0x20, LLKHF_UP);
+        assert_eq!(drain(&mut rx), [Up(Talk::Command)]);
+    }
+
+    #[test]
+    fn escape_cancels_only_live_voice_and_suppresses_its_own_release() {
+        let (mut kb, mut rx) = listener();
+        let escape = |kb: &mut Keyboard, flags, listening| {
+            kb.input(
+                &KBDLLHOOKSTRUCT {
+                    vkCode: VK_ESCAPE as u32,
+                    flags,
+                    ..Default::default()
+                },
+                listening,
+            )
+        };
+        assert!(!escape(&mut kb, 0, false));
+        assert!(!escape(&mut kb, LLKHF_UP, false));
+        assert!(!escape(&mut kb, LLKHF_INJECTED, true));
+        assert!(escape(&mut kb, 0, true)); // Hands-free.
+        assert!(escape(&mut kb, 0, false));
+        assert!(escape(&mut kb, LLKHF_UP, false));
+        key(&mut kb, ALT, 0);
+        kb.start_solo();
+        assert!(escape(&mut kb, 0, true));
+        assert!(escape(&mut kb, LLKHF_UP, false));
+        key(&mut kb, ALT, LLKHF_UP);
+        // A native Ctrl+Shift+Escape remains usable while locked.
+        key(&mut kb, VK_LCONTROL, 0);
+        key(&mut kb, VK_LSHIFT, 0);
+        assert!(!escape(&mut kb, 0, true));
+        assert!(!escape(&mut kb, LLKHF_UP, true));
+        assert_eq!(drain(&mut rx), [Cancel, SoloDown(Talk::Agent), Cancel]);
     }
 
     #[test]

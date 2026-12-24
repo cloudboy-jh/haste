@@ -5,6 +5,7 @@ use super::TARGET_SAMPLE_RATE;
 
 const FRAME: usize = TARGET_SAMPLE_RATE as usize / 50; // 20 ms
 const HALF_RATE: usize = TARGET_SAMPLE_RATE as usize / 2;
+const NORMAL_POWER: f32 = FRAME as f32 / 2.0 * 0.0005 * 0.0005; // -66 dBFS RMS
 
 pub(in crate::voice) struct SpeechActivity {
     frame: [f32; FRAME / 2],
@@ -48,16 +49,29 @@ impl SpeechActivity {
             if self.filled == FRAME {
                 self.filled = 0;
                 let power = voiced_power(&mut self.frame);
-                // Require two voiced frames within 100 ms and a changing
-                // envelope (~2.5 dB). A click or steady hum isn't an utterance.
-                if power > 0.0
-                    && self
-                        .recent
-                        .iter()
-                        .any(|&prior| prior > 0.0 && power.max(prior) > power.min(prior) * 1.8)
-                {
-                    self.detected = true;
-                    return;
+                // Require a changing envelope (~2.5 dB) within 100 ms. Keep
+                // the two-frame path for normal speech. At very low levels
+                // require a third pitched frame as well as upper harmonics.
+                if power > 0.0 {
+                    let mut voiced = 1;
+                    let mut changed = false;
+                    for &prior in &self.recent {
+                        if prior == 0.0 {
+                            continue;
+                        }
+                        voiced += 1;
+                        if power.max(prior) > power.min(prior) * 1.8 {
+                            changed = true;
+                            if power.min(prior) >= NORMAL_POWER {
+                                self.detected = true;
+                                return;
+                            }
+                        }
+                    }
+                    if changed && voiced >= 3 {
+                        self.detected = true;
+                        return;
+                    }
                 }
                 self.recent[self.next] = power;
                 self.next = (self.next + 1) % self.recent.len();
@@ -73,10 +87,17 @@ fn voiced_power(frame: &mut [f32]) -> f32 {
         *x -= mean;
         power += *x * *x;
     }
-    // -66 dBFS RMS after removing DC. No initial noise calibration period:
-    // a soft word may be the very first thing captured.
-    if power < frame.len() as f32 * 0.0005 * 0.0005 {
+    if power < frame.len() as f32 * super::isolation::MIN_POWER {
         return 0.0;
+    }
+    if power < NORMAL_POWER {
+        // As in isolation's speech-band check, compare the first difference
+        // with total energy (~480 Hz at this 8 kHz rate). A faint cycling
+        // motor or mains hum can otherwise pass both pitch and envelope.
+        let high = frame.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f32>();
+        if high <= 0.14 * power {
+            return 0.0;
+        }
     }
     // Look for a repeating pitch period (80–400 Hz). Compare the energy
     // of the difference to that of both windows; no FFT or scratch buffers.
@@ -134,6 +155,26 @@ mod tests {
             activity.observe(&noise);
         }
         assert!(!activity.detected());
+    }
+
+    #[test]
+    fn very_soft_speech_requires_sustained_pitch_and_harmonics() {
+        for speech in [false, true] {
+            let mut activity = SpeechActivity::default();
+            for (frame, gain) in [0.0001, 0.0003, 0.0001].into_iter().enumerate() {
+                let samples = std::array::from_fn::<_, FRAME, _>(|i| {
+                    let phase = TAU * 200.0 * i as f32 / TARGET_SAMPLE_RATE as f32;
+                    let harmonic = if speech {
+                        0.6 * (6.0 * phase).sin()
+                    } else {
+                        0.0
+                    };
+                    gain * (phase.sin() + harmonic)
+                });
+                activity.observe(&samples);
+                assert_eq!(activity.detected(), speech && frame == 2);
+            }
+        }
     }
 
     #[test]

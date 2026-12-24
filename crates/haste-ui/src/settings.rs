@@ -140,13 +140,21 @@ pub enum UiAction {
     RefreshMicrophones,
     Browser(String, BrowserAction),
     #[cfg(target_os = "macos")]
-    BrowserAutomation { browser: String, prompt: bool },
+    BrowserAutomation {
+        browser: String,
+        prompt: bool,
+    },
     #[cfg(target_os = "macos")]
-    PasteboardAccess { prompt: bool },
+    PasteboardAccess {
+        prompt: bool,
+    },
     #[cfg(target_os = "macos")]
     Remote(haste_core::remote::Control),
     #[cfg(target_os = "macos")]
-    MediaAccess { player: Player, prompt: bool },
+    MediaAccess {
+        player: Player,
+        prompt: bool,
+    },
     SignInChatGpt,
     SignOutChatGpt,
     SignInOpenRouterPkce,
@@ -205,7 +213,8 @@ pub struct SettingsState {
     pub speech_error: Option<String>,
     pub locating: bool,
     pub(crate) mic: microphone::Preview,
-    pub(crate) browser_status: Option<haste_core::error::Result<haste_core::integrations::browser::Status>>,
+    pub(crate) browser_status:
+        Option<haste_core::error::Result<haste_core::integrations::browser::Status>>,
     pub(crate) browser_busy: bool,
     browser_setup: connections::Setup,
     #[cfg(target_os = "macos")]
@@ -232,7 +241,7 @@ pub struct SettingsState {
     wordmark_hovered: bool,
     actions: UiActions,
     shortcuts: [ShortcutRecorderState; Binding::ALL.len()],
-    solo_pending: Option<&'static str>,
+    pending_modifier: Option<&'static str>,
     menu: Option<&'static str>,
     key: TextEdit,
     model: TextEdit,
@@ -266,7 +275,7 @@ impl SettingsState {
             activity: "",
             desktop: None,
             shortcuts: Binding::recorders(&settings),
-            solo_pending: None,
+            pending_modifier: None,
             local_model: TextEdit::new(&settings.local_model),
             input_price: TextEdit::new(settings.input_price.to_string()),
             output_price: TextEdit::new(settings.output_price.to_string()),
@@ -493,7 +502,8 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         #[cfg(target_os = "macos")]
         Tab::Media => connections::media(s, p),
         Tab::Advanced => pages::advanced(s, p, &mut layer),
-        Tab::Projects => p.page("projects")
+        Tab::Projects => p
+            .page("projects")
             .child(projects::roots(s, p))
             .child(projects::aliases(s, p)),
         #[cfg(target_os = "macos")]
@@ -517,9 +527,17 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
 fn wordmark(s: &SettingsState, k: &Kit, reduced: bool) -> El {
     let letters = crate::icons::wordmark_pixels();
     let (w, h) = letters.size();
-    let width = if s.settings.first_run_complete { 116.0 } else { 152.0 };
+    let width = match (s.settings.first_run_complete, *crate::DEV) {
+        (false, _) => 152.0,
+        (true, true) => 90.0,
+        (true, false) => 116.0,
+    };
     let height = width * h as f32 / w as f32;
-    let side = if s.settings.first_run_complete { 35.2 } else { 51.2 };
+    let side = if s.settings.first_run_complete {
+        35.2
+    } else {
+        51.2
+    };
     let mut typeface = el().size(width, height).pixels(letters).a11y_hidden();
     if !reduced {
         // Equal and opposite offsets keep the letters still as the soft clip passes.
@@ -548,9 +566,10 @@ fn wordmark(s: &SettingsState, k: &Kit, reduced: bool) -> El {
                 ),
         );
     }
-    row().key("wordmark")
+    let brand = row()
+        .key("wordmark")
         .role("img")
-        .label("Haste")
+        .label(app_label!(""))
         .w_fit()
         .center_y()
         .gap(height * 0.25)
@@ -560,8 +579,29 @@ fn wordmark(s: &SettingsState, k: &Kit, reduced: bool) -> El {
                 tx.animated();
             }
         })
-        .child(el().size(side, side).pixels(&hare_active_pixels()).a11y_hidden())
-        .child(typeface)
+        .child(
+            el().size(side, side)
+                .pixels(&hare_active_pixels())
+                .a11y_hidden(),
+        )
+        .child(typeface);
+    if !*crate::DEV {
+        return brand;
+    }
+    brand.child(
+        row()
+            .h(20.0)
+            .px(5.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .fill(k.c.bg_accent.alpha(0.16))
+            .child(
+                text("Dev")
+                    .font(TextStyle::new(11.0, 650.0))
+                    .color(k.c.text_accent),
+            )
+            .a11y_hidden(),
+    )
 }
 
 fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El {
@@ -659,7 +699,7 @@ fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El 
                     .key("quit")
                     .role("button")
                     .focusable(true)
-                    .label("Quit Haste")
+                    .label(app_label!("Quit "))
                     .radius(k.radius.sm)
                     .px(6.0)
                     .h(26.0)
@@ -671,7 +711,7 @@ fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El 
                     .on_press(|_: &mut SettingsState, tx: &mut Tx| tx.quit())
                     .child(icon(&POWER, 14.0).color(k.c.icon_muted))
                     .child(
-                        text("Quit Haste")
+                        text(app_label!("Quit "))
                             .font(k.ty.text_xsmall)
                             .color(k.c.text_muted),
                     ),
@@ -770,7 +810,7 @@ mod tests {
         );
         rt.frame(0.0);
         rt.click("listening-style-trigger");
-        rt.click_by_role("option", "Matrix + live transcript");
+        rt.click_by_role("option", "Voice matrix");
         rt.click("Reduce motion");
         let UiAction::SaveSettings(_) = received.try_recv().unwrap() else {
             panic!()
@@ -780,7 +820,7 @@ mod tests {
         };
         assert_eq!(
             updated.pill.listening,
-            haste_core::storage::ListeningStyle::Both
+            haste_core::storage::ListeningStyle::Matrix
         );
         assert!(updated.pill.reduce_motion);
         rt.click_by_role("button", "Test microphone");
@@ -875,7 +915,7 @@ mod tests {
             rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.frame(0.0);
-        rt.click_by_role("button", "Resume Haste");
+        rt.click_by_role("button", app_label!("Resume "));
         assert!(matches!(
             received.try_recv(),
             Ok(UiAction::PauseVoice(false))
@@ -967,6 +1007,100 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.presented_focus_key(), Some(focus.as_str()));
         assert!(rt.key_warnings().unwrap().is_empty());
+    }
+
+    #[test]
+    fn command_recorder_rejects_conflicts_and_saves_independently_of_wake_word() {
+        let (send, actions) = std::sync::mpsc::channel();
+        let mut state = SettingsState::new(
+            Settings {
+                first_run_complete: true,
+                talk_hotkey: "leftalt".into(),
+                command_hotkey: "f8".into(),
+                ..Default::default()
+            },
+            vec![],
+            UiActions {
+                dispatch: Arc::new(move |action| send.send(action).unwrap()),
+            },
+        );
+        state.preview = true;
+        state.tab = Tab::General;
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            WINDOW_SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        let key = |key, mods, pressed| PhysicalInput::Key {
+            key,
+            mods,
+            pressed,
+            repeat: false,
+            text: None,
+            consumed_mods: Default::default(),
+        };
+        let saved = || match actions.try_recv().unwrap() {
+            UiAction::SaveSettings(s) => s,
+            _ => panic!("expected a settings change"),
+        };
+        rt.frame(0.0);
+        rt.click("Command shortcut");
+        rt.physical_input(key(PhysicalKeyCode::AltLeft, Mods::ALT, true));
+        rt.physical_input(key(PhysicalKeyCode::AltLeft, Mods::NONE, false));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.shortcuts[Binding::Command as usize].error(),
+            Some(&rune::ShortcutError::Conflict)
+        );
+        assert!(actions.try_recv().is_err());
+        rt.physical_input(key(PhysicalKeyCode::KeyJ, Mods::CTRL | Mods::SHIFT, true));
+        rt.frame(0.0);
+        let cfg = saved();
+        assert_eq!(cfg.command_hotkey, "ctrl+shift+j");
+        assert_eq!(cfg.talk_hotkey, "leftalt");
+        assert!(!cfg.wake_word);
+        rt.click("Wake word");
+        let cfg = saved();
+        assert!(cfg.wake_word);
+        assert_eq!(cfg.command_hotkey, "ctrl+shift+j");
+
+        #[cfg(target_os = "macos")]
+        {
+            use PhysicalKeyCode::{AltLeft, AltRight, KeyK, SuperLeft, SuperRight};
+            let cmd = Mods::CMD | Mods::LOGO;
+            let both = Mods::ALT | cmd;
+            // Physical edges can precede the corresponding macOS flags update.
+            rt.click("Command shortcut");
+            rt.physical_input(key(AltLeft, Mods::NONE, true));
+            rt.physical_input(key(SuperRight, Mods::ALT, true));
+            rt.frame(0.0);
+            assert!(actions.try_recv().is_err());
+            rt.physical_input(key(KeyK, both, true));
+            rt.physical_input(key(KeyK, both, false));
+            rt.physical_input(key(AltLeft, both, false));
+            rt.physical_input(key(SuperRight, cmd, false));
+            rt.frame(0.0);
+            assert_eq!(saved().command_hotkey, "alt+cmd+k");
+            assert!(actions.try_recv().is_err());
+
+            rt.click("Command shortcut");
+            rt.physical_input(key(SuperLeft, cmd, true));
+            rt.physical_input(key(AltRight, both, true));
+            rt.physical_input(key(SuperLeft, Mods::ALT, false));
+            rt.physical_input(key(AltRight, Mods::NONE, false));
+            rt.frame(0.0);
+            assert_eq!(saved().command_hotkey, "alt+cmd");
+            rt.click("Command shortcut");
+            rt.physical_input(key(AltLeft, Mods::NONE, true));
+            rt.physical_input(key(SuperLeft, Mods::ALT, true));
+            rt.physical_input(PhysicalInput::FocusLost);
+            rt.physical_input(key(SuperLeft, both, false));
+            rt.frame(0.0);
+            assert!(!rt.state.recording_shortcut());
+            assert!(actions.try_recv().is_err());
+        }
     }
 
     #[test]

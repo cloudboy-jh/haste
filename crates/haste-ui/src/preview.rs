@@ -88,11 +88,13 @@ pub(crate) fn example_answer() -> PillState {
 const PILLS: &[fn() -> PillState] = &[
     || PillState::Listening {
         locked: false,
+        command: false,
         partial: "Check the checkout page".into(),
     },
     || PillState::Listening {
         locked: true,
-        partial: "Check the checkout page for console errors".into(),
+        command: true,
+        partial: String::new(),
     },
     || PillState::Thinking,
     || PillState::ToolRunning {

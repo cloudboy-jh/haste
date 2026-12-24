@@ -20,12 +20,6 @@ pub(crate) fn command_press() -> Result<Option<Press>> {
     if !interactive() {
         return Err(Error::new("Unlock your Mac before speaking."));
     }
-    if !macos::accessibility_trusted() {
-        return Err(Error::with_fix(
-            "Accessibility access is required to read the focused app and field",
-            "Grant Haste (or the terminal running it) access in System Settings → Privacy & Security → Accessibility, then try again",
-        ));
-    }
     let Some(pid) = macos::frontmost_pid() else {
         return Ok(None);
     };
@@ -47,12 +41,15 @@ pub(crate) fn voice_press(expected: Press) -> Result<Option<Press>> {
     if press != expected {
         return Err(Error::new("The active window changed. Speak again."));
     }
+    if !macos::accessibility_trusted() {
+        return Err(Error::with_fix(
+            "Accessibility access is required to check the focused field",
+            "Grant Haste (or the terminal running it) access in System Settings → Privacy & Security → Accessibility, then try again",
+        ));
+    }
     if press.window_id != 0 {
-        press.focus = match macos::ax_focused_for_pid(press.pid) {
-            Ok(None) => Focus::Idle,
-            Ok(Some(element)) => Focus::Control(macos::ax_identity(&element).unwrap_or(0)),
-            Err(()) => return Err(Error::new(crate::context::NO_TEXT_BOX)),
-        };
+        let element = macos::ax_focused_for_pid(press.pid)?;
+        press.focus = Focus::Control(macos::ax_identity(&element).unwrap_or(0));
     }
     Ok(Some(press))
 }
@@ -81,8 +78,7 @@ pub(crate) fn displays() -> Vec<Display> {
     ordered_screens().iter().map(to_display).collect()
 }
 
-pub(crate) fn pointer_display() -> Option<usize> {
-    let (x, y) = macos::pointer_cg_point()?;
+pub(crate) fn pointer_display((x, y): (f64, f64)) -> Option<usize> {
     ordered_screens().iter().position(|s| s.contains(x, y))
 }
 
@@ -193,13 +189,9 @@ pub(super) fn windows(
     out
 }
 
-pub(crate) fn display_for(window_id: u64, desktop: bool) -> Option<usize> {
-    if desktop {
-        return pointer_display();
-    }
-    let window = macos::window_info(window_id)?;
+pub(crate) fn display_for(window: &WindowInfo) -> Option<usize> {
     let screens = ordered_screens();
-    (!screens.is_empty()).then(|| screen_for_window(&window, &screens))
+    (!screens.is_empty()).then(|| screen_for_window(window, &screens))
 }
 
 pub(crate) fn move_window(pid: u32, window_id: u64, destination: Display) -> Result<String> {
@@ -235,7 +227,9 @@ pub(crate) fn arrange_checked(
 
 fn allowed_process(pid: u32) -> Result<String> {
     if !interactive() {
-        return Err(Error::new("unavailable: Unlock your Mac before moving a window."));
+        return Err(Error::new(
+            "unavailable: Unlock your Mac before moving a window.",
+        ));
     }
     let name = macos::process_name_for_pid(pid).ok_or_else(window_changed)?;
     safety::check_app(&name, &Settings::load().excluded_apps)
@@ -347,21 +341,27 @@ fn work_area(screen: &Screen) -> Result<Frame> {
 // captured window number, never the key window at the time the command runs.
 fn settings_frame(id: u64, primary_height: f64, change: Option<(Frame, Frame)>) -> Result<Frame> {
     use objc2_app_kit::{NSApplication, NSWindowStyleMask as Style};
-    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    use objc2_foundation::{ns_string, NSPoint, NSRect, NSSize};
 
     dispatch2::run_on_main(|mtm| {
-        let unavailable = || Error::new("The original Haste Settings window is no longer available.");
+        let unavailable =
+            || Error::new("The original Haste Settings window is no longer available.");
         let window = NSApplication::sharedApplication(mtm)
             .windowWithWindowNumber(id as isize)
             .ok_or_else(unavailable)?;
         let style = window.styleMask();
+        let title = if std::env::var_os("HASTE_INSTANCE").is_some() {
+            ns_string!("Haste Dev")
+        } else {
+            ns_string!("Haste")
+        };
         if !style.contains(Style::Titled | Style::Resizable)
             || style.contains(Style::FullScreen)
             || !window.isVisible()
             || window.isMiniaturized()
             || window.isSheet()
             || window.attachedSheet().is_some()
-            || window.title().to_string() != "Haste"
+            || &*window.title() != title
         {
             return Err(unavailable());
         }
@@ -385,7 +385,9 @@ fn settings_frame(id: u64, primary_height: f64, change: Option<(Frame, Frame)>) 
         let min = window.minSize();
         let size = NSSize::new(target.width.into(), target.height.into());
         if size.width < min.width || size.height < min.height {
-            return Err(Error::new("Haste Settings needs more room for that layout."));
+            return Err(Error::new(
+                "Haste Settings needs more room for that layout.",
+            ));
         }
         let origin = NSPoint::new(
             target.x.into(),
@@ -397,7 +399,7 @@ fn settings_frame(id: u64, primary_height: f64, change: Option<(Frame, Frame)>) 
 }
 
 fn window_changed() -> Error {
-    Error::new("stale: The original window changed. Bring it to the front and repeat the command.")
+    Error::new("stale: I couldn't verify the original window. Check that it's open and try again.")
 }
 
 fn place(
@@ -413,7 +415,9 @@ fn place(
     }
     let name = allowed_process(pid)?;
     let disconnected = || {
-        Error::new("disconnected: The display layout changed. Choose a connected display by number.")
+        Error::new(
+            "disconnected: The display layout changed. Choose a connected display by number.",
+        )
     };
     let mut restored = false;
     let info = match macos::visible_window(pid, window_id, true) {
@@ -436,7 +440,9 @@ fn place(
                         && macos::visible_window(pid, window_id, false).is_some()
                 })
             {
-                return Err(Error::new("unverified: Could not confirm restoration of the window."));
+                return Err(Error::new(
+                    "unverified: Could not confirm restoration of the window.",
+                ));
             }
             restored = true;
             macos::visible_window(pid, window_id, true).ok_or_else(window_changed)?
@@ -448,7 +454,10 @@ fn place(
         .get(screen_for_window(&info, &screens))
         .ok_or_else(disconnected)?;
     let settings = if own {
-        let primary = screens.iter().find(|s| s.primary).ok_or_else(disconnected)?;
+        let primary = screens
+            .iter()
+            .find(|s| s.primary)
+            .ok_or_else(disconnected)?;
         Some(|change| settings_frame(window_id, primary.height, change))
     } else {
         None

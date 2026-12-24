@@ -101,7 +101,9 @@ fn check_voice(settings: &Settings) -> Check {
         Err(e) => format!(
             "{} · {}",
             e.message,
-            e.fix.as_deref().unwrap_or("check the input in Settings → Voice")
+            e.fix
+                .as_deref()
+                .unwrap_or("check the input in Settings → Voice")
         ),
     };
     let line = format!(
@@ -223,13 +225,14 @@ fn check_hotkeys(settings: &Settings) -> Check {
             check.line = "All configured shortcuts are available".into();
             check.value = json!({
                 "talk": settings.talk_hotkey,
+                "command": settings.command_hotkey,
                 "kill": settings.kill_hotkey,
                 "available": true,
             });
         }
         Err(e) => {
             check.line = e.message.clone();
-            check.value = json!({"talk": settings.talk_hotkey, "kill": settings.kill_hotkey, "error": e.message});
+            check.value = json!({"talk": settings.talk_hotkey, "command": settings.command_hotkey, "kill": settings.kill_hotkey, "error": e.message});
         }
     }
     check

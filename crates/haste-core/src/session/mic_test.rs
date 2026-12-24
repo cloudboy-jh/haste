@@ -19,7 +19,9 @@ pub(super) fn start(
         return;
     }
     if session.preview.is_some() || session.mic.busy() || !session.tasks.is_empty() {
-        let _ = done.send(Err(Error::new("Finish the current recording or task first.")));
+        let _ = done.send(Err(Error::new(
+            "Finish the current recording or task first.",
+        )));
         return;
     }
     session.interrupt_answer();
@@ -31,6 +33,7 @@ pub(super) fn start(
     let (tx, levels) = mpsc::channel(2);
     session.deps.overlay.set(PillState::Listening {
         locked: false,
+        command: false,
         partial: match mode {
             MicrophoneMode::Level => "Microphone test",
             MicrophoneMode::Compare => "Original, then isolated",

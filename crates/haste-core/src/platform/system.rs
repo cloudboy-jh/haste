@@ -4,6 +4,8 @@
 mod audio;
 #[cfg(windows)]
 mod inventory;
+#[cfg(windows)]
+pub(crate) use inventory::windows_version;
 
 /// A snapshot for the local Profile view. Run on a background worker.
 pub fn profile() -> Vec<(String, String)> {

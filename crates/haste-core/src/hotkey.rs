@@ -1,11 +1,11 @@
-//! Global talk and kill shortcuts. The session handles holds, tap-to-toggle,
-//! double-press lock and steering. A standalone modifier is provisional until
-//! release: it may still become part of a native Windows shortcut.
+//! Global voice, paste and kill shortcuts. The session handles holds,
+//! tap-to-toggle, double-press lock and steering. Modifier-only gestures
+//! remain provisional until release: they may still become native shortcuts.
 
 use crate::error::{Error, Result};
 use crate::storage::Settings;
 use serde::Serialize;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
 /// How long after key-up a second press still counts as a double-tap.
@@ -74,6 +74,14 @@ pub fn shortcut_label(key: &str) -> std::borrow::Cow<'_, str> {
 // a hold that spans the entire recorder interaction, even between key events.
 static RECORDER: AtomicUsize = AtomicUsize::new(0);
 
+// Only the session knows about locked, hands-free and rejected captures.
+// Don't reserve Escape globally or wait on the session from a keyboard hook.
+static LISTENING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_listening(listening: bool) {
+    LISTENING.store(listening, Ordering::Relaxed);
+}
+
 /// Suspend global shortcut activation while Settings records a binding.
 pub fn set_recording_shortcut(recording: bool) {
     let _ = RECORDER.try_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
@@ -87,6 +95,7 @@ pub struct Chord {
     pub alt: bool,
     pub shift: bool,
     pub win: bool,
+    /// Empty for a modifier-only pair; both flags describe the gesture.
     pub key: String,
     #[serde(skip)]
     pub vk: u32,
@@ -105,9 +114,15 @@ impl Chord {
             parts.push("shift");
         }
         if self.win {
-            parts.push("win");
+            parts.push(if cfg!(target_os = "macos") {
+                "cmd"
+            } else {
+                "win"
+            });
         }
-        parts.push(&self.key);
+        if !self.key.is_empty() {
+            parts.push(&self.key);
+        }
         parts.join("+")
     }
 
@@ -128,16 +143,20 @@ impl Chord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Talk {
     Agent,
+    Command,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyEvent {
     Down(Talk),
     /// Begin listening, but don't commit a lock or stop until a clean Up.
+    /// A Command edge during a held Agent gesture promotes the same capture.
     SoloDown(Talk),
     /// The provisional press became a chord. Leave any running task alone.
     Discard(Talk),
     Up(Talk),
+    /// Escape cancels only the unsubmitted recording, not running tasks.
+    Cancel,
     PasteLast,
     Kill,
     /// A detached listener can no longer deliver the end of a gesture.
@@ -148,15 +167,15 @@ pub enum HotkeyEvent {
 /// Bare letters steal typing everywhere. Only F-keys and the two
 /// side-specific standalone voice modifiers can be used without a chord.
 pub fn parse_chord(s: &str) -> Result<Chord> {
-    let tokens: Vec<String> = s
-        .split('+')
-        .map(|t| t.trim().to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.is_empty() {
-        return Err(chord_error(s));
-    }
+    parse(s, false)
+}
 
+/// The command shortcut also accepts Option+Command on macOS, in either order.
+pub fn parse_command_chord(s: &str) -> Result<Chord> {
+    parse(s, cfg!(target_os = "macos"))
+}
+
+fn parse(s: &str, allow_option_command: bool) -> Result<Chord> {
     let mut chord = Chord {
         ctrl: false,
         alt: false,
@@ -165,49 +184,50 @@ pub fn parse_chord(s: &str) -> Result<Chord> {
         key: String::new(),
         vk: 0,
     };
-    let mut key_token: Option<String> = None;
-    for (i, token) in tokens.iter().enumerate() {
-        let is_modifier = match token.as_str() {
-            "ctrl" | "control" => {
-                chord.ctrl = true;
-                true
-            }
-            "alt" | "option" => {
-                chord.alt = true;
-                true
-            }
-            "shift" => {
-                chord.shift = true;
-                true
-            }
-            "win" | "meta" | "super" | "cmd" | "command" => {
-                chord.win = true;
-                true
-            }
-            _ => false,
-        };
-        if !is_modifier {
-            if i != tokens.len() - 1 {
-                return Err(chord_error(s));
-            }
-            key_token = Some(token.clone());
+    let mut count = 0;
+    for token in s.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        if !chord.key.is_empty() {
+            return Err(chord_error(s));
+        }
+        count += 1;
+        let token = token.to_ascii_lowercase();
+        match token.as_str() {
+            "ctrl" | "control" => chord.ctrl = true,
+            "alt" | "option" => chord.alt = true,
+            "shift" => chord.shift = true,
+            "win" | "meta" | "super" | "cmd" | "command" => chord.win = true,
+            _ => chord.key = token,
         }
     }
-
-    let Some(key_token) = key_token else {
+    if count == 0 {
+        return Err(chord_error(s));
+    }
+    if chord.key.is_empty() {
+        if allow_option_command && count == 2 && chord.alt && chord.win {
+            return Ok(chord);
+        }
         return Err(Error::with_fix(
             format!("hotkey `{s}` has no key, only modifiers"),
             "try something like `ctrl+alt+space`",
         ));
-    };
-    let vk = vk_for_key(&key_token).ok_or_else(|| {
+    }
+    let vk = vk_for_key(&chord.key).ok_or_else(|| {
         Error::with_fix(
-            format!("unknown key `{key_token}` in hotkey `{s}`"),
+            format!("unknown key `{}` in hotkey `{s}`", chord.key),
             "supported keys: a–z, 0–9, f1–f24, leftalt, rightctrl, space, tab, enter, esc, arrows, punctuation",
         )
     })?;
-    chord.key = key_token;
     chord.vk = vk;
+    #[cfg(target_os = "macos")]
+    if chord.win
+        && !chord.ctrl
+        && !chord.shift
+        && matches!((chord.alt, vk), (true, 0x1B) | (false, 0x09 | 0x20))
+    {
+        return Err(Error::new(
+            "Choose a shortcut that isn’t reserved by macOS.",
+        ));
+    }
 
     let is_fkey = (0x70..=0x87).contains(&vk);
     if standalone(vk) {
@@ -257,11 +277,11 @@ fn vk_for_key(key: &str) -> Option<u32> {
         "down" => 0x28,
         "left" => 0x25,
         "right" => 0x27,
-        "`" | "backtick" => 0xC0,
+        "`" | "backtick" | "backquote" => 0xC0,
         "-" | "minus" => 0xBD,
-        "=" | "equals" => 0xBB,
-        "[" | "leftbracket" => 0xDB,
-        "]" | "rightbracket" => 0xDD,
+        "=" | "equals" | "equal" => 0xBB,
+        "[" | "leftbracket" | "bracketleft" => 0xDB,
+        "]" | "rightbracket" | "bracketright" => 0xDD,
         "\\" | "backslash" => 0xDC,
         ";" | "semicolon" => 0xBA,
         "'" | "quote" => 0xDE,
@@ -299,7 +319,8 @@ enum Role {
 impl Role {
     fn name(self) -> &'static str {
         match self {
-            Self::Voice(_) => "talk",
+            Self::Voice(Talk::Agent) => "talk",
+            Self::Voice(Talk::Command) => "command",
             Self::Kill => "kill",
             Self::Paste => "paste last",
         }
@@ -325,26 +346,34 @@ fn validate(bindings: &[(Role, &Chord)]) -> Result<()> {
     Ok(())
 }
 
-impl Settings {
-    pub(crate) fn primary_talk(&self) -> Talk {
-        Talk::Agent
-    }
-}
-
 fn configured(
     settings: &Settings,
     bind: impl FnOnce(&[(Role, &Chord)]) -> Result<()>,
 ) -> Result<()> {
     let keys = [
         (
-            Role::Voice(settings.primary_talk()),
+            Role::Voice(Talk::Agent),
             &parse_chord(&settings.talk_hotkey)?,
+        ),
+        (
+            Role::Voice(Talk::Command),
+            &parse_command_chord(&settings.command_hotkey)?,
         ),
         (Role::Paste, &parse_chord(&settings.paste_hotkey)?),
         (Role::Kill, &parse_chord(&settings.kill_hotkey)?),
     ];
     validate(&keys)?;
     bind(&keys)
+}
+
+/// Check shortcut syntax, physical key support and conflicts even when the
+/// OS listener is detached. Registration conflicts still require a live bind.
+pub fn validate_configured(settings: &Settings) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let check = macos::validate_bindings;
+    #[cfg(not(target_os = "macos"))]
+    let check = |_: &[(Role, &Chord)]| Ok(());
+    configured(settings, check)
 }
 
 impl Hotkeys {
@@ -429,11 +458,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_talk_shortcut_activates_voice_even_with_legacy_settings() {
+    fn talk_and_command_are_independent_of_legacy_voice_shortcuts() {
         let mut settings: Settings = serde_json::from_str(
             r#"{
                 "activation_behavior": "smart",
                 "talk_hotkey": "Shift+Control+Option+A",
+                "command_hotkey": "Control+Shift+Return",
                 "agent_hotkey": "f8",
                 "dictation_hotkey": "rightctrl"
             }"#,
@@ -446,12 +476,108 @@ mod tests {
             let (role, key) = voice.next().unwrap();
             assert!(*role == Role::Voice(Talk::Agent));
             assert_eq!(key.label(), "ctrl+alt+shift+a");
+            let (role, key) = voice.next().unwrap();
+            assert!(*role == Role::Voice(Talk::Command));
+            assert!(key.same_key(&parse_chord("shift+ctrl+enter").unwrap()));
             assert!(voice.next().is_none());
             Ok(())
         })
         .unwrap();
         settings.paste_hotkey = "ctrl+alt+shift+a".into();
         assert!(configured(&settings, |_| panic!("conflicting rebind reached the OS")).is_err());
+    }
+
+    #[test]
+    fn command_cannot_shadow_talk_paste_or_kill() {
+        let mut settings = Settings {
+            talk_hotkey: "ctrl+return".into(),
+            paste_hotkey: "ctrl+shift+v".into(),
+            kill_hotkey: "alt+esc".into(),
+            ..Settings::default()
+        };
+        for alias in ["control+enter", "Shift+Control+V", "Option+Escape"] {
+            settings.command_hotkey = alias.into();
+            assert!(configured(&settings, |_| panic!("conflict reached the OS")).is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn force_quit_app_switching_and_spotlight_stay_with_macos() {
+        for key in ["option+cmd+escape", "command+tab", "cmd+space"] {
+            assert!(parse_command_chord(key).is_err());
+            assert!(parse_chord(key).is_err());
+        }
+    }
+
+    #[test]
+    fn only_command_accepts_the_mac_modifier_pair() {
+        for alias in [
+            "alt+cmd",
+            "Command + Option",
+            "alt+win",
+            "meta+ALT",
+            "option+super",
+        ] {
+            assert!(parse_chord(alias).is_err());
+            #[cfg(target_os = "macos")]
+            {
+                let chord = parse_command_chord(alias).unwrap();
+                assert_eq!(chord.label(), "alt+cmd");
+                assert_eq!(parse_command_chord(&chord.label()).unwrap(), chord);
+            }
+            #[cfg(not(target_os = "macos"))]
+            assert!(parse_command_chord(alias).is_err());
+        }
+        for invalid in [
+            "alt",
+            "cmd",
+            "alt+ctrl",
+            "alt+shift+cmd",
+            "option+alt+cmd",
+            "a",
+        ] {
+            assert!(parse_command_chord(invalid).is_err());
+        }
+        for key in [
+            "ctrl+shift+space",
+            "Command+Option+K",
+            "leftalt",
+            "rightctrl",
+            "f9",
+        ] {
+            let chord = parse_command_chord(key).unwrap();
+            assert_eq!(parse_command_chord(&chord.label()).unwrap(), chord);
+        }
+    }
+
+    #[test]
+    fn recorder_punctuation_aliases_bind_and_cannot_shadow_another_shortcut() {
+        for (alias, symbol) in [
+            ("backquote", "`"),
+            ("equal", "="),
+            ("bracketleft", "["),
+            ("bracketright", "]"),
+        ] {
+            let mut settings = Settings {
+                command_hotkey: format!("ctrl+{alias}"),
+                ..Settings::default()
+            };
+            validate_configured(&settings).unwrap();
+            settings.paste_hotkey = format!("ctrl+{symbol}");
+            assert!(validate_configured(&settings).is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn detached_validation_checks_mac_keys_and_the_pair_has_a_readable_label() {
+        let settings = Settings {
+            command_hotkey: "f24".into(),
+            ..Settings::default()
+        };
+        assert!(validate_configured(&settings).is_err());
+        assert_eq!(shortcut_label("alt+cmd"), "Option+Command");
     }
 
     #[test]

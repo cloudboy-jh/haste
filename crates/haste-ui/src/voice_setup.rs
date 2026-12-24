@@ -42,11 +42,9 @@ impl Desktop {
         activity: Option<mpsc::Sender<()>>,
     ) {
         let (done, mut result) = oneshot::channel();
-        if self.hotkeys.lock().unwrap().is_some() {
-            let _ = self
-                .commands
-                .send(SessionCommand::TestMicrophone(mode, done));
-        }
+        let _ = self
+            .commands
+            .send(SessionCommand::TestMicrophone(mode, done));
         let app = self.app.clone();
         tokio::spawn(async move {
             let _activity = activity;
@@ -62,11 +60,8 @@ impl Desktop {
                     }
                 }
             };
-            let outcome = outcome.unwrap_or_else(|_| {
-                Err(Error::new(
-                    "Microphone test unavailable. Check shortcut registration in General.",
-                ))
-            });
+            let outcome = outcome
+                .unwrap_or_else(|_| Err(Error::new("Microphone test interrupted. Try again.")));
             app.update(move |s, _| s.finish_preview(request, outcome));
         });
     }

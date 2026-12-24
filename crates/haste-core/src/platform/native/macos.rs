@@ -21,7 +21,6 @@ use tokio_util::sync::CancellationToken;
 
 const VERIFY: Duration = Duration::from_millis(500);
 const PASTE_READ: Duration = Duration::from_secs(2);
-const EDIT_ROLES: &[&str] = &["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"];
 
 fn changed() -> Error {
     Error::new(
@@ -71,10 +70,6 @@ fn poll(mut check: impl FnMut() -> bool) -> bool {
     }
 }
 
-fn editable_role(role: &str) -> bool {
-    EDIT_ROLES.contains(&role)
-}
-
 fn secure(element: &Ax, role: &str) -> bool {
     role == "AXSecureTextField"
         || macos::ax_subrole(element).is_some_and(|s| s == "AXSecureTextField")
@@ -89,29 +84,35 @@ fn editor(element: &Ax, pid: u32) -> Result<bool> {
     if role == "AXSecureTextField" || !macos::ax_unprotected(element) {
         return Err(protected());
     }
-    let editable = macos::ax_editable(element).map_err(|_| changed())?;
-    // Only a text role or a positively identified contenteditable group
-    // can receive an edit. Don't treat an unfamiliar editor as a command.
-    if !editable_role(&role) {
-        if role != "AXGroup" {
-            return if editable == Some(true) {
-                Err(unsupported())
-            } else {
-                Ok(false)
-            };
-        }
-        if editable != Some(true) && !macos::ax_editable_root(element).map_err(|_| changed())? {
-            return Ok(false);
-        }
+    let flag = |key| macos::ax_bool_checked(element, key).map_err(|_| changed());
+    if flag("AXFocused")? == Some(false) {
+        return Err(changed());
+    }
+    let editable = flag("AXEditable")?;
+    let editable_group = role == "AXGroup"
+        && (editable == Some(true) || macos::ax_editable_root(element).map_err(|_| changed())?);
+    if !editor_role(&role, editable, editable_group)? {
+        return Ok(false);
     }
     if editable == Some(false)
-        || macos::ax_bool_attr(element, "AXReadOnly") == Some(true)
-        || macos::ax_enabled(element) == Some(false)
-        || macos::ax_focused(element) == Some(false)
+        || flag("AXReadOnly")? == Some(true)
+        || flag("AXEnabled")? == Some(false)
     {
         return Err(unsupported());
     }
     Ok(true)
+}
+
+// A negative answer releases ordinary speech as a command. An unfamiliar
+// role, or an editability flag contradicting the role, is not that answer.
+fn editor_role(role: &str, editable: Option<bool>, editable_group: bool) -> Result<bool> {
+    if macos::editable_role(role) || editable_group {
+        Ok(true)
+    } else if macos::non_editor_role(role) && editable != Some(true) {
+        Ok(false)
+    } else {
+        Err(Error::new(crate::context::UNCERTAIN_EDITOR))
+    }
 }
 
 fn snapshot_from_ax(value: String, start: usize, length: usize) -> Result<Snapshot> {
@@ -274,10 +275,7 @@ fn focused_editor(pid: u32, window_id: u64) -> Result<Ax> {
     if window.id != window_id {
         return Err(changed());
     }
-    let element = macos::ax_focused_for_pid(pid)
-        .ok()
-        .flatten()
-        .ok_or_else(changed)?;
+    let element = macos::ax_focused_for_pid(pid).map_err(|_| changed())?;
     if !editor(&element, pid)? {
         return Err(changed());
     }
@@ -292,24 +290,24 @@ fn validate_focus(pid: u32, window_id: u64, identity: u64) -> Result<Ax> {
     Ok(element)
 }
 
-fn validate_target_window(pid: u32, window_id: u64, settings: &Settings) -> Result<WindowInfo> {
+fn validate_target_window(pid: u32, window_id: u64, settings: &Settings) -> Result<()> {
     if pid == 0 || pid == std::process::id() || window_id == 0 {
         return Err(Error::new("Choose a window belonging to another app"));
     }
     if !macos::interactive() {
         return Err(Error::new("Unlock your Mac before dictating."));
     }
-    let info = macos::window_info(window_id)
-        .filter(|window| window.pid == pid)
-        .ok_or_else(stale)?;
-    if macos::process_name_for_pid(pid).is_none() {
+    // Dictation needs ownership, never a title (including before exclusions).
+    if macos::visible_window(pid, window_id, false).is_none()
+        || macos::process_name_for_pid(pid).is_none()
+    {
         return Err(stale());
     }
     match DefaultGate::from_settings(settings).decide(
         "get_window_state",
         &json!({"pid": pid, "window_id": window_id}),
     ) {
-        Decision::Allow => Ok(info),
+        Decision::Allow => Ok(()),
         Decision::Deny(reason) => {
             if reason.contains("excluded") || reason.contains("protected") {
                 Err(Error::new("Dictation is disabled for this app"))
@@ -328,31 +326,40 @@ pub fn focused_with(settings: &Settings) -> Result<Option<Field>> {
     if !macos::interactive() {
         return Err(Error::new("Unlock your Mac before dictating."));
     }
-    let Some(pid) = macos::frontmost_pid() else {
-        return Ok(None);
-    };
-    if pid == std::process::id() {
-        return Ok(None);
-    }
-    let Some(window) = macos::frontmost_window(pid) else {
-        return Ok(None);
-    };
+    // Losing a previously authorized destination during the probe is not
+    // evidence that the user was speaking outside an editor.
+    let pid = macos::frontmost_pid().ok_or_else(changed)?;
+    let window = macos::frontmost_window(pid).ok_or_else(changed)?;
     validate_target_window(pid, window.id, settings)?;
-    let Some(element) = macos::ax_focused_for_pid(pid).map_err(|_| changed())? else {
-        return Ok(None);
-    };
-    if !editor(&element, pid)? {
+    let element = macos::ax_focused_for_pid(pid)?;
+    let editable = editor(&element, pid)?;
+    let dev = std::env::var_os("HASTE_DEV_RUNNER").is_some();
+    if dev {
+        let role = macos::ax_role(&element);
+        let role = match role.as_deref() {
+            Some(role) if macos::editable_role(role) || role == "AXGroup" => role,
+            _ => "other",
+        };
+        eprintln!("Haste: dictation pid={pid} role={role} editor={editable}");
+    }
+    if !editable {
         return Ok(None);
     }
-    let draft = Draft::read(&element)?;
+    // This is an authorized, unprotected editor. A missing draft or an
+    // ambiguous selection should leave the words available for recovery.
+    let draft = Draft::read(&element).map_err(|_| Error::new(crate::context::UNCERTAIN_EDITOR))?;
     let identity = macos::ax_identity(&element)
         .filter(|&id| id != 0)
         .ok_or_else(changed)?;
     let field = draft.capture(pid, window.id, identity, &element);
-    if matches!(
-        method(&element, &field)?,
-        Method::Paste | Method::BrowserPaste
-    ) {
+    let method = method(&element, &field)?;
+    if dev {
+        eprintln!(
+            "Haste: dictation pid={pid} range={} method={method:?}",
+            field.has_selection()
+        );
+    }
+    if matches!(method, Method::Paste | Method::BrowserPaste) {
         paste_menu(pid)?;
         if !clipboard::pasteboard_allowed() {
             return Err(Error::new(clipboard::PERMISSION));
@@ -377,7 +384,7 @@ fn method(element: &Ax, field: &Field) -> Result<Method> {
     // Chromium can acknowledge a closed menu's AXPress or an AX string
     // setter without delivering an edit to the page. Use its normal paste
     // shortcut, addressed only to the verified browser process.
-    if macos::chromium(&app) {
+    if macos::chromium_editor(field.pid, &app) {
         return Ok(if macos::can_post_events() {
             Method::BrowserPaste
         } else {
@@ -531,7 +538,7 @@ pub(crate) fn insert_checked(
         // editor that was focused before the (possibly slow) draft queries.
         if macos::frontmost_pid() != Some(field.pid)
             || !macos::ax_focused_for_pid(field.pid)
-                .is_ok_and(|current| current.is_some_and(|ax| ax.same_element(element)))
+                .is_ok_and(|current| current.same_element(element))
         {
             return Err(changed());
         }
@@ -857,7 +864,7 @@ pub async fn execute(args: &Value) -> Result<String> {
         }
         Op::SetValue => {
             let role = macos::ax_role(&target).unwrap_or_default();
-            if !editable_role(&role) {
+            if !macos::editable_role(&role) {
                 return Err(unsupported());
             }
             if secure(&target, &role) {
@@ -1035,10 +1042,15 @@ mod tests {
     }
 
     #[test]
-    fn secure_fields_and_non_text_roles_are_never_editable() {
-        assert!(editable_role("AXTextArea"));
-        assert!(!editable_role("AXButton"));
-        assert!(EDIT_ROLES.iter().all(|role| role.starts_with("AX")));
+    fn only_confirmed_non_editors_can_release_speech_as_a_command() {
+        assert!(editor_role("AXTextArea", None, false).unwrap());
+        assert!(editor_role("AXGroup", None, true).unwrap());
+        assert!(!editor_role("AXButton", None, false).unwrap());
+        assert!(!editor_role("AXCheckBox", Some(false), false).unwrap());
+        assert!(editor_role("AXButton", Some(true), false).is_err());
+        for role in ["AXSecureTextField", "AXGroup", "AXWindow", "AXCustomEditor"] {
+            assert!(editor_role(role, None, false).is_err());
+        }
     }
 
     #[test]

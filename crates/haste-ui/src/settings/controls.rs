@@ -1,5 +1,7 @@
 use super::*;
-use haste_core::hotkey::{parse_chord, set_recording_shortcut, solo_label};
+use haste_core::hotkey::{
+    parse_chord, parse_command_chord, set_recording_shortcut, shortcut_label, Chord,
+};
 use rune::{Color, PhysicalInput, PhysicalKeyCode, ScrollSpec, ShortcutError};
 use rune_kit::{
     headless::shortcut::{decorate_control, ShortcutStep},
@@ -24,7 +26,10 @@ glyph!(
     APPEARANCE,
     "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18Zm0 0v18m3-16v14m3-12v10"
 );
-glyph!(MONITOR, "M4 4h16q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM12 17v4m-4 0h8");
+glyph!(
+    MONITOR,
+    "M4 4h16q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM12 17v4m-4 0h8"
+);
 glyph!(
     SUN,
     "M17 12a5 5 0 1 1-10 0a5 5 0 1 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4L19 5"
@@ -87,18 +92,27 @@ glyph!(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Binding {
     Talk,
+    Command,
     Paste,
     Stop,
 }
 
 impl Binding {
-    pub const ALL: [Self; 3] = [Self::Talk, Self::Paste, Self::Stop];
+    pub const ALL: [Self; 4] = [Self::Talk, Self::Command, Self::Paste, Self::Stop];
 
     fn value(self, cfg: &Settings) -> &str {
         match self {
             Self::Talk => &cfg.talk_hotkey,
+            Self::Command => &cfg.command_hotkey,
             Self::Paste => &cfg.paste_hotkey,
             Self::Stop => &cfg.kill_hotkey,
+        }
+    }
+
+    fn parse(self, key: &str) -> haste_core::error::Result<Chord> {
+        match self {
+            Self::Command => parse_command_chord(key),
+            _ => parse_chord(key),
         }
     }
 
@@ -362,7 +376,16 @@ impl Paint {
             Binding::Talk => (
                 &KEYS,
                 "Talk shortcut",
-                "Speak to type in a field. For commands or questions there, start with “Haste”.",
+                "Dictate in a text field. Elsewhere, ask a question or give a command.",
+            ),
+            Binding::Command => (
+                &ROUTE,
+                "Command shortcut",
+                if cfg!(target_os = "macos") && rec.is_recording() {
+                    "Press a shortcut, or hold Option and Command together and release."
+                } else {
+                    "Give a command or ask a question even in a text field."
+                },
             ),
             Binding::Paste => (
                 &BOOK,
@@ -380,9 +403,12 @@ impl Paint {
             .focus_ring(1.5, 1.0, k.c.border_focus)
             .hover(k.c.hover)
             .press(k.c.pressed);
-        let solo = solo_label(binding.value(&s.settings));
-        let keys = if let Some(key) = solo.filter(|_| !rec.is_recording()) {
-            vec![key.to_owned()]
+        // Rune accelerators require a non-modifier key. Use Haste’s own label
+        // for standalone modifiers and Option+Command, including on restore.
+        let custom = (!rec.is_recording() && rec.shortcut().is_none())
+            .then(|| shortcut_label(binding.value(&s.settings)));
+        let keys = if let Some(label) = &custom {
+            label.split('+').map(str::to_owned).collect()
         } else {
             rec.keycaps()
         };
@@ -419,7 +445,10 @@ impl Paint {
             title,
             rec,
             Some(title.into()),
-            (solo.unwrap_or("Record shortcut"), "Press shortcut"),
+            (
+                custom.as_deref().unwrap_or("Record shortcut"),
+                "Press shortcut",
+            ),
             "Press a shortcut. Escape cancels.",
             false,
         )
@@ -444,7 +473,7 @@ impl SettingsState {
             for rec in &mut self.shortcuts {
                 rec.cancel();
             }
-            self.solo_pending = None;
+            self.pending_modifier = None;
             set_recording_shortcut(false);
         }
     }
@@ -453,7 +482,7 @@ impl SettingsState {
         let index = binding as usize;
         let recording = self.shortcuts[index].is_recording();
         // A modifier may start a chord. Only bind it after a clean release.
-        if recording && binding == Binding::Talk {
+        if recording && matches!(binding, Binding::Talk | Binding::Command) {
             if let PhysicalInput::Key {
                 key,
                 mods,
@@ -462,27 +491,38 @@ impl SettingsState {
                 ..
             } = event
             {
-                let solo = match key {
-                    PhysicalKeyCode::AltLeft if !mods.ctrl && !mods.cmd => Some("leftalt"),
-                    PhysicalKeyCode::ControlRight if !mods.alt => Some("rightctrl"),
+                use PhysicalKeyCode::*;
+                // macOS can send the physical edge before updating its flags.
+                // Check the *other* modifier, not the one changing right now.
+                let command = mods.logo || (cfg!(target_os = "macos") && mods.cmd);
+                let pair = cfg!(target_os = "macos")
+                    && binding == Binding::Command
+                    && !mods.ctrl
+                    && match key {
+                        AltLeft | AltRight => command,
+                        SuperLeft | SuperRight => mods.alt,
+                        _ => false,
+                    };
+                let candidate = match key {
+                    _ if pair => Some("alt+cmd"),
+                    AltLeft if !mods.ctrl && !command => Some("leftalt"),
+                    ControlRight if !mods.alt && !command => Some("rightctrl"),
                     _ => None,
                 }
-                .filter(|_| !mods.shift && !mods.logo);
-                if !pressed {
-                    if let Some(key) = self
-                        .solo_pending
-                        .take()
-                        .filter(|pending| Some(*pending) == solo)
-                    {
-                        let result = self.bind(binding, key);
-                        self.shortcuts[index].finish_change(None, result);
-                        if !self.shortcuts[index].is_recording() {
-                            set_recording_shortcut(false);
-                        }
-                        return true;
+                .filter(|_| !mods.shift);
+                if *pressed {
+                    self.pending_modifier = candidate;
+                } else if let Some(key) = self
+                    .pending_modifier
+                    .take()
+                    .filter(|k| Some(*k) == candidate)
+                {
+                    let result = self.bind(binding, key);
+                    self.shortcuts[index].finish_change(None, result);
+                    if !self.shortcuts[index].is_recording() {
+                        set_recording_shortcut(false);
                     }
-                } else {
-                    self.solo_pending = solo;
+                    return true;
                 }
             }
         }
@@ -499,17 +539,20 @@ impl SettingsState {
             }
         }
         if recording && !self.shortcuts[index].is_recording() {
-            self.solo_pending = None;
+            self.pending_modifier = None;
             set_recording_shortcut(false);
         }
         true
     }
 
     fn bind(&mut self, binding: Binding, key: &str) -> Result<(), ShortcutError> {
-        let chord = parse_chord(key).map_err(|e| ShortcutError::InvalidAccelerator(e.message))?;
+        let chord = binding
+            .parse(key)
+            .map_err(|e| ShortcutError::InvalidAccelerator(e.message))?;
         if Binding::ALL.into_iter().any(|other| {
             other != binding
-                && parse_chord(other.value(&self.settings))
+                && other
+                    .parse(other.value(&self.settings))
                     .is_ok_and(|existing| existing.same_key(&chord))
         }) {
             return Err(ShortcutError::Conflict);
@@ -517,11 +560,42 @@ impl SettingsState {
         let cfg = &mut self.settings;
         let slot = match binding {
             Binding::Talk => &mut cfg.talk_hotkey,
+            Binding::Command => &mut cfg.command_hotkey,
             Binding::Paste => &mut cfg.paste_hotkey,
             Binding::Stop => &mut cfg.kill_hotkey,
         };
         *slot = chord.label();
         self.save();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_shortcut_conflicts_work_both_ways_and_use_physical_keys() {
+        let mut s = SettingsState::new(
+            Settings {
+                talk_hotkey: "leftalt".into(),
+                paste_hotkey: "alt+return".into(),
+                kill_hotkey: "ctrl+esc".into(),
+                command_hotkey: "shift+return".into(),
+                ..Default::default()
+            },
+            vec![],
+            UiActions {
+                dispatch: Arc::new(|_| panic!("a conflict must not save")),
+            },
+        );
+        for (other, key) in [
+            (Binding::Talk, "leftalt"),
+            (Binding::Paste, "alt+enter"),
+            (Binding::Stop, "ctrl+escape"),
+        ] {
+            assert_eq!(s.bind(Binding::Command, key), Err(ShortcutError::Conflict));
+            assert_eq!(s.bind(other, "shift+enter"), Err(ShortcutError::Conflict));
+        }
     }
 }

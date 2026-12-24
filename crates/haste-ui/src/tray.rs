@@ -4,6 +4,7 @@ pub(crate) mod panel;
 #[cfg(windows)]
 pub(crate) mod windows;
 
+use crate::pill::Permission;
 use crate::settings::{SettingsState, Tab, UiAction};
 use panel::{Panel, SIZE};
 use rune::{
@@ -30,14 +31,14 @@ struct Status {
     running: usize,
     paused: usize,
     approvals: usize,
-    repair: bool,
+    repair: Option<Permission>,
 }
 
 impl Status {
     fn read(s: &SettingsState) -> Self {
         let mut status = Self {
             voice: s.voice_status(),
-            repair: s.needs_permissions(),
+            repair: s.permission_needed(),
             ..Default::default()
         };
         for task in &s.tasks {
@@ -73,7 +74,7 @@ enum Action {
     Isolation,
     Pin,
     Pause,
-    Repair,
+    Repair(Permission),
     Quit,
 }
 
@@ -95,7 +96,7 @@ impl SettingsState {
         if link.status != Some(status) {
             link.status = Some(status);
             if let Some(tray) = &link.tray {
-                let tip = format!("Haste: {}", status.label());
+                let tip = format!("{}: {}", app_label!(""), status.label());
                 tray.set_accessibility_label(&tip);
                 tray.set_tooltip(tip);
             }
@@ -173,6 +174,20 @@ impl SettingsState {
         }
     }
 
+    pub(crate) fn review_access(&self, permission: Permission) {
+        // An older popover must never prompt for a different grant.
+        if self.permission_needed() != Some(permission) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        haste_core::platform::macos::request_permission(match permission {
+            Permission::Microphone => "microphone",
+            Permission::Accessibility => "accessibility",
+        });
+        #[cfg(windows)]
+        windows::open_microphone_settings();
+    }
+
     fn tray_action(&mut self, action: Action) {
         match action {
             Action::Close => self.hide_tray(),
@@ -182,22 +197,9 @@ impl SettingsState {
                     link.app.quit();
                 }
             }
-            Action::Repair => {
+            Action::Repair(permission) => {
                 self.hide_tray();
-                if !self.needs_permissions() {
-                    return;
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    use haste_core::platform::macos;
-                    macos::request_permission(if macos::accessibility_trusted() {
-                        "microphone"
-                    } else {
-                        "accessibility"
-                    });
-                }
-                #[cfg(windows)]
-                windows::open_microphone_settings();
+                self.review_access(permission);
             }
             Action::Pause => self.pause_voice(!self.paused),
             Action::Microphone(name) => {
@@ -271,8 +273,8 @@ pub(crate) fn install(app: &mut App<SettingsState>) {
     let dark = windows::dark_taskbar();
     #[cfg(not(windows))]
     let dark = true;
-    let icon =
-        TraySpec::new("dev.haste.app", "Haste", crate::icons::tray_icon(dark)).tooltip("Haste");
+    let name = app_label!("");
+    let icon = TraySpec::new("dev.haste.app", name, crate::icons::tray_icon(dark)).tooltip(name);
     let target = desktop.clone();
     let tray = Tray::new(icon, move |event| {
         if matches!(event, TrayEvent::Activate { .. } | TrayEvent::MenuOpened) {
@@ -340,7 +342,7 @@ mod tests {
         desktop.tray_action(actions.try_recv().unwrap());
         rt.click("Always show pill");
         desktop.tray_action(actions.try_recv().unwrap());
-        rt.click("Pause Haste");
+        rt.click(app_label!("Pause "));
         desktop.tray_action(actions.try_recv().unwrap());
         for (isolation, pinned) in [(true, false), (false, false), (false, true)] {
             let UiAction::SaveSettings(settings) = events.try_recv().unwrap() else {
@@ -356,7 +358,7 @@ mod tests {
         assert_eq!(desktop.voice_status(), "Paused");
         rt.state.data = panel::Data::read(&desktop, Status::read(&desktop));
         rt.frame(0.0);
-        rt.click("Resume Haste");
+        rt.click(app_label!("Resume "));
         desktop.tray_action(actions.try_recv().unwrap());
         assert!(matches!(events.try_recv(), Ok(UiAction::PauseVoice(false))));
         rt.click("Recent activity");
@@ -366,7 +368,7 @@ mod tests {
         rt.click("Settings");
         desktop.tray_action(actions.try_recv().unwrap());
         assert_eq!(desktop.tab, Tab::General);
-        rt.click("Open Haste");
+        rt.click(app_label!("Open "));
         desktop.tray_action(actions.try_recv().unwrap());
         assert_eq!(desktop.tab, Tab::Home);
     }

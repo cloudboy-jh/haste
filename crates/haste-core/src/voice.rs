@@ -25,7 +25,7 @@ use capture::{Recorder, Samples};
 use futures_util::future::BoxFuture;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::sync::{mpsc as std_mpsc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
@@ -210,11 +210,14 @@ impl LocalVoiceEngine {
 
     /// Preload the selected decoder without opening a microphone or downloading anything.
     pub async fn warm_up(&self) -> Result<()> {
-        let active = self.active.lock().await;
-        if active.is_none() {
-            self.model.prepare(self.model_path.clone()).await?;
+        if self.active.lock().await.is_some() {
+            return Ok(());
         }
-        Ok(())
+        let model = self.model.clone();
+        let path = self.model_path.clone();
+        tokio::task::spawn_blocking(move || model.warm_up(path))
+            .await
+            .map_err(|e| Error::new(format!("speech model loader failed: {e}")))?
     }
 
     async fn start_with(
@@ -226,18 +229,39 @@ impl LocalVoiceEngine {
         if active.is_some() {
             return Ok(());
         }
-        let (decoder, avoid_bluetooth, isolate) =
-            self.model.prepare(self.model_path.clone()).await?;
-        *active = Some(
-            ActiveCapture::begin(updates, move |mut recorder| {
-                recorder.isolate = isolate;
-                stt_worker(decoder, recorder, move |recorder, samples| {
-                    source(recorder, samples, avoid_bluetooth)
-                })
-            })
-            .await?,
-        );
+        let path = self.model_path.clone();
+        let plan = tokio::task::spawn_blocking(move || compute::Plan::resolve(path))
+            .await
+            .map_err(|e| Error::new(format!("speech model check failed: {e}")))??;
+        *active = Some(self.capture(plan, updates, source).await?);
         Ok(())
+    }
+
+    async fn capture(
+        &self,
+        plan: compute::Plan,
+        updates: mpsc::UnboundedSender<VoiceUpdate>,
+        source: impl FnOnce(Recorder, &Samples, bool) -> Result<()> + Send + 'static,
+    ) -> Result<ActiveCapture> {
+        let model = self.model.clone();
+        ActiveCapture::begin(updates, move |mut recorder| {
+            let avoid_bluetooth = plan.avoid_bluetooth;
+            let isolate = plan.isolate;
+            recorder.isolate = isolate;
+            let updates = recorder.updates.clone();
+            let cancel = recorder.cancel.clone();
+            // The mic can deliver its first packet and buffer the onset
+            // while the native model, session and stream are being set up.
+            let recording = recorder
+                .start(move |recorder, samples| source(recorder, samples, avoid_bluetooth))?;
+            let decoder = model.acquire(plan)?;
+            if cancel.is_cancelled() {
+                recording.join()?;
+                return Ok(StopOutcome::NoSpeech);
+            }
+            stt_worker(&decoder, recording, updates, cancel, isolate)
+        })
+        .await
     }
 }
 
@@ -264,11 +288,11 @@ impl VoiceEngine for LocalVoiceEngine {
             let Some(mut cap) = active.take() else {
                 return Ok(StopOutcome::NoSpeech);
             };
+            let _ = cap.stop.send(());
             #[cfg(target_os = "macos")]
             {
                 cap.duck = None;
             }
-            let _ = cap.stop.send(());
             cap.result().await
         })
     }
@@ -277,12 +301,12 @@ impl VoiceEngine for LocalVoiceEngine {
         Box::pin(async move {
             let mut active = self.active.lock().await;
             if let Some(mut cap) = active.take() {
+                cap.cancel.cancel();
+                let _ = cap.stop.send(());
                 #[cfg(target_os = "macos")]
                 {
                     cap.duck = None;
                 }
-                cap.cancel.cancel();
-                let _ = cap.stop.send(());
                 cap.result().await?;
             }
             Ok(())
@@ -291,9 +315,11 @@ impl VoiceEngine for LocalVoiceEngine {
 }
 
 fn stt_worker(
-    decoder: Arc<compute::Decoder>,
-    recorder: Recorder,
-    source: impl FnOnce(Recorder, &Samples) -> Result<()> + Send + 'static,
+    decoder: &compute::Decoder,
+    recording: capture::Recording,
+    updates: mpsc::UnboundedSender<VoiceUpdate>,
+    cancel: CancelToken,
+    isolate: bool,
 ) -> Result<StopOutcome> {
     let options = transcribe_cpp::SessionOptions {
         n_threads: decoder.threads,
@@ -304,7 +330,6 @@ fn stt_worker(
         .model
         .session_with(&options)
         .map_err(|e| Error::new(format!("STT session failed: {e}")))?;
-    let cancel = recorder.cancel.clone();
     session.set_cancel_token(&cancel);
     let run_opts = transcribe_cpp::RunOptions {
         language: Some("en".to_string()),
@@ -314,14 +339,12 @@ fn stt_worker(
     let mut stream = session
         .stream(&run_opts, &stream_opts)
         .map_err(|e| Error::new(format!("STT stream failed: {e}")))?;
-    let updates = recorder.updates.clone();
     let mut last_partial = String::new();
     // Isolation only forwards confirmed speech (including its buffered onset).
     // The pitch-only detector is for unprocessed input; it rejects whispers.
-    let isolate = recorder.isolate;
     let mut activity = capture::SpeechActivity::default();
     let mut speech = false;
-    recorder.feed(source, |chunk| {
+    recording.feed(|chunk| {
         if !isolate {
             activity.observe(chunk);
         }

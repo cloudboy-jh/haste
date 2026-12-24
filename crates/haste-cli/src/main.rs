@@ -499,6 +499,8 @@ async fn cmd_run(
             json!({
                 "event": "started",
                 "talk": settings.talk_hotkey,
+                "command": settings.command_hotkey,
+                "wake_word": settings.wake_word,
                 "kill": settings.kill_hotkey,
                 "model": model_id,
                 "tools": tools.specs().len(),
@@ -508,12 +510,13 @@ async fn cmd_run(
     } else {
         let gesture = if settings.tap_to_talk { "tap" } else { "hold" };
         println!(
-            "haste: {gesture} {} for commands or questions (kill: {}), model {model_id}, {} tools",
+            "haste: {gesture} {} to talk, {} for commands anywhere (kill: {}), model {model_id}, {} tools",
             shortcut_label(&settings.talk_hotkey),
+            shortcut_label(&settings.command_hotkey),
             shortcut_label(&settings.kill_hotkey),
             tools.specs().len()
         );
-        println!("haste: speak in a text field to type. Say “Haste, open Spotify” for a command there.");
+        println!("haste: speak in a field to type, elsewhere to ask or run commands. Escape cancels recording.");
         println!("haste: Haste Voice (NVIDIA Parakeet, on device); Ctrl+C to quit");
     }
 

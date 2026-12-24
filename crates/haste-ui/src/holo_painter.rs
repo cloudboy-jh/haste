@@ -19,7 +19,7 @@ pub struct HoloUniforms {
     pub weights: [f32; 4],
     /// Center relative to the shell, dot pitch, reveal.
     pub matrix: [f32; 4],
-    /// 27 columns, padded to seven vec4s for uniform alignment.
+    /// 27 columns and the command tint, packed into seven vec4s.
     pub bands: [f32; 28],
     /// Panel center relative to the capsule, width and height (points).
     pub panel: [f32; 4],

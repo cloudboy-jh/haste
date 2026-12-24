@@ -41,7 +41,7 @@ The original Compi chat field did not expose the selection Haste needs. Check wi
 
 ## 2. Replay the Mac commands
 
-Use the candidate desktop app, not a previously downloaded copy. Keep a different editor in front for named-window and player commands. Start each spoken command below with “Haste” when editing. Check foreground focus throughout, not just after completion. Compare **History** with the actual desktop result. Each command below should use zero remote model calls.
+Use the candidate desktop app, not a previously downloaded copy. Keep a different editor in front for named-window and player commands. Hold **Option+Command** while editing. Also try starting with Left Option and adding Command mid-sentence. Check foreground focus throughout, not just after completion. Compare **History** with the actual desktop result. Each command below should use zero remote model calls.
 
 | Setup and request | What to verify |
 | --- | --- |

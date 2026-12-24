@@ -135,14 +135,20 @@ impl Separator {
                 .map_err(failure)?;
             states.push(tensor.into_dyn());
         }
-        Ok(Self {
+        drop(session);
+        let mut separator = Self {
             fft: Fft::new(),
             previous: [0.0; HOP],
             tail: [0.0; HOP],
             frame: 0,
             states,
             bias: vec![0.0; FRAMES * (HISTORY + FRAMES)],
-        })
+        };
+        // Give the recurrent filter a silent first block while the mic is
+        // filling its queue. Otherwise it can suppress an immediate first word.
+        // This block never reaches the activity detector, meter or decoder.
+        separator.process(&[0.0; BLOCK], &mut [0.0; BLOCK])?;
+        Ok(separator)
     }
 
     // Attention sees the previous 999 frames plus the causal prefix of this
@@ -171,10 +177,21 @@ impl Separator {
         &mut self,
         pcm: &[f32],
         out: &mut [f32; BLOCK],
-    ) -> Result<([f32; FRAMES], bool)> {
+    ) -> Result<([f32; FRAMES], [bool; FRAMES])> {
+        // Low-output mics can put even voiced speech below the separator's
+        // working range. Scale only its inputs, including the overlapping hop,
+        // and restore the real level before synthesis and activity detection.
+        let peak = self
+            .previous
+            .iter()
+            .chain(pcm)
+            .fold(0.0_f32, |p, x| p.max(x.abs()));
+        let gain = (0.1 / peak.max(0.1 / 32.0)).max(1.0);
+        let restore = gain.recip();
         let mut re = [0.0; FRAMES * BINS];
         let mut im = [0.0; FRAMES * BINS];
-        let (mut vowels, mut fricatives) = (0, 0);
+        let mut vowels = [false; FRAMES];
+        let mut fricatives = 0;
         for (i, hop) in pcm.as_chunks::<HOP>().0.iter().enumerate() {
             self.fft.analyze(&self.previous, hop)?;
             self.previous.copy_from_slice(hop);
@@ -184,15 +201,15 @@ impl Separator {
             let mut bands = [0.0; 3];
             let mut peak = 0.0_f32;
             for (j, z) in self.fft.bins.iter().enumerate() {
-                re[i * BINS + j] = z.re;
-                im[i * BINS + j] = z.im;
+                re[i * BINS + j] = z.re * gain;
+                im[i * BINS + j] = z.im * gain;
                 let power = z.norm_sqr();
                 bands[usize::from(j >= 16) + usize::from(j >= 72)] += power;
                 peak = peak.max(power);
             }
             let total = bands.iter().sum::<f32>();
             if peak < 0.45 * total {
-                vowels += usize::from(bands[1] > 0.65 * total);
+                vowels[i] = bands[1] > 0.65 * total;
                 fricatives += usize::from(bands[2] > 0.65 * total);
             }
         }
@@ -229,17 +246,21 @@ impl Separator {
         let logits = floats(4 + RECURRENT)?;
         let presence = std::array::from_fn(|i| 1.0 / (1.0 + (-logits[i]).exp()));
         let suppressed = presence.iter().all(|&p| p < 0.5);
-        // Only a sustained vowel can start speech. Keep some upper-band
-        // detail for adjoining consonants without letting hiss start a hold.
-        let whisper = suppressed && vowels >= 5;
-        let preserve = suppressed && (vowels >= 2 || fricatives >= 5);
+        // Count sustained vowels across inference blocks, not just those
+        // fitting inside one block.
+        if !suppressed {
+            vowels.fill(false);
+        }
+        let preserve =
+            suppressed && (vowels.iter().filter(|&&v| v).count() >= 2 || fricatives >= 5);
         for (i, hop) in out.as_chunks_mut::<HOP>().0.iter_mut().enumerate() {
             for (j, z) in self.fft.bins.iter_mut().enumerate() {
                 let k = i * BINS + j;
                 *z = Complex32::new(clean_re[k], clean_im[k]);
-                if preserve && j >= 6 {
+                if (preserve || vowels[i]) && j >= 6 {
                     *z = *z * 0.75 + Complex32::new(re[k], im[k]) * 0.25;
                 }
+                *z *= restore;
             }
             self.fft.synthesize(&mut self.tail, hop)?;
         }
@@ -268,6 +289,6 @@ impl Separator {
             *slot = value;
         }
         self.frame += FRAMES;
-        Ok((presence, whisper))
+        Ok((presence, vowels))
     }
 }

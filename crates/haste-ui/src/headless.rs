@@ -397,6 +397,23 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         written.push(path);
     }
 
+    for (file, command, partial) in [
+        ("pill-talk.png", false, ""),
+        ("pill-dictation.png", false, "Let’s review the changes"),
+        ("pill-command.png", true, ""),
+    ] {
+        let mut st = PillOverlayState::new(true, PillCallbacks::default());
+        st.set_pill_state(PillState::Listening {
+            locked: false,
+            command,
+            partial: partial.into(),
+        });
+        st.voice_level = example_level(0.72);
+        let path = out_dir.join(file);
+        render_pill_png(&gpu, &mut renderer, &holo, &path, st, desktop)?;
+        written.push(path);
+    }
+
     for (file, permission) in [
         ("pill-accessibility.png", Permission::Accessibility),
         ("pill-microphone.png", Permission::Microphone),
@@ -554,6 +571,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         st.reduce_motion = reduced;
         st.set_pill_state(PillState::Listening {
             locked,
+            command: false,
             partial: "Reproduce the checkout bug in Chrome and grab console errors".into(),
         });
         st.voice_level = example_level(level);
@@ -599,6 +617,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         if speaking {
             st.set_pill_state(PillState::Listening {
                 locked: false,
+                command: false,
                 partial: "The fix is ready to review. Please check the payment flow on mobile."
                     .into(),
             });
@@ -728,19 +747,31 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
     state.show_dictated = true;
     let now = haste_core::storage::now_unix_ms();
     state.dictated = [
-        ("This is a dictation test where I’m talking", "brave", true, 3),
-        ("Ask the team to review the release notes before Friday", "slack", true, 48),
+        (
+            "This is a dictation test where I’m talking",
+            "brave",
+            true,
+            3,
+        ),
+        (
+            "Ask the team to review the release notes before Friday",
+            "slack",
+            true,
+            48,
+        ),
         ("Move the pairing code above the fold", "code", false, 190),
     ]
     .into_iter()
-    .map(|(text, app, inserted, minutes)| haste_core::storage::DictationEntry {
-        id: text.into(),
-        timestamp_unix_ms: now - minutes * 60_000,
-        text: text.into(),
-        app: app.into(),
-        duration_ms: 2400,
-        inserted,
-    })
+    .map(
+        |(text, app, inserted, minutes)| haste_core::storage::DictationEntry {
+            id: text.into(),
+            timestamp_unix_ms: now - minutes * 60_000,
+            text: text.into(),
+            app: app.into(),
+            duration_ms: 2400,
+            inserted,
+        },
+    )
     .collect();
     render_settings_png(&gpu, &mut renderer, &path, state)?;
     written.push(path);
@@ -772,6 +803,7 @@ fn speech_lights_both_halves_of_the_matrix_without_touching_the_hare_or_shell() 
     let mut state = PillOverlayState::new(false, PillCallbacks::default());
     state.set_pill_state(PillState::Listening {
         locked: false,
+        command: false,
         partial: String::new(),
     });
     state.settle_geometry();

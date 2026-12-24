@@ -86,10 +86,7 @@ pub(super) fn controls(s: &PillOverlayState, answer: Option<&str>) -> El {
 
 pub(super) fn contents(s: &PillOverlayState, shell: El) -> El {
     let (key, content) = match s.display_state() {
-        PillState::Answer { text: body } => (
-            "answer-panel",
-            answer_content(body),
-        ),
+        PillState::Answer { text: body } => ("answer-panel", answer_content(body)),
         PillState::Discover => ("discover-panel", discover()),
         // An incoming recording can retire a reader before the host shrinks.
         _ => return el(),
@@ -112,19 +109,36 @@ fn answer_content(body: &str) -> El {
     let mut content = col().w_full().px(22.0).py(18.0).gap(12.0);
     let mut detail = body;
     if let Some((lead, rest)) = body.split_once("\n\n") {
-        if !lead.contains('\n') && !lead.is_empty() && lead.chars().count() <= 90 && !rest.trim().is_empty() {
-            content = content.child(text(lead).w_full().font(SUBHEAD).color(TITLE_INK).wrap_anywhere());
+        if !lead.contains('\n')
+            && !lead.is_empty()
+            && lead.chars().count() <= 90
+            && !rest.trim().is_empty()
+        {
+            content = content.child(
+                text(lead)
+                    .w_full()
+                    .font(SUBHEAD)
+                    .color(TITLE_INK)
+                    .wrap_anywhere(),
+            );
             detail = rest;
         }
     }
-    content.child(text(detail).key("answer-text").w_full().font(BODY).color(PEARL_TEXT).wrap_anywhere())
+    content.child(
+        text(detail)
+            .key("answer-text")
+            .w_full()
+            .font(BODY)
+            .color(PEARL_TEXT)
+            .wrap_anywhere(),
+    )
 }
 
 fn discover() -> El {
     let mut examples = col().w_full().px(10.0).py(10.0)
         .child(text(PROMPT).pl(12.0).font(HEADING).color(TITLE_INK))
         .child(
-            text("In a text field, speak to type. Say “Haste” first to ask or run a command.")
+            text("Speak in a text field to type. Use the Command shortcut to ask or run a command anywhere.")
                 .px(12.0)
                 .py(4.0)
                 .font(LABEL)
@@ -133,7 +147,11 @@ fn discover() -> El {
         );
     for (key, icon, phrase) in [
         ("example-app", Glyph::Settings, "Open Haste Settings"),
-        ("example-browser", Glyph::Browser, "Open GitHub in a new tab"),
+        (
+            "example-browser",
+            Glyph::Browser,
+            "Open GitHub in a new tab",
+        ),
         ("example-window", Glyph::Split, "Split this window left"),
         ("example-media", Glyph::Pause, "Pause Spotify"),
         (
@@ -170,12 +188,7 @@ fn discover() -> El {
                     }
                 })
                 .child(glyph(icon, VIOLET))
-                .child(
-                    text(phrase)
-                        .font(LABEL)
-                        .color(PEARL_TEXT)
-                        .grow(1.0),
-                )
+                .child(text(phrase).font(LABEL).color(PEARL_TEXT).grow(1.0))
                 .child(glyph(Glyph::Arrow, SLATE_MUTED)),
         );
     }
@@ -217,6 +230,7 @@ mod tests {
         rt.pointer_down(x, y);
         rt.state.set_pill_state(PillState::Listening {
             locked: false,
+            command: false,
             partial: String::new(),
         });
         rt.pointer_up(x, y);

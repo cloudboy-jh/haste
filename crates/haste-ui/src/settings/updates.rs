@@ -172,7 +172,7 @@ pub(super) fn section(s: &SettingsState, p: Paint) -> El {
         p.surface("updates").child(
             p.item(
                 &icons::CUBE,
-                concat!("Haste v", env!("CARGO_PKG_VERSION")),
+                app_label!("", " v", env!("CARGO_PKG_VERSION")),
                 message,
                 action,
             )

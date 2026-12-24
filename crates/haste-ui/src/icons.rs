@@ -1,4 +1,4 @@
-//! The application artwork and the two separate pill glyphs.
+//! The application artwork and pill glyphs.
 
 use rune::{Pixels, TrayIcon};
 use std::sync::LazyLock;
@@ -32,10 +32,12 @@ pub(crate) fn wordmark_pixels() -> &'static Pixels {
 /// Boxed app icon for the tray panel.
 pub fn app_icon_pixels() -> Pixels {
     static APP: LazyLock<Pixels> = LazyLock::new(|| {
-        pixels(
-            include_bytes!("../../../assets/app-icon/icon-128.png"),
-            None,
-        )
+        let png: &[u8] = if *crate::DEV {
+            include_bytes!("../../../assets/app-icon/dev-128.png")
+        } else {
+            include_bytes!("../../../assets/app-icon/icon-128.png")
+        };
+        pixels(png, None)
     });
     APP.clone()
 }
@@ -43,6 +45,30 @@ pub fn app_icon_pixels() -> Pixels {
 pub fn hare_active_pixels() -> Pixels {
     static ACTIVE: LazyLock<Pixels> = LazyLock::new(|| pixels(PILL_HARE, None));
     ACTIVE.clone()
+}
+
+// Transcript and flat pills draw the hare in Rune rather than the Mercury shader.
+pub(crate) fn hare_command_pixels() -> &'static Pixels {
+    static COMMAND: LazyLock<Pixels> = LazyLock::new(|| {
+        let mut image = rune::image::png_rgba8(PILL_HARE).expect("valid embedded hare");
+        for pixel in image.pixels_mut() {
+            let [r, g, b, _] = pixel.0;
+            let light = (0.21 * r as f32 + 0.72 * g as f32 + 0.07 * b as f32) / 255.0;
+            let t = ((light - 0.43) / 0.34).clamp(0.0, 1.0);
+            let silver = t * t * (3.0 - 2.0 * t);
+            let shade = (0.24 + 1.8 * light).min(1.0);
+            for (channel, (low, high)) in
+                pixel
+                    .0
+                    .iter_mut()
+                    .zip([(148., 250.), (82., 250.), (250., 255.)])
+            {
+                *channel = ((low + (high - low) * silver) * shade).round() as u8;
+            }
+        }
+        Pixels::from_rgba(image.width(), image.height(), image.into_raw())
+    });
+    &COMMAND
 }
 
 pub fn hare_pearl_pixels() -> Pixels {

@@ -99,9 +99,9 @@ pub enum Theme {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ListeningStyle {
-    #[default]
     #[serde(rename = "holofilm")]
     Matrix,
+    #[default]
     Both,
     Transcript,
 }
@@ -192,6 +192,8 @@ pub struct Settings {
     #[serde(default)]
     pub version: u32,
     pub talk_hotkey: String,
+    pub command_hotkey: String,
+    pub wake_word: bool,
     pub kill_hotkey: String,
     pub tap_to_talk: bool,
     pub launch_at_startup: bool,
@@ -232,8 +234,15 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            version: 2,
+            version: 3,
             talk_hotkey: "leftalt".to_string(),
+            command_hotkey: if cfg!(target_os = "macos") {
+                "alt+cmd"
+            } else {
+                "ctrl+shift+space"
+            }
+            .into(),
+            wake_word: false,
             kill_hotkey: "ctrl+alt+k".to_string(),
             tap_to_talk: false,
             launch_at_startup: false,
@@ -273,6 +282,29 @@ impl Default for Settings {
     }
 }
 
+fn migrate_command_shortcut(settings: &mut Settings) {
+    use crate::hotkey::parse_chord;
+    let existing = [
+        &settings.talk_hotkey,
+        &settings.paste_hotkey,
+        &settings.kill_hotkey,
+    ]
+    .map(|key| parse_chord(key).ok());
+    let available = |key: &str| {
+        parse_chord(key)
+            .is_ok_and(|key| !existing.iter().flatten().any(|other| key.same_key(other)))
+    };
+    if !available(&settings.command_hotkey) {
+        // At most two other bindings remain after the collision.
+        if let Some(key) = ["ctrl+alt+shift+space", "ctrl+shift+f8", "ctrl+shift+f9"]
+            .into_iter()
+            .find(|key| available(key))
+        {
+            settings.command_hotkey = key.into();
+        }
+    }
+}
+
 impl Settings {
     pub fn path() -> PathBuf {
         data_dir().join("settings.json")
@@ -290,7 +322,12 @@ impl Settings {
         if settings.version == 0 && settings.talk_hotkey == "ctrl+alt+space" {
             settings.talk_hotkey = "leftalt".into();
         }
-        settings.version = settings.version.max(2);
+        // The Mac modifier pair was not a valid binding in older versions.
+        // Elsewhere an existing shortcut may already use the new default.
+        if !cfg!(target_os = "macos") && settings.version < 3 {
+            migrate_command_shortcut(&mut settings);
+        }
+        settings.version = settings.version.max(3);
         settings
     }
 
@@ -621,6 +658,22 @@ mod tests {
         assert_eq!(migrated.approval_policy, ApprovalPolicy::Autonomous);
         assert_eq!(migrated.talk_hotkey, "f9");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adding_command_does_not_disable_existing_shortcuts_on_upgrade() {
+        let mut settings = Settings {
+            talk_hotkey: "Shift+Control+Space".into(),
+            paste_hotkey: "ctrl+shift+alt+space".into(),
+            kill_hotkey: "ctrl+shift+f8".into(),
+            command_hotkey: "ctrl+shift+space".into(),
+            ..Settings::default()
+        };
+        migrate_command_shortcut(&mut settings);
+        assert_eq!(settings.talk_hotkey, "Shift+Control+Space");
+        assert_eq!(settings.paste_hotkey, "ctrl+shift+alt+space");
+        assert_eq!(settings.kill_hotkey, "ctrl+shift+f8");
+        crate::hotkey::validate_configured(&settings).unwrap();
     }
 
     #[test]

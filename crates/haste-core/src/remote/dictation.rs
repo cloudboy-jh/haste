@@ -45,17 +45,11 @@ impl Destination {
         let window = macos::frontmost_window(pid).map(|window| window.id);
         // Ask Chromium to expose its web tree before the first focus read.
         // Otherwise even a valid browser control can predate the page editor.
-        if macos::process_name_for_pid(pid).is_some_and(|app| macos::chromium(&app)) {
+        if macos::process_name_for_pid(pid).is_some_and(|app| macos::chromium_editor(pid, &app)) {
             let app = macos::ax_application(pid).ok_or(FIELD)?;
             macos::ax_set_bool(&app, "AXManualAccessibility", true);
         }
-        let Some(original) = macos::ax_focused_for_pid(pid).map_err(|_| FIELD)? else {
-            return if snapshot::foreground_pid(&snapshot::settings()?)? == pid {
-                Ok(None)
-            } else {
-                Err(CHANGED.into())
-            };
-        };
+        let original = macos::ax_focused_for_pid(pid).map_err(|_| FIELD)?;
         if macos::ax_pid(&original) != Some(pid) {
             return Err(CHANGED.into());
         }
@@ -65,7 +59,7 @@ impl Destination {
         if snapshot::foreground_pid(&snapshot::settings()?)? != pid
             || macos::frontmost_window(pid).map(|current| current.id) != window
             || !macos::ax_focused_for_pid(pid)
-                .is_ok_and(|ax| ax.is_some_and(|ax| original.same_element(&ax)))
+                .is_ok_and(|ax| original.same_element(&ax))
         {
             return Err(CHANGED.into());
         }
@@ -89,7 +83,7 @@ impl Destination {
     fn check_focus(&self) -> Result<(), String> {
         self.check_access()?;
         if !macos::ax_focused_for_pid(self.field.pid)
-            .is_ok_and(|ax| ax.is_some_and(|ax| self.original.same_element(&ax)))
+            .is_ok_and(|ax| self.original.same_element(&ax))
         {
             return Err(CHANGED.into());
         }

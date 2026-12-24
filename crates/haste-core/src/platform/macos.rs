@@ -5,6 +5,7 @@
 //! workspace use top-left physical pixels per display, so conversions multiply
 //! the origin by the display backing scale.
 
+use core_foundation::array::CFArray;
 use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
 use core_foundation::string::CFString;
@@ -15,6 +16,7 @@ use core_foundation_sys::number::{CFBooleanGetTypeID, CFBooleanGetValue, CFBoole
 use core_foundation_sys::number::{CFNumberGetTypeID, CFNumberGetValue, CFNumberRef};
 use core_foundation_sys::string::{CFStringGetCString, CFStringGetTypeID, CFStringRef};
 use core_graphics::display::CGDisplay;
+use core_graphics::window as cg_window;
 use objc2::rc::autoreleasepool;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send, Encode, Encoding};
@@ -26,7 +28,6 @@ use std::ptr::null;
 const UTF8: u32 = 0x0800_0100;
 const NULL_WINDOW: u32 = 0;
 const ON_SCREEN_ONLY: u32 = 1 << 0;
-const INCLUDING_WINDOW: u32 = 1 << 3;
 const EXCLUDE_DESKTOP: u32 = 1 << 4;
 
 #[link(name = "AppKit", kind = "framework")]
@@ -81,7 +82,6 @@ extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    fn CGWindowListCopyWindowInfo(option: u32, relative: u32) -> CFArrayRef;
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGDisplayIsMain(display: u32) -> u32;
@@ -238,6 +238,44 @@ fn dict_bool(dict: CFDictionaryRef, key: &str) -> Option<bool> {
     Some(unsafe { CFBooleanGetValue(value as CFBooleanRef) })
 }
 
+/// Read only the built-in battery, not a UPS or connected accessory.
+pub(crate) fn battery() -> Option<u8> {
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> CFTypeRef;
+        fn IOPSCopyPowerSourcesList(info: CFTypeRef) -> CFArrayRef;
+        fn IOPSGetPowerSourceDescription(info: CFTypeRef, source: CFTypeRef) -> CFDictionaryRef;
+    }
+
+    // SAFETY: Cf owns each non-null Copy result. Keep both alive while borrowing
+    // entries and their descriptions, and only index inside the returned list.
+    unsafe {
+        let info = IOPSCopyPowerSourcesInfo();
+        if info.is_null() {
+            return None;
+        }
+        let info = Cf(info);
+        let list = IOPSCopyPowerSourcesList(info.0);
+        if list.is_null() {
+            return None;
+        }
+        let _owner = Cf(list.cast());
+        for index in 0..CFArrayGetCount(list) {
+            let source = CFArrayGetValueAtIndex(list, index);
+            let desc = IOPSGetPowerSourceDescription(info.0, source);
+            if dict_string(desc, "Type").as_deref() != Some("InternalBattery") {
+                continue;
+            }
+            let current = dict_i64(desc, "Current Capacity")?;
+            let max = dict_i64(desc, "Max Capacity")?;
+            if max > 0 && (0..=max).contains(&current) {
+                return Some(((current * 100 + max / 2) / max) as u8);
+            }
+        }
+    }
+    None
+}
+
 fn dict_double(dict: CFDictionaryRef, key: &str) -> Option<f64> {
     let value = dict_get(dict, key)?;
     if unsafe { CFGetTypeID(value) } != unsafe { CFNumberGetTypeID() } {
@@ -295,78 +333,86 @@ pub(crate) fn windows() -> Vec<WindowInfo> {
 // Only a direct command bound to this PID can ask for offscreen windows.
 // Offscreen also includes other Spaces; the caller must confirm AXMinimized.
 pub(crate) fn app_windows(pid: u32) -> Vec<(WindowInfo, bool)> {
+    let on_screen = std::cell::OnceCell::new();
     collect_windows(0, |dict| {
         if dict_i64(dict, "kCGWindowOwnerPID") != Some(i64::from(pid)) {
             return None;
         }
-        let visible = dict_bool(dict, "kCGWindowIsOnscreen") == Some(true);
-        Some((window_from_dict(dict, false)?, visible))
+        let window = window_from_dict(dict, false)?;
+        // kCGWindowIsOnscreen is optional. Missing is not proof of minimization.
+        let visible = dict_bool(dict, "kCGWindowIsOnscreen").unwrap_or_else(|| {
+            on_screen
+                .get_or_init(|| {
+                    cg_window::create_window_list(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, NULL_WINDOW)
+                })
+                .as_ref()
+                .is_some_and(|ids| ids.iter().any(|id| u64::from(*id) == window.id))
+        });
+        Some((window, visible))
     })
 }
 
 fn collect_windows<T>(options: u32, read: impl Fn(CFDictionaryRef) -> Option<T>) -> Vec<T> {
-    let mut out = Vec::new();
-    let array = unsafe { CGWindowListCopyWindowInfo(options | EXCLUDE_DESKTOP, NULL_WINDOW) };
-    if array.is_null() {
-        return out;
-    }
-    let count = unsafe { CFArrayGetCount(array) };
-    for index in 0..count {
-        let value = unsafe { CFArrayGetValueAtIndex(array, index) };
-        if let Some(window) = read(value as CFDictionaryRef) {
-            out.push(window);
-        }
-    }
-    unsafe { CFRelease(array.cast()) };
-    out
+    let Some(list) = cg_window::copy_window_info(options | EXCLUDE_DESKTOP, NULL_WINDOW) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|value| read((*value).cast()))
+        .collect()
 }
 
 pub(crate) fn window_info(id: u64) -> Option<WindowInfo> {
-    lookup_window(id, None, false, true)
+    lookup_window(id, None)
 }
 
 pub(crate) fn owned_window(pid: u32, id: u64) -> Option<WindowInfo> {
-    lookup_window(id, Some(pid), false, true)
+    lookup_window(id, Some(pid))
 }
 
-/// Check ownership and visibility before reading a placement target's title.
-pub(crate) fn visible_window(pid: u32, id: u64, read_title: bool) -> Option<WindowInfo> {
-    lookup_window(id, Some(pid), true, read_title)
-}
-
-fn lookup_window(
-    id: u64,
-    owner: Option<u32>,
-    visible: bool,
-    read_title: bool,
-) -> Option<WindowInfo> {
+// IncludingWindow modifies an above/below query, not a lookup by ID. Ask
+// WindowServer for this exact number, including a potentially minimized window.
+fn lookup_window(id: u64, owner: Option<u32>) -> Option<WindowInfo> {
     let number = u32::try_from(id).ok()?;
-    let array = unsafe { CGWindowListCopyWindowInfo(INCLUDING_WINDOW | EXCLUDE_DESKTOP, number) };
-    if array.is_null() {
+    // Quartz stores CGWindowIDs directly in pointer-sized slots, not CFNumbers.
+    let ids = CFArray::from_copyable(&[number as usize]);
+    let list =
+        unsafe { cg_window::CGWindowListCreateDescriptionFromArray(ids.as_concrete_TypeRef()) };
+    if list.is_null() {
         return None;
     }
-    let mut out = None;
-    let count = unsafe { CFArrayGetCount(array) };
-    for index in 0..count {
-        let value = unsafe { CFArrayGetValueAtIndex(array, index) };
-        let dict = value as CFDictionaryRef;
-        if dict_i64(dict, "kCGWindowNumber") != Some(i64::from(number)) {
-            continue;
-        }
-        if owner.is_some_and(|pid| dict_i64(dict, "kCGWindowOwnerPID") != Some(i64::from(pid)))
-            || visible && dict_bool(dict, "kCGWindowIsOnscreen") != Some(true)
-        {
-            break;
-        }
-        out = window_from_dict(dict, read_title);
-        break;
-    }
-    unsafe { CFRelease(array.cast()) };
-    out
+    // SAFETY: the Create result is an owned array of window dictionaries.
+    let list = unsafe { CFArray::wrap_under_create_rule(list) };
+    find_window(&list, owner, Some(id), true)
+}
+
+/// Membership in the on-screen list proves visibility independently of z-order.
+/// Never substitute the current front window for an absent captured number.
+pub(crate) fn visible_window(pid: u32, id: u64, read_title: bool) -> Option<WindowInfo> {
+    let list = cg_window::copy_window_info(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, NULL_WINDOW)?;
+    find_window(&list, Some(pid), Some(id), read_title)
 }
 
 pub(crate) fn frontmost_window(pid: u32) -> Option<WindowInfo> {
-    windows().into_iter().find(|window| window.pid == pid)
+    let list = cg_window::copy_window_info(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, NULL_WINDOW)?;
+    find_window(&list, Some(pid), None, false)
+}
+
+fn find_window(
+    list: &CFArray,
+    owner: Option<u32>,
+    id: Option<u64>,
+    read_title: bool,
+) -> Option<WindowInfo> {
+    let id = id.map(i64::try_from).transpose().ok()?;
+    list.iter().find_map(|value| {
+        let dict = (*value).cast();
+        if owner.is_some_and(|pid| dict_i64(dict, "kCGWindowOwnerPID") != Some(i64::from(pid)))
+            || id.is_some_and(|id| dict_i64(dict, "kCGWindowNumber") != Some(id))
+        {
+            return None;
+        }
+        window_from_dict(dict, read_title)
+    })
 }
 
 pub(crate) fn screens() -> Vec<Screen> {
@@ -552,62 +598,227 @@ mod tests {
     use super::*;
 
     #[test]
-    fn browser_focus_waits_for_the_field_but_never_guesses_from_a_window() {
+    fn lazy_accessibility_waits_for_a_responder_without_guessing_from_a_container() {
         let mut reports = [None, Some("AXGroup"), Some("AXTextArea")].into_iter();
-        let mut requested = false;
-        let result = browser_focus(
-            || Ok(reports.next().unwrap().filter(|role| !web_container(role))),
-            || {
-                requested = true;
-                Ok(())
+        let result = settled_focus(
+            || match reports.next().unwrap() {
+                Some(role) => responder(role, role, |_| Ok(None)),
+                None => Ok(None),
             },
-            |_| Ok(()),
+            || Ok(Some(())),
+            |_, _| Ok(true),
         );
-        assert!(requested);
-        assert_eq!(result, Ok("AXTextArea"));
+        assert_eq!(result, Ok(Some("AXTextArea")));
 
-        for role in ["AXWindow", "AXWebArea", "AXGroup", "AXUnknown"] {
-            let result = browser_focus(
-                || Ok((!web_container(role)).then_some(role)),
-                || Ok(()),
-                |_| Err(()),
+        for role in [
+            "AXWindow",
+            "AXWebArea",
+            "AXGroup",
+            "AXUnknown",
+            "AXStaticText",
+        ] {
+            let result = settled_focus(
+                || responder(role, role, |_| Ok(None)),
+                || Ok(Some(())),
+                |_, _| Ok(false),
             );
-            assert!(
-                result.is_err(),
-                "{role} must not release speech as a command"
-            );
+            assert_eq!(result, Ok(None), "{role} is not a confirmed non-editor");
         }
         assert_eq!(
-            browser_focus(|| Ok(Some("AXButton")), || panic!(), |_: &()| panic!()),
-            Ok("AXButton")
+            settled_focus(|| Ok(Some("AXButton")), || panic!(), |_: &(), _| panic!()),
+            Ok(Some("AXButton"))
+        );
+        assert_eq!(
+            settled_focus(
+                || Err::<Option<()>, _>(()),
+                || panic!(),
+                |_: &(), _| panic!()
+            ),
+            Err(())
         );
     }
 
     #[test]
-    fn browser_text_descendants_resolve_only_to_the_focused_editor() {
+    fn text_descendants_resolve_only_to_the_focused_editor() {
         for role in ["AXStaticText", "AXGroup", "AXLink"] {
             assert_eq!(
-                browser_responder(role, "child", |_| Ok(Some("composer"))),
+                responder(role, "child", |_| Ok(Some("composer"))),
                 Ok(Some("composer"))
             );
         }
+        assert_eq!(responder("AXStaticText", "child", |_| Ok(None)), Ok(None));
+        assert_eq!(responder("AXGroup", "child", |_| Err(())), Err(()));
         assert_eq!(
-            browser_responder("AXStaticText", "child", |_| Ok(None)),
-            Ok(None)
-        );
-        assert_eq!(browser_responder("AXGroup", "child", |_| Err(())), Err(()));
-        assert_eq!(
-            browser_responder("AXButton", "send", |_| panic!()),
+            responder("AXButton", "send", |_| panic!()),
             Ok(Some("send"))
         );
     }
 
     #[test]
+    fn window_only_provider_can_publish_focus_after_several_frames() {
+        let mut focus = [false, false, false, true].into_iter();
+        let result = settled_focus(
+            || {
+                responder("AXWindow", 0, |window| {
+                    window_field(
+                        window,
+                        |_| Ok(vec![1]),
+                        |_| Ok(("AXTextArea", focus.next().unwrap())),
+                    )
+                })
+            },
+            || Ok(Some(())),
+            |_, _| Ok(true),
+        );
+        assert_eq!(result, Ok(Some(1)));
+    }
+
+    #[test]
+    fn a_late_ax_failure_cannot_be_retried_into_a_command() {
+        let mut reports = [Ok(None), Err(()), Ok(Some("AXButton"))].into_iter();
+        let result = settled_focus(|| reports.next().unwrap(), || Ok(Some(())), |_, _| Ok(true));
+        assert!(result.is_err());
+        assert_eq!(reports.next(), Some(Ok(Some("AXButton"))));
+    }
+
+    #[test]
+    fn window_focus_requires_one_explicitly_focused_control() {
+        // The content view has two drafts and a separate web view.
+        let run = |focused: &[u8]| {
+            window_field(
+                &0,
+                |node| match node {
+                    0 => Ok(vec![1, 2]),
+                    1 => Ok(vec![3, 4]),
+                    _ => panic!("must not search inside a field or web page"),
+                },
+                |node| {
+                    let role = match node {
+                        1 => "AXGroup",
+                        2 => "AXWebArea",
+                        3 => "AXTextField",
+                        _ => "AXTextArea",
+                    };
+                    Ok((role, focused.contains(node)))
+                },
+            )
+        };
+        assert_eq!(run(&[4]), Ok(Some(4)));
+        assert_eq!(run(&[3]), Ok(Some(3)));
+        assert_eq!(run(&[]), Ok(None));
+        assert_eq!(run(&[2]), Ok(None));
+        assert!(run(&[3, 4]).is_err());
+        assert!(run(&[2, 4]).is_err());
+        for (role, focused, expected) in [
+            ("AXTextArea", false, Ok(None)),
+            ("AXButton", true, Ok(Some(1))),
+            ("AXCustomEditor", true, Ok(None)),
+            ("AXLink", true, Ok(None)),
+            ("AXSecureTextField", true, Err(())),
+            ("AXTextArea", true, Ok(Some(1))),
+        ] {
+            assert_eq!(
+                window_field(&0, |_| Ok(vec![1]), |_| Ok((role, focused))),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_window_walks_never_return_a_partial_match() {
+        for blocked in [false, true] {
+            let result = window_field(
+                &0,
+                |node| match node {
+                    0 => Ok(vec![2, 1]), // pop the draft before the unreadable subtree
+                    _ if blocked => Err(()),
+                    _ => Ok(vec![2]), // a cycle in the accessibility tree
+                },
+                |node| match node {
+                    1 => Ok(("AXTextField", true)),
+                    _ => Ok(("AXGroup", false)),
+                },
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
     fn browser_handoff_cannot_pick_up_another_windows_editor() {
         let mut reports = [None, Some("AXTextArea")].into_iter();
-        let result = browser_focus(|| Ok(reports.next().unwrap()), || Ok(()), |_| Err(()));
+        let result = settled_focus(
+            || Ok(reports.next().unwrap()),
+            || Ok(Some(())),
+            |_, _| Err(()),
+        );
         assert!(result.is_err());
         assert_eq!(reports.next(), Some(Some("AXTextArea")));
+    }
+
+    #[test]
+    #[ignore = "requires an unlocked Mac with an allowed background window"]
+    fn live_background_window_is_addressable_without_activation() {
+        let front = frontmost_pid().unwrap();
+        let windows = crate::platform::workspace::window_snapshot(None, None);
+        let target = windows
+            .iter()
+            .find(|w| w.pid != front && !w.minimized)
+            .expect("leave a second app window on screen");
+        let (pid, id) = (target.pid, target.window_id);
+        let visible = visible_window(pid, id, false).unwrap();
+        let exact = owned_window(pid, id).unwrap();
+        assert_eq!((visible.pid, visible.id), (pid, id));
+        assert_eq!((exact.pid, exact.id), (pid, id));
+        assert!(visible_window(front, id, false).is_none());
+        assert_eq!(frontmost_pid(), Some(front));
+    }
+
+    #[test]
+    fn window_lookup_finds_the_exact_background_window_without_an_onscreen_flag() {
+        use core_foundation::dictionary::CFDictionary;
+        use core_foundation::number::CFNumber;
+
+        let bounds = CFDictionary::from_CFType_pairs(&[
+            (cf_string("X"), CFNumber::from(25)),
+            (cf_string("Y"), CFNumber::from(50)),
+            (cf_string("Width"), CFNumber::from(800)),
+            (cf_string("Height"), CFNumber::from(600)),
+        ]);
+        let window = |pid: i32, id: i32, layer: i32| {
+            CFDictionary::from_CFType_pairs(&[
+                (
+                    cf_string("kCGWindowOwnerPID"),
+                    CFNumber::from(pid).as_CFType(),
+                ),
+                (cf_string("kCGWindowNumber"), CFNumber::from(id).as_CFType()),
+                (
+                    cf_string("kCGWindowLayer"),
+                    CFNumber::from(layer).as_CFType(),
+                ),
+                (cf_string("kCGWindowBounds"), bounds.as_CFType()),
+                (
+                    cf_string("kCGWindowName"),
+                    cf_string("Same title").as_CFType(),
+                ),
+            ])
+        };
+        // The foreground, a floating panel and two coincident app windows.
+        let list = CFArray::from_CFTypes(&[
+            window(9, 80, 0),
+            window(7, 70, 1),
+            window(7, 71, 0),
+            window(7, 72, 0),
+        ])
+        .into_untyped();
+        let captured = find_window(&list, Some(7), None, false).unwrap();
+        assert_eq!(captured.id, 71);
+        assert!(captured.title.is_empty());
+        let behind = find_window(&list, Some(7), Some(72), true).unwrap();
+        assert_eq!((behind.pid, behind.id), (7, 72));
+        assert_eq!(behind.title, "Same title");
+        for id in [70, 73, 80, u64::MAX] {
+            assert!(find_window(&list, Some(7), Some(id), true).is_none());
+        }
     }
 
     #[test]
@@ -854,10 +1065,8 @@ fn ax_attribute(element: &Ax, attribute: &str) -> Result<Option<Cf>, ()> {
         unsafe { AXUIElementCopyAttributeValue(element.0, attr.as_concrete_TypeRef(), &mut value) };
     match err {
         0 if !value.is_null() => Ok(Some(Cf(value))),
-        // A missing optional attribute is fine. An app that cannot report
-        // focus is different from one reporting no focused element.
-        -25205 if attribute != "AXFocusedUIElement" => Ok(None),
-        -25212 => Ok(None),
+        // Unsupported or no value. Neither proves the absence of an editor.
+        -25205 | -25212 => Ok(None),
         _ => Err(()),
     }
 }
@@ -975,17 +1184,13 @@ pub(crate) fn ax_enabled(element: &Ax) -> Option<bool> {
     ax_copy(element, "AXEnabled")?.bool()
 }
 
-pub(crate) fn ax_focused(element: &Ax) -> Option<bool> {
-    ax_copy(element, "AXFocused")?.bool()
-}
-
 pub(crate) fn ax_editable_root(element: &Ax) -> Result<bool, ()> {
     Ok(ax_attribute(element, "AXEditableAncestor")?
         .is_some_and(|root| unsafe { core_foundation_sys::base::CFEqual(root.0, element.0) != 0 }))
 }
 
-pub(crate) fn ax_editable(element: &Ax) -> Result<Option<bool>, ()> {
-    ax_attribute(element, "AXEditable")?
+pub(crate) fn ax_bool_checked(element: &Ax, attribute: &str) -> Result<Option<bool>, ()> {
+    ax_attribute(element, attribute)?
         .map(|value| value.bool().ok_or(()))
         .transpose()
 }
@@ -1020,8 +1225,7 @@ pub(crate) fn ax_number(element: &Ax, attribute: &str) -> Option<i64> {
 }
 
 pub(crate) fn ax_focused_window(app: &Ax) -> Option<Ax> {
-    let value = ax_copy(app, "AXFocusedWindow")?;
-    Ax::from_owned(unsafe { core_foundation_sys::base::CFRetain(value.0) })
+    focus_reference(app, "AXFocusedWindow").ok().flatten()
 }
 
 pub(crate) fn ax_close_button(window: &Ax) -> Option<Ax> {
@@ -1070,14 +1274,29 @@ pub(crate) fn ax_windows(app: &Ax) -> Vec<Ax> {
 }
 
 pub(crate) fn ax_children(element: &Ax) -> Vec<Ax> {
-    let Some(array) = ax_copy(element, "AXChildren") else {
-        return Vec::new();
+    checked_children(element, 8192).unwrap_or_default()
+}
+
+fn checked_children(element: &Ax, limit: isize) -> Result<Vec<Ax>, ()> {
+    let Some(array) = ax_attribute(element, "AXChildren")? else {
+        return Ok(Vec::new());
     };
-    array
-        .array()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|ptr| Ax::from_owned(unsafe { core_foundation_sys::base::CFRetain(ptr) }))
+    if array.type_id() != unsafe { core_foundation_sys::array::CFArrayGetTypeID() } {
+        return Err(());
+    }
+    let children = array.0 as CFArrayRef;
+    let count = unsafe { CFArrayGetCount(children) };
+    if !(0..=limit).contains(&count) {
+        return Err(());
+    }
+    (0..count)
+        .map(|i| {
+            let ptr = unsafe { CFArrayGetValueAtIndex(children, i) };
+            if ptr.is_null() || unsafe { CFGetTypeID(ptr) != AXUIElementGetTypeID() } {
+                return Err(());
+            }
+            Ax::from_owned(unsafe { core_foundation_sys::base::CFRetain(ptr) }).ok_or(())
+        })
         .collect()
 }
 
@@ -1306,10 +1525,13 @@ pub(crate) fn ax_match_window<'a>(windows: &'a [Ax], info: &WindowInfo) -> Optio
     }
 }
 
-fn focused_element(app: &Ax) -> Result<Option<Ax>, ()> {
-    let Some(value) = ax_attribute(app, "AXFocusedUIElement")? else {
+fn focus_reference(app: &Ax, attribute: &str) -> Result<Option<Ax>, ()> {
+    let Some(value) = ax_attribute(app, attribute)? else {
         return Ok(None);
     };
+    if value.type_id() != unsafe { AXUIElementGetTypeID() } {
+        return Err(());
+    }
     Ax::from_owned(unsafe { core_foundation_sys::base::CFRetain(value.0) })
         .map(Some)
         .ok_or(())
@@ -1319,120 +1541,360 @@ pub(crate) fn chromium(app: &str) -> bool {
     matches!(app, "brave" | "chrome" | "msedge")
 }
 
-fn web_container(role: &str) -> bool {
+// Electron embeds Chromium under the host app's name. Use the runtime, not a
+// list of editor names, for both accessibility activation and paste delivery.
+pub(crate) fn chromium_editor(pid: u32, app: &str) -> bool {
+    chromium(app)
+        || executable_path(pid)
+            .and_then(|path| bundle_of_path(Path::new(&path)))
+            .is_some_and(|bundle| {
+                bundle
+                    .join("Contents/Frameworks/Electron Framework.framework")
+                    .is_dir()
+            })
+}
+
+pub(crate) fn editable_role(role: &str) -> bool {
     matches!(
         role,
-        "AXApplication" | "AXWindow" | "AXScrollArea" | "AXWebArea" | "AXGroup" | "AXUnknown"
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+    )
+}
+
+// Containers can conceal an editor. Only a concrete control with a known
+// non-text role can establish that ordinary speech is a command.
+pub(crate) fn non_editor_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXSwitch"
+            | "AXPopUpButton"
+            | "AXMenuButton"
+            | "AXMenuItem"
+            | "AXMenuBarItem"
+            | "AXSlider"
+            | "AXIncrementor"
+            | "AXDisclosureTriangle"
+            | "AXTab"
+            | "AXLink"
     )
 }
 
 // Chromium can put focus on a text fragment inside a rich editor. Only follow
 // its explicit editable relationship, never search the page for a text box.
-fn browser_responder<T>(
+fn responder<T>(
     role: &str,
     element: T,
-    editor: impl FnOnce(&T) -> Result<Option<T>, ()>,
+    resolve: impl FnOnce(&T) -> Result<Option<T>, ()>,
 ) -> Result<Option<T>, ()> {
+    if role == "AXWindow" {
+        return resolve(&element);
+    }
     if matches!(role, "AXStaticText" | "AXGroup" | "AXLink") {
-        if let Some(root) = editor(&element)? {
+        if let Some(root) = resolve(&element)? {
             return Ok(Some(root));
         }
-        if role != "AXLink" {
-            return Ok(None);
-        }
     }
-    Ok((!web_container(role)).then_some(element))
+    Ok((editable_role(role) || non_editor_role(role)).then_some(element))
 }
 
-fn browser_editor(element: &Ax, pid: u32) -> Result<Option<Ax>, ()> {
-    if ax_pid(element) != Some(pid) || !ax_unprotected(element) {
-        return Err(());
-    }
-    let Some(root) = ax_attribute(element, "AXEditableAncestor")? else {
+fn focused_ancestor(
+    element: &Ax,
+    pid: u32,
+    deadline: std::time::Instant,
+) -> Result<Option<Ax>, ()> {
+    let Some(root) = focus_reference(element, "AXEditableAncestor")? else {
         return Ok(None);
     };
-    if root.type_id() != unsafe { AXUIElementGetTypeID() } {
-        return Err(());
-    }
-    let root = Ax::from_owned(unsafe { core_foundation_sys::base::CFRetain(root.0) }).ok_or(())?;
+    focus_timeout(&root, deadline)?;
     if !root.same_element(element)
-        && (ax_pid(&root) != Some(pid) || !ax_unprotected(&root) || ax_focused(&root) != Some(true))
+        && (ax_pid(&root) != Some(pid)
+            || !ax_unprotected(&root)
+            || ax_bool_checked(&root, "AXFocused")? != Some(true))
     {
         return Err(());
     }
-    match ax_role(&root).as_deref() {
-        Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXGroup") => {
-            Ok(Some(root))
+    let role = ax_role(&root).ok_or(())?;
+    if editable_role(&role) || role == "AXGroup" {
+        Ok(Some(root))
+    } else {
+        Err(())
+    }
+}
+
+const FOCUS_SCAN_LIMIT: usize = 512;
+
+// Some native views publish AXFocused on the control but leave the application's
+// AXFocusedUIElement on its window. Never choose by position, label or count.
+fn window_field<T, R: AsRef<str>>(
+    window: &T,
+    children: impl Fn(&T) -> Result<Vec<T>, ()>,
+    mut inspect: impl FnMut(&T) -> Result<(R, bool), ()>,
+) -> Result<Option<T>, ()> {
+    let mut pending = children(window)?;
+    let mut remaining = FOCUS_SCAN_LIMIT;
+    let mut found = None;
+    while let Some(node) = pending.pop() {
+        if pending.len() >= remaining {
+            return Err(());
         }
+        remaining -= 1;
+        let (role, focused) = inspect(&node)?;
+        let role = role.as_ref();
+        if matches!(
+            role,
+            "AXGroup" | "AXSplitGroup" | "AXScrollArea" | "AXLayoutArea"
+        ) {
+            pending.extend(children(&node)?);
+        }
+        if !focused {
+            continue;
+        }
+        if role == "AXSecureTextField" || found.is_some() {
+            return Err(());
+        }
+        // Some(None) records a competing focus claim even when we cannot
+        // resolve it (e.g. a web view or a link inside a possible editor).
+        let concrete = editable_role(role) || (role != "AXLink" && non_editor_role(role));
+        found = Some(concrete.then_some(node));
+    }
+    Ok(found.flatten())
+}
+
+fn native_window_field(
+    app: &Ax,
+    window: &Ax,
+    pid: u32,
+    deadline: std::time::Instant,
+) -> Result<Option<Ax>, ()> {
+    let current = || {
+        frontmost_pid() == Some(pid)
+            && ax_focused_window(app).is_some_and(|active| active.same_element(window))
+    };
+    if frontmost_pid() != Some(pid) {
+        return Err(());
+    }
+    let mut fields = 0;
+    let field = window_field(
+        window,
+        |node| {
+            if !ax_unprotected(node) {
+                return Err(());
+            }
+            checked_children(node, FOCUS_SCAN_LIMIT as isize)
+        },
+        |node| {
+            if ax_pid(node) != Some(pid) {
+                return Err(());
+            }
+            focus_timeout(node, deadline)?;
+            let role = ax_role(node).ok_or(())?;
+            if editable_role(&role) || role == "AXSecureTextField" {
+                fields += 1;
+            }
+            let focused = ax_bool_checked(node, "AXFocused")? == Some(true);
+            if focused && !ax_unprotected(node) {
+                return Err(());
+            }
+            Ok((role, focused))
+        },
+    )?;
+    if std::env::var_os("HASTE_DEV_RUNNER").is_some() {
+        eprintln!(
+            "Haste: dictation pid={pid} window_fields={fields} focused={}",
+            field.is_some()
+        );
+    }
+    let Some(field) = field else {
+        return Ok(None);
+    };
+    // During activation the app may start reporting this exact field directly.
+    let responder = focus_reference(app, "AXFocusedUIElement")?.ok_or(())?;
+    if !(responder.same_element(window) || responder.same_element(&field))
+        || !focus_reference(&field, "AXWindow")?.is_some_and(|w| w.same_element(window))
+        || !ax_unprotected(&field)
+        || ax_bool_checked(&field, "AXFocused")? != Some(true)
+        || !current()
+    {
+        return Err(());
+    }
+    Ok(Some(field))
+}
+
+// AX's default IPC timeout can outlast the entire gesture. Limit individual
+// focus-probe handles, not the system-wide timeout or subsequent edits.
+fn focus_timeout(element: &Ax, deadline: std::time::Instant) -> Result<(), ()> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(());
+    }
+    match unsafe { AXUIElementSetMessagingTimeout(element.0, remaining.as_secs_f32()) } {
+        0 => Ok(()),
         _ => Err(()),
     }
 }
 
-// A browser can publish its window before its renderer publishes the responder.
-// Only retry that incomplete read, never a failed AX request or a changed window.
-fn browser_focus<T, W>(
+// A lazy accessibility tree can publish the window before its responder.
+// Re-read the tree, not just AXFocusedUIElement: a native app can keep
+// reporting AXWindow even after a child finally publishes AXFocused.
+fn settled_focus<T, W>(
     mut read: impl FnMut() -> Result<Option<T>, ()>,
-    request_tree: impl FnOnce() -> Result<W, ()>,
-    mut wait_in_window: impl FnMut(&W) -> Result<(), ()>,
-) -> Result<T, ()> {
+    request_tree: impl FnOnce() -> Result<Option<W>, ()>,
+    mut wait_in_window: impl FnMut(&W, u64) -> Result<bool, ()>,
+) -> Result<Option<T>, ()> {
     if let Some(element) = read()? {
-        return Ok(element);
+        return Ok(Some(element));
     }
-    let window = request_tree()?;
-    loop {
-        wait_in_window(&window)?;
+    let Some(window) = request_tree()? else {
+        return Ok(None);
+    };
+    // Catch the next frame quickly and back off for expensive window walks.
+    for delay_ms in [8, 16, 32, 48, 64, 64] {
+        if !wait_in_window(&window, delay_ms)? {
+            break;
+        }
         if let Some(element) = read()? {
-            return Ok(element);
+            return Ok(Some(element));
         }
     }
+    Ok(None)
 }
 
-/// A failed focus query must not route private speech to an agent.
-pub(crate) fn ax_focused_for_pid(pid: u32) -> Result<Option<Ax>, ()> {
+fn read_focus(pid: u32) -> Result<Option<Ax>, ()> {
     use std::time::{Duration, Instant};
 
     let app = ax_application(pid).ok_or(())?;
-    ax_attribute(&app, "AXRole")?;
-    if !chromium(&process_name_for_pid(pid).ok_or(())?) {
-        return focused_element(&app);
-    }
-
     let deadline = Instant::now() + Duration::from_millis(250);
-    browser_focus(
+    focus_timeout(&app, deadline)?;
+    let window = focus_reference(&app, "AXFocusedWindow")?;
+    if window.as_ref().is_some_and(|w| ax_pid(w) != Some(pid)) {
+        return Err(());
+    }
+    let mut first = true;
+    let result = settled_focus(
         || {
-            let Some(element) = focused_element(&app)? else {
+            let initial = std::mem::take(&mut first);
+            let Some(element) = focus_reference(&app, "AXFocusedUIElement")? else {
+                if initial && std::env::var_os("HASTE_DEV_RUNNER").is_some() {
+                    eprintln!("Haste: dictation pid={pid} focus=missing");
+                }
                 return Ok(None);
             };
-            let role = ax_role(&element).ok_or(())?;
-            if role == "AXGroup" && ax_editable(&element)? == Some(true) {
-                return Ok(Some(element));
+            if ax_pid(&element) != Some(pid) {
+                return Err(());
             }
-            browser_responder(&role, element, |element| browser_editor(element, pid))
+            focus_timeout(&element, deadline)?;
+            let role = ax_role(&element).ok_or(())?;
+            if role == "AXSecureTextField" || (role != "AXWindow" && !ax_unprotected(&element)) {
+                return Err(());
+            }
+            let result =
+                if role == "AXGroup" && ax_bool_checked(&element, "AXEditable")? == Some(true) {
+                    Some(element)
+                } else {
+                    responder(&role, element, |element| {
+                        if role != "AXWindow" {
+                            return focused_ancestor(element, pid, deadline);
+                        }
+                        if !window.as_ref().is_some_and(|w| w.same_element(element)) {
+                            return Err(());
+                        }
+                        native_window_field(&app, element, pid, deadline)
+                    })?
+                };
+            // The window walk already requires an exact AXWindow match.
+            // For a direct responder reject a contradictory window if exposed.
+            if role != "AXWindow" {
+                if let (Some(control), Some(active)) = (&result, &window) {
+                    if focus_reference(control, "AXWindow")?
+                        .is_some_and(|w| !w.same_element(active))
+                    {
+                        return Err(());
+                    }
+                }
+            }
+            if initial && result.is_none() && std::env::var_os("HASTE_DEV_RUNNER").is_some() {
+                eprintln!("Haste: dictation pid={pid} incomplete={role}");
+            }
+            Ok(result)
         },
         || {
-            let window = ax_focused_window(&app).ok_or(())?;
-            // Some Chromium builds only respond to the AXRole query above.
-            ax_set_bool(&app, "AXManualAccessibility", true);
-            Ok(window)
+            let Some(window) = window.as_ref() else {
+                return Ok(None);
+            };
+            focus_timeout(window, deadline)?;
+            if !ax_unprotected(window) {
+                return Err(());
+            }
+            if chromium_editor(pid, &process_name_for_pid(pid).ok_or(())?) {
+                ax_set_bool(&app, "AXManualAccessibility", true);
+            }
+            // Asking for the content view activates lazy native providers.
+            ax_attribute(window, "AXChildren")?;
+            Ok(Some(window))
         },
-        |window| {
-            std::thread::sleep(Duration::from_millis(20));
-            if Instant::now() >= deadline
-                || frontmost_pid() != Some(pid)
+        |window, delay_ms| {
+            let delay = Duration::from_millis(delay_ms);
+            if Instant::now() + delay >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(delay);
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            focus_timeout(&app, deadline)?;
+            if frontmost_pid() != Some(pid)
                 || !ax_focused_window(&app).is_some_and(|now| now.same_element(window))
             {
                 return Err(());
             }
-            Ok(())
+            Ok(true)
         },
-    )
-    .map(Some)
+    )?;
+    if let Some(element) = &result {
+        if frontmost_pid() != Some(pid) {
+            return Err(());
+        }
+        unsafe { AXUIElementSetMessagingTimeout(element.0, 0.0) };
+    }
+    Ok(result)
 }
 
-/// Focused window title for a process, without requiring Screen Recording.
-pub(crate) fn ax_focused_window_title(pid: u32) -> Option<String> {
-    let app = ax_application(pid)?;
+/// Only a concrete responder can prove that speech belongs outside an editor.
+pub(crate) fn ax_focused_for_pid(pid: u32) -> crate::error::Result<Ax> {
+    use crate::error::Error;
+    read_focus(pid)
+        .map_err(|_| {
+            Error::new(
+                "Couldn’t verify the focused control. For commands, use the Command shortcut.",
+            )
+        })?
+        .ok_or_else(|| {
+            let browser = process_name_for_pid(pid).is_some_and(|app| chromium(&app));
+            Error::new(if browser {
+                crate::context::NO_TEXT_BOX
+            } else {
+                crate::context::UNCERTAIN_EDITOR
+            })
+        })
+}
+
+/// Without Screen Recording, only borrow a title from the original window.
+/// Another document in the same process can acquire focus during capture.
+pub(crate) fn ax_focused_window_title(info: &WindowInfo) -> Option<String> {
+    if !accessibility_trusted() || frontmost_pid() != Some(info.pid) {
+        return None;
+    }
+    let app = ax_application(info.pid)?;
     let window = ax_focused_window(&app)?;
+    if ax_pid(&window) != Some(info.pid)
+        || !ax_window_by_info(&app, info)?.same_element(&window)
+        || frontmost_window(info.pid)?.id != info.id
+    {
+        return None;
+    }
     ax_title(&window)
 }
 

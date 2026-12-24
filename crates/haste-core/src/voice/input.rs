@@ -8,7 +8,6 @@ use cpal::{Device, DeviceDescription, DeviceId, DeviceType, Host, InterfaceType}
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Transport {
     Wired,
-    #[cfg(any(not(target_os = "macos"), test))]
     Unknown,
     Bluetooth,
 }
@@ -85,6 +84,85 @@ fn physical_transport(endpoint: &str) -> Transport {
     Transport::Unknown
 }
 
+#[cfg(target_os = "macos")]
+fn core_audio_transport(code: u32) -> Transport {
+    match &code.to_be_bytes() {
+        b"blue" | b"blea" => Transport::Bluetooth,
+        b"bltn" | b"pci " | b"usb " | b"1394" | b"thun" | b"hdmi" | b"dprt" => Transport::Wired,
+        // Virtual and aggregate devices may themselves be routed to a headset.
+        _ => Transport::Unknown,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn physical_transport(uid: &str) -> Transport {
+    use core_foundation::{base::TCFType, string::CFString};
+    use std::ptr;
+
+    #[repr(C)]
+    struct Address {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectGetPropertyData(
+            object: u32,
+            address: *const Address,
+            qualifier_size: u32,
+            qualifier: *const libc::c_void,
+            size: *mut u32,
+            data: *mut libc::c_void,
+        ) -> i32;
+    }
+
+    // CPAL exposes the CoreAudio UID but not the transport. Translate that
+    // exact UID, not the current default or a user-editable display name.
+    let uid = CFString::new(uid);
+    let reference = uid.as_concrete_TypeRef();
+    let read = |object, selector: &[u8; 4], qualify| {
+        let address = Address {
+            selector: u32::from_be_bytes(*selector),
+            scope: u32::from_be_bytes(*b"glob"),
+            element: 0,
+        };
+        let (len, qualifier) = if qualify {
+            (
+                size_of_val(&reference) as u32,
+                ptr::from_ref(&reference).cast(),
+            )
+        } else {
+            (0, ptr::null())
+        };
+        let mut value = 0u32;
+        let mut size = size_of_val(&value) as u32;
+        // SAFETY: both properties return one UInt32; the CFString and its
+        // reference stay alive for the entire UID translation call.
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                object,
+                &address,
+                len,
+                qualifier,
+                &mut size,
+                ptr::from_mut(&mut value).cast(),
+            )
+        };
+        if status == 0 && size == 4 {
+            value
+        } else {
+            0
+        }
+    };
+    let device = read(1, b"uidd", true);
+    if device == 0 {
+        return Transport::Unknown;
+    }
+    core_audio_transport(read(device, b"tran", false))
+}
+
 fn transport(id: &DeviceId, desc: &DeviceDescription) -> Transport {
     let interface = desc.interface_type();
     if interface == InterfaceType::Bluetooth
@@ -109,10 +187,7 @@ fn transport(id: &DeviceId, desc: &DeviceDescription) -> Transport {
     }
     #[cfg(target_os = "macos")]
     {
-        // CoreAudio does not expose transport to CPAL. Names are the available
-        // evidence; a non-Bluetooth name is treated as wired so built-in
-        // microphones remain selectable with Bluetooth avoidance on.
-        Transport::Wired
+        physical_transport(id.id())
     }
     #[cfg(not(target_os = "macos"))]
     match interface {
@@ -158,26 +233,26 @@ impl<T> Input<T> {
     }
 }
 
+fn describe(device: Device) -> Option<Input<Device>> {
+    let id = device.id().ok()?;
+    let desc = device.description().ok()?;
+    if desc.name().trim().is_empty() {
+        return None;
+    }
+    Some(Input {
+        name: desc.name().to_owned(),
+        transport: transport(&id, &desc),
+        kind: desc.device_type(),
+        id,
+        device,
+    })
+}
+
 fn inputs(host: &Host) -> Result<Vec<Input<Device>>> {
     let devices = host
         .input_devices()
         .map_err(|e| Error::new(format!("could not list microphones: {e}")))?;
-    Ok(devices
-        .filter_map(|device| {
-            let id = device.id().ok()?;
-            let desc = device.description().ok()?;
-            if desc.name().trim().is_empty() {
-                return None;
-            }
-            Some(Input {
-                name: desc.name().to_owned(),
-                transport: transport(&id, &desc),
-                kind: desc.device_type(),
-                id,
-                device,
-            })
-        })
-        .collect())
+    Ok(devices.filter_map(describe).collect())
 }
 
 pub(super) fn names() -> Vec<String> {
@@ -197,15 +272,27 @@ pub(super) fn open_target(
     avoid_bluetooth: bool,
 ) -> Result<(Device, String)> {
     let host = cpal::default_host();
-    let mut devices = inputs(&host)?;
-    // Resolve afresh for each hold or preview. Never pass CPAL's roaming
-    // default handle to the stream, even when avoidance is switched off.
+    // CPAL on macOS pins input to the AudioDeviceID returned at lookup time.
+    // Most holds need only that one device, not the supported stream formats
+    // of every attached input and output. Still resolve afresh on every hold.
     let default = if preferred.is_none() {
-        host.default_input_device()
-            .and_then(|device| device.id().ok())
+        #[cfg(target_os = "macos")]
+        match host.default_input_device().and_then(describe) {
+            Some(input) if !avoid_bluetooth || input.transport == Transport::Wired => {
+                return Ok((input.device, input.name));
+            }
+            input => input.map(|input| input.id),
+        }
+        // WASAPI's roaming default must never be used to build the stream.
+        #[cfg(not(target_os = "macos"))]
+        {
+            host.default_input_device()
+                .and_then(|device| device.id().ok())
+        }
     } else {
         None
     };
+    let mut devices = inputs(&host)?;
     let index = select(&devices, preferred, default.as_ref(), avoid_bluetooth)?;
     let input = devices.swap_remove(index);
     Ok((input.device, input.name))
@@ -314,6 +401,28 @@ mod tests {
         assert_eq!(bus(r"BTHLEDEVICE\7"), Transport::Bluetooth);
         assert_eq!(bus(r"SWD\MMDEVAPI\5"), Transport::Unknown);
         assert_eq!(bus(r"USB\VID_1234"), Transport::Wired);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn renamed_core_audio_routes_are_checked_by_transport_not_display_name() {
+        for code in [b"blue", b"blea", b"grup", b"virt", b"????"] {
+            let transport = core_audio_transport(u32::from_be_bytes(*code));
+            let devices = [
+                endpoint("1", "Office", transport),
+                endpoint(
+                    "2",
+                    "Desk",
+                    core_audio_transport(u32::from_be_bytes(*b"usb ")),
+                ),
+            ];
+            assert!(select(&devices, Some("Office"), None, true).is_err());
+            assert_eq!(
+                select(&devices, None, Some(&devices[0].id), true).unwrap(),
+                1
+            );
+            assert_eq!(select(&devices, Some("Office"), None, false).unwrap(), 0);
+        }
     }
 
     #[test]

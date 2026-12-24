@@ -6,7 +6,13 @@ pub(super) const STOP: (Color, Color, Color) =
     (CORAL_SOFT, CORAL, crate::palette::rgba8(248, 113, 113, 82));
 pub(super) const NECK: f32 = 14.0;
 pub(super) const RADIUS: f32 = 26.0;
-const MENU_WIDTH: f32 = 172.0;
+fn menu_width() -> f32 {
+    if *crate::DEV {
+        222.0
+    } else {
+        172.0
+    }
+}
 const MENU_PAD: f32 = 8.0;
 const MENU_ROW: f32 = 40.0;
 const INSET: f32 = 22.0;
@@ -26,7 +32,9 @@ impl PillOverlayState {
         self.tasks = tasks;
         if self.expanded {
             match self.panel {
-                Panel::Tasks if self.tasks.is_empty() && self.problem().is_none() => self.expand(false),
+                Panel::Tasks if self.tasks.is_empty() && self.problem().is_none() => {
+                    self.expand(false)
+                }
                 Panel::Menu if !self.idle_capsule() => self.expand(false),
                 _ => self.place(),
             }
@@ -104,11 +112,16 @@ impl PillOverlayState {
     // native window. Keep this choice steady throughout a drag.
     pub(super) fn above(&self) -> bool {
         let offset = self.dragging.as_ref().map_or(self.drag_offset, |d| d.start);
-        self.work_area.is_none_or(|area| offset.1 >= (PILL_SURFACE.1 - area.height) * 0.5)
+        self.work_area
+            .is_none_or(|area| offset.1 >= (PILL_SURFACE.1 - area.height) * 0.5)
     }
 
     pub(super) fn direction(&self) -> f32 {
-        if self.above() { -1.0 } else { 1.0 }
+        if self.above() {
+            -1.0
+        } else {
+            1.0
+        }
     }
 
     fn anchor_span(&self) -> f32 {
@@ -116,15 +129,27 @@ impl PillOverlayState {
     }
 
     fn panel_top(&self) -> f32 {
-        if self.above() { RADIUS } else { self.anchor_span() }
+        if self.above() {
+            RADIUS
+        } else {
+            self.anchor_span()
+        }
     }
 
     pub(super) fn rise(&self, height: f32) -> f32 {
-        if self.above() { (height - PILL_SURFACE.1).max(0.0) } else { 0.0 }
+        if self.above() {
+            (height - PILL_SURFACE.1).max(0.0)
+        } else {
+            0.0
+        }
     }
 
     pub(super) fn panel_width(&self) -> f32 {
-        if self.panel == Panel::Menu { MENU_WIDTH } else { MAX_WIDTH }
+        if self.panel == Panel::Menu {
+            menu_width()
+        } else {
+            MAX_WIDTH
+        }
     }
 
     pub(super) fn panel_height(&self) -> f32 {
@@ -306,7 +331,11 @@ pub(super) fn toggle(s: &PillOverlayState) -> El {
     .px(6.0)
     .gap(4.0)
     .child(glyph(Glyph::Tasks, tint))
-    .child(text(tasks.len().to_string().as_str()).font(LABEL).color(tint))
+    .child(
+        text(tasks.len().to_string().as_str())
+            .font(LABEL)
+            .color(tint),
+    )
 }
 
 fn text_control(
@@ -446,18 +475,33 @@ fn menu_row(
 }
 
 fn menu_contents(panel: El) -> El {
+    let settings = if *crate::DEV {
+        "Haste Dev Settings"
+    } else {
+        "Settings"
+    };
     panel
         .key("pill-menu")
         .padding(MENU_PAD)
-        .child(menu_row("menu-settings", "Settings", Glyph::Settings, |s, _| {
-            s.expand(false);
-            (s.callbacks.on_open_settings)();
-        }))
-        .child(menu_row("menu-auto-hide", "Auto-hide", Glyph::EyeOff, |s, _| {
-            s.expand(false);
-            s.set_pinned(false);
-            (s.callbacks.on_pin_changed)(false);
-        }))
+        .child(menu_row(
+            "menu-settings",
+            settings,
+            Glyph::Settings,
+            |s, _| {
+                s.expand(false);
+                (s.callbacks.on_open_settings)();
+            },
+        ))
+        .child(menu_row(
+            "menu-auto-hide",
+            "Auto-hide",
+            Glyph::EyeOff,
+            |s, _| {
+                s.expand(false);
+                s.set_pinned(false);
+                (s.callbacks.on_pin_changed)(false);
+            },
+        ))
 }
 
 pub(super) fn panel(s: &PillOverlayState, reduced: bool) -> El {
@@ -651,7 +695,9 @@ mod tests {
         ] {
             let (send, requests) = std::sync::mpsc::channel();
             let callbacks = PillCallbacks {
-                on_request_permission: Some(Arc::new(move |key| send.send(key.to_owned()).unwrap())),
+                on_request_permission: Some(Arc::new(move |key| {
+                    send.send(key.to_owned()).unwrap()
+                })),
                 ..Default::default()
             };
             let mut s = PillOverlayState::new(false, callbacks);
@@ -666,6 +712,36 @@ mod tests {
             assert!(!rt.state.is_visible());
             assert!(requests.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn command_button_works_without_shortcuts_or_a_pinned_pill() {
+        let (send, commands) = std::sync::mpsc::channel();
+        let mut state = PillOverlayState::new(
+            false,
+            PillCallbacks {
+                on_command: Arc::new(move |cmd| send.send(cmd).unwrap()),
+                ..Default::default()
+            },
+        );
+        state.set_permission(Some(Permission::Accessibility));
+        let mut rt = runtime(state);
+        rt.click("pill-command");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::StartListening { command: true })
+        ));
+        rt.state.set_pill_state(PillState::Listening {
+            locked: true,
+            command: true,
+            partial: String::new(),
+        });
+        rt.frame(0.02);
+        rt.click("pill-drag-box");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::StopListening)
+        ));
     }
 
     #[test]
@@ -698,23 +774,30 @@ mod tests {
 
     #[test]
     fn permission_repair_is_inert_in_preview_and_during_new_speech() {
-        let mut preview = PillOverlayState::new(false, PillCallbacks {
-            preview: true,
-            ..Default::default()
-        });
+        let mut preview = PillOverlayState::new(
+            false,
+            PillCallbacks {
+                preview: true,
+                ..Default::default()
+            },
+        );
         preview.set_permission(Some(Permission::Accessibility));
         assert!(!preview.is_visible());
 
-        let mut s = PillOverlayState::new(true, PillCallbacks {
-            on_request_permission: Some(Arc::new(|_| panic!("stale press requested access"))),
-            ..Default::default()
-        });
+        let mut s = PillOverlayState::new(
+            true,
+            PillCallbacks {
+                on_request_permission: Some(Arc::new(|_| panic!("stale press requested access"))),
+                ..Default::default()
+            },
+        );
         s.set_permission(Some(Permission::Accessibility));
         let mut rt = runtime(s);
         let (x, y) = rt.find("pill-permission").unwrap();
         rt.pointer_down(x, y);
         rt.state.set_pill_state(PillState::Listening {
             locked: false,
+            command: false,
             partial: String::new(),
         });
         rt.pointer_up(x, y);
@@ -727,6 +810,7 @@ mod tests {
         let mut s = PillOverlayState::new(false, PillCallbacks::default());
         s.set_pill_state(PillState::Listening {
             locked: false,
+            command: false,
             partial: String::new(),
         });
         s.sync_visibility();
@@ -760,6 +844,59 @@ mod tests {
     }
 
     #[test]
+    fn first_words_expand_the_same_pill_and_command_removes_them() {
+        for pinned in [false, true] {
+            let mut s = PillOverlayState::new(pinned, PillCallbacks::default());
+            let listen = |command, words: &str| PillState::Listening {
+                locked: false,
+                command,
+                partial: words.into(),
+            };
+            s.set_pill_state(listen(false, ""));
+            s.sync_visibility();
+            let mut rt = runtime(s);
+            rt.poll = Some(PillOverlayState::poll);
+            rt.frame(0.0);
+            assert_eq!(rt.state.drawn.get()[2], MATRIX_SIZE.0);
+            assert!(rt.find("live-words-clip").is_none());
+            rt.update(|s, _| s.set_pill_state(listen(false, "Review these changes")));
+            rt.frame(0.0);
+            rt.frame(0.06);
+            let growing = rt.state.drawn.get()[2];
+            rt.frame(0.4);
+            let width = rt.state.drawn.get()[2];
+            assert!(
+                MATRIX_SIZE.0 < growing && growing < width,
+                "{pinned}: {growing} → {width}"
+            );
+            assert!(rt.find("live-words-clip").is_some());
+            assert!(rt.find("voice-matrix").is_some());
+            assert_eq!(rt.state.uniforms(PILL_SURFACE, 1.0).bands[VOICE_BANDS], 0.0);
+            rt.update(|s, _| s.set_pill_state(listen(true, "Review these changes")));
+            rt.frame(0.0);
+            assert!(rt.find("live-words-clip").is_none());
+            rt.frame(0.4);
+            assert_eq!(rt.state.drawn.get()[2], MATRIX_SIZE.0);
+            assert_eq!(rt.state.uniforms(PILL_SURFACE, 1.0).bands[VOICE_BANDS], 1.0);
+        }
+    }
+
+    #[test]
+    fn transcript_only_does_not_replace_the_command_matrix() {
+        let mut s = PillOverlayState::new(false, PillCallbacks::default());
+        s.listening = ListeningStyle::Transcript;
+        s.set_pill_state(PillState::Listening {
+            locked: true,
+            command: true,
+            partial: "Open Spotify".into(),
+        });
+        let rt = runtime(s);
+        assert!(rt.find("voice-matrix").is_some());
+        assert!(rt.find("live-words-clip").is_none());
+        assert_eq!(rt.state.drawn.get()[2], MATRIX_SIZE.0);
+    }
+
+    #[test]
     fn long_partials_never_crowd_out_the_hare_or_lock_or_resize_matrix_only() {
         use ListeningStyle::{Both, Matrix, Transcript};
         for (style, holographic, words) in [
@@ -773,6 +910,7 @@ mod tests {
             s.holographic = holographic;
             s.set_pill_state(PillState::Listening {
                 locked: true,
+                command: false,
                 partial: "Still speaking ".repeat(30),
             });
             let rt = runtime(s);
@@ -795,12 +933,15 @@ mod tests {
         let mut s = PillOverlayState::new(false, PillCallbacks::default());
         let start = Instant::now();
         let mut artifacts = haste_core::storage::DevArtifacts::default();
-        artifacts.report.attempts.push(haste_core::storage::events::Attempt {
-            action: "launch_app".into(),
-            completed: 1,
-            requested: 1,
-            ..Default::default()
-        });
+        artifacts
+            .report
+            .attempts
+            .push(haste_core::storage::events::Attempt {
+                action: "launch_app".into(),
+                completed: 1,
+                requested: 1,
+                ..Default::default()
+            });
         s.set_pill_state(PillState::Done {
             summary: "Opened Spotify".into(),
             artifacts,
@@ -816,6 +957,7 @@ mod tests {
         s.sync_visibility();
         s.set_pill_state(PillState::Listening {
             locked: false,
+            command: false,
             partial: "hello".into(),
         });
         s.set_pill_state(PillState::Idle);
@@ -844,6 +986,7 @@ mod tests {
         s.set_pill_state(crate::preview::example_reply());
         s.set_pill_state(PillState::Listening {
             locked: false,
+            command: false,
             partial: String::new(),
         });
         assert!(!s.expire(Instant::now() + Duration::from_secs(60)));
@@ -961,10 +1104,17 @@ mod tests {
         for (offset, above) in [(0.0, true), (-610.0, false)] {
             let mut s = PillOverlayState::new(true, PillCallbacks::default());
             s.work_area = Some(WorkArea {
-                left: 0.0, top: 0.0, width: 1080.0, height: 720.0, inset: 6.0, dock: None,
+                left: 0.0,
+                top: 0.0,
+                width: 1080.0,
+                height: 720.0,
+                inset: 6.0,
+                dock: None,
                 #[cfg(target_os = "macos")]
                 screen_height: 720.0,
-                contain_host: false, origin: (0, 0), scale: 1.0,
+                contain_host: false,
+                origin: (0, 0),
+                scale: 1.0,
             });
             s.drag_offset.1 = offset;
             let mut rt = runtime(s);
@@ -982,12 +1132,16 @@ mod tests {
             s.settle_geometry();
             let [_, y, _, h] = s.drawn.get();
             let top = s.panel_top();
-            assert!(if above { top + s.panel_height() < y } else { top > y + h });
+            assert!(if above {
+                top + s.panel_height() < y
+            } else {
+                top > y + h
+            });
             let mid = PILL_SURFACE.0 * 0.5;
             for row in [0.5, 1.5] {
                 let y = top + MENU_PAD + MENU_ROW * row;
                 assert!(s.contains_pointer((mid, y)));
-                assert!(!s.contains_pointer((mid + MENU_WIDTH * 0.5 + 1.0, y)));
+                assert!(!s.contains_pointer((mid + menu_width() * 0.5 + 1.0, y)));
             }
             assert!(!s.dismiss_from(Some((mid, y + h * 0.5))));
             assert!(s.dismiss_from(Some((0.0, 0.0))) && !s.expanded);
@@ -1025,6 +1179,7 @@ mod tests {
         rt.state.expand(true);
         rt.state.set_pill_state(PillState::Listening {
             locked: false,
+            command: false,
             partial: String::new(),
         });
         assert!(!rt.state.expanded && rt.state.problem().is_none());
@@ -1043,6 +1198,7 @@ mod tests {
         );
         state.set_pill_state(PillState::Listening {
             locked: true,
+            command: false,
             partial: "Still speaking ".repeat(30),
         });
         let mut pending = task(13, false);
@@ -1118,10 +1274,17 @@ mod tests {
         for (y, direction) in [(0.0, -1.0), (-610.0, 1.0)] {
             let mut s = PillOverlayState::new(true, PillCallbacks::default());
             s.work_area = Some(WorkArea {
-                left: 0.0, top: 0.0, width: 1080.0, height: 720.0, inset: 6.0, dock: None,
+                left: 0.0,
+                top: 0.0,
+                width: 1080.0,
+                height: 720.0,
+                inset: 6.0,
+                dock: None,
                 #[cfg(target_os = "macos")]
                 screen_height: 720.0,
-                contain_host: false, origin: (0, 0), scale: 1.25,
+                contain_host: false,
+                origin: (0, 0),
+                scale: 1.25,
             });
             s.drag_offset.1 = y;
             s.sync_visibility();

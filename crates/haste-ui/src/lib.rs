@@ -4,6 +4,21 @@
 //! - Tray controls and desktop Home, Settings and first-run setup
 //! - Headless GPU PNG renderer (`headless::render_all_snapshots`)
 
+// The dev runner and the installed app can use the same binary.
+static DEV: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("HASTE_INSTANCE").is_some());
+
+// Keep labels static even in views that redraw every frame.
+macro_rules! app_label {
+    ($prefix:literal $(, $suffix:expr)*) => {
+        if *crate::DEV {
+            concat!($prefix, "Haste Dev" $(, $suffix)*)
+        } else {
+            concat!($prefix, "Haste" $(, $suffix)*)
+        }
+    };
+}
+
 pub mod cursor;
 mod dev_display;
 pub mod headless;
@@ -57,6 +72,7 @@ pub struct RuneOverlay {
 impl Overlay for RuneOverlay {
     fn set(&self, state: PillState) {
         let activity = match &state {
+            PillState::Listening { command: true, .. } => "Recording a command",
             PillState::Listening { locked: true, .. } => "Recording hands-free",
             PillState::Listening { .. } => "Recording",
             PillState::Thinking => "Thinking…",
@@ -170,7 +186,8 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
     };
     let dispatch = actions.dispatch.clone();
 
-    let mut spec = AppSpec::<SettingsState>::without_init("Haste", WINDOW_SIZE, settings::view);
+    let mut spec =
+        AppSpec::<SettingsState>::without_init(app_label!(""), WINDOW_SIZE, settings::view);
     spec.min_size = Some(WINDOW_MIN_SIZE);
     spec.fonts = pill::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
@@ -178,10 +195,17 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
 
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
-    // Bare macOS dev runs have no bundle Info.plist, so give the Dock and
-    // app switcher the same Haste icon the packaged bundle carries.
+    // Set the running companion's Dock icon independently of the stable
+    // launcher. Older signed launchers keep their original resources.
     #[cfg(target_os = "macos")]
-    let _ = rune::set_app_icon(include_bytes!("../../../assets/app-icon/icon.icns").as_slice());
+    {
+        let icon: &[u8] = if *DEV {
+            include_bytes!("../../../assets/app-icon/dev.icns")
+        } else {
+            include_bytes!("../../../assets/app-icon/icon.icns")
+        };
+        let _ = rune::set_app_icon(icon);
+    }
     let config = initial_settings.clone();
     let mut app = App::new_with(spec, move || {
         let mut state = SettingsState::new(initial_settings, Vec::new(), actions);
@@ -351,10 +375,13 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
                     tokio::spawn(async move {
                         while let Some(command) = session_cmd_rx.recv().await {
                             overlay.set(match command {
-                                SessionCommand::StartListening => PillState::Listening {
-                                    locked: true,
-                                    partial: String::new(),
-                                },
+                                SessionCommand::StartListening { command } => {
+                                    PillState::Listening {
+                                        locked: true,
+                                        command,
+                                        partial: String::new(),
+                                    }
+                                }
                                 SessionCommand::StopListening => PillState::Idle,
                                 SessionCommand::Example(phrase) => PillState::Reply {
                                     text: format!("Preview: {phrase}"),
@@ -499,18 +526,29 @@ impl Desktop {
         let mut current = self.settings.write().unwrap();
         let rebind = !self.preview
             && (current.talk_hotkey != next.talk_hotkey
+                || current.command_hotkey != next.command_hotkey
                 || current.kill_hotkey != next.kill_hotkey
                 || current.paste_hotkey != next.paste_hotkey);
         let login = !self.preview
             && std::env::var_os("HASTE_INSTANCE").is_none()
             && current.launch_at_startup != next.launch_at_startup;
-        if rebind {
+        let rebound = if rebind {
             let mut slot = self.hotkeys.lock().unwrap();
-            slot.as_mut()
-                .ok_or("Global shortcuts are unavailable")?
-                .rebind_configured(&next)
-                .map_err(error_text)?;
-        }
+            if let Some(listener) = slot.as_mut() {
+                listener.rebind_configured(&next).map_err(error_text)?;
+                true
+            } else {
+                #[cfg(not(target_os = "macos"))]
+                return Err("Global shortcuts are unavailable".into());
+                #[cfg(target_os = "macos")]
+                {
+                    haste_core::hotkey::validate_configured(&next).map_err(error_text)?;
+                    false
+                }
+            }
+        } else {
+            false
+        };
         let result = (|| {
             if login {
                 startup::set_enabled(next.launch_at_startup)?;
@@ -521,14 +559,14 @@ impl Desktop {
             if login {
                 let _ = startup::set_enabled(current.launch_at_startup);
             }
-            if rebind {
+            if rebound {
                 if let Some(h) = self.hotkeys.lock().unwrap().as_mut() {
                     let _ = h.rebind_configured(&current);
                 }
             }
             return Err(e);
         }
-        if rebind {
+        if rebound {
             self.app.update(|s, _| s.hotkey_error = None);
         }
         if current.microphone != next.microphone || current.avoid_bluetooth != next.avoid_bluetooth
@@ -723,9 +761,11 @@ impl Desktop {
                             haste_core::integrations::browser::status(&browser).await
                         }
                         #[cfg(windows)]
-                        BrowserAction::Connect => haste_core::integrations::browser::connect(&browser)
-                            .await
-                            .map(|_| haste_core::integrations::browser::Status::Debugging),
+                        BrowserAction::Connect => {
+                            haste_core::integrations::browser::connect(&browser)
+                                .await
+                                .map(|_| haste_core::integrations::browser::Status::Debugging)
+                        }
                         BrowserAction::Pair(id) => {
                             let target = browser.clone();
                             tokio::task::spawn_blocking(move || {

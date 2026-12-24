@@ -52,6 +52,36 @@ fn logged_transcripts_keep_the_window_slot_separate_from_the_layout() {
 }
 
 #[test]
+fn full_screen_fills_the_requested_windows_work_area() {
+    for text in [
+        "Move Compi full screen",
+        "Move Compi to full-screen.",
+        "Put the Compi window in fullscreen",
+        "Make Compi full screen",
+        "Full screen Compi",
+    ] {
+        assert_eq!(command(text), command("Maximize Compi"), "{text}");
+    }
+    for text in [
+        "Full screen",
+        "Go fullscreen",
+        "Make this window full screen",
+    ] {
+        assert_eq!(command(text), command("Maximize this window"), "{text}");
+    }
+    assert_eq!(
+        command("Move Compi full screen on display two"),
+        command("Maximize Compi on display two")
+    );
+    for text in [
+        "Move Compi left or full screen",
+        "Move Compi full screen left",
+    ] {
+        assert!(Plan::parse(text).is_err(), "{text}");
+    }
+}
+
+#[test]
 fn complex_observations_go_to_the_planner_without_running_a_prefix() {
     assert!(
         Plan::parse("Open GitHub in Chrome and check the console for errors")

@@ -127,12 +127,22 @@ pub(crate) fn capture_allowed(excluded: &[String]) -> Result<WindowContext> {
     if press.is_none() || command_press()? != press {
         return Ok(WindowContext::unknown());
     }
-    Ok(authorized.context())
+    let context = authorized.context();
+    #[cfg(target_os = "macos")]
+    let context = WindowContext {
+        pointer_display: crate::platform::macos::pointer_cg_point()
+            .and_then(crate::platform::workspace::pointer_display),
+        ..context
+    };
+    Ok(context)
 }
 
 pub(crate) const HANDOFF: std::time::Duration = std::time::Duration::from_millis(100);
 /// The browser reported a page or window, not the control with the caret.
-pub(crate) const NO_TEXT_BOX: &str = "No text box found.";
+pub(crate) const NO_TEXT_BOX: &str =
+    "No text box found. Click in a field or use the Command shortcut.";
+pub(crate) const UNCERTAIN_EDITOR: &str =
+    "Couldn’t confirm the text field. Click in the field or use the Command shortcut.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Surface {
@@ -307,21 +317,22 @@ impl Press {
         if self.window_id == 0 {
             return WindowContext::unknown();
         }
-        let window = crate::platform::macos::window_info(self.window_id);
-        let title = window
-            .as_ref()
-            .map(|w| w.title.clone())
-            .filter(|t| !t.is_empty())
-            .or_else(|| crate::platform::macos::ax_focused_window_title(self.pid))
-            .unwrap_or_else(|| "(untitled)".into());
-        let display = crate::platform::workspace::display_for(self.window_id, false);
-        let pointer_display = crate::platform::workspace::pointer_display();
+        let Some(window) = crate::platform::macos::owned_window(self.pid, self.window_id) else {
+            return WindowContext::unknown();
+        };
+        let display = crate::platform::workspace::display_for(&window);
+        let title = if window.title.is_empty() {
+            crate::platform::macos::ax_focused_window_title(&window)
+                .unwrap_or_else(|| "(untitled)".into())
+        } else {
+            window.title
+        };
         WindowContext {
             title,
             pid: self.pid,
             window_id: self.window_id,
             display,
-            pointer_display,
+            pointer_display: None,
             process_name,
             captured_at_unix_ms: now_unix_ms(),
         }

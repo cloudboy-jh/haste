@@ -19,6 +19,7 @@ pub enum PillState {
     Idle,
     Listening {
         locked: bool,
+        command: bool,
         partial: String,
     },
     Thinking,
@@ -59,11 +60,12 @@ impl PillState {
     pub fn line(&self) -> String {
         match self {
             PillState::Idle => "idle".to_string(),
-            PillState::Listening { locked, partial } => {
-                let tag = if *locked {
-                    "listening (locked)"
-                } else {
-                    "listening"
+            PillState::Listening { locked, command, partial } => {
+                let tag = match (*command, *locked) {
+                    (true, true) => "command (locked)",
+                    (true, false) => "command",
+                    (false, true) => "listening (locked)",
+                    (false, false) => "listening",
                 };
                 if partial.trim().is_empty() {
                     tag.to_string()

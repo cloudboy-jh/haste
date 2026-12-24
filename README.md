@@ -33,6 +33,8 @@ cargo dev --settings   # Start with Settings open
 cargo dev --stop       # Stop this checkout’s dev instance
 ```
 
+In Haste Dev, hold **Option+Command** on Mac or **Ctrl+Shift+Space** on Windows to give a command while editing. The [wake word is optional](docs/getting-started.md#voice-and-the-pill).
+
 Contributor commands, layout, and verify steps: **[AGENTS.md](AGENTS.md)**.
 
 ## Documentation

@@ -5,6 +5,8 @@ pub(crate) use desktop::application_name;
 pub(crate) use desktop::Plan;
 mod grammar;
 mod intent;
+mod questions;
+pub(crate) use questions::{local_answer, local_question};
 pub(crate) mod local;
 pub use grammar::split_commands;
 mod commands;
@@ -58,7 +60,7 @@ pub(crate) fn understand(text: &str, isolated: Option<&str>) -> Result<Option<Pl
 
 /// The whole request is something Haste can run without a planner.
 pub(crate) fn known(text: &str) -> bool {
-    matches!(understand(text, None), Ok(Some(_)))
+    local_question(text) || matches!(understand(text, None), Ok(Some(_)))
 }
 
 impl Direct {

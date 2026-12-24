@@ -591,6 +591,41 @@ mod tests {
     }
 
     #[test]
+    fn named_placement_never_borrows_the_captured_window_or_retargets_this_window() {
+        let windows = [
+            Window {
+                pid: 21,
+                process_name: "Obsidian".into(),
+                ..window(30, 0)
+            },
+            Window {
+                process_name: "compi".into(),
+                ..window(31, 1)
+            },
+        ];
+        let mut context = WindowContext {
+            pid: 21,
+            window_id: 30,
+            process_name: "Obsidian".into(),
+            ..WindowContext::unknown()
+        };
+        let pick = |target, context: &WindowContext| {
+            select_window(&target, context, &windows, &[], None, true)
+                .map(|(w, _)| (w.pid, w.window_id))
+        };
+        let named = || WindowTarget::Named("Compi".into());
+        assert_eq!(pick(named(), &context).unwrap(), (11, 31));
+        assert_eq!(pick(WindowTarget::Captured, &context).unwrap(), (21, 30));
+        context.window_id = 32;
+        assert_eq!(pick(named(), &context).unwrap(), (11, 31));
+        let error = pick(WindowTarget::Captured, &context).unwrap_err();
+        assert_eq!(crate::control::code(&error.message), "stale");
+        context.pid = std::process::id();
+        context.process_name = "Haste Dev".into();
+        assert_eq!(pick(named(), &context).unwrap(), (11, 31));
+    }
+
+    #[test]
     fn named_placement_uses_the_matched_window_not_the_foreground_display() {
         let context = WindowContext {
             display: Some(1),
