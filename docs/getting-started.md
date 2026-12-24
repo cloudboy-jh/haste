@@ -14,21 +14,27 @@ Try “Haste, what can you do?” for examples.
 
 ## Voice and the pill
 
-Hold **Left Alt** (**Left Option** on Mac) and speak. Release to finish. **Ctrl+Alt+K** cancels on desktop. You can also click the pill to start or stop listening. Click the chevron or right-click for its menu.
+Hold **Left Alt** (**Left Option** on Mac) and speak. Release to finish. Double-tap for hands-free recording and press again to finish. **Ctrl+Alt+K** cancels on desktop. You can also click the pill to start or stop listening. Click the chevron or right-click for its menu.
 
-![Say “Open one new tab in Brave” in a field to type it. Start with “Haste” to open a background tab with the Haste Tabs extension.](../assets/haste-smart-mode.svg)
+**Haste Dev** adds a Command shortcut and live dictation. Press **Escape** to discard a recording without stopping running tasks. On Mac, you can click **Command** on the pill if Accessibility is off. Screen Recording is optional under **Privacy**.
+
+![Say “Open one new tab in Brave” in a field to type it. Use the Command shortcut in Haste Dev to open a background tab with the Haste Tabs extension.](../assets/haste-smart-mode.svg)
 
 ### Same words, different results
 
 - **In a text field**, just speak. “Open Spotify” and “What time is it?” appear as text, even in a Grok or Compi draft. Haste never submits the draft or sends your dictation to the agent.
 - **Outside a text field**, give a command or ask a question normally. “Open Spotify” launches it or brings its window forward, even if minimized.
-- **Anywhere**, say **“Haste, open Spotify”** to run the command. To type those words, say “Dictate Haste, open Spotify”. Otherwise, “Dictate” is optional.
+- **Anywhere in Haste Dev**, hold **Option+Command** on Mac or **Ctrl+Shift+Space** on Windows and say “Open Spotify”. On Mac you can add Command while holding Option, even mid-sentence. The hare turns purple and silver, the words disappear, and the recording keeps everything you said. Release either key to finish.
 
-If Haste mishears its name, as in “Paste, list applications”, it still runs commands it knows.
+In Haste Dev, once Haste confirms a writable field, the pill shows your latest words beside the hare and voice matrix. Only the final text goes into the draft. To hide words, choose **Appearance → While dictating → Voice matrix**.
+
+The published 0.2.1 desktop app uses “Haste” for commands in a field. In Haste Dev, change shortcuts or enable **Wake word** in **General → Shortcuts**. It’s off by default, so “Haste, open Spotify” is text in a draft. With it on, start with “Haste” for a command or “Dictate” to type the rest literally.
 
 If Brave or Chrome on Mac doesn't report a text box, Haste runs a command it knows. Otherwise it saves your words in **History → Dictation** and never sends them to the agent.
 
 Ask “What's running?”, “How many displays?” or, on Mac, “What's playing?” for an answer without an AI provider.
+
+Haste Dev also answers “What time is it?” and “What’s today’s date?” locally. Say “Move Compi full screen” or “Maximize Compi” to fill the available desktop without changing Spaces. Say “Restore Compi” to return to its previous size and position.
 
 ### Media and volume
 

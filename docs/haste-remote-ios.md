@@ -22,7 +22,7 @@ The Brave tab shortcut appears when [Haste Tabs](browser-setup.md#pair-a-browser
 
 - **App control** lets you open, show and minimize apps.
 - **Profile** shares your Mac’s activity totals, most-used apps and personal vocabulary when you open **Settings → Profile** on iPhone or **Profile** in the unfolded Duo sidebar. It’s off by default.
-- **Dictation** makes speech work just like on desktop. Click in a Mac field before recording and speak to type, or start with “Haste” for a command. Haste checks the field and selection again before inserting. It never submits the text. Typed requests stay commands unless you start with “Dictate”.
+- **Dictation** uses the Mac field selected before recording. On iPhone, start with “Haste” for a command regardless of the desktop wake word setting. Haste checks the field and selection again before inserting. It never submits the text. Typed requests stay commands unless you start with “Dictate”.
 - **Remote controls** shows apps, displays and task status. Tap the speaker on Remote to adjust Mac volume with the slider, ±10 points or mute. You can also control playback or arrange a window. Window layout and dictation require Accessibility for the Mac app you paired.
 - **Desktop intelligence** lets you ask questions through the Mac’s provider and request desktop tasks. **Send** submits a request, not an approval. Only the Mac can approve actions or steer running tasks.
 
