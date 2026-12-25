@@ -45,5 +45,7 @@ Contributor commands, layout, and verify steps: **[AGENTS.md](AGENTS.md)**.
 | [Browser setup](docs/browser-setup.md) | Brave/Chrome, Haste Tabs, website chat |
 | [Haste for iPhone](docs/haste-remote-ios.md) | Pairing, permissions, Simulator |
 | [Control layer](docs/control-layer-plan.md) | Background-only automation contract |
+| [Decision triage queue](docs/decision-triage-queue.md) | Pill **Needs you** / **In progress** / **Done** queue (planned) |
+| [Roadmap](docs/next-steps.md) | iPhone remote, Compi checks, desktop follow-ons |
 | [Release runbook](docs/release-runbook.md) | Tags, notarization, publish |
 | [Product spec](spec.md) | Source of truth |

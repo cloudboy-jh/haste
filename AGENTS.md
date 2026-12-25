@@ -52,7 +52,8 @@ On Mac, `cargo dev` signs each build with your Apple Development certificate fro
 - `docs/getting-started.md` — install, voice routing, privacy (user-facing detail moved from README).
 - `docs/browser-setup.md` — Brave/Chrome pairing, Haste Tabs, Grok/ChatGPT chat commands.
 - `docs/control-layer-plan.md` — background-only control contract.
-- `docs/next-steps.md` — versioned roadmap (iPhone remote, desktop follow-ons).
+- `docs/decision-triage-queue.md` — source-agnostic pill decision queue (keyboard + voice triage, NOCA guardrails).
+- `docs/next-steps.md` — versioned roadmap (iPhone remote, Compi dictation checks, desktop follow-ons).
 - `docs/haste-remote-ios.md` — Haste for iPhone (`ios/Haste.xcodeproj`, SwiftUI + Metal, iOS 27.1 SDK or later). Pair one Mac. Remote controls are opt-in per phone; speech stays on the phone. No agent or Compi required.
 - `docs/release-runbook.md` — `v*` tags create drafts. Publish the tested notarized Mac build and checksums with `tools/publish-macos.sh`.
 
