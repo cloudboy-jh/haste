@@ -68,20 +68,32 @@ float4 dots(float4 base, float2 point, float aa, float reveal, float4 motion,
     return over(base, mix(graphite, pigment, light), coverage * reveal * wake);
 }
 
-float4 tile(texture2d<half> atlas, float2 uv, int index) {
-    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 origin = float2(index % 12, index / 12);
-    return float4(atlas.sample(s, (origin + uv) / 12.0, level(0)));
+// Same uniform scale and optical offset per clip as holo.wgsl.
+float3 hareFit(int index) {
+    if (index < 24) return float3(1.04, 0.030, 0.010);
+    if (index < 48) return float3(1.05, 0.048, 0.014);
+    if (index < 72) return float3(1.07, 0.022, 0.0);
+    if (index < 96) return float3(1.06, 0.055, 0.0);
+    if (index < 120) return float3(1.04, 0.020, 0.010);
+    return float3(1.11, 0.0, 0.010);
 }
 
-float4 hare(float4 base, texture2d<half> atlas, float2 uv, float3 frames) {
-    if (any(abs(uv - 0.5) > 0.5)) return base;
+float4 tile(texture2d<half> atlas, float2 point, int index) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float3 fit = hareFit(index);
+    float2 uv = (point - fit.yz) / fit.x + 0.5;
+    if (any(abs(uv - 0.5) > 0.5)) return 0.0;
     // Clamp to texel centers so linear filtering cannot pick up the next clip.
     constexpr float inset = 0.5 / 128.0;
-    uv = clamp(uv, inset, 1.0 - inset);
-    float4 pixel = tile(atlas, uv, int(frames.y));
+    float2 origin = float2(index % 12, index / 12);
+    return float4(atlas.sample(s, (origin + clamp(uv, inset, 1.0 - inset)) / 12.0, level(0)));
+}
+
+float4 hare(float4 base, texture2d<half> atlas, float2 point, float3 frames) {
+    if (any(abs(point) > 0.63)) return base;
+    float4 pixel = tile(atlas, point, int(frames.y));
     if (frames.z < 1.0) {
-        pixel = mix(tile(atlas, uv, int(frames.x)), pixel, smoothstep(0.0, 1.0, frames.z));
+        pixel = mix(tile(atlas, point, int(frames.x)), pixel, smoothstep(0.0, 1.0, frames.z));
     }
     // SwiftUI supplies premultiplied samples. Preserve the artist's finish.
     return pixel + base * (1.0 - pixel.a);
@@ -189,6 +201,30 @@ float4 liquid(float2 p, float radius, float straight, float aa, float open,
 }
 } // namespace haste
 
+// Same liquid, foil and geometry as the closed frame below. SwiftUI can
+// composite the stationary artwork without resampling it at the film rate.
+[[stitchable]] half4 hasteRestingFilm(float2 position, float4 bounds, float phase,
+                                     float scale, float4 layout) {
+    float width = min(bounds.z, layout.x);
+    if (width < 8.0 || layout.y < 4.0) return half4(0.0);
+    float aa = 0.60 / scale;
+    float radius = min(layout.y * 0.5, width * 0.22) - aa;
+    float straight = min(width * 0.5 - aa, radius * 2.42) - radius;
+    float2 p = position - bounds.xy - 0.5 * float2(bounds.z, layout.y);
+    float4 body = haste::liquid(p, radius, straight, aa, 0.0, float4(0.0, phase, 0.0, 0.0),
+                                float3(0.0, 0.0, scale), layout, bounds.zw, false);
+    return half4(float4(body.rgb * body.a, body.a));
+}
+
+[[stitchable]] half4 hasteRestingHare(float2 position, float4 bounds, texture2d<half> atlas,
+                                     float tile, float scale, float width) {
+    float radius = min(bounds.w * 0.5, min(width, bounds.z) * 0.22) - 0.60 / scale;
+    if (radius <= 0.0) return half4(0.0);
+    float2 point = (position - bounds.xy - 0.5 * bounds.zw) / (1.88 * radius);
+    if (any(abs(point) > 0.63)) return half4(0.0);
+    return half4(haste::tile(atlas, point, int(tile)));
+}
+
 // The Metal frame stays mounted at full width so the shell, mark and dots
 // share a reversible clock, independent of SwiftUI layout and the mic tap.
 [[stitchable]] half4 hasteMercury(float2 position, float4 bounds, texture2d<half> atlas,
@@ -217,9 +253,10 @@ float4 liquid(float2 p, float radius, float straight, float aa, float open,
     // Center the pair when the height limits pitch. With live words the last
     // cell ends at 52% of the full pill; SwiftUI owns the 54–92% interval.
     float mark = mix(radius, min(radius, width * 0.12), words);
-    float left = -full + radius * mix(1.0, 0.84, words);
+    float left = -full + radius * mix(1.0, 0.92, words);
     float right = mix(full - radius * 0.55, width * 0.02, words);
-    float span = right - left - mark * 0.75;
+    // Reserve the forward paw and gallop stride even while switching modes.
+    float span = right - left - mark * 0.96;
     float pitch = min(span / 27.0, radius / 4.5);
     float inset = 0.5 * (span - 27.0 * pitch);
     // The seated pose fills the tile vertically. Keep both ears inside the rim.
@@ -236,8 +273,11 @@ float4 liquid(float2 p, float radius, float straight, float aa, float open,
             float3 pigment = haste::foil(0.012 * p.x / pitch + 0.058, 0.5, motion.y, motion.z, command);
             result = haste::over(result, pigment, power * exp2(-abs(p.y) / 1.2));
         }
-        result = haste::dots(result, matrix / pitch, aa / pitch, reveal, motion, bands, command);
+        float clear = smoothstep(0.53, 0.58, local.x / size);
+        if (clear > 0.0) {
+            result = mix(result, haste::dots(result, matrix / pitch, aa / pitch, reveal, motion, bands, command), clear);
+        }
     }
-    result = haste::hare(result, atlas, local / size + 0.5, frames);
+    result = haste::hare(result, atlas, local / size, frames);
     return half4(result * body.a);
 }

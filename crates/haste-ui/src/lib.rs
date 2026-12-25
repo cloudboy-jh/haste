@@ -92,10 +92,10 @@ impl Overlay for RuneOverlay {
             _ => None,
         };
         let pose = hare::Pose::for_state(&state);
-        self.app.update_if(move |s, _| {
+        self.app.update_if(move |s, tx| {
             // A completion while Home is hidden must not replay on the next visit.
             let pose = if pose == hare::Pose::Success
-                && (s.tab != Tab::Home || !s.desktop.as_ref().is_some_and(|d| d.app.is_visible()))
+                && (s.tab != Tab::Home || !s.mercury.visible() || !tx.window_visible())
             {
                 hare::Pose::Idle
             } else {
@@ -161,6 +161,9 @@ impl Overlay for RuneOverlay {
                     return false;
                 }
                 s.mercury.level = level;
+                if !s.mercury.visible() || !tx.window_visible() {
+                    return false;
+                }
                 tx.live_only();
                 true
             });
@@ -227,6 +230,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
     spec.fonts = pill::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
     spec.on_key = Some(tray::desktop_key);
+    spec.poll = Some(settings::home::poll);
 
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
@@ -260,6 +264,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
     .standard_menus()
     .srgb_blend(true)
     .compositor(pill::HoloPillCompositor::new())
+    .on_focus(|s, focused, _| s.mercury.focused = focused)
     .on_visibility(|_s, _visible, _| {
         #[cfg(target_os = "macos")]
         _s.observe(_visible);

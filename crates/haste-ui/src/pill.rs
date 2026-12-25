@@ -382,6 +382,7 @@ pub struct PillOverlayState {
     pub auto_hide_at: Option<Instant>,
     hare_rect: Live<[f32; 4]>,
     pose: Pose,
+    playback: Playback,
     pub callbacks: PillCallbacks,
     pub handle: Option<OverlayHandle<PillOverlayState>>,
     holographic: bool,
@@ -427,6 +428,7 @@ impl PillOverlayState {
             auto_hide_at: None,
             hare_rect: Live::new([0.0; 4]),
             pose: Pose::Idle,
+            playback: Playback::default(),
             callbacks,
             handle: None,
             holographic: true,
@@ -1288,6 +1290,14 @@ impl PillOverlayState {
         if self.step_motion(clock) {
             tx.wake_after(Duration::ZERO);
         }
+        // This host is deliberately non-activating. Only the overlay's own
+        // visibility matters, never the focus or visibility of the Home window.
+        self.playback.poll(
+            self.hare_pose(),
+            clock,
+            self.shown && !self.reduce_motion && !self.system_reduce_motion,
+            tx,
+        );
         let key = self.message_key();
         if self.is_visible() && self.content_key != key {
             if !self.content_key.is_empty() {
@@ -1834,7 +1844,6 @@ fn rounded_hit(mut capsule: El, radius: f32) -> El {
 pub struct HoloPillCompositor {
     painter: Option<(rune::compose::DeviceKey, HoloPainter)>,
     layer_painter: Option<HoloPainter>,
-    playback: Playback,
     animating: bool,
 }
 
@@ -1902,22 +1911,25 @@ impl Compositor<crate::settings::SettingsState> for HoloPillCompositor {
     }
 
     fn render(&mut self, f: &mut Frame<'_, crate::settings::SettingsState>) {
-        let s = &f.rt.state;
-        if s.tab != crate::settings::Tab::Home || !s.settings.first_run_complete {
+        if f.rt.state.tab != crate::settings::Tab::Home || !f.rt.state.settings.first_run_complete {
             self.animating = false;
             f.draw_ui();
             return;
         }
-        let reduced = f.rt.reduced_motion();
-        let mut uniforms = s.mercury.uniforms(f.size, f.rt.window_scale(), reduced);
-        let pose = s.mercury.pose.with_tasks(&s.tasks);
-        uniforms.hare = self.playback.frame(pose, Instant::now(), reduced);
-        let [_, center, _, _] = uniforms.geom;
-        let half_height = uniforms.size[3] * 0.5;
-        self.animating = !reduced
-            && center + half_height > 0.0
-            && center - half_height < uniforms.size[1]
-            && s.desktop.as_ref().is_none_or(|d| d.app.is_visible());
+        let system = f.rt.system_reduced_motion();
+        if f.rt.state.mercury.system_reduce_motion != system {
+            f.rt.state.mercury.system_reduce_motion = system;
+            f.request_redraw();
+        }
+        let reduced = f.rt.reduced_motion() || system;
+        let mercury = &f.rt.state.mercury;
+        let mut uniforms = mercury.uniforms(f.size, f.rt.window_scale(), reduced);
+        uniforms.hare = if reduced {
+            mercury.pose.with_tasks(&f.rt.state.tasks).sample(0.0, true)
+        } else {
+            mercury.playback.frame()
+        };
+        self.animating = !reduced && mercury.playback.animating();
         let clear = f.rt.clear_color();
         self.draw(f, uniforms, clear, false);
     }
@@ -1938,13 +1950,18 @@ impl Compositor<PillOverlayState> for HoloPillCompositor {
         let dt = (f.dt as f32).clamp(0.0, 0.05);
         let reduce = f.rt.reduced_motion();
         let system_reduce_motion = f.rt.system_reduced_motion();
+        if f.rt.state.system_reduce_motion != system_reduce_motion {
+            f.rt.state.system_reduce_motion = system_reduce_motion;
+            f.request_redraw();
+        }
         let s = &mut f.rt.state;
-        s.system_reduce_motion = system_reduce_motion;
-        self.animating = s.advance(dt, reduce);
+        let material = s.advance(dt, reduce);
         let mut uniforms = s.uniforms(logical, scale);
         let still = reduce || s.reduce_motion || system_reduce_motion;
-        uniforms.hare = self.playback.frame(s.hare_pose(), Instant::now(), still);
-        self.animating = s.shown && (self.animating || (!still && s.is_visible()));
+        if !still {
+            uniforms.hare = s.playback.frame();
+        }
+        self.animating = s.shown && (material || (!still && s.playback.animating()));
         let listening = matches!(s.state, PillState::Listening { .. })
             && (reduce || s.motion.pill.value.get() > 0.0);
         self.draw(f, uniforms, [0.0; 4], listening);
@@ -2071,7 +2088,8 @@ mod tests {
         let hover = rt.state.uniforms(PILL_SURFACE, 1.25);
         assert_eq!(hover.mercury[1], 1.0);
         assert!((hover.mercury[2] - 0.5).abs() < 0.03);
-        assert!(!rt.state.expanded && rt.next_wake().is_none());
+        assert!(!rt.state.expanded && !rt.state.playback.animating());
+        assert!(rt.next_wake().unwrap() > Duration::from_secs(7));
         rt.pointer_down(x, y);
         rt.pointer_move(x + 12.0, y);
         rt.pointer_up(x + 12.0, y);
@@ -2187,8 +2205,51 @@ mod tests {
                 rt.frame(1.0 / 60.0);
             }
             assert_eq!(rt.state.drawn.get()[2], end);
-            assert!(rt.next_wake().is_none());
+            if matches!(rt.state.state, PillState::Listening { .. }) {
+                assert!(rt.next_wake().is_none() && rt.state.playback.animating());
+            } else {
+                assert!(rt.next_wake().unwrap() > Duration::from_secs(7));
+                assert!(!rt.state.playback.animating());
+            }
         }
+    }
+
+    #[test]
+    fn idle_overlay_wakes_once_for_the_flick_and_sleeps_when_hidden_or_reduced() {
+        let mut s = PillOverlayState::new(true, PillCallbacks::default());
+        s.sync_visibility();
+        s.settle_geometry();
+        let mut rt = rune::Runtime::with_text(
+            s,
+            pill_view,
+            PILL_SURFACE,
+            rune::Env::default(),
+            rune::text::TextSystem::new(FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.poll = Some(PillOverlayState::poll);
+        rt.window_focus(false);
+        rt.frame(0.0);
+        let due = rt.next_wake().unwrap().as_secs_f64();
+        assert!((8.0..=15.0).contains(&due));
+        assert!(!rt.state.playback.animating());
+        rt.frame(due);
+        assert!(rt.state.playback.animating());
+        rt.frame(0.12);
+        assert_eq!(rt.state.playback.frame()[0], 6.0);
+        rt.frame(0.13);
+        assert_eq!(rt.state.playback.frame(), [0.0; 4]);
+        assert!(!rt.state.playback.animating());
+        assert!(rt.next_wake().unwrap() >= Duration::from_secs(8));
+        rt.set_live_visible(false);
+        rt.frame(0.0);
+        assert!(rt.next_wake().is_none() && !rt.state.playback.animating());
+        rt.frame(60.0);
+        rt.set_live_visible(true);
+        rt.frame(0.0);
+        assert!(rt.next_wake().unwrap() >= Duration::from_secs(8));
+        rt.update(|s, _| s.reduce_motion = true);
+        rt.frame(0.0);
+        assert!(rt.next_wake().is_none() && !rt.state.playback.animating());
     }
 
     #[test]

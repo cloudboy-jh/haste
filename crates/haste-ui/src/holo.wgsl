@@ -177,18 +177,34 @@ fn chevron(p: vec2<f32>, hover: f32, aa: f32) -> f32 {
     return hover * (1.0 - smoothstep(0.73 - aa, 0.73 + aa, length(edge)));
 }
 
-fn tile(index: f32, uv: vec2<f32>) -> vec4<f32> {
+// One uniform scale and optical offset per clip. Fit before blending so
+// the atlas proportions and the full leap survive. Match Mercury.metal.
+fn hare_fit(index: f32) -> vec3<f32> {
+    if (index < 24.0) { return vec3<f32>(1.04, 0.030, 0.010); }
+    if (index < 48.0) { return vec3<f32>(1.05, 0.048, 0.014); }
+    if (index < 72.0) { return vec3<f32>(1.07, 0.022, 0.0); }
+    // The trailing foot needs more room at the round end of the matrix.
+    if (index < 96.0) { return vec3<f32>(1.06, 0.055, 0.0); }
+    if (index < 120.0) { return vec3<f32>(1.04, 0.020, 0.010); }
+    return vec3<f32>(1.11, 0.0, 0.010);
+}
+
+fn tile(index: f32, point: vec2<f32>) -> vec4<f32> {
+    let fit = hare_fit(index);
+    let uv = (point - fit.yz) / fit.x + 0.5;
+    if (any(abs(uv - 0.5) > vec2<f32>(0.5))) { return vec4<f32>(0.0); }
     let row = floor(index / 12.0);
     let origin = vec2<f32>(index - row * 12.0, row);
-    return textureSampleLevel(hare_art, hare_sampler, (origin + uv) / 12.0, 0.0);
+    let inset = vec2<f32>(0.5 / 128.0);
+    return textureSampleLevel(hare_art, hare_sampler, (origin + clamp(uv, inset, 1.0 - inset)) / 12.0, 0.0);
 }
 
 fn mascot(local: vec2<f32>, size: f32, base: vec3<f32>) -> vec3<f32> {
-    if (size <= 0.0 || any(abs(local) >= vec2<f32>(0.496 * size))) { return base; }
-    let uv = local / size + vec2<f32>(0.5);
-    var art = tile(u.hare.x, uv);
+    if (size <= 0.0 || any(abs(local) > vec2<f32>(0.63 * size))) { return base; }
+    let point = local / size;
+    var art = tile(u.hare.x, point);
     if (u.hare.z > 0.0) {
-        art = mix(art, tile(u.hare.y, uv), u.hare.z);
+        art = mix(art, tile(u.hare.y, point), u.hare.z);
     }
     return art.rgb + base * (1.0 - art.a);
 }
@@ -206,10 +222,10 @@ fn face(p: vec2<f32>, base: vec3<f32>, aa: f32) -> vec3<f32> {
     let hover = u.mercury.y * (1.0 - smoothstep(0.0, 0.21, t)) * (1.0 - smoothstep(0.0, 0.25, u.join.x));
     let radius = 0.5 * u.size.w;
     let x = -(0.5 * u.size.z - radius) * glide;
-    let local = p - vec2<f32>(x, -1.6 * hover * u.mercury.w);
+    let local = p - vec2<f32>(x, -1.1 * hover * u.mercury.w);
     let gather = smoothstep(0.0, 0.21, t) * (1.0 - smoothstep(0.21, 0.53, t));
-    // The seated pose fills the tile vertically. Keep both ears inside the rim.
-    let size = radius * (1.88 - 0.08 * gather - 0.28 * glide);
+    // Leave clearance opposite the chevron even at the peak of a twitch.
+    let size = radius * (1.88 - 0.08 * (gather + hover) - 0.28 * glide);
     var body = base;
 
     // A single filament unspools behind the hare and resolves into columns.
@@ -232,7 +248,7 @@ fn face(p: vec2<f32>, base: vec3<f32>, aa: f32) -> vec3<f32> {
     } else if (matrix && u.matrix.w > 0.0 && local.x > 8.0) {
         let along = (p.x - u.matrix.x) / (27.0 * u.matrix.z) + 0.5;
         let reveal = smoothstep(0.0, 0.42, u.matrix.w - 0.58 * clamp(along, 0.0, 1.0));
-        body = mix(body, dots(p, body, aa), reveal * smoothstep(8.0, 16.0, local.x));
+        body = mix(body, dots(p, body, aa), reveal * smoothstep(0.86 * radius, radius, local.x));
     }
     if (hover > 0.0) {
         body = mix(body, PEARL, 0.88 * chevron(p, hover, aa));

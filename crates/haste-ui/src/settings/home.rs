@@ -17,6 +17,10 @@ pub(crate) struct Mercury {
     pub recording: Option<Recording>,
     pub level: VoiceLevel,
     pub pose: crate::hare::Pose,
+    pub playback: crate::hare::Playback,
+    pub focused: bool,
+    pub system_reduce_motion: bool,
+    on_screen: bool,
     rect: Live<[f32; 4]>,
 }
 
@@ -27,12 +31,32 @@ impl Default for Mercury {
             recording: None,
             level: VoiceLevel::default(),
             pose: Default::default(),
+            playback: Default::default(),
+            focused: false,
+            system_reduce_motion: false,
+            on_screen: false,
             rect: Live::new([0.0; 4]),
         }
     }
 }
 
+pub(crate) fn poll(s: &mut SettingsState, clock: f64, tx: &mut Tx) -> bool {
+    let m = &mut s.mercury;
+    let active = s.tab == Tab::Home
+        && s.settings.first_run_complete
+        && m.visible()
+        && !s.settings.pill.reduce_motion
+        && !m.system_reduce_motion;
+    m.playback
+        .poll(m.pose.with_tasks(&s.tasks), clock, active, tx);
+    false
+}
+
 impl Mercury {
+    pub(crate) fn visible(&self) -> bool {
+        self.focused && self.on_screen
+    }
+
     // Use the same shader and point geometry as the floating pill, enlarged for Home.
     pub(crate) fn uniforms(&self, size: (u32, u32), scale: f32, reduced: bool) -> HoloUniforms {
         let [x, y, w, h] = self.rect.get();
@@ -126,6 +150,11 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
         })
         .size(if recording.is_some() { 320.0 } else { 208.0 }, 80.0)
         .drawn_rect_into(&s.mercury.rect)
+        .on_visible(|s: &mut SettingsState, visible, tx| {
+            s.mercury.on_screen = visible;
+            tx.live_only();
+            tx.request_poll();
+        })
         .radius(40.0)
         .label(label);
     if recording.is_some_and(|r| r.locked)
@@ -271,5 +300,61 @@ pub(super) fn age_label(now: u64, timestamp: u64) -> String {
         1..60 => format!("{minutes}m ago"),
         60..1440 => format!("{}h ago", minutes / 60),
         _ => format!("{}d ago", minutes / 1440),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_stops_on_blur_or_navigation_and_does_not_replay_a_hidden_result() {
+        let (send, _events) = std::sync::mpsc::channel();
+        let mut spec = rune::AppSpec::without_init("Home", WINDOW_MIN_SIZE, view);
+        spec.fonts = crate::pill::FONTS;
+        spec.families = rune_theme_opencode::FAMILIES;
+        spec.poll = Some(poll);
+        let app = rune::App::new_with(spec, move || {
+            SettingsState::new(
+                Settings {
+                    first_run_complete: true,
+                    ..Default::default()
+                },
+                vec![],
+                UiActions {
+                    dispatch: Arc::new(move |action| send.send(action).unwrap()),
+                },
+            )
+        })
+        .on_focus(|s, focused, _| s.mercury.focused = focused);
+        let mut rt = app.headless_runtime(WINDOW_MIN_SIZE, rune::Env::default());
+        rt.window_focus(true);
+        rt.frame(0.0);
+        rt.frame(0.02);
+        assert!(rt.state.mercury.visible());
+        assert!(!rt.state.mercury.playback.animating());
+        assert!(rt.next_wake().is_some_and(|d| d.as_secs() >= 7));
+        rt.update(|s, _| s.mercury.pose = crate::hare::Pose::Working);
+        rt.frame(0.0);
+        rt.frame(0.2);
+        let running = rt.state.mercury.playback.frame();
+        assert!((72.0..96.0).contains(&running[0]));
+        rt.window_focus(false);
+        rt.frame(0.0);
+        assert!(!rt.state.mercury.playback.animating());
+        rt.frame(20.0);
+        rt.window_focus(true);
+        rt.frame(0.0);
+        assert_eq!(rt.state.mercury.playback.frame(), running);
+        rt.update(|s, _| s.navigate(Tab::General));
+        rt.frame(0.0);
+        assert!(!rt.state.mercury.playback.animating());
+        rt.update(|s, _| s.mercury.pose = crate::hare::Pose::Success);
+        rt.frame(0.0);
+        rt.update(|s, _| s.navigate(Tab::Home));
+        rt.frame(0.0);
+        rt.frame(0.1);
+        assert_eq!(rt.state.mercury.playback.frame(), [0.0; 4]);
+        assert!(!rt.state.mercury.playback.animating());
     }
 }
