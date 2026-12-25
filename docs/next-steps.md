@@ -1,10 +1,16 @@
 # Haste next steps
 
-**Current: 0.2.1. Next: Haste Anywhere.** The iPhone remote works on the same network as one Mac. Cellular access, Windows pairing and approvals on the phone are planned, not available today.
+**Published: 0.2.1. Next: 0.2.2 — Dictation and commands.** The iPhone remote works on the same network as one Mac. Cellular access, Windows pairing and approvals on the phone are planned, not available today.
 
 [Control behavior](control-layer-plan.md) · [Release runbook](release-runbook.md) · [Product spec](../spec.md)
 
 ## iPhone remote
+
+### 0.2.2 — Dictation and commands
+
+- Speak to type in a verified Mac field. Use the desktop Command shortcut or slide right on the iPhone pill, even mid-sentence. Live words disappear and the hare turns purple and silver.
+- [ ] Check real voice input, field changes, cancellation and reconnects on standard iPhone and both Duo displays. [Device checks](haste-remote-ios.md#testing).
+- [ ] Review the preview, then verify the signed builds together over Wi-Fi before publishing.
 
 ### In 0.2.1
 
@@ -13,21 +19,29 @@
 - Profile is optional. The Mac shares activity totals and vocabulary only when you allow it and open Profile on the phone.
 - [Haste Preview](haste-remote-ios.md#testing) runs without a desktop server. Use the [paired device checks](haste-remote-ios.md#testing) for actual commands, dictation and folding during a request.
 
-### 0.3.0 — Haste Anywhere
+### 0.3.0 — Activity and Machines
 
-Use the same voice remote away from home, without a VPN, public desktop port or separate chat client. The computer must be awake, online and running Haste.
+[Product direction, five design studies and engineering plan](activity.md) · [Build order and device checks](activity.md#build-order)
 
-- [ ] Add Windows as a pairing target alongside Mac. Pair locally once and explicitly enable away access per computer. Existing pairings gain no new permissions.
-- [ ] Prefer a direct local connection. Switch automatically to an outbound Cloudflare relay on cellular or another network. Encrypt requests and results between the paired devices so the relay cannot read them. Keep microphone audio on the phone.
-- [ ] From Tasks, start work, check progress, continue a supported session or stop it. Keep work running on the computer through a network change. Reconnect to the same task instead of resubmitting it.
-- [ ] Make phone approvals a separate permission. Show the exact proposed action in the unlocked app. Approve or decline only that pending action once. Reject expired, changed or already answered requests. Keep exclusions and desktop-only restrictions in force.
-- [ ] Test a Wi-Fi to cellular handoff and back, lost replies, a sleeping or locked computer, revocation and simultaneous decisions from both devices. Never unlock the desktop remotely or silently replay work.
+**Mac and iPhone first.** Start work in Compi without involving Haste. Walk away, see it on iPhone, answer a question and ask for another check by voice. The original session should receive one reply per send, even if the connection drops.
 
-### 0.4.0 — Talk without opening the app
+- Mac development builds: `haste --json machine` lists permitted apps, processes, windows, terminals, agent processes and live Haste tasks. Add `--watch` for changes. An open terminal or agent isn't evidence of work.
+- `haste activity` shows local command outcomes. Add `--json` for request, execution, app dispatch and completion times. This isn't the Activity screen or a phone permission.
+- `haste --json work --watch` shows the Mac Activity feed including open Compi sessions and connected OMP terminals. [Try Activity with a paired iPhone](haste-remote-ios.md#test-activity-and-machines-030). Only **View Activity** shares status. **Direct work** adds replies, not approvals.
+- [ ] Connect Compi and OMP. Identify the actual session, machine, checkout and workers. Never guess progress from a process name.
+- [ ] Build desktop Activity and Machines alongside Mercury. Show **Needs you**, **Working** and **Recently finished** on iPhone and both Duo displays. Keep the selected work and draft when folding.
+- [ ] Share only permitted Activity details. Allow follow-ups and specific decisions separately. Existing pairings gain no new permissions. Test competing answers, expired requests, access changes and offline recovery.
+- [ ] Return results, previews and checks for the right revision. Invalidate stale decisions when it changes. Notify for decisions, completion and requested milestones while connected.
+- [ ] Test [Tailscale fallback](haste-remote-ios.md#away-from-wi-fi) from Wi-Fi to cellular and back, lost replies, sleep and lock. Never unlock a desktop remotely or repeat a mutation.
+- [ ] Test [personal Mac push alerts](haste-remote-ios.md#private-alerts-for-personal-development-builds) on a locked Duo. Confirm questions, failures, completion and requested worker updates reach the phone without private details. Check that old alerts can’t answer newer questions.
+
+**After the Mac and iPhone path works:** test Windows pairing and controls, headless Linux services and terminals, and multiple trusted machines. Keep any future relay optional and self-hosted. A relay carries encrypted traffic, not execution authority.
+
+### 0.4.0 — Shortcuts, glances and alerts
 
 - [ ] Start the same on-device recording from a Lock Screen widget, Control Center or the Action button. Reuse the Island and Stop and Cancel controls from 0.2.1.
 - [ ] Test a [StandBy](https://support.apple.com/guide/iphone/iph878d77632/ios) widget on Duo in book and tent positions. Try starting a recording after unlocking and expanding the Live Activity for a larger matrix. Check first-word capture, Night Mode and battery use. Never show an old connection as live.
-- [ ] Deliver task progress, approval requests and completion notifications while Haste is suspended. Open the matching task on tap. Keep private content off the Lock Screen and require an unlocked app for decisions.
+- [ ] Prove a private APNs delivery path for decisions, requested milestones and completion while Haste is suspended. Keep routine progress quiet. Open the matching item on tap, refresh it and require authentication for decisions. Keep private content off the Lock Screen.
 - [ ] Verify on a physical Duo over cellular with the app closed, notifications disabled and a revoked pairing. Opening an old notification must never repeat an action.
 
 ## 1. Check Compi chat dictation

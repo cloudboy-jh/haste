@@ -60,10 +60,22 @@ impl Desktop {
                 // “Show the response” is a chat read, not an app named “the response”.
                 let chat = crate::session::chat::parse(&command);
                 if let Some(request) = chat.is_none().then(|| command::parse(&command)).flatten() {
+                    if let Some(ticket) = crate::daemon::current() {
+                        use command::Request;
+                        ticket.kind(match &request {
+                            Request::App { verb, .. } => verb.label(),
+                            Request::Apps => "apps",
+                            Request::Displays => "displays",
+                            Request::NowPlaying => "playback",
+                            Request::Brave(_) => "browser",
+                            Request::Local(tool, _) => tool,
+                        });
+                    }
                     if !request.allowed(access) {
                         return if matches!(request, command::Request::App { .. }) {
                             Outcome::Blocked(
-                                "Enable App control in Haste → Settings → iPhone on your Mac.".into(),
+                                "Enable App control in Haste → Settings → iPhone on your Mac."
+                                    .into(),
                             )
                         } else {
                             controls_disabled()
@@ -78,7 +90,7 @@ impl Desktop {
                     && !matches!(crate::brain::Plan::parse(&command), Ok(Some(_)))
                 {
                     return Outcome::Blocked(
-                        "Click in the Mac text box and speak again. For a task, start with “Haste”."
+                        "Click in the Mac text box and speak again. For a task, switch to Command."
                             .into(),
                     );
                 }
@@ -173,7 +185,12 @@ impl Desktop {
         // The server drops this future on revocation, shutdown or expiry. A
         // transient network disconnect alone doesn't cancel or resubmit it.
         let _guard = cancel.clone().drop_guard();
+        let activity = crate::daemon::current();
+        if let Some(ticket) = &activity {
+            ticket.kind("task");
+        }
         let task = RemoteTask {
+            activity,
             text,
             approval,
             result,

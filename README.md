@@ -21,9 +21,9 @@ Step-by-step install, voice routing, privacy, and media controls: **[Getting sta
 
 ## Roadmap
 
-![0.2.1: Dynamic Island mic controls and Mercury cards. 0.3.0: Haste Anywhere over cellular. 0.4.0: Lock Screen widgets and task alerts.](assets/haste-roadmap.svg)
+![0.2.2: Dictation and commands. 0.3.0: Activity and Machines. 0.4.0: Lock Screen widgets and alerts.](assets/haste-roadmap.svg)
 
-Details: [docs/next-steps.md](docs/next-steps.md#iphone-remote).
+[Activity and Machines: design, mockups and engineering plan](docs/activity.md) · [Release checklist](docs/next-steps.md#iphone-remote)
 
 ## Development
 

@@ -101,6 +101,16 @@ impl SettingsState {
         }
     }
 
+    pub(super) fn voice_ready(&self) -> bool {
+        matches!(
+            self.voice(),
+            Voice::Ready
+                | Voice::Preview
+                | Voice::Shortcut(_)
+                | Voice::Access(Permission::Accessibility)
+        )
+    }
+
     pub(crate) fn voice_status(&self) -> &'static str {
         self.voice().label()
     }
@@ -1449,7 +1459,7 @@ fn onboarding_can_finish_without_grants_and_screen_access_is_only_in_privacy() {
     rt.frame(0.0);
     rt.click("finish-setup");
     assert!(matches!(actions.try_recv(), Ok(UiAction::SaveSettings(s)) if s.first_run_complete));
-    assert!(matches!(actions.try_recv(), Ok(UiAction::RefreshHistory)));
+    rt.click("Settings");
     rt.click("Privacy");
     assert!(rt.find("screen").is_some());
 }

@@ -1,5 +1,6 @@
-//! Only preferences, display metadata and idempotency keys go to disk. In
-//! particular, dev builds must use Keychain too, not the dev file-secret store.
+//! Preferences, pairing metadata, replay keys and text-free status receipts.
+//! Even dev builds must use Keychain, not the dev file-secret store.
+mod alerts;
 use super::{Device, Result, Status};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -72,11 +73,32 @@ impl Store {
              CREATE TABLE IF NOT EXISTS phone (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
                  model TEXT NOT NULL, last_seen INTEGER NOT NULL, expanded INTEGER NOT NULL DEFAULT 0,
                  intelligence INTEGER NOT NULL DEFAULT 0, apps INTEGER NOT NULL DEFAULT 0,
-                 dictation INTEGER NOT NULL DEFAULT 0, profile INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE IF NOT EXISTS requests (id BLOB PRIMARY KEY) WITHOUT ROWID;",
+                 dictation INTEGER NOT NULL DEFAULT 0, profile INTEGER NOT NULL DEFAULT 0,
+                 activity INTEGER NOT NULL DEFAULT 0, direct INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS requests (id BLOB PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS receipts (
+                 id BLOB PRIMARY KEY NOT NULL, verified INTEGER NOT NULL CHECK (verified IN (0,1)));
+             CREATE TRIGGER IF NOT EXISTS trim_receipts AFTER INSERT ON receipts
+                 BEGIN DELETE FROM receipts WHERE rowid <= NEW.rowid - 512; END;
+             -- Pairing and grant changes replace the phone row. Clear statuses
+             -- in the same commit, never on a last-seen update or reconnect.
+             CREATE TRIGGER IF NOT EXISTS reset_receipts AFTER INSERT ON phone
+                 BEGIN DELETE FROM receipts; END;
+             CREATE TRIGGER IF NOT EXISTS forget_receipts AFTER DELETE ON phone
+                 BEGIN DELETE FROM receipts; END;
+             CREATE TRIGGER IF NOT EXISTS disable_receipts AFTER INSERT ON sharing WHEN NOT NEW.enabled
+                 BEGIN DELETE FROM receipts; END;",
         ).map_err(|_| DB_ERROR)?;
         // Never extend an existing pairing's permissions on upgrade.
-        for column in ["expanded", "intelligence", "apps", "dictation", "profile"] {
+        for column in [
+            "expanded",
+            "intelligence",
+            "apps",
+            "dictation",
+            "profile",
+            "activity",
+            "direct",
+        ] {
             if !self
                 .db
                 .prepare("SELECT * FROM phone")
@@ -94,6 +116,7 @@ impl Store {
                     .map_err(|_| DB_ERROR)?;
             }
         }
+        self.init_alerts()?;
         let enabled = self
             .db
             .query_row(
@@ -107,7 +130,8 @@ impl Store {
         let device = self
             .db
             .query_row(
-                "SELECT name, model, last_seen, expanded, intelligence, apps, dictation, profile FROM phone WHERE id=1",
+                "SELECT name, model, last_seen, expanded, intelligence, apps, dictation, profile,
+                        activity = 1, activity = 1 AND direct = 1 FROM phone WHERE id=1",
                 [],
                 |r| {
                     Ok(Device {
@@ -120,6 +144,8 @@ impl Store {
                         apps: r.get(5)?,
                         dictation: r.get(6)?,
                         profile: r.get(7)?,
+                        activity: r.get(8)?,
+                        direct: r.get(9)?,
                     })
                 },
             )
@@ -145,11 +171,18 @@ impl Store {
     pub fn remember(&self, device: &Device) -> Result<()> {
         self.db
             .execute(
-                "INSERT OR REPLACE INTO phone (id,name,model,last_seen,expanded,intelligence,apps,dictation,profile)
-                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO phone (id,name,model,last_seen,expanded,intelligence,apps,dictation,profile,activity,direct)
+                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (&device.name, &device.model, device.last_seen, device.expanded, device.intelligence,
-                    device.apps, device.dictation, device.profile),
+                    device.apps, device.dictation, device.profile, device.activity, device.activity && device.direct),
             )
+            .map(|_| ())
+            .map_err(|_| DB_ERROR)
+    }
+
+    pub fn seen(&self, last_seen: u64) -> Result<()> {
+        self.db
+            .execute("UPDATE phone SET last_seen=? WHERE id=1", [last_seen])
             .map(|_| ())
             .map_err(|_| DB_ERROR)
     }
@@ -164,6 +197,27 @@ impl Store {
             )
             .map(|n| n == 1)
             .map_err(|_| "Could not safely record this request. Nothing was sent.")
+    }
+
+    pub fn save_receipt(&self, id: Uuid, verified: bool) -> Result<()> {
+        self.db
+            .execute(
+                "INSERT INTO receipts (id, verified) VALUES (?, ?)",
+                (id.as_bytes().as_slice(), verified),
+            )
+            .map(|_| ())
+            .map_err(|_| "Could not save this request’s status.")
+    }
+
+    pub fn receipt(&self, id: Uuid) -> Result<Option<bool>> {
+        self.db
+            .query_row(
+                "SELECT verified FROM receipts WHERE id=?",
+                [id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| "Could not read this request’s status.")
     }
 
     pub async fn identity(&mut self, restoring: bool) -> Result<Identity> {
@@ -206,11 +260,10 @@ impl Store {
             .execute("DELETE FROM phone", [])
             .map_err(|_| DB_ERROR);
         self.set(PHONE, None).await?;
-        removed?;
-        self.db
-            .execute("DELETE FROM requests", [])
-            .map_err(|_| DB_ERROR)?;
-        Ok(())
+        self.set(alerts::TOKEN, None).await?;
+        // Keep only the opaque replay keys: even re-pairing must not make
+        // an old, possibly already executed request dispatchable again.
+        removed.map(|_| ())
     }
 
     async fn read(&mut self, account: &'static str, restoring: bool) -> Result<Option<String>> {
@@ -218,13 +271,15 @@ impl Store {
         if let Some(items) = &self.ephemeral {
             return Ok(items.get(account).cloned());
         }
-        keychain(account, self.dev && restoring, |entry| {
-            match entry.get_password() {
+        keychain(
+            account,
+            restoring && (self.dev || account == alerts::TOKEN),
+            |entry| match entry.get_password() {
                 Ok(secret) => Ok(Some(secret)),
                 Err(keyring::Error::NoEntry) => Ok(None),
                 Err(e) => Err(e),
-            }
-        })
+            },
+        )
         .await
     }
 
@@ -238,13 +293,17 @@ impl Store {
             }
             return Ok(());
         }
-        keychain(account, false, move |entry| match value {
-            Some(value) => entry.set_password(&value),
-            None => match entry.delete_credential() {
-                Err(keyring::Error::NoEntry) => Ok(()),
-                result => result,
+        keychain(
+            account,
+            account == alerts::TOKEN,
+            move |entry| match value {
+                Some(value) => entry.set_password(&value),
+                None => match entry.delete_credential() {
+                    Err(keyring::Error::NoEntry) => Ok(()),
+                    result => result,
+                },
             },
-        })
+        )
         .await
     }
 }
@@ -283,7 +342,7 @@ impl Drop for SilentRead {
     }
 }
 
-async fn keychain<T: Send + 'static>(
+pub(in crate::remote) async fn keychain<T: Send + 'static>(
     account: &'static str,
     silent: bool,
     operation: impl FnOnce(keyring::Entry) -> std::result::Result<T, keyring::Error> + Send + 'static,
@@ -293,6 +352,9 @@ async fn keychain<T: Send + 'static>(
         if service == "haste" && std::env::var_os("HASTE_INSTANCE").is_some() {
             return Err(KEY_ERROR);
         }
+        // SilentRead changes a process-wide Security.framework flag.
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SERIAL.lock().map_err(|_| KEY_ERROR)?;
         let _silent = silent.then(SilentRead::begin).transpose()?;
         let entry = keyring::Entry::new(&service, account).map_err(|_| KEY_ERROR)?;
         operation(entry).map_err(|_| {
@@ -322,13 +384,56 @@ mod tests {
         ).unwrap();
         let mut device = store.load().unwrap().device.unwrap();
         assert!(device.expanded && !device.intelligence && !device.apps && !device.dictation);
-        assert!(!device.profile);
+        assert!(!device.profile && !device.activity && !device.direct);
         device.intelligence = true;
         device.apps = true;
         device.dictation = true;
         device.profile = true;
+        device.activity = true;
+        device.direct = true;
         store.remember(&device).unwrap();
         assert_eq!(store.load().unwrap().device, Some(device));
+    }
+
+    #[test]
+    fn removing_activity_clears_direct_work_but_keeps_replay_protection() {
+        let store = Store::ephemeral();
+        store.load().unwrap();
+        let mut device = Device {
+            activity: true,
+            direct: true,
+            ..Default::default()
+        };
+        store.remember(&device).unwrap();
+        let id = Uuid::from_u128(41);
+        assert!(store.reserve(id).unwrap());
+        store.save_receipt(id, true).unwrap();
+        store.seen(200).unwrap();
+        assert_eq!(store.receipt(id).unwrap(), Some(true));
+        device.activity = false;
+        store.remember(&device).unwrap();
+        assert_eq!(store.receipt(id).unwrap(), None);
+        assert!(!store.reserve(id).unwrap());
+        let mut restored = store.load().unwrap().device.unwrap();
+        assert!(!restored.activity && !restored.direct);
+        restored.activity = true;
+        store.remember(&restored).unwrap();
+        assert!(!store.load().unwrap().device.unwrap().direct);
+    }
+
+    #[test]
+    fn evicted_receipts_do_not_release_replay_keys() {
+        let store = Store::ephemeral();
+        store.load().unwrap();
+        let oldest = Uuid::nil();
+        for n in 0..=1024 {
+            let id = Uuid::from_u128(n);
+            assert!(store.reserve(id).unwrap());
+            store.save_receipt(id, true).unwrap();
+        }
+        assert_eq!(store.receipt(oldest).unwrap(), None);
+        assert!(!store.reserve(oldest).unwrap());
+        assert_eq!(store.receipt(Uuid::from_u128(1024)).unwrap(), Some(true));
     }
 
     #[tokio::test]

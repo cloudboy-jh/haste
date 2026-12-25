@@ -151,3 +151,100 @@ struct Pairing: View {
         }
     }
 }
+
+struct PrivateRouteSettings: View {
+    @EnvironmentObject private var remote: Remote
+
+    var body: some View {
+        NavigationLink {
+            PrivateRouteEditor()
+        } label: {
+            HStack {
+                Label("Away access", systemImage: "network")
+                Spacer()
+                Text(remote.privateRoute == nil ? "Off" : remote.connected ? remote.routeName : "Disconnected")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            .font(.body.weight(.medium))
+            .padding(16)
+            .background(.white.opacity(0.055), in: .rect(cornerRadius: 20))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("privateRouteSettings")
+    }
+}
+
+private struct PrivateRouteEditor: View {
+    @EnvironmentObject private var remote: Remote
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var address = ""
+    @State private var saveFailed = false
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        Form {
+            Section(remote.computer ?? "Paired Mac") {
+                if remote.connected {
+                    Label("Connected via \(remote.routeName)", systemImage: "lock.fill")
+                        .accessibilityIdentifier("connectedRoute")
+                } else {
+                    Text(remote.notice ?? "Disconnected")
+                    if let lastContact = remote.lastContact {
+                        LabeledContent("Last contact") { Text(lastContact, style: .relative) }
+                    }
+                    Button("Reconnect") { remote.reconnect() }
+                }
+            }
+            Section {
+                TextField("100.64.0.1", text: $address)
+                    .keyboardType(.asciiCapable)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($editing)
+                    .privacySensitive()
+                    .redacted(reason: scenePhase == .active ? [] : .privacy)
+                    .accessibilityLabel("Mac’s Tailscale IP address")
+                    .accessibilityIdentifier("privateAddress")
+                let route = PrivateRoute(address)
+                if !address.isEmpty && route == nil {
+                    Text("Enter a Tailscale IPv4 or IPv6 address and, optionally, a port from 1 to 65535.")
+                        .font(.footnote).foregroundStyle(.orange)
+                }
+                Button(remote.privateRoute == nil ? "Enable away access" : "Save address") {
+                    if let route { save(route) }
+                }
+                .disabled(route == nil || route == remote.privateRoute)
+                .accessibilityIdentifier("savePrivateAddress")
+                if remote.privateRoute != nil {
+                    Button("Turn off and remove address", role: .destructive) { save(nil) }
+                        .accessibilityIdentifier("removePrivateAddress")
+                }
+            } header: {
+                Text("Mac’s Tailscale IP address")
+            } footer: {
+                Text("Haste tries Bonjour first, then this address for the same paired Mac. Connect both devices to Tailscale and allow TCP port 48978. For a different port, enter 100.64.0.1:48979 or [fd7a:115c:a1e0::1]:48979 using your Mac’s address and port.")
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(Color.obsidian)
+        .navigationTitle("Away access")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { address = remote.privateRoute?.address ?? "" }
+        .alert("Couldn’t update away access", isPresented: $saveFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Check that your iPhone is unlocked and still paired, then try again.")
+        }
+    }
+
+    private func save(_ route: PrivateRoute?) {
+        editing = false
+        guard remote.setPrivateRoute(route) else {
+            saveFailed = true
+            return
+        }
+        address = route?.address ?? ""
+    }
+}

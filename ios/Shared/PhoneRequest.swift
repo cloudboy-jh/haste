@@ -28,18 +28,45 @@ enum FieldPreparation: Equatable {
     }
 }
 
+/// The field belongs to the original press, not to the current connection.
+/// Switching to Command changes intent, never the audio session or the target.
+struct VoiceRecording {
+    enum Mode: String {
+        case checking = "Checking Mac"
+        case dictation = "Dictating"
+        case command = "Command"
+        case unconfirmed = "Review needed"
+    }
+
+    var intent: PhoneRequest.Intent
+    let field: UUID?
+
+    func request(_ text: String) -> PhoneRequest {
+        PhoneRequest(text, source: .voice(intent), captured: field)
+    }
+
+    func mode(for words: String, preparation: FieldPreparation?) -> Mode {
+        if intent == .command && request(words).intent == .command { return .command }
+        guard let preparation, preparation.id == field else { return .unconfirmed }
+        switch preparation {
+        case .ready: return .dictation
+        case .waiting: return .checking
+        case .noField, .failed: return .unconfirmed
+        }
+    }
+}
+
 /// Keep the prefix visible while editing. Only the payload goes on the wire.
 struct PhoneRequest {
     enum Source: Equatable {
         case typed
-        case voice(dictation: Bool)
+        case voice(Intent)
         case shortcut
     }
 
     enum Intent {
         case command
         case dictation
-        case automatic
     }
 
     let original: String
@@ -54,11 +81,14 @@ struct PhoneRequest {
         self.captured = captured
         var words = original.drop(while: \.isWhitespace)
         while words.last?.isWhitespace == true { words.removeLast() }
-        // An address can introduce “Dictate”, but dictation's own payload is literal.
-        var route: Intent = source == .voice(dictation: true) ? .automatic : .command
-        if source != .shortcut {
+        var route: Intent
+        switch source {
+        case .voice(let intent): route = intent
+        case .typed, .shortcut: route = .command
+        }
+        // Dictation is literal, including words added during review.
+        if source != .shortcut && route != .dictation {
             if let body = Self.payload(after: "Haste", in: words), !body.isEmpty {
-                route = .command
                 words = body
             }
             if let payload = Self.payload(after: "Dictate", in: words) {
@@ -88,19 +118,9 @@ struct PhoneRequest {
         PhoneRequest(text, source: source, captured: captured)
     }
 
-    func requiresField(_ preparation: FieldPreparation?) -> Bool {
-        switch intent {
-        case .command: return false
-        case .dictation: return true
-        case .automatic:
-            if case .noField(let id, _) = preparation, id == captured { return false }
-            return true
-        }
-    }
-
     func target(preparation: FieldPreparation?) -> RequestTarget? {
         guard !text.isEmpty else { return nil }
-        guard requiresField(preparation) else { return .command }
+        if intent == .command { return .command }
         guard case .ready(let id) = preparation, id == captured else { return nil }
         return .dictation(id)
     }

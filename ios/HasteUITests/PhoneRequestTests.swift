@@ -2,7 +2,59 @@ import XCTest
 
 final class PhoneRequestTests: XCTestCase {
     private let field = UUID()
-    private let voice = PhoneRequest.Source.voice(dictation: true)
+    private let voice = PhoneRequest.Source.voice(.dictation)
+
+    func testDictationKeepsEveryWordLiteralEvenWithoutAnEditor() {
+        let recording = VoiceRecording(intent: .dictation, field: field)
+        for words in ["Open Spotify", "Haste, open Spotify", "Dictate", "Dictate hello"] {
+            let request = recording.request(words)
+            XCTAssertEqual(request.text, words[...])
+            XCTAssertEqual(request.target(preparation: .ready(field)), .dictation(field))
+            XCTAssertEqual(recording.mode(for: words, preparation: .ready(field)), .dictation)
+            for state in [nil, .noField(field, "No field"), .failed(field, "Protected"), .ready(UUID())] as [FieldPreparation?] {
+                XCTAssertNil(request.target(preparation: state))
+                XCTAssertEqual(recording.mode(for: words, preparation: state), .unconfirmed)
+            }
+            let edited = request.edited("Haste, show my tasks")
+            XCTAssertEqual(edited.text, "Haste, show my tasks")
+            XCTAssertEqual(edited.target(preparation: .ready(field)), .dictation(field))
+            XCTAssertNil(edited.target(preparation: .noField(field, "None")))
+        }
+        XCTAssertNil(VoiceRecording(intent: .dictation, field: nil).request("Open Spotify").target(preparation: nil))
+    }
+
+    func testFieldVerdictControlsBothLiveWordsAndDelivery() {
+        let recording = VoiceRecording(intent: .dictation, field: field)
+        let words = "Open Spotify"
+        let request = recording.request(words)
+        for preparation in [nil, .failed(field, "Protected"), .ready(UUID()), .noField(UUID(), "No field")] as [FieldPreparation?] {
+            XCTAssertEqual(recording.mode(for: words, preparation: preparation), .unconfirmed)
+            XCTAssertNil(request.target(preparation: preparation))
+        }
+        XCTAssertEqual(recording.mode(for: words, preparation: .waiting(field)), .checking)
+        XCTAssertNil(request.target(preparation: .waiting(field)))
+        XCTAssertEqual(recording.mode(for: words, preparation: .ready(field)), .dictation)
+        XCTAssertEqual(request.target(preparation: .ready(field)), .dictation(field))
+        XCTAssertEqual(recording.mode(for: "Haste, open Spotify", preparation: .ready(field)), .dictation)
+    }
+
+    func testSwitchKeepsTheWholeRequestThroughReviewAndNeverRunsDictateAsACommand() {
+        var recording = VoiceRecording(intent: .dictation, field: field)
+        let words = "Show my tasks"
+        XCTAssertEqual(recording.mode(for: words, preparation: .ready(field)), .dictation)
+        recording.intent = .command
+        for preparation in [nil, .waiting(field), .ready(field), .failed(field, "Denied")] as [FieldPreparation?] {
+            XCTAssertEqual(recording.mode(for: words, preparation: preparation), .command)
+            let request = recording.request(words)
+            XCTAssertEqual(request.text, words[...])
+            XCTAssertEqual(request.target(preparation: preparation), .command)
+            XCTAssertEqual(request.edited("Show my apps").target(preparation: preparation), .command)
+        }
+        let command = VoiceRecording(intent: .command, field: nil)
+        XCTAssertEqual(command.request(words).target(preparation: nil), .command)
+        XCTAssertNil(command.request("Dictate private words").target(preparation: nil))
+        XCTAssertEqual(recording.request("Dictate private words").target(preparation: .ready(field)), .dictation(field))
+    }
 
     func testOnlySpeechWithDictationAccessDefaultsToTheCapturedField() {
         for input in ["Dictation test", "Open Spotify", "What’s playing?", "Please dictate hello",
@@ -11,8 +63,8 @@ final class PhoneRequestTests: XCTestCase {
             let spoken = PhoneRequest(input, source: voice, captured: field)
             XCTAssertEqual(spoken.target(preparation: .ready(field)), .dictation(field), input)
             XCTAssertEqual(spoken.text, input[...])
-            XCTAssertEqual(spoken.target(preparation: .noField(field, "No text field")), .command, input)
-            for source in [PhoneRequest.Source.typed, .voice(dictation: false)] {
+            XCTAssertNil(spoken.target(preparation: .noField(field, "No text field")), input)
+            for source in [PhoneRequest.Source.typed, .voice(.command)] {
                 let request = PhoneRequest(input, source: source)
                 XCTAssertEqual(request.target(preparation: .ready(field)), .command, input)
                 XCTAssertEqual(request.target(preparation: nil), .command, input)
@@ -24,7 +76,7 @@ final class PhoneRequestTests: XCTestCase {
     func testHasteAddressesACommandEvenWhenFieldCheckFails() {
         let payload = "Open  Spotify, then say ‘Hi!’"
         for separator in [" ", "\t", ",", ".", ":", ";", "!", "?", " : ,  "] {
-            for source in [voice, .typed, .voice(dictation: false)] {
+            for source in [PhoneRequest.Source.typed, .voice(.command)] {
                 let request = PhoneRequest("  hAsTe\(separator)\(payload)  ", source: source, captured: field)
                 XCTAssertEqual(request.target(preparation: .ready(field)), .command)
                 XCTAssertEqual(request.target(preparation: .failed(field, "Protected")), .command)
@@ -35,7 +87,7 @@ final class PhoneRequestTests: XCTestCase {
     }
 
     func testAddressCanIntroduceDictationButNotEscapeItsPayload() {
-        for source in [voice, .typed] {
+        for source in [PhoneRequest.Source.typed, .voice(.command)] {
             let request = PhoneRequest("Haste, dIcTaTe: Haste, open Spotify", source: source, captured: field)
             XCTAssertEqual(request.target(preparation: .ready(field)), .dictation(field))
             XCTAssertEqual(request.text, "Haste, open Spotify")
@@ -55,7 +107,7 @@ final class PhoneRequestTests: XCTestCase {
     func testOnlyTheFirstPrefixAndItsSeparatorsAreStripped() {
         for payload in ["Dictate Open  Spotify, then say ‘Hi!’", "Haste, open Spotify"] {
             for separator in [" ", "\t", ",", ".", ":", ";", "!", "?", " : ,  "] {
-                for source in [voice, .typed] {
+                for source in [PhoneRequest.Source.typed, .voice(.command)] {
                     let request = PhoneRequest("  dIcTaTe\(separator)\(payload)  ", source: source, captured: field)
                     XCTAssertEqual(request.target(preparation: .ready(field)), .dictation(field), separator)
                     XCTAssertNil(request.target(preparation: .noField(field, "No text field")))
@@ -77,13 +129,13 @@ final class PhoneRequestTests: XCTestCase {
             XCTAssertNil(missing.target(preparation: .ready(field)))
             XCTAssertNil(missing.target(preparation: .noField(field, "No text field")))
         }
-        XCTAssertNil(PhoneRequest("Dictate hello", source: .voice(dictation: false)).target(preparation: nil))
+        XCTAssertNil(PhoneRequest("Dictate hello", source: .voice(.command)).target(preparation: nil))
     }
 
-    func testOnlyAnExplicitNoFieldReplyCanReleaseSpeechAsACommand() {
+    func testNoFieldReplyCannotReleaseSpeechAsACommand() {
         let request = PhoneRequest("Open Spotify", source: voice, captured: field)
         XCTAssertEqual(request.target(preparation: FieldPreparation(prepared: field, message: nil, noField: nil)), .dictation(field))
-        XCTAssertEqual(request.target(preparation: FieldPreparation(prepared: field, message: "No field", noField: true)), .command)
+        XCTAssertNil(request.target(preparation: FieldPreparation(prepared: field, message: "No field", noField: true)))
         for flag in [nil, false] as [Bool?] {
             XCTAssertNil(request.target(preparation: FieldPreparation(prepared: field, message: "No field", noField: flag)))
         }
@@ -92,10 +144,10 @@ final class PhoneRequestTests: XCTestCase {
         }
     }
 
-    func testReviewEditsPreserveCaptureEvenThroughAnExplicitCommand() {
+    func testReviewEditsCannotTurnDictationIntoACommand() {
         let request = PhoneRequest("Open Spotify", source: voice, captured: field)
         let addressed = request.edited("Haste, open Spotify")
-        XCTAssertEqual(addressed.target(preparation: .failed(field, "Expired")), .command)
+        XCTAssertNil(addressed.target(preparation: .failed(field, "Expired")))
         let revised = addressed.edited("What’s playing?")
         XCTAssertEqual(revised.target(preparation: .ready(field)), .dictation(field))
         XCTAssertNil(revised.target(preparation: nil))
@@ -106,7 +158,7 @@ final class PhoneRequestTests: XCTestCase {
 
     func testBareDictateNeedsWordsEvenWhenAFieldIsReady() {
         for input in ["Dictate", " dictate!  ", "DICTATE: , ..."] {
-            let request = PhoneRequest(input, source: voice, captured: field)
+            let request = PhoneRequest(input, source: .typed, captured: field)
             XCTAssertEqual(request.intent, .dictation)
             XCTAssertNil(request.target(preparation: .ready(field)))
             XCTAssertNil(request.target(preparation: .noField(field, "No field")))

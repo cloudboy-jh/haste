@@ -3,8 +3,8 @@ mod connections;
 pub(crate) mod controls;
 mod data;
 #[cfg(target_os = "macos")]
-mod devices;
-mod home;
+pub(crate) mod devices;
+pub(crate) mod home;
 pub(crate) mod microphone;
 mod pages;
 mod projects;
@@ -33,13 +33,18 @@ pub(crate) use projects::add_project_root;
 pub(crate) use updates::wait_for_previous_app;
 pub use updates::UpdateAction;
 
-pub const WINDOW_SIZE: (f32, f32) = (980.0, 760.0);
-pub const WINDOW_MIN_SIZE: (f32, f32) = (860.0, 560.0);
+pub const WINDOW_SIZE: (f32, f32) = (1160.0, 740.0);
+pub const WINDOW_MIN_SIZE: (f32, f32) = (920.0, 560.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Home,
+    #[cfg(target_os = "macos")]
+    Activity,
+    #[cfg(target_os = "macos")]
+    Machines,
     History,
+    Discover,
     General,
     Voice,
     Sound,
@@ -62,7 +67,16 @@ pub enum Tab {
 impl Tab {
     const SIDEBAR: &'static [Tab] = &[
         Self::Home,
+        #[cfg(target_os = "macos")]
+        Self::Activity,
+        #[cfg(target_os = "macos")]
+        Self::Machines,
         Self::History,
+        Self::Discover,
+        Self::Profile,
+    ];
+
+    const SETTINGS: &'static [Tab] = &[
         Self::General,
         Self::Voice,
         Self::Intelligence,
@@ -76,7 +90,6 @@ impl Tab {
         Self::Media,
         Self::Appearance,
         Self::Privacy,
-        Self::Profile,
     ];
 
     fn parent(self) -> Option<Self> {
@@ -93,6 +106,11 @@ impl Tab {
     fn presentation(self) -> (&'static str, &'static Icon) {
         match self {
             Self::Home => ("Home", &HOME),
+            #[cfg(target_os = "macos")]
+            Self::Activity => ("Activity", &ACTIVITY),
+            #[cfg(target_os = "macos")]
+            Self::Machines => ("Machines", &MONITOR),
+            Self::Discover => ("Discover", &BOOK),
             Self::General => ("General", &SLIDERS),
             Self::Appearance => ("Appearance", &APPEARANCE),
             Self::Voice => ("Voice", &MIC),
@@ -151,6 +169,19 @@ pub enum UiAction {
     #[cfg(target_os = "macos")]
     Remote(haste_core::remote::Control),
     #[cfg(target_os = "macos")]
+    WatchActivity {
+        inventory: bool,
+        epoch: u64,
+        closed: tokio::sync::oneshot::Receiver<()>,
+    },
+    #[cfg(target_os = "macos")]
+    Respond {
+        id: String,
+        revision: String,
+        action: String,
+        text: String,
+    },
+    #[cfg(target_os = "macos")]
     MediaAccess {
         player: Player,
         prompt: bool,
@@ -196,8 +227,7 @@ pub struct SettingsState {
     pub chatgpt_models: Vec<(String, String)>,
     pub openrouter_configured: bool,
     pub history: Vec<HistoryEntry>,
-    /// Newest first, like history. Statistics contain only time and word count.
-    pub(crate) dictations: Vec<(u64, u64)>,
+    pub(crate) mercury: home::Mercury,
     pub(crate) dictated: Vec<DictationEntry>,
     /// History shows dictated text instead of tasks.
     pub(crate) show_dictated: bool,
@@ -205,6 +235,8 @@ pub struct SettingsState {
     pub(crate) tasks: Vec<haste_core::overlay::TaskView>,
     pub(crate) paused: bool,
     pub(crate) activity: &'static str,
+    #[cfg(target_os = "macos")]
+    pub(crate) workspace: crate::activity::Workspace,
     pub(crate) desktop: Option<crate::tray::DesktopLink>,
     pub selected_history_id: Option<String>,
     pub microphones: Vec<String>,
@@ -226,7 +258,7 @@ pub struct SettingsState {
     #[cfg(target_os = "macos")]
     media: [connections::Access; 2],
     #[cfg(target_os = "macos")]
-    remote: haste_core::remote::Status,
+    pub(crate) remote: haste_core::remote::Status,
     #[cfg(target_os = "macos")]
     code_confirmed: bool,
     speech_path: TextEdit,
@@ -266,13 +298,15 @@ impl SettingsState {
         let preview = std::env::var_os("HASTE_PREVIEW").is_some();
         Self {
             tab: Tab::Home,
-            dictations: Vec::new(),
+            mercury: Default::default(),
             dictated: Vec::new(),
             show_dictated: false,
             selected_dictation: None,
             tasks: Vec::new(),
             paused: false,
             activity: "",
+            #[cfg(target_os = "macos")]
+            workspace: Default::default(),
             desktop: None,
             shortcuts: Binding::recorders(&settings),
             pending_modifier: None,
@@ -365,6 +399,8 @@ impl SettingsState {
             self.system.forget();
         }
         self.tab = tab;
+        #[cfg(target_os = "macos")]
+        self.observe(self.workspace.visible);
         self.menu = None;
         self.clear_pending = false;
         self.confirm = None;
@@ -383,7 +419,7 @@ impl SettingsState {
             Tab::Connections => self.check_extension(),
             #[cfg(not(target_os = "macos"))]
             Tab::Browser if self.browser_status.is_none() => self.check_extension(),
-            Tab::Home | Tab::History => self.emit(UiAction::RefreshHistory),
+            Tab::History => self.emit(UiAction::RefreshHistory),
             Tab::Profile => self.request_system(),
             Tab::Skills => self.library.refresh(),
             _ => {}
@@ -449,6 +485,17 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     if !s.settings.first_run_complete {
         return rune_kit::root(pages::onboarding(s, p, brand), layer);
     }
+    #[cfg(target_os = "macos")]
+    if matches!(s.tab, Tab::Activity | Tab::Machines) {
+        let panes = crate::activity::view(s, cx);
+        let window = row()
+            .w_full()
+            .h_full()
+            .fill(k.c.bg_deep)
+            .child(sidebar(s, k, cx, brand))
+            .child(col().grow(1.0).min_w(0.0).h_full().child(panes));
+        return rune_kit::root(window, layer);
+    }
     let title = s.tab.presentation().0;
     let mut header = row().key("header").h(76.0).px(32.0).gap(10.0).center_y();
     if let Some(parent) = s.tab.parent() {
@@ -463,9 +510,7 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
             .color(k.c.text_base),
     );
     if s.tab == Tab::Home {
-        header = header
-            .child(spacer())
-            .child(p.button("Settings", |s| s.navigate(Tab::General)));
+        header = header.child(spacer()).child(home::status(s, p));
     } else if s.tab == Tab::General {
         header = header
             .child(spacer())
@@ -493,6 +538,9 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     }
     let body = match s.tab {
         Tab::Home => home::page(s, p),
+        Tab::Discover => home::discover(s, p),
+        #[cfg(target_os = "macos")]
+        Tab::Activity | Tab::Machines => unreachable!(),
         Tab::General => pages::general(s, p),
         Tab::Voice => pages::dictation(s, p, &mut layer),
         Tab::Sound => pages::sound(s, p, &mut layer),
@@ -626,17 +674,14 @@ fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El 
     while let Some(parent) = current.parent() {
         current = parent;
     }
-    for &tab in Tab::SIDEBAR {
-        if tab == Tab::General {
-            side = side.child(
-                text("Settings")
-                    .role("heading")
-                    .font(TextStyle::new(12.0, 560.0).lh(16.0))
-                    .color(k.c.text_faint)
-                    .px(10.0)
-                    .pt(if compact { 8.0 } else { 14.0 }),
-            );
-        } else if tab == Tab::Profile {
+    let settings = Tab::SETTINGS.contains(&current);
+    let preferences = if settings {
+        Tab::SETTINGS
+    } else {
+        &[Tab::General]
+    };
+    for &tab in Tab::SIDEBAR.iter().chain(preferences) {
+        if tab == Tab::Profile {
             side = side.child(spacer()).child(
                 el().h(1.0)
                     .ml(8.0)
@@ -645,7 +690,11 @@ fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El 
                     .a11y_hidden(),
             );
         }
-        let (title, glyph) = tab.presentation();
+        let (title, glyph) = if !settings && tab == Tab::General {
+            ("Settings", &SLIDERS)
+        } else {
+            tab.presentation()
+        };
         let selected = current == tab;
         let mut item = row()
             .key(title)
@@ -653,7 +702,13 @@ fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El 
             .role("button")
             .focusable(true)
             .focus_ring(1.5, 1.0, k.c.border_focus)
-            .h(if compact { 32.0 } else { 36.0 })
+            .h(if settings && compact {
+                27.0
+            } else if settings {
+                33.0
+            } else {
+                38.0
+            })
             .px(10.0)
             .gap(10.0)
             .center_y()
@@ -679,6 +734,20 @@ fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El 
                         k.c.text_muted
                     }),
             );
+        #[cfg(target_os = "macos")]
+        if tab == Tab::Activity {
+            let count = s.workspace.attention();
+            if count > 0 {
+                item = item.child(spacer()).child(
+                    text(count.to_string())
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_accent)
+                        .px(7.0)
+                        .radius(9.0)
+                        .fill(k.c.bg_accent.alpha(0.18)),
+                );
+            }
+        }
         if selected {
             item = item.fill(k.c.bg_accent.alpha(0.18));
         }
@@ -875,61 +944,6 @@ mod tests {
         rt.frame(0.0);
         rt.click_by_role("button", message);
         assert_eq!(rt.state.selected_history_id.as_deref(), Some("b"));
-    }
-
-    #[test]
-    fn home_opens_the_chosen_run_even_after_a_search_and_newer_dictation() {
-        let (send, received) = std::sync::mpsc::channel();
-        let run = |id: &str, timestamp_unix_ms| HistoryEntry {
-            id: id.into(),
-            timestamp_unix_ms,
-            transcript: format!("Open {id}"),
-            target_window: String::new(),
-            model: String::new(),
-            status: "done".into(),
-            summary: "Opened".into(),
-            duration_ms: 100,
-            first_action_ms: None,
-            steps: vec![],
-            artifacts: Default::default(),
-        };
-        let mut state = SettingsState::new(
-            Settings {
-                first_run_complete: true,
-                ..Default::default()
-            },
-            vec![run("editor", 300), run("browser", 100)],
-            UiActions {
-                dispatch: Arc::new(move |action| send.send(action).unwrap()),
-            },
-        );
-        state.dictations = vec![(200, 8)];
-        state.search = TextEdit::new("editor");
-        state.paused = true;
-        state.preview = true;
-        let mut rt = Runtime::with_text(
-            state,
-            view,
-            WINDOW_SIZE,
-            Env::default(),
-            rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
-        );
-        rt.frame(0.0);
-        rt.click_by_role("button", app_label!("Resume "));
-        assert!(matches!(
-            received.try_recv(),
-            Ok(UiAction::PauseVoice(false))
-        ));
-        let dictation = rt.find("dictation-200").unwrap().1;
-        assert!(rt.find("editor").unwrap().1 < dictation);
-        assert!(dictation < rt.find("browser").unwrap().1);
-        rt.update(|s, _| s.show_dictated = true);
-        rt.frame(0.0);
-        rt.click_by_role("button", "Open browser");
-        assert_eq!(rt.state.selected_history_id.as_deref(), Some("browser"));
-        assert!(rt.state.search.text.is_empty());
-        assert!(rt.find("Search history").is_some());
-        assert!(matches!(received.try_recv(), Ok(UiAction::RefreshHistory)));
     }
 
     #[test]
@@ -1131,7 +1145,7 @@ mod tests {
             rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.frame(0.0);
-        rt.click("General");
+        rt.click("Settings");
         rt.click("Talk shortcut");
         let chord = |key| PhysicalInput::Key {
             key,

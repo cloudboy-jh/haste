@@ -1,0 +1,312 @@
+//! Per-user owner in the desktop runtime. Discovery is demand driven; only
+//! operational receipts survive a restart. No audio, prompts or window titles.
+pub mod feed;
+pub mod inventory;
+mod journal;
+mod omp;
+
+use crate::agent::run::RunOutcome;
+use crate::error::{Error, Result};
+use crate::storage::{data_dir, now_unix_ms, HistoryEntry, Settings};
+use journal::{Change, Journal};
+use std::fs::File;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, OnceLock, RwLock};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+pub use journal::{activity, Activity, Record};
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct Machine {
+    #[serde(flatten)]
+    pub inventory: inventory::Inventory,
+    pub machine: Option<String>,
+    pub tasks: Vec<Record>,
+}
+
+impl Machine {
+    fn capture() -> Result<Self, String> {
+        let inventory = inventory::Inventory::capture()?;
+        let active = journal::live().map_err(|e| e.message)?;
+        let (machine, tasks) = match active {
+            Some(active) => (Some(active.machine), active.records),
+            None => (None, Vec::new()),
+        };
+        Ok(Self {
+            inventory,
+            machine,
+            tasks,
+        })
+    }
+}
+
+/// An observer receives only the latest snapshot. No polling when the last
+/// receiver closes; an error replaces the snapshot instead of leaving stale controls.
+pub fn subscribe() -> watch::Receiver<Option<Result<Machine, String>>> {
+    use std::time::Duration;
+    let (tx, rx) = watch::channel(None);
+    tokio::spawn(async move {
+        loop {
+            let snapshot = tokio::task::spawn_blocking(Machine::capture)
+                .await
+                .unwrap_or_else(|_| Err("Could not read the Mac.".into()));
+            let delay = Duration::from_secs(if snapshot.is_ok() { 2 } else { 10 });
+            tx.send_if_modified(|last| {
+                if last.as_ref() == Some(&snapshot) {
+                    return false;
+                }
+                *last = Some(snapshot);
+                true
+            });
+            tokio::select! {
+                _ = tx.closed() => break,
+                _ = tokio::time::sleep(delay) => (),
+            }
+        }
+    });
+    rx
+}
+
+static OWNER: OnceLock<mpsc::SyncSender<Message>> = OnceLock::new();
+
+enum Message {
+    Update(Ticket, u64, Change),
+    Claim([u8; 32], tokio::sync::oneshot::Sender<Result<bool>>),
+    Forget(Option<String>, mpsc::Sender<Result<()>>),
+    Prune,
+}
+
+/// Called once, before starting the phone listener or accepting commands.
+/// Rendering a preview, querying status and running diagnostics never take ownership.
+pub fn start(settings: Arc<RwLock<Settings>>) -> Result<()> {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).map_err(journal::error)?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("daemon.lock"))
+        .map_err(journal::error)?;
+    lock.try_lock().map_err(|_| {
+        Error::with_fix(
+            "Haste already owns this data directory.",
+            "quit the other Haste instance",
+        )
+    })?;
+    let (tx, rx) = mpsc::sync_channel(256);
+    // Never wait for SQLite on the microphone or network thread. Keep the
+    // lease even if the journal fails: two listeners cannot share a pairing.
+    std::thread::Builder::new()
+        .name("haste-activity".into())
+        .spawn(move || {
+            let _lease = lock;
+            let days = settings.read().unwrap().retention_days;
+            let journal =
+                Journal::open(&dir, days).inspect_err(|e| eprintln!("Haste: {}", e.message));
+            for message in rx {
+                let result = match message {
+                    Message::Claim(key, reply) => {
+                        let _ = reply.send(match &journal {
+                            Ok(db) => db.claim(&key),
+                            Err(e) => Err(e.clone()),
+                        });
+                        continue;
+                    }
+                    Message::Forget(id, reply) => {
+                        let _ = reply.send(match &journal {
+                            Ok(db) => db.forget(id.as_deref()),
+                            Err(e) => Err(e.clone()),
+                        });
+                        continue;
+                    }
+                    Message::Update(ticket, at, change) => {
+                        let Ok(db) = &journal else { continue };
+                        db.apply(&ticket.0, at, change, &settings)
+                    }
+                    Message::Prune => {
+                        let Ok(db) = &journal else { continue };
+                        let days = settings.read().unwrap().retention_days;
+                        db.prune(days)
+                    }
+                };
+                if let Err(e) = result {
+                    eprintln!("Haste: {}", e.message);
+                }
+            }
+        })
+        .map_err(journal::error)?;
+    OWNER
+        .set(tx)
+        .map_err(|_| Error::new("Activity is already running."))
+}
+
+pub fn prune() {
+    if let Some(owner) = OWNER.get() {
+        let _ = owner.send(Message::Prune);
+    }
+}
+
+pub fn forget(history_id: Option<String>) -> Result<()> {
+    let Some(owner) = OWNER.get() else {
+        return Ok(());
+    };
+    let (tx, rx) = mpsc::channel();
+    owner
+        .send(Message::Forget(history_id, tx))
+        .map_err(journal::error)?;
+    rx.recv().map_err(journal::error)?
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum State {
+    Verified,
+    Completed,
+    Blocked,
+    Unknown,
+    Failed,
+    Cancelled,
+    Question,
+}
+
+impl State {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Completed => "completed",
+            Self::Blocked => "blocked",
+            Self::Unknown => "unknown",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Question => "question",
+        }
+    }
+}
+
+/// Tickets can cross task and blocking-worker boundaries but cannot finish
+/// a request. Late progress is ignored once the owning request closes.
+#[derive(Clone, Debug)]
+pub(crate) struct Ticket(Arc<str>);
+
+tokio::task_local! { static CURRENT: Option<Ticket>; }
+
+pub(crate) fn current() -> Option<Ticket> {
+    CURRENT.try_with(Clone::clone).ok().flatten()
+}
+
+pub(crate) fn scope<T: Future>(
+    request: Option<&Request>,
+    future: T,
+) -> impl Future<Output = T::Output> + use<T> {
+    CURRENT.scope(request.and_then(|r| r.ticket.clone()), future)
+}
+
+impl Ticket {
+    fn send(&self, change: Change) {
+        if let Some(owner) = OWNER.get() {
+            let _ = owner.send(Message::Update(self.clone(), now_unix_ms(), change));
+        }
+    }
+
+    pub(crate) fn dispatched(&self, op: &'static str, exe: &str) {
+        self.send(Change::Dispatch(op, exe.to_owned()));
+    }
+
+    pub(crate) fn kind(&self, kind: &'static str) {
+        self.send(Change::Kind(kind));
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Request {
+    ticket: Option<Ticket>,
+    // A borrowed phone ticket stays owned by the server, even if the
+    // desktop worker is cancelled or loses its result channel.
+    owner: AtomicBool,
+}
+
+pub(crate) fn phone(id: Uuid, kind: &'static str) -> Request {
+    Request::begin(&id.to_string(), "iphone", kind)
+}
+
+impl Request {
+    fn begin(id: &str, source: &'static str, kind: &'static str) -> Self {
+        let ticket = OWNER.get().map(|_| Ticket(id.into()));
+        if let Some(ticket) = &ticket {
+            ticket.send(Change::Begin(source, kind));
+        }
+        Self {
+            ticket,
+            owner: AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn desktop() -> Self {
+        Self::begin(&HistoryEntry::new_id(), "desktop", "task")
+    }
+
+    pub(crate) fn borrowed(ticket: Option<Ticket>) -> Self {
+        Self {
+            ticket,
+            owner: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn executing(&self) {
+        self.progress("running");
+    }
+
+    pub(crate) fn progress(&self, state: &'static str) {
+        if let Some(ticket) = &self.ticket {
+            ticket.send(Change::Progress(state));
+        }
+    }
+
+    pub(crate) fn finish_task(&self, result: &RunOutcome, history: Option<&str>) {
+        if let (Some(ticket), Some(id)) = (&self.ticket, history) {
+            ticket.send(Change::History(id.to_owned()));
+        }
+        self.finish(match result {
+            RunOutcome::Done { artifacts, .. } => {
+                // A model's answer isn't independent evidence of execution.
+                let report = &artifacts.report;
+                if report.model_calls == 0
+                    && !report.attempts.is_empty()
+                    && report
+                        .attempts
+                        .iter()
+                        .all(|a| a.code == "ok" && a.completed == a.requested)
+                {
+                    State::Verified
+                } else {
+                    State::Completed
+                }
+            }
+            RunOutcome::Question { .. } => State::Question,
+            RunOutcome::Cancelled => State::Cancelled,
+            RunOutcome::Stuck { note } | RunOutcome::Error { message: note } => {
+                match crate::control::code(note) {
+                    "blocked" | "denied" => State::Blocked,
+                    "unverified" | "uncertain" | "partial" | "timeout" => State::Unknown,
+                    _ => State::Failed,
+                }
+            }
+            RunOutcome::Limit { .. } => State::Failed,
+        });
+    }
+
+    pub(crate) fn finish(&self, state: State) {
+        if self.owner.swap(false, Ordering::Relaxed) {
+            if let Some(ticket) = &self.ticket {
+                ticket.send(Change::Finish(state));
+            }
+        }
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.finish(State::Unknown);
+    }
+}

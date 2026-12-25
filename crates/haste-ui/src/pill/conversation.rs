@@ -26,7 +26,7 @@ fn anchor(s: &PillOverlayState) -> El {
         .gap(8.0)
         .pl(14.0)
         .pr(8.0)
-        .child(el().key("hare").size(18.0, 18.0).pixels(&s.hare_pearl))
+        .child(s.hare(18.0))
 }
 
 pub(super) fn reply(s: &PillOverlayState, message: &str) -> El {

@@ -1,233 +1,267 @@
 use super::*;
-use haste_core::storage::now_unix_ms;
-use rune::Color;
+use crate::holo_painter::HoloUniforms;
+use haste_core::hotkey::shortcut_label;
+use haste_core::session::SessionCommand;
+use haste_core::voice::{VoiceLevel, VOICE_BANDS};
+use rune::Live;
+use tokio::sync::mpsc;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Recording {
+    pub locked: bool,
+    pub command: bool,
+}
+
+pub(crate) struct Mercury {
+    pub commands: Option<mpsc::UnboundedSender<SessionCommand>>,
+    pub recording: Option<Recording>,
+    pub level: VoiceLevel,
+    pub pose: crate::hare::Pose,
+    rect: Live<[f32; 4]>,
+}
+
+impl Default for Mercury {
+    fn default() -> Self {
+        Self {
+            commands: None,
+            recording: None,
+            level: VoiceLevel::default(),
+            pose: Default::default(),
+            rect: Live::new([0.0; 4]),
+        }
+    }
+}
+
+impl Mercury {
+    // Use the same shader and point geometry as the floating pill, enlarged for Home.
+    pub(crate) fn uniforms(&self, size: (u32, u32), scale: f32, reduced: bool) -> HoloUniforms {
+        let [x, y, w, h] = self.rect.get();
+        let zoom = 2.0;
+        let px = scale * zoom;
+        let mut bands = [0.0; 28];
+        let recording = self.recording.is_some();
+        if let Some(mode) = self.recording {
+            for (to, from) in bands.iter_mut().zip(self.level.bands) {
+                *to = if reduced {
+                    self.level.amplitude
+                } else {
+                    from as f32 / 255.0
+                };
+            }
+            bands[VOICE_BANDS] = f32::from(mode.command);
+        }
+        HoloUniforms {
+            size: [size.0 as f32 / px, size.1 as f32 / px, w / zoom, h / zoom],
+            geom: [
+                (x + w * 0.5) / zoom,
+                (y + h * 0.5) / zoom,
+                h / (2.0 * zoom),
+                px,
+            ],
+            anim: [
+                1.6,
+                self.level.amplitude,
+                if reduced { 3.0 } else { 2.0 },
+                1.0,
+            ],
+            weights: [0.0; 4],
+            matrix: [14.0, 0.0, 4.0, f32::from(recording)],
+            bands,
+            panel: [0.0; 4],
+            join: [0.0; 4],
+            mercury: [f32::from(!recording), 0.0, 0.0, 1.0],
+            hare: self.pose.sample(0.0, reduced),
+            slot: [0.0; 4],
+        }
+    }
+
+    fn send(&self, command: SessionCommand) {
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(command);
+        }
+    }
+}
+
+pub(super) fn status(s: &SettingsState, p: Paint) -> El {
+    let k = p.k;
+    let color = if s.paused {
+        k.c.text_faint
+    } else if s.mercury.recording.is_some() {
+        k.c.text_accent
+    } else if s.voice_ready() {
+        p.success()
+    } else {
+        k.c.text_muted
+    };
+    let mut line = row()
+        .center_y()
+        .gap(9.0)
+        .child(el().size(7.0, 7.0).radius(4.0).fill(color))
+        .child(
+            text(s.voice_status())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_muted),
+        );
+    if s.voice_ready() && !s.preview {
+        line = line.child(p.button(app_label!("Pause "), |s| s.pause_voice(true)));
+    }
+    line
+}
 
 pub(super) fn page(s: &SettingsState, p: Paint) -> El {
-    let microphone = s.settings.microphone.as_deref().unwrap_or("Automatic");
-    let isolation = if s.settings.voice_isolation {
-        "Voice Isolation on"
-    } else {
-        "Voice Isolation off"
+    let k = p.k;
+    let recording = s.mercury.recording;
+    let label = match recording {
+        Some(Recording { locked: true, .. }) => "Click to finish",
+        Some(_) => "Release to finish",
+        None if !s.tasks.is_empty() || !s.activity.is_empty() => "Check the floating pill",
+        None if !s.voice_ready() => "Voice setup",
+        None => "Click to speak",
     };
-    let inputs = row().gap(10.0).child(
-        tile(
-            p,
-            &MIC,
-            "Microphone",
-            &format!("{microphone} · {isolation}"),
-        )
-        .on_press(|s: &mut SettingsState, tx: &mut Tx| {
-            s.navigate(Tab::Voice);
-            tx.scroll_into_view("mic-trigger");
-        }),
-    );
-    #[cfg(target_os = "macos")]
-    let inputs = inputs.child(devices(s, p));
-    p.page("home")
-        .gap(22.0)
-        .child(col().gap(10.0).child(pages::voice_card(s, p)).child(inputs))
-        .child(p.section("Current tasks", tasks(s, p)))
-        .child(recent(s, p))
-}
-
-// Keep long device names and transcripts from displacing the trailing controls.
-fn line(p: Paint, glyph: &'static Icon, color: Color, title: &str, detail: &str) -> El {
-    let k = p.k;
-    let mut copy = col().grow(1.0).min_w(0.0).gap(2.0).child(
-        text(title)
-            .font(k.ty.ui_medium)
-            .color(k.c.text_base)
-            .truncate(),
-    );
-    if !detail.is_empty() {
-        copy = copy.child(
-            text(detail)
-                .font(TextStyle::new(12.5, 410.0).lh(18.0))
-                .color(k.c.text_muted)
-                .truncate(),
-        );
-    }
-    row()
-        .center_y()
-        .min_h(58.0)
-        .gap(12.0)
-        .px(16.0)
-        .child(icon(glyph, 16.0).color(color).a11y_hidden())
-        .child(copy)
-}
-
-fn link(p: Paint, item: El, label: &str) -> El {
-    let k = p.k;
-    item.role("button")
-        .label(label)
-        .focusable(true)
-        .focus_ring(1.5, -1.0, k.c.border_focus)
-        .radius(12.0)
-        .hover(k.c.hover)
-        .press(k.c.pressed)
-        .child(icon(&NEXT, 14.0).color(k.c.icon_muted).a11y_hidden())
-}
-
-fn tile(p: Paint, glyph: &'static Icon, title: &str, detail: &str) -> El {
-    let item = line(p, glyph, p.k.c.icon_accent, title, detail);
-    link(p, item, title)
-        .key(title)
-        .w(0.0)
-        .grow(1.0)
-        .min_h(68.0)
-        .fill(p.k.c.layer_01)
-}
-
-#[cfg(target_os = "macos")]
-fn devices(s: &SettingsState, p: Paint) -> El {
-    let status = &s.remote;
-    let phone;
-    let detail = if status.error.is_some() {
-        "Review sharing settings"
-    } else if !status.enabled {
-        "Sharing off"
-    } else if let Some(device) = &status.device {
-        let state = if device.connected {
-            "Connected"
+    let mut pill = rune::effect(crate::pill::HOLO_EFFECT_MARK)
+        .key(if recording.is_some() {
+            "home-stop"
         } else {
-            "Disconnected"
-        };
-        phone = format!("{state} · {}", device.name);
-        &phone
-    } else if status.pairing {
-        "Pairing iPhone…"
-    } else {
-        "No iPhone paired"
-    };
-    tile(p, &PHONE, "iPhone sharing", detail)
-        .on_press(|s: &mut SettingsState, _: &mut Tx| s.navigate(Tab::Devices))
-}
-
-fn tasks(s: &SettingsState, p: Paint) -> El {
-    let k = p.k;
-    if s.tasks.is_empty() {
-        return p.surface("idle").child(
-            row()
-                .h(52.0)
-                .center_y()
-                .px(16.0)
-                .gap(12.0)
-                .child(icon(&ROUTE, 16.0).color(k.c.icon_muted).a11y_hidden())
-                .child(p.caption("No tasks running")),
-        );
-    }
-    p.group(
-        "current",
-        s.tasks.iter().map(|task| {
-            let (status, detail, color) = if let Some(action) = &task.approval {
-                (
-                    "Needs approval",
-                    action.as_str(),
-                    Color::srgb(if k.dark { 0xf0c586 } else { 0x895400 }),
-                )
-            } else if task.paused {
-                ("Paused", "", k.c.text_muted)
-            } else {
-                ("Running", task.activity.as_str(), k.c.text_accent)
-            };
-            line(p, &ROUTE, color, &task.title, detail)
-                .key(task.id.to_string())
-                .child(
-                    text(status)
-                        .font(k.ty.text_xsmall)
-                        .color(color)
-                        .px(9.0)
-                        .py(4.0)
-                        .radius(8.0)
-                        .fill(color.alpha(0.1)),
-                )
-        }),
-    )
-}
-
-fn recent(s: &SettingsState, p: Paint) -> El {
-    let heading = row()
-        .center_y()
-        .child(
-            text("Recent activity")
-                .role("heading")
-                .font(TextStyle::new(14.0, 620.0).lh(20.0))
-                .color(p.k.c.text_base),
-        )
-        .child(spacer())
-        .child(p.button("History", |s| s.open_history(false)));
-    let section = col().gap(10.0).child(heading);
-    if s.history.is_empty() && s.dictations.is_empty() {
-        let hint = if s.settings.statistics {
-            "Completed tasks and dictation word counts will appear here."
-        } else {
-            "Your completed tasks will appear here. Dictation statistics are off."
-        };
-        return section.child(p.surface("empty").padding(16.0).child(p.caption(hint)));
-    }
-
-    // Merge the two newest-first stores without copying or sorting the full log.
-    let now = now_unix_ms();
-    let mut history = s.history.iter().peekable();
-    let mut dictations = s.dictations.iter().copied().peekable();
-    let rows = std::iter::from_fn(|| {
-        if let Some(&(at, words)) = dictations.peek() {
-            if history.peek().is_none_or(|e| at > e.timestamp_unix_ms) {
-                dictations.next();
-                let title = if words == 1 {
-                    "1 word dictated".into()
-                } else {
-                    format!("{words} words dictated")
-                };
-                let item = line(
-                    p,
-                    &SPEECH,
-                    p.k.c.icon_accent,
-                    &title,
-                    "Dictation",
-                )
-                .child(age(p, now, at));
-                return Some(
-                    link(p, item, &title)
-                        .key(format!("dictation-{at}"))
-                        .on_press(|s: &mut SettingsState, _: &mut Tx| s.open_history(true)),
-                );
-            }
-        }
-        history.next().map(|entry| history_row(p, now, entry))
-    });
-    section.child(p.group("recent", rows.take(5)))
-}
-
-fn history_row(p: Paint, now: u64, e: &HistoryEntry) -> El {
-    let (status, color) = match e.status.as_str() {
-        "done" => ("Completed", p.success()),
-        "cancelled" => ("Cancelled", p.k.c.icon_muted),
-        "question" => ("Needs detail", p.k.c.icon_accent),
-        "stuck" => ("Stuck", p.k.c.danger.fg),
-        "limit" => ("Limit reached", p.k.c.danger.fg),
-        "error" => ("Error", p.k.c.danger.fg),
-        other => (other, p.k.c.icon_muted),
-    };
-    let title = pages::history_title(e);
-    let summary;
-    let detail = if !e.summary.is_empty() && title != e.summary && e.summary != e.status {
-        summary = format!("{status} · {}", e.summary);
-        &summary
-    } else {
-        status
-    };
-    let item = line(p, &ROUTE, color, title, detail).child(age(p, now, e.timestamp_unix_ms));
-    let id = e.id.clone();
-    link(p, item, title)
-        .key(id.as_str())
-        .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
-            // A previous search must not hide the run the user just picked.
-            s.search = TextEdit::default();
-            s.selected_history_id = Some(id.clone());
-            s.open_history(false);
-            tx.scroll_into_view_in("runs", id.as_str());
+            "home-talk"
         })
+        .size(if recording.is_some() { 320.0 } else { 208.0 }, 80.0)
+        .drawn_rect_into(&s.mercury.rect)
+        .radius(40.0)
+        .label(label);
+    if recording.is_some_and(|r| r.locked)
+        || (recording.is_none() && s.voice_ready() && s.tasks.is_empty() && s.activity.is_empty())
+    {
+        pill = pill
+            .role("button")
+            .focusable(true)
+            .cursor(rune::Cursor::Pointer)
+            .focus_ring(2.0, 3.0, k.c.border_focus)
+            .on_press(move |s: &mut SettingsState, _: &mut Tx| {
+                if s.mercury.recording != recording {
+                    return;
+                }
+                if recording.is_some() {
+                    s.mercury.send(SessionCommand::StopListening);
+                } else if s.voice_ready() && s.tasks.is_empty() && s.activity.is_empty() {
+                    // Home has focus, not a text field. Never paste into the app behind it.
+                    s.mercury
+                        .send(SessionCommand::StartListening { command: true });
+                }
+            });
+    }
+    let mut content = col()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(32.0)
+        .pb(28.0)
+        .center()
+        .child(spacer());
+    #[cfg(target_os = "macos")]
+    if let Some(cards) = crate::activity::cards(s, p) {
+        content = content.child(cards).child(el().h(34.0));
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(task) = s
+        .tasks
+        .iter()
+        .find(|t| t.selected)
+        .or_else(|| s.tasks.first())
+    {
+        content = content
+            .child(
+                p.surface("current")
+                    .w(480.0)
+                    .padding(20.0)
+                    .gap(6.0)
+                    .child(p.value(&task.title))
+                    .child(p.caption(task.approval.as_deref().unwrap_or(&task.activity))),
+            )
+            .child(el().h(34.0));
+    }
+    content = content.child(pill).child(
+        text(label)
+            .pt(24.0)
+            .font(TextStyle::new(19.0, 580.0))
+            .color(k.c.text_base),
+    );
+    if recording.is_some()
+        || (s.voice_ready() && s.hotkey_error.is_none() && s.permission_needed().is_none())
+    {
+        let hint = match recording {
+            Some(_) => "Escape to cancel".to_string(),
+            None => format!(
+                "{} to dictate in a text field   ·   {} for commands",
+                shortcut_label(&s.settings.talk_hotkey),
+                shortcut_label(&s.settings.command_hotkey)
+            ),
+        };
+        content = content.child(text(hint).pt(9.0).font(k.ty.ui).color(k.c.text_muted));
+    } else if s.activity.is_empty() {
+        content = content
+            .child(el().h(12.0))
+            .child(pages::voice_card(s, p).w_full().max_w(600.0));
+    }
+    let mut tools = row()
+        .center_y()
+        .gap(10.0)
+        .child(p.button("Microphone", |s| s.navigate(Tab::Voice)));
+    #[cfg(target_os = "macos")]
+    {
+        let device = if s.remote.device.as_ref().is_some_and(|d| d.connected) {
+            "iPhone connected"
+        } else {
+            "iPhone sharing"
+        };
+        tools = tools.child(p.button(device, |s| s.navigate(Tab::Devices)));
+    }
+    content.child(spacer()).child(tools)
+}
+
+pub(super) fn discover(s: &SettingsState, p: Paint) -> El {
+    let mut page = p.page("discover").child(p.caption(&format!(
+        "Use {} for commands anywhere, or choose an example to run it now.",
+        shortcut_label(&s.settings.command_hotkey)
+    )));
+    for (heading, examples) in [
+        (
+            "Ask Haste",
+            ["What time is it?", "What does HTTP 429 mean?"],
+        ),
+        (
+            "On this computer",
+            ["What apps are running?", "How many displays are connected?"],
+        ),
+        ("Shortcuts", ["Open Haste Settings", "Open Haste History"]),
+    ] {
+        page = page.child(p.section(
+            heading,
+            p.group(
+                heading,
+                examples.into_iter().map(|phrase| {
+                    row()
+                        .key(phrase)
+                        .role("button")
+                        .label(phrase)
+                        .focusable(true)
+                        .focus_ring(1.5, -1.0, p.k.c.border_focus)
+                        .center_y()
+                        .px(18.0)
+                        .h(58.0)
+                        .gap(14.0)
+                        .hover(p.k.c.hover)
+                        .press(p.k.c.pressed)
+                        .on_press(move |s: &mut SettingsState, _: &mut Tx| {
+                            s.mercury.send(SessionCommand::Example(phrase))
+                        })
+                        .child(icon(&SPEECH, 18.0).color(p.k.c.text_accent))
+                        .child(p.value(phrase))
+                        .child(spacer())
+                        .child(icon(&NEXT, 14.0).color(p.k.c.icon_muted))
+                }),
+            ),
+        ));
+    }
+    page
 }
 
 pub(super) fn age_label(now: u64, timestamp: u64) -> String {
@@ -238,10 +272,4 @@ pub(super) fn age_label(now: u64, timestamp: u64) -> String {
         60..1440 => format!("{}h ago", minutes / 60),
         _ => format!("{}d ago", minutes / 1440),
     }
-}
-
-fn age(p: Paint, now: u64, timestamp: u64) -> El {
-    text(age_label(now, timestamp))
-        .font(p.k.ty.text_xsmall)
-        .color(p.k.c.text_faint)
 }

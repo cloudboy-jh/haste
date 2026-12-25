@@ -2,7 +2,7 @@
 //! pill overlay compositor and offscreen headless PNG renders.
 
 use rune::wgpu;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -27,9 +27,13 @@ pub struct HoloUniforms {
     pub join: [f32; 4],
     /// Linear idle weight (negative disables Mercury), hover, pointer x, expansion direction.
     pub mercury: [f32; 4],
+    /// Atlas tiles and interpolation weight.
+    pub hare: [f32; 4],
+    /// Rune slot center relative to the shell and extent outside Mercury.
+    pub slot: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<HoloUniforms>() == 240);
+const _: () = assert!(std::mem::size_of::<HoloUniforms>() == 272);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoloMode {
@@ -57,20 +61,28 @@ pub struct HoloPainter {
     device: wgpu::Device,
     uniform_buf: wgpu::Buffer,
     bind_group: OnceLock<wgpu::BindGroup>,
+    atlas: Arc<OnceLock<wgpu::TextureView>>,
     pipeline: wgpu::RenderPipeline,
 }
 
 impl HoloPainter {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        Self::pipeline(device, format, Arc::default())
+    }
+
+    pub(crate) fn for_layer(&self, format: wgpu::TextureFormat) -> Self {
+        Self::pipeline(&self.device, format, self.atlas.clone())
+    }
+
+    fn pipeline(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        atlas: Arc<OnceLock<wgpu::TextureView>>,
+    ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("haste-holo-pill"),
             source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("foil.wgsl"),
-                    "\n",
-                    include_str!("holo.wgsl"),
-                )
-                .into(),
+                concat!(include_str!("foil.wgsl"), "\n", include_str!("holo.wgsl"),).into(),
             ),
         });
 
@@ -115,16 +127,28 @@ impl HoloPainter {
             device: device.clone(),
             uniform_buf,
             bind_group: OnceLock::new(),
+            atlas,
             pipeline,
         }
     }
 
     // The queue first becomes available when writing the frame uniforms.
-    // The bind group retains the texture and sampler across subsequent frames.
-    fn bind(&self, queue: &wgpu::Queue) -> wgpu::BindGroup {
+    // Layer fades share this upload with the surface, including during speech.
+    fn upload(&self, queue: &wgpu::Queue) -> wgpu::TextureView {
         use wgpu::util::DeviceExt;
 
-        let hare = rune::image::png_rgba8(crate::icons::PILL_HARE).expect("valid embedded hare");
+        let mut hare = rune::image::png_rgba8(include_bytes!(
+            "../../../ios/Haste/Assets.xcassets/HareMotion.imageset/motion.png"
+        ))
+        .expect("valid embedded hare atlas");
+        assert_eq!((hare.width(), hare.height()), (1536, 1536));
+        // Premultiply before bilinear filtering to avoid dark fringes on fur.
+        for pixel in hare.pixels_mut() {
+            let alpha = u16::from(pixel.0[3]);
+            for channel in &mut pixel.0[..3] {
+                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            }
+        }
         let texture = self.device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
@@ -144,7 +168,11 @@ impl HoloPainter {
             wgpu::util::TextureDataOrder::LayerMajor,
             hare.as_raw(),
         );
-        let view = texture.create_view(&Default::default());
+        texture.create_view(&Default::default())
+    }
+
+    fn bind(&self, queue: &wgpu::Queue) -> wgpu::BindGroup {
+        let view = self.atlas.get_or_init(|| self.upload(queue));
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -160,7 +188,7 @@ impl HoloPainter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
+                    resource: wgpu::BindingResource::TextureView(view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -184,7 +212,10 @@ impl HoloPainter {
     /// Draw inside an existing Rune `RenderPass` (called from `Renderer::draw_with`
     /// at our `El::effect` slot).
     pub fn draw_in_pass(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let bind_group = self.bind_group.get().expect("write uniforms before drawing");
+        let bind_group = self
+            .bind_group
+            .get()
+            .expect("write uniforms before drawing");
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..4, 0..1);

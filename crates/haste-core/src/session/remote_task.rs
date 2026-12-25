@@ -5,6 +5,7 @@ use tokio::sync::watch;
 
 #[derive(Debug)]
 pub struct RemoteTask {
+    pub(crate) activity: Option<crate::daemon::Ticket>,
     pub text: String,
     pub cancel: CancellationToken,
     pub approval: watch::Sender<bool>,

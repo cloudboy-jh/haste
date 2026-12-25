@@ -70,7 +70,9 @@ fn render_pill_png(
     } else {
         [0.94, 0.95, 0.97, 1.0]
     };
-    let uniforms = rt.state.uniforms(size, scale);
+    let mut uniforms = rt.state.uniforms(size, scale);
+    // Freeze the same instant across scales and microphone levels.
+    uniforms.hare = rt.state.hare_pose().sample(0.55, rt.state.reduce_motion);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     renderer.prepare(
         &gpu.device,
@@ -140,10 +142,11 @@ fn render_settings_png(
         settings_view,
         WINDOW_SIZE,
         Env::default(),
+        |_, _| None,
     )
 }
 
-fn render_view<S: 'static>(
+fn render_view<'a, S: 'static>(
     gpu: &Gpu,
     renderer: &mut Renderer,
     path: &Path,
@@ -151,6 +154,7 @@ fn render_view<S: 'static>(
     view: fn(&S, &mut rune::Cx<S>) -> rune::El,
     size: (f32, f32),
     env: Env,
+    effect: impl FnOnce(&S, (u32, u32)) -> Option<(&'a HoloPainter, crate::holo_painter::HoloUniforms)>,
 ) -> Result<()> {
     let (w, h) = (
         (size.0 * env.scale).round() as u32,
@@ -172,11 +176,16 @@ fn render_view<S: 'static>(
         &rt.instances,
         (w, h),
     );
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    renderer.draw(&mut encoder, &target.view, rt.clear_color());
-    target.copy(&mut encoder);
-    gpu.queue.submit([encoder.finish()]);
-    let pixels = target.read(&gpu.device);
+    let pixels = if let Some((painter, uniforms)) = effect(&rt.state, (w, h)) {
+        painter.write_uniforms(&gpu.queue, &uniforms);
+        draw_pill(gpu, renderer, painter, &target, rt.clear_color())
+    } else {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &target.view, rt.clear_color());
+        target.copy(&mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+        target.read(&gpu.device)
+    };
     write_png(path, w, h, &pixels).map_err(|e| Error::new(format!("write {}: {e}", path.display())))
 }
 
@@ -258,6 +267,8 @@ fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
                 apps: true,
                 dictation: false,
                 profile: false,
+                activity: true,
+                direct: false,
             }),
             ..Default::default()
         });
@@ -320,9 +331,30 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut written = Vec::new();
 
     // 1. Pill states
+    let mut verified = DevArtifacts::default();
+    verified
+        .report
+        .attempts
+        .push(haste_core::storage::events::Attempt {
+            action: "clipboard_write".into(),
+            strategy: "native".into(),
+            requested: 1,
+            completed: 1,
+            code: "ok".into(),
+            ..Default::default()
+        });
     let pill_cases = [
         ("pill-idle.png", PillState::Idle, true, 0.0),
         ("pill-thinking.png", PillState::Thinking, false, 1.4),
+        (
+            "pill-success.png",
+            PillState::Done {
+                summary: "Copied".into(),
+                artifacts: verified,
+            },
+            false,
+            0.0,
+        ),
         ("pill-cancelled.png", PillState::Cancelled, false, 0.0),
         (
             "pill-stuck.png",
@@ -662,26 +694,33 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
             panel::view,
             panel::SIZE,
             Env::new(dark, scale),
+            |_, _| None,
         )?;
         written.push(path);
     }
     for (name, dark, size) in [
         ("home.png", true, WINDOW_SIZE),
         ("home-light.png", false, crate::settings::WINDOW_MIN_SIZE),
+        ("home-command.png", true, crate::settings::WINDOW_MIN_SIZE),
+        ("home-idle.png", true, WINDOW_SIZE),
     ] {
         let path = out_dir.join(name);
         let mut home = demo_settings_state(Tab::Home, false);
         home.speech_model.installed = true;
-        home.dictations
-            .push((home.history[0].timestamp_unix_ms + 100, 32));
-        home.tasks.push(TaskView {
-            id: 1,
-            title: "Check the checkout page".into(),
-            activity: "Reading console errors".into(),
-            approval: None,
-            paused: false,
-            selected: true,
-        });
+        home.preview = true;
+        #[cfg(target_os = "macos")]
+        if name != "home-idle.png" {
+            home.workspace.sample(false);
+        }
+        if name == "home-command.png" {
+            home.mercury.recording = Some(crate::settings::home::Recording {
+                locked: true,
+                command: true,
+            });
+            home.mercury.level = example_level(0.72);
+            home.mercury.pose = crate::hare::Pose::Command;
+            home.activity = "Recording a command";
+        }
         render_view(
             &gpu,
             &mut renderer,
@@ -690,12 +729,58 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
             settings_view,
             size,
             Env::new(dark, 1.0),
+            |s, size| {
+                let mut uniforms = s.mercury.uniforms(size, 1.0, false);
+                uniforms.hare = s.mercury.pose.sample(0.55, false);
+                Some((&holo, uniforms))
+            },
+        )?;
+        written.push(path);
+    }
+
+    #[cfg(target_os = "macos")]
+    for (file, machines, dark, size) in [
+        ("activity.png", false, true, WINDOW_SIZE),
+        ("machines.png", true, true, WINDOW_SIZE),
+        (
+            "activity-light.png",
+            false,
+            false,
+            crate::settings::WINDOW_MIN_SIZE,
+        ),
+        (
+            "machines-light.png",
+            true,
+            false,
+            crate::settings::WINDOW_MIN_SIZE,
+        ),
+    ] {
+        let path = out_dir.join(file);
+        let mut state = demo_settings_state(
+            if machines {
+                Tab::Machines
+            } else {
+                Tab::Activity
+            },
+            false,
+        );
+        state.workspace.sample(machines);
+        render_view(
+            &gpu,
+            &mut renderer,
+            &path,
+            state,
+            settings_view,
+            size,
+            Env::new(dark, 1.0),
+            |_, _| None,
         )?;
         written.push(path);
     }
 
     // 3. Settings tabs + First-Run onboarding
     let window_cases = [
+        ("discover.png", Tab::Discover, false),
         ("settings-general.png", Tab::General, false),
         ("settings-voice.png", Tab::Voice, false),
         ("settings-sound.png", Tab::Sound, false),

@@ -4,9 +4,9 @@
 mod command;
 mod desktop;
 mod dictation;
+pub mod push;
 mod server;
 mod snapshot;
-pub(crate) use snapshot::app_names;
 
 use crate::agent::model::ModelClient;
 use crate::session::SessionCommand;
@@ -34,6 +34,8 @@ pub struct Device {
     pub apps: bool,
     pub dictation: bool,
     pub profile: bool,
+    pub activity: bool,
+    pub direct: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +50,8 @@ pub enum Control {
     SetApps(bool),
     SetDictation(bool),
     SetProfile(bool),
+    SetActivity(bool),
+    SetDirect(bool),
     Revoke,
 }
 

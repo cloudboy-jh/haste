@@ -1,5 +1,7 @@
 //! A single owner serializes authorization, revocation and request admission.
 //! Handshakes can run concurrently, but no socket task can dispatch a command.
+mod activity;
+mod alerts;
 mod profile;
 mod store;
 mod transport;
@@ -7,12 +9,14 @@ mod transport;
 use super::command::{self, BraveTabs};
 use super::desktop::{Access, Desktop};
 use super::{dictation, snapshot, Control, Device, Outcome, Status};
+use crate::daemon::{self, State};
 use crate::session::PhoneConversation;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+pub(super) use store::keychain;
 use store::{Identity, Store};
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, watch};
@@ -31,10 +35,25 @@ enum Input {
         automatic: bool,
     },
     Dictate(String),
+    DirectWork(activity::Direction),
     Speakers {
         volume: Option<u8>,
         muted: Option<bool>,
     },
+}
+
+impl Input {
+    fn activity(&self, id: Uuid) -> Option<daemon::Request> {
+        let kind = match self {
+            // Older phones sent explicit dictation inside a command frame.
+            Self::Command { text, .. } if crate::session::dictated(text).is_some() => return None,
+            Self::Dictate(_) => return None,
+            Self::Command { .. } => "command",
+            Self::DirectWork(_) => "direct_work",
+            Self::Speakers { .. } => "speakers",
+        };
+        Some(daemon::phone(id, kind))
+    }
 }
 
 struct Preparing {
@@ -55,6 +74,7 @@ struct ProfileRead {
 
 struct Running {
     id: Uuid,
+    activity: Option<daemon::Request>,
     approval: watch::Receiver<bool>,
     execution: BoxFuture<'static, (Outcome, PhoneConversation)>,
 }
@@ -92,6 +112,10 @@ struct Server {
     desktop: Arc<Desktop>,
     conversation: PhoneConversation,
     tabs: Option<watch::Receiver<BraveTabs>>,
+    activity: Option<activity::Subscription>,
+    alerts: Option<alerts::Monitor>,
+    subscribe_activity: Box<dyn Fn() -> activity::Updates + Send>,
+    respond: activity::Respond,
     inventory: Option<tokio::task::JoinHandle<Result<Vec<Value>, String>>>,
     read_profile: fn() -> Result<Value, String>,
     profile: Option<ProfileRead>,
@@ -122,6 +146,12 @@ impl Server {
             desktop: Arc::new(desktop),
             conversation: PhoneConversation::default(),
             tabs: None,
+            activity: None,
+            alerts: None,
+            subscribe_activity: Box::new(daemon::feed::subscribe),
+            respond: |work, revision, action, text| {
+                Box::pin(daemon::feed::respond(work, revision, action, text))
+            },
             inventory: None,
             read_profile: profile::read,
             profile: None,
@@ -183,9 +213,7 @@ impl Server {
                     }
                 }
                 (outcome, conversation) = async { self.running.as_mut().unwrap().execution.as_mut().await }, if self.running.is_some() => {
-                    let running = self.running.take().unwrap();
-                    self.conversation = conversation;
-                    self.latest = Some((running.id, outcome));
+                    self.complete(outcome, conversation);
                     Ok(())
                 }
                 changed = async { self.tabs.as_mut().unwrap().changed().await }, if self.tabs.is_some() => {
@@ -237,6 +265,43 @@ impl Server {
                     match request {
                         Some(request) => self.request(request).await,
                         None => self.disconnect(),
+                    }
+                }
+                open = async { self.activity.as_mut().unwrap().next().await }, if self.activity.is_some() => {
+                    let snapshot = match &self.status.device {
+                        Some(device) if open && device.activity => {
+                            self.activity.as_mut().unwrap().snapshot(device.direct)
+                        }
+                        _ => {
+                            self.activity = None;
+                            Err(activity::UNAVAILABLE)
+                        }
+                    };
+                    // A stalled viewer must not delay revocation. Never reuse a
+                    // stream on which a partial frame may have been written.
+                    let peer = self.peer.as_mut().unwrap();
+                    tokio::select! {
+                        biased;
+                        control = controls.recv() => {
+                            let Some(control) = control else { return };
+                            let disconnected = self.disconnect();
+                            self.control(control).await.and(disconnected)
+                        }
+                        sent = async {
+                            match snapshot {
+                                Ok(bytes) => peer.send(bytes).await,
+                                Err(message) => peer.reply(activity::message(message)).await,
+                            }
+                        } => if sent { Ok(()) } else { self.disconnect() },
+                    }
+                }
+                result = async { self.alerts.as_mut().unwrap().next(&mut self.store).await }, if self.alerts.is_some() => {
+                    match result {
+                        Ok(()) => Ok(()),
+                        Err(message) => {
+                            self.alerts = None;
+                            Err(message)
+                        }
                     }
                 }
                 hello = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
@@ -321,7 +386,9 @@ impl Server {
             | Control::SetIntelligence(_)
             | Control::SetApps(_)
             | Control::SetDictation(_)
-            | Control::SetProfile(_) => {
+            | Control::SetProfile(_)
+            | Control::SetActivity(_)
+            | Control::SetDirect(_) => {
                 let Some(device) = &mut self.status.device else {
                     return Ok(());
                 };
@@ -332,10 +399,26 @@ impl Server {
                     Control::SetApps(grant) => next.apps = grant,
                     Control::SetDictation(grant) => next.dictation = grant,
                     Control::SetProfile(grant) => next.profile = grant,
+                    Control::SetActivity(grant) => {
+                        next.activity = grant;
+                        next.direct &= grant;
+                    }
+                    Control::SetDirect(true) if !next.activity => {
+                        return Err("Enable View Activity before Direct work.");
+                    }
+                    Control::SetDirect(grant) => next.direct = grant,
                     _ => unreachable!(),
                 }
                 if next != *device {
-                    self.store.remember(&next)?;
+                    if let Err(error) = self.store.remember(&next) {
+                        // Don't keep serving the previous authority if the Mac
+                        // couldn't save a revocation.
+                        let _ = self.disable();
+                        return Err(error);
+                    }
+                    if !next.activity {
+                        self.alerts = None;
+                    }
                     *device = next;
                     self.clear_requests();
                     self.disconnect()?;
@@ -361,17 +444,25 @@ impl Server {
             }
             self.endpoint = Some(endpoint);
             self.status.enabled = true;
+            if self.activity_access() {
+                if let Err(message) = self.restore_alerts().await {
+                    self.status.error = Some(message.into());
+                }
+            }
         }
         Ok(())
     }
 
     fn clear_requests(&mut self) {
-        self.running = None;
+        if let Some(running) = self.running.take() {
+            self.record(running.id, running.activity, State::Cancelled);
+        }
         self.latest = None;
         self.conversation = PhoneConversation::default();
     }
 
     fn disable(&mut self) -> Result<()> {
+        self.alerts = None;
         self.endpoint = None;
         self.trust = None;
         self.handshakes = JoinSet::new();
@@ -384,6 +475,7 @@ impl Server {
     }
 
     async fn revoke(&mut self) -> Result<()> {
+        self.alerts = None;
         self.drop_peer_state();
         self.trust = None;
         self.peer = None;
@@ -421,7 +513,7 @@ impl Server {
             if device.connected {
                 device.connected = false;
                 device.last_seen = now();
-                self.store.remember(device)?;
+                self.store.seen(device.last_seen)?;
             }
         }
         Ok(())
@@ -471,19 +563,14 @@ impl Server {
                         .await;
                     return Ok(());
                 }
-                let access = self.access();
-                if peer
-                    .reply(json!({"type":"ready","expanded":access.expanded,"intelligence":access.intelligence,
-                        "apps":access.apps,"dictation":access.dictation,"profileAccess":self.profile_access(),
-                        "braveTabs":"checking"}))
-                    .await
-                {
+                let ready = capabilities("ready", self.status.device.as_ref().unwrap());
+                if peer.reply(ready).await {
                     self.drop_peer_state();
                     self.peer = Some(peer);
                     let device = self.status.device.as_mut().unwrap();
                     device.connected = true;
                     device.last_seen = now();
-                    self.store.remember(device)?;
+                    self.store.seen(device.last_seen)?;
                 }
             }
             _ => peer.reject("Pair or authenticate first.").await,
@@ -519,12 +606,9 @@ impl Server {
             return Err(error);
         }
         self.trust = Some(digest);
-        device.connected = peer
-            .reply(
-                json!({"type":"paired", "token":token,"expanded":false,"intelligence":false,
-                "apps":false,"dictation":false,"profileAccess":false,"braveTabs":"checking"}),
-            )
-            .await;
+        let mut paired = capabilities("paired", &device);
+        paired["token"] = token.into();
+        device.connected = peer.reply(paired).await;
         if device.connected {
             self.peer = Some(peer);
         }
@@ -545,7 +629,10 @@ impl Server {
                 intelligence: device.intelligence,
                 apps: device.apps,
                 dictation: device.dictation,
-                brave_tabs: self.tabs.as_ref().map(|tabs| *tabs.borrow() == BraveTabs::Ready),
+                brave_tabs: self
+                    .tabs
+                    .as_ref()
+                    .map(|tabs| *tabs.borrow() == BraveTabs::Ready),
             })
     }
 
@@ -569,8 +656,9 @@ impl Server {
     }
 
     fn drop_peer_state(&mut self) {
-        // A replacement connection cannot inherit the previous field or draft.
+        // A replacement connection cannot inherit a subscription, field or draft.
         self.tabs = None;
+        self.activity = None;
         self.preparing = None;
         self.prepared = None;
         self.attachments = Default::default();
@@ -611,6 +699,48 @@ impl Server {
             Request::WatchTabs => {
                 self.watch_tabs();
                 return Ok(());
+            }
+            Request::Push { version, token } => Some(self.register_alerts(version, token).await),
+            Request::WatchWorkers {
+                version,
+                work,
+                revision,
+            } => {
+                let message = self.watch_workers(version, &work, &revision).map_or_else(
+                    |error| error,
+                    |()| "You’ll be notified when these workers finish.",
+                );
+                Some(
+                    json!({"type":"watch_workers", "pushVersion":alerts::VERSION,
+                    "work":work, "revision":revision, "message":message}),
+                )
+            }
+            Request::WatchActivity { version } => {
+                if version != activity::VERSION {
+                    self.activity = None;
+                    Some(activity::message(
+                        "Unsupported Activity version. Update Haste on both devices.",
+                    ))
+                } else if !self.status.device.as_ref().is_some_and(|d| d.activity) {
+                    Some(activity::message(
+                        "Enable View Activity in Haste → Settings → iPhone on your Mac.",
+                    ))
+                } else {
+                    if self.activity.is_none() {
+                        self.activity =
+                            Some(activity::Subscription::new((self.subscribe_activity)()));
+                    }
+                    return Ok(());
+                }
+            }
+            Request::UnwatchActivity {
+                version: activity::VERSION,
+            } => {
+                self.activity = None;
+                return Ok(());
+            }
+            Request::DirectWork { id, direction } => {
+                self.answer(&id, Some(Input::DirectWork(direction)))
             }
             Request::Discard { id } => {
                 let id = Uuid::parse_str(&id).map_err(|_| "Invalid dictation ID.")?;
@@ -695,9 +825,9 @@ impl Server {
                 }
                 return Ok(());
             }
-            Request::Snapshot { .. } => {
-                Some(json!({"type":"snapshot","message":"Enable Remote controls in Haste → Settings → iPhone on your Mac."}))
-            }
+            Request::Snapshot { .. } => Some(
+                json!({"type":"snapshot","message":"Enable Remote controls in Haste → Settings → iPhone on your Mac."}),
+            ),
             _ => None,
         };
         let peer = self.peer.as_mut().unwrap();
@@ -709,6 +839,61 @@ impl Server {
             self.disconnect()?;
         }
         Ok(())
+    }
+
+    fn complete(&mut self, outcome: Outcome, conversation: PhoneConversation) {
+        let running = self.running.take().unwrap();
+        let state = match outcome {
+            Outcome::Reply(_)
+            | Outcome::Answer(_)
+            | Outcome::Chat { .. }
+            | Outcome::Discover(_)
+            | Outcome::Verified(_) => State::Completed,
+            Outcome::Card(..) => State::Verified,
+            Outcome::Blocked(_) => State::Blocked,
+            Outcome::Unknown(_) => State::Unknown,
+        };
+        self.record(running.id, running.activity, state);
+        self.conversation = conversation;
+        self.latest = Some((running.id, outcome));
+    }
+
+    fn record(&mut self, id: Uuid, activity: Option<daemon::Request>, state: State) {
+        let Some(activity) = activity else { return };
+        // The reservation alone means unknown, including on cancellation or
+        // interruption. Never turn a dropped future into a success receipt.
+        let verified = match state {
+            State::Verified | State::Completed => Some(true),
+            State::Blocked => Some(false),
+            _ => None,
+        };
+        if let Some(verified) = verified {
+            self.save_receipt(id, verified);
+        }
+        activity.finish(state);
+    }
+
+    fn save_receipt(&mut self, id: Uuid, verified: bool) {
+        if let Err(error) = self.store.save_receipt(id, verified) {
+            self.status.error = Some(error.into());
+        }
+    }
+
+    fn preflight(&self, direction: &activity::Direction) -> Result<()> {
+        if !self
+            .status
+            .device
+            .as_ref()
+            .is_some_and(|d| d.activity && d.direct)
+        {
+            return Err(
+                "Enable View Activity and Direct work in Haste → Settings → iPhone on your Mac.",
+            );
+        }
+        self.activity
+            .as_ref()
+            .ok_or("Open Activity before sending a reply.")?
+            .preflight(direction)
     }
 
     fn answer(&mut self, raw: &str, input: Option<Input>) -> Option<Value> {
@@ -764,17 +949,34 @@ impl Server {
         }
         if let Some(input) = input {
             match self.store.reserve(id) {
-                Ok(true) if self.running.is_none() => {
+                Ok(true) => {
+                    // Reserve even denied IDs. A later grant cannot turn a
+                    // replay into an action. Do not start discovery on demand.
+                    if let Input::DirectWork(direction) = &input {
+                        if let Err(message) = self.preflight(direction) {
+                            self.save_receipt(id, false);
+                            return result("blocked", message);
+                        }
+                    }
+                    let activity = input.activity(id);
+                    if self.running.is_some() {
+                        self.record(id, activity, State::Blocked);
+                        return result("blocked", "Another request is running.");
+                    }
                     let (notify, approval) = watch::channel(false);
                     if matches!(self.latest, Some((_, Outcome::Chat { .. }))) {
                         self.latest = None;
                     }
                     let mut conversation = std::mem::take(&mut self.conversation);
                     let desktop = self.desktop.clone();
+                    let respond = self.respond;
                     let access = self.access();
                     let prepared = self.prepared.take();
                     self.preparing = None;
-                    let execution = Box::pin(async move {
+                    if let Some(request) = &activity {
+                        request.executing();
+                    }
+                    let execution = daemon::scope(activity.as_ref(), async move {
                         let run = async {
                             match input {
                                 Input::Command { text, automatic } => {
@@ -782,11 +984,24 @@ impl Server {
                                         .respond(&mut conversation, text, automatic, access, notify)
                                         .await
                                 }
+                                Input::DirectWork(direction) => {
+                                    // The owner polls this future only while the grants
+                                    // are valid. The source rechecks the exact live target
+                                    // and revision before accepting either operation.
+                                    conversation = PhoneConversation::default();
+                                    direction.execute(respond).await
+                                }
                                 Input::Speakers { volume, muted } => {
                                     match command::Request::speakers(volume, muted) {
-                                        Some(request) if request.allowed(access) => command::execute(request).await,
-                                        Some(_) => Outcome::Blocked("Enable Remote controls on your Mac.".into()),
-                                        None => Outcome::Blocked("Invalid speaker adjustment.".into()),
+                                        Some(request) if request.allowed(access) => {
+                                            command::execute(request).await
+                                        }
+                                        Some(_) => Outcome::Blocked(
+                                            "Enable Remote controls on your Mac.".into(),
+                                        ),
+                                        None => {
+                                            Outcome::Blocked("Invalid speaker adjustment.".into())
+                                        }
                                     }
                                 }
                                 Input::Dictate(text) => {
@@ -810,21 +1025,35 @@ impl Server {
                     });
                     self.running = Some(Running {
                         id,
+                        activity,
                         approval,
-                        execution,
+                        execution: Box::pin(execution),
                     });
                     return result("pending", "Working on your Mac…");
                 }
-                Ok(true) => return result("blocked", "Another request is running."),
                 Ok(false) => (),
                 Err(error) => return result("blocked", error),
             }
+        }
+        match self.store.receipt(id) {
+            Ok(Some(true)) => return result("verified", "The Mac completed this request."),
+            Ok(Some(false)) => return result("blocked", "The Mac blocked this request."),
+            Ok(None) => (),
+            Err(error) => self.status.error = Some(error.into()),
         }
         result(
             "unknown",
             "The Mac could not recover this result. Check your Mac before trying again.",
         )
     }
+}
+
+fn capabilities(kind: &str, device: &Device) -> Value {
+    json!({"type":kind, "expanded":device.expanded, "intelligence":device.intelligence,
+        "apps":device.apps, "dictation":device.dictation, "profileAccess":device.profile,
+        "braveTabs":"checking", "activityVersion":activity::VERSION,
+        "pushVersion":alerts::VERSION,
+        "activity":device.activity, "direct":device.activity && device.direct})
 }
 
 fn valid_label(label: &str) -> bool {

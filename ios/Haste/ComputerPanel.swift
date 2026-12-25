@@ -14,143 +14,99 @@ enum RemoteSection: String, CaseIterable, Identifiable {
         case .tasks: "checklist"
         }
     }
+}
 
-    fileprivate func count(in snapshot: MacSnapshot) -> Int? {
+enum Destination: String, CaseIterable, Identifiable {
+    case home, activity, machines, history, discover
+
+    var id: Self { self }
+    var title: String { rawValue.capitalized }
+    var symbol: String {
         switch self {
-        case .remote: nil
-        case .apps: snapshot.appCount
-        case .displays: snapshot.displays.count
-        case .tasks: snapshot.tasks.count
+        case .home: "house"
+        case .activity: "waveform.path.ecg"
+        case .machines: "laptopcomputer"
+        case .history: "clock.arrow.circlepath"
+        case .discover: "sparkles"
         }
     }
 }
 
 struct ComputerSidebar: View {
-    @EnvironmentObject var remote: Remote
+    @EnvironmentObject private var remote: Remote
     @Environment(\.dynamicTypeSize) private var typeSize
-    @Binding var section: RemoteSection
+    let destination: Destination
+    let navigate: (Destination) -> Void
     let openProfile: () -> Void
-
-    private var snapshot: MacSnapshot? {
-        guard remote.connected, remote.expanded, remote.snapshotError == nil else { return nil }
-        return remote.snapshot
-    }
+    let openSettings: () -> Void
+    var close: (() -> Void)?
 
     var body: some View {
         GeometryReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 7) {
-                        Image("Hare").resizable().scaledToFit().frame(width: 50, height: 50)
-                            .accessibilityHidden(true)
-                        Wordmark(connected: remote.connected).frame(maxWidth: 116)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    ForEach(RemoteSection.allCases) { item in
-                        let selected = item == section
-                        Button {
-                            section = item
-                        } label: {
-                            HStack(spacing: 12) {
-                                if !typeSize.isAccessibilitySize {
-                                    Image(systemName: item.symbol)
-                                        .frame(width: 22).foregroundStyle(selected ? Color.mercury : .secondary)
-                                        .accessibilityHidden(true)
-                                }
-                                Text(item.title)
-                                Spacer(minLength: 0)
-                                if !typeSize.isAccessibilitySize, let snapshot, !snapshot.truncated,
-                                   let count = item.count(in: snapshot) {
-                                    Text(count, format: .number)
-                                        .font(.footnote.monospacedDigit().weight(.medium))
-                                        .foregroundStyle(selected ? Color.porcelain : .secondary)
-                                        .frame(minWidth: 24, minHeight: 24)
-                                        .background(.white.opacity(0.065), in: .capsule)
-                                }
-                            }
-                            .font(.body.weight(selected ? .semibold : .regular))
-                            .padding(.horizontal, 14).padding(.vertical, 12)
-                            .frame(minHeight: 48)
-                            .background {
-                                if selected {
-                                    RoundedRectangle(cornerRadius: 17)
-                                        .fill(.linearGradient(colors: [.mercury.opacity(0.29), .indigo.opacity(0.12)],
-                                                              startPoint: .topLeading, endPoint: .bottomTrailing))
-                                        .overlay(RoundedRectangle(cornerRadius: 17).strokeBorder(.white.opacity(0.09)))
-                                }
-                            }
-                            .contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                        .accessibilityIdentifier("section-\(item.rawValue)")
-                    }
-                    if let snapshot {
-                        Divider().padding(.horizontal, 12).padding(.vertical, 6)
-                        if snapshot.tasks.contains(where: { $0.state == "approval" }) {
-                            Button { section = .tasks } label: {
-                                Label("Needs approval on Mac", systemImage: "hand.raised.fill")
-                                    .font(.subheadline.weight(.medium)).foregroundStyle(.orange)
-                                    .multilineTextAlignment(.leading)
-                                    .padding(.horizontal, 12).frame(minHeight: 44).contentShape(.rect)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityHint("Show task status")
-                            .accessibilityIdentifier("approvalOnMac")
-                        }
-                        if let front = snapshot.apps.first(where: \.frontmost) {
-                            Button { section = .apps } label: {
-                                HStack(spacing: 9) {
-                                    AppIcon(app: front, size: 35)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text("In front").font(.caption).foregroundStyle(.secondary)
-                                        Text(front.name).font(.subheadline.weight(.medium)).lineLimit(2)
-                                    }
-                                }
-                                .multilineTextAlignment(.leading)
-                                .padding(.horizontal, 12).frame(minHeight: 52).contentShape(.rect)
-                            }
-                            .buttonStyle(.plain)
-                            .privacySensitive()
-                        }
-                    }
-                    if let snapshot, let display = snapshot.displays.first(where: { $0.active == true })
-                        ?? snapshot.displays.first(where: \.primary) {
-                        Button { section = .displays } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Label(display.active == true ? "Active display" : "Main display", systemImage: "display")
-                                    .font(.footnote).foregroundStyle(.secondary)
-                                Text("\(String(display.width)) × \(String(display.height))")
-                                    .font(.subheadline.monospacedDigit().weight(.medium))
-                            }
-                            .padding(.horizontal, 12).frame(minHeight: 52).contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                        .privacySensitive()
-                    }
-                    Spacer(minLength: 12)
-                    Button(action: openProfile) {
-                        HStack(spacing: 10) {
-                            Image(systemName: "person.crop.circle.fill")
-                                .font(.title2).foregroundStyle(Color.mercury)
-                            Text("Profile").font(.body.weight(.medium))
+                        Wordmark(connected: remote.connected).frame(width: 100, height: 44)
+                        if let close {
                             Spacer(minLength: 0)
-                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            Button("Close navigation", systemImage: "xmark", action: close)
+                                .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                                .accessibilityIdentifier("closeNavigation")
                         }
-                        .padding(.horizontal, 14).frame(minHeight: 50)
-                        .background(.white.opacity(0.065), in: .rect(cornerRadius: 17))
-                        .contentShape(.rect)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("sidebarProfile")
+                    .padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 18)
+                    ForEach(Destination.allCases) { page in
+                        let count = page == .activity ? remote.workGroups[.needsYou]?.count ?? 0 : 0
+                        row(page.title, symbol: page.symbol, selected: page == destination, count: count) {
+                            navigate(page)
+                        }
+                        .accessibilityIdentifier(page.rawValue)
+                    }
+                    Spacer(minLength: 24)
+                    Divider().padding(.horizontal, 10).padding(.bottom, 6)
+                    row("Profile", symbol: "person.crop.circle", action: openProfile)
+                        .accessibilityIdentifier("sidebarProfile")
+                    row("Settings", symbol: "gearshape", action: openSettings)
+                        .accessibilityIdentifier("voiceSettings")
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .topLeading)
             }
             .scrollBounceBehavior(.basedOnSize)
         }
-        .glassEffect(.regular, in: .rect(cornerRadius: 30))
+    }
+
+    private func row(_ title: String, symbol: String, selected: Bool = false, count: Int = 0,
+                     action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                if !typeSize.isAccessibilitySize {
+                    Image(systemName: symbol).frame(width: 20)
+                        .foregroundStyle(selected ? Color.lilac : .porcelain.opacity(0.62))
+                }
+                Text(title)
+                    .font(.body.weight(selected ? .semibold : .medium))
+                    .multilineTextAlignment(.leading)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+                if count > 0 {
+                    Text(count, format: .number)
+                        .font(.caption.monospacedDigit().bold())
+                        .padding(.horizontal, 6).frame(minWidth: 23, minHeight: 23)
+                        .foregroundStyle(Color.obsidian)
+                        .background(Color.lilac, in: .capsule)
+                }
+            }
+            .foregroundStyle(Color.porcelain.opacity(selected ? 1 : 0.8))
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .frame(minHeight: 48)
+            .background(Color.mercury.opacity(selected ? 0.17 : 0), in: .rect(cornerRadius: 14))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(count > 0 ? "Needs you: \(count)" : "")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

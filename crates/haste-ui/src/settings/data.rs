@@ -26,7 +26,6 @@ impl Erase {
                 s.confirm = None;
                 let result = match self {
                     Self::Statistics => events::clear().map(|_| {
-                        s.dictations.clear();
                         if s.tab == Tab::Profile {
                             // Discard a pending refresh without scanning the PC again.
                             s.system.loading = false;

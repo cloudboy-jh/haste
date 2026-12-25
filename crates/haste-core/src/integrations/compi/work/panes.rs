@@ -1,0 +1,149 @@
+//! Workspace layout, not screen contents. OSC 7501 is attributed program
+//! status only; it never establishes a chat identity or an input capability.
+
+use super::wire::{Layout, Listing, Record};
+use super::{basename, digest, harness, permitted, scope, Item, Settings};
+use crate::daemon::feed::Worker;
+use std::collections::HashMap;
+
+impl Layout {
+    fn leaves(&self, index: &mut usize, visit: &mut impl FnMut(usize, &str)) {
+        if self.kind == "split" {
+            for child in [&self.first, &self.second].into_iter().flatten() {
+                child.leaves(index, visit);
+            }
+        } else {
+            *index += 1;
+            if let ("pane", Some(surface)) = (self.kind.as_str(), &self.surface_id) {
+                visit(*index, surface);
+            }
+        }
+    }
+}
+
+pub(super) fn append(list: &Listing, endpoint: &str, policy: &Settings, items: &mut Vec<Item>) {
+    let ws = &list.workspace;
+    let mut surfaces: HashMap<_, _> = ws
+        .surfaces
+        .iter()
+        .filter(|s| s.status == "running")
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    let prefix = scope(endpoint);
+    for (session, group) in ws.sessions.iter().enumerate() {
+        for (tab, page) in group.tabs.iter().enumerate() {
+            page.layout.leaves(&mut 0, &mut |pane, surface| {
+                let Some(info) = surfaces.remove(surface) else {
+                    return;
+                };
+                let records = list
+                    .reports
+                    .panes
+                    .get(surface)
+                    .filter(|(life, _)| life == &info.process_lifetime_id)
+                    .map_or(&[][..], |(_, records)| records.as_slice());
+                if records
+                    .iter()
+                    .filter_map(|r| r.app.as_deref())
+                    .any(|app| !permitted(app, policy))
+                {
+                    return;
+                }
+                let key = digest((
+                    endpoint,
+                    &ws.server_id,
+                    "terminal",
+                    surface,
+                    &info.process_lifetime_id,
+                ));
+                let id = format!("{prefix}{key}");
+                let primary = records.iter().min_by_key(|r| match r.state.as_str() {
+                    "blocked" => 0,
+                    "error" => 1,
+                    "working" => 2,
+                    "done" => 3,
+                    _ => 4,
+                });
+                let state = primary.map_or("idle", state);
+                let agent = records
+                    .iter()
+                    .find(|r| r.id.is_none())
+                    .and_then(|r| r.app.as_deref())
+                    .and_then(harness);
+                // A nested record can just be a step. Only identify a child
+                // that names its own known harness, never its free-form title.
+                let workers: Vec<_> = records
+                    .iter()
+                    .filter(|r| r.id.is_some())
+                    .filter_map(|r| {
+                        Some(Worker {
+                            run: r
+                                .id
+                                .as_ref()
+                                .filter(|run| !run.is_empty())
+                                .map(|run| digest((&id, &ws.server_generation, run, &r.app))),
+                            name: harness(r.app.as_deref()?)?.into(),
+                            state: self::state(r).into(),
+                            model: None,
+                        })
+                    })
+                    .collect();
+                let revision = digest((
+                    &id,
+                    &ws.server_generation,
+                    ws.revision,
+                    info.attached,
+                    state,
+                    workers
+                        .iter()
+                        .map(|w| (&w.run, &w.state))
+                        .collect::<Vec<_>>(),
+                ));
+                let detail = match state {
+                    "waiting" => "Waiting for input. Respond in Compi.",
+                    "failed" => "A program reported an error in Compi.",
+                    "working" => "A program reports work in progress.",
+                    "finished" => "A program reported completion.",
+                    _ if info.attached => "Attached terminal in Compi.",
+                    _ => "Detached terminal in Compi.",
+                };
+                items.push(Item {
+                    id,
+                    revision,
+                    title: format!(
+                        "Terminal · Session {} · Tab {} · Pane {pane}",
+                        session + 1,
+                        tab + 1
+                    ),
+                    source: "Compi".into(),
+                    harness: agent.unwrap_or("Terminal").into(),
+                    model: None,
+                    project: page
+                        .project
+                        .as_ref()
+                        .and_then(|p| basename(&p.root))
+                        .map(str::to_owned),
+                    state: state.into(),
+                    detail: detail.into(),
+                    // v50 has no observation timestamp for OSC 7501. A
+                    // terminal's creation time is not a turn's update time.
+                    updated_ms: 0,
+                    workers,
+                    action: None,
+                    choices: Vec::new(),
+                });
+            });
+        }
+    }
+}
+
+fn state(record: &Record) -> &'static str {
+    match record.state.as_str() {
+        "blocked" => "waiting",
+        "error" => "failed",
+        "working" => "working",
+        "done" => "finished",
+        "idle" => "idle",
+        _ => "unknown",
+    }
+}

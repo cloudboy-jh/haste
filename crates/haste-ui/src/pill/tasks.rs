@@ -163,7 +163,8 @@ impl PillOverlayState {
             available.clamp(0.0, 380.0)
         });
         if self.panel == Panel::Menu {
-            return (2.0 * (MENU_PAD + MENU_ROW)).min(available);
+            let rows = if cfg!(target_os = "macos") { 3.0 } else { 2.0 };
+            return (2.0 * MENU_PAD + rows * MENU_ROW).min(available);
         }
         if self.panel == Panel::Reading {
             return self.reading_height.min(available);
@@ -441,6 +442,14 @@ fn task_contents(s: &PillOverlayState, panel: El) -> El {
     for task in tasks {
         list = list.child(task_row(task));
     }
+    #[cfg(target_os = "macos")]
+    let header = header.child(icon_button(
+        "tasks-activity",
+        "Open Activity",
+        Glyph::Tasks,
+        PEARL_TEXT,
+        open_activity,
+    ));
     let header = header.child(icon_button(
         "tasks-hide",
         "Hide",
@@ -474,15 +483,27 @@ fn menu_row(
         .child(text(label).font(LABEL).color(TITLE_INK))
 }
 
+#[cfg(target_os = "macos")]
+fn open_activity(s: &mut PillOverlayState, _: &mut Tx) {
+    s.expand(false);
+    (s.callbacks.on_open_activity)();
+}
+
 fn menu_contents(panel: El) -> El {
     let settings = if *crate::DEV {
         "Haste Dev Settings"
     } else {
         "Settings"
     };
+    let panel = panel.key("pill-menu").padding(MENU_PAD);
+    #[cfg(target_os = "macos")]
+    let panel = panel.child(menu_row(
+        "menu-activity",
+        "Activity",
+        Glyph::Tasks,
+        open_activity,
+    ));
     panel
-        .key("pill-menu")
-        .padding(MENU_PAD)
         .child(menu_row(
             "menu-settings",
             settings,

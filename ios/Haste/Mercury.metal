@@ -3,12 +3,16 @@ using namespace metal;
 
 namespace haste {
 constant float3 pearl = float3(0.922, 0.935, 1.000);
-constant float3 violet = float3(0.655, 0.545, 0.980);
 constant float3 coral = float3(0.985, 0.413, 0.446);
+
+// Match the desktop command finish without carrying over the spectral hues.
+float3 amethyst(float light) {
+    return mix(float3(0.58, 0.32, 0.98), float3(0.98, 0.98, 1.0), light);
+}
 
 // crates/haste-ui/src/foil.wgsl, straight sRGB. Keep the two counter-moving
 // folds, dark horizon and narrow pearl glint in the same space as the desktop.
-float3 foil(float turn, float depth, float phase, float energy) {
+float3 foil(float turn, float depth, float phase, float energy, bool command) {
     float a = turn * 6.283185307;
     float bevel = depth - 0.5;
     float swell = sin(2.0 * a - phase + 0.62 * sin(a + phase));
@@ -27,7 +31,8 @@ float3 foil(float turn, float depth, float phase, float energy) {
     float ridge = 1.0 - smoothstep(0.0, 0.34, abs(bevel + 0.14 - 0.16 * swell));
     float3 chrome = pigment * (0.98 - 0.26 * horizon - 0.38 * bevel * bevel);
     float light = 0.23 * ridge + (0.36 + 0.16 * energy) * highlight + 0.66 * glint;
-    return mix(chrome, float3(0.978, 0.985, 1.000), saturate(light));
+    float3 finish = mix(chrome, float3(0.978, 0.985, 1.000), saturate(light));
+    return command ? amethyst(smoothstep(0.42, 0.85, finish.g)) : finish;
 }
 
 float4 over(float4 base, float3 pigment, float alpha) {
@@ -37,7 +42,7 @@ float4 over(float4 base, float3 pigment, float alpha) {
 // One reflection spans all 27 x 7 cells. As in holo.wgsl, only energy from
 // this column and its immediate neighbors can illuminate an outer row.
 float4 dots(float4 base, float2 point, float aa, float reveal, float4 motion,
-            device const float *bands) {
+            device const float *bands, bool command) {
     float2 cell = round(point);
     float row = abs(cell.y);
     if (abs(cell.x) > 13.0 || row > 3.0) return base;
@@ -54,7 +59,7 @@ float4 dots(float4 base, float2 point, float aa, float reveal, float4 motion,
     float radius = 0.205 + (reduced ? 0.07 : 0.13 * light);
     float coverage = 1.0 - smoothstep(radius - aa, radius + aa, length(point - cell));
     if (coverage == 0.0) return base;
-    float3 film = foil(0.31 * cell.x / 26.0 + 0.1, 0.5 + cell.y * 0.06, motion.y, motion.z);
+    float3 film = foil(0.31 * cell.x / 26.0 + 0.1, 0.5 + cell.y * 0.06, motion.y, motion.z, command);
     float crest = smoothstep(0.66, 1.0, energy) * smoothstep(1.0, 3.0, row);
     float3 pigment = mix(film, pearl, 0.16 + 0.8 * crest);
     float3 graphite = float3(0.16, 0.17, 0.21);
@@ -63,26 +68,23 @@ float4 dots(float4 base, float2 point, float aa, float reveal, float4 motion,
     return over(base, mix(graphite, pigment, light), coverage * reveal * wake);
 }
 
-float4 hare(float4 base, texture2d<half> icon, float2 uv, float opacity,
-            float phase, float4 surface) {
+float4 tile(texture2d<half> atlas, float2 uv, int index) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 origin = float2(index % 12, index / 12);
+    return float4(atlas.sample(s, (origin + uv) / 12.0, level(0)));
+}
+
+float4 hare(float4 base, texture2d<half> atlas, float2 uv, float3 frames) {
     if (any(abs(uv - 0.5) > 0.5)) return base;
-    constexpr sampler s(coord::normalized, address::clamp_to_zero, filter::linear);
-    float4 pixel = float4(icon.sample(s, uv, level(0)));
-    if (pixel.a == 0.0) return base;
-    float3 metal = pixel.rgb / pixel.a;
-    float turn = 0.37 * (uv.x - 0.5) + 0.16 * (uv.y - 0.5);
-    if (surface.x > 0.0) {
-        float lag = fract(phase / 6.283185307 - turn + 0.5) - 0.5;
-        float wake = smoothstep(-0.035, 0.01, lag) * (1.0 - smoothstep(0.01, 0.32, lag));
-        float head = 1.0 - smoothstep(0.0, 0.038, abs(lag));
-        metal = mix(mix(metal, violet, 0.38 * wake), pearl, saturate(0.39 * wake + 0.9 * head));
-    } else {
-        // Move a soft highlight over the printed colors, leaving dark details intact.
-        float glint = 1.0 - smoothstep(0.0, 0.05, abs(turn - surface.z));
-        metal = mix(metal, pearl, 0.16 * glint * smoothstep(0.12, 0.65, metal.b));
+    // Clamp to texel centers so linear filtering cannot pick up the next clip.
+    constexpr float inset = 0.5 / 128.0;
+    uv = clamp(uv, inset, 1.0 - inset);
+    float4 pixel = tile(atlas, uv, int(frames.y));
+    if (frames.z < 1.0) {
+        pixel = mix(tile(atlas, uv, int(frames.x)), pixel, smoothstep(0.0, 1.0, frames.z));
     }
-    metal = mix(metal, surface.y > 0.0 ? pearl : coral, 0.74 * abs(surface.y));
-    return over(base, metal, pixel.a * opacity);
+    // SwiftUI supplies premultiplied samples. Preserve the artist's finish.
+    return pixel + base * (1.0 - pixel.a);
 }
 
 // holo.wgsl: clockwise distance around a rounded rectangle, in turns.
@@ -110,13 +112,13 @@ float fuse(float a, float b, float tension) {
 }
 
 float3 chrome(float3 ink, float turn, float edge, float aa, float width,
-              float light, float glow, float4 motion, float4 surface) {
+              float light, float glow, float4 motion, float3 surface, bool command) {
     float angle = turn * 6.283185307;
     float beam = surface.x * pow(0.5 + 0.5 * cos(angle - motion.y), 9.0);
     float pool = 0.5 + 0.5 * sin(2.0 * angle - motion.y + 0.72 * sin(3.0 * angle + motion.y));
     width += beam + pool * (0.35 + 0.65 * motion.z);
     float depth = saturate(edge / width);
-    float3 film = foil(turn, depth, motion.y, motion.z);
+    float3 film = foil(turn, depth, motion.y, motion.z, command);
     film = mix(film, surface.y > 0.0 ? pearl : coral, abs(surface.y) * 0.8);
     film = mix(film, pearl, beam * 0.8);
     // Catch light on the outer lip and roll the inner bevel into the black shell.
@@ -130,7 +132,7 @@ float3 chrome(float3 ink, float turn, float edge, float aa, float width,
 // Panel width, reach and shoulder highlights are functions of the same
 // reversible reveal as pill.rs::liquid_panel, not independent animations.
 float4 liquid(float2 p, float radius, float straight, float aa, float open,
-              float4 motion, float4 surface, float4 layout, float2 bounds) {
+              float4 motion, float3 surface, float4 layout, float2 bounds, bool command) {
     float capsule = radius - length(float2(max(abs(p.x) - straight, 0.0), p.y));
     float edge = capsule;
     float t = saturate(layout.z);
@@ -164,7 +166,7 @@ float4 liquid(float2 p, float radius, float straight, float aa, float open,
             float width = clamp(radius * 0.09, 3.0, 4.5) + caps * 0.65 + open * 0.45;
             float turn = perimeter(p, float2(straight, 0.0), radius);
             color = chrome(color, turn, edge, aa, width, 0.54 + 0.30 * caps + 0.18 * open,
-                           0.06 + 0.12 * caps, motion, surface);
+                           0.06 + 0.12 * caps, motion, surface, command);
         }
     }
     if (blend > 0.0) {
@@ -179,7 +181,7 @@ float4 liquid(float2 p, float radius, float straight, float aa, float open,
             float light = saturate((0.66 + 0.33 * pulse) * lens + 0.66 * sweep);
             float turn = perimeter(local, extent - corner, corner);
             ink = chrome(ink, turn, edge, aa, 1.65 + light * (1.7 + 2.0 * pulse),
-                         0.63 + 0.37 * light, 0.06 + 0.15 * light, motion, surface);
+                         0.63 + 0.37 * light, 0.06 + 0.15 * light, motion, surface, false);
         }
         color = mix(color, ink, blend);
     }
@@ -189,12 +191,13 @@ float4 liquid(float2 p, float radius, float straight, float aa, float open,
 
 // The Metal frame stays mounted at full width so the shell, mark and dots
 // share a reversible clock, independent of SwiftUI layout and the mic tap.
-[[stitchable]] half4 hasteMercury(float2 position, float4 bounds, texture2d<half> mask,
-                                  float4 motion, float4 surface, float4 layout, device const float *bands, int count) {
+[[stitchable]] half4 hasteMercury(float2 position, float4 bounds, texture2d<half> atlas,
+                                  float3 frames, float4 motion, float3 surface, float4 layout, float3 mode,
+                                  device const float *bands, int count) {
     float width = min(bounds.z, layout.x);
     if (width < 8.0 || layout.y < 4.0) return half4(0.0);
     float2 p = position - bounds.xy - 0.5 * float2(bounds.z, layout.y);
-    float aa = 0.60 / surface.w;
+    float aa = 0.60 / surface.z;
     float t = motion.x;
     float gather = smoothstep(0.0, 0.060, t) * (1.0 - smoothstep(0.060, 0.149, t));
     float open = smoothstep(0.025, 0.270, t);
@@ -202,28 +205,39 @@ float4 liquid(float2 p, float radius, float straight, float aa, float open,
     float reveal = smoothstep(0.100, 0.265, t);
     float radius = min(layout.y * 0.5, width * 0.22) - aa;
     float idle = min(width * 0.5 - aa, radius * 2.42);
-    float halfWidth = mix(idle, width * 0.5 - aa, open) - 2.0 * gather;
+    float compact = smoothstep(0.0, 1.0, mode.x);
+    float words = smoothstep(0.0, 1.0, mode.y);
+    bool command = mode.z > 0.0;
+    float full = width * mix(0.50, 0.38, compact) - aa;
+    float halfWidth = mix(idle, full, open) - 2.0 * gather;
     float straight = max(0.0, halfWidth - radius);
-    float4 body = haste::liquid(p, radius, straight, aa, open, motion, surface, layout, bounds.zw);
+    float4 body = haste::liquid(p, radius, straight, aa, open, motion, surface, layout, bounds.zw, command);
     if (body.a == 0.0 || p.y > radius) return half4(float4(body.rgb * body.a, body.a));
     float4 result = float4(body.rgb, 1.0);
-    float size = radius * (1.94 - 0.08 * gather - 0.66 * glide);
-    float x = -(halfWidth - radius) * glide;
+    // Center the pair when the height limits pitch. With live words the last
+    // cell ends at 52% of the full pill; SwiftUI owns the 54–92% interval.
+    float mark = mix(radius, min(radius, width * 0.12), words);
+    float left = -full + radius * mix(1.0, 0.84, words);
+    float right = mix(full - radius * 0.55, width * 0.02, words);
+    float span = right - left - mark * 0.75;
+    float pitch = min(span / 27.0, radius / 4.5);
+    float inset = 0.5 * (span - 27.0 * pitch);
+    // The seated pose fills the tile vertically. Keep both ears inside the rim.
+    float size = mix(radius * (1.88 - 0.08 * gather), mark * 1.66, glide);
+    float x = (left + inset + full - halfWidth) * glide;
     float2 local = p - float2(x, 0.0);
     if (reveal > 0.0) {
-        float inset = radius * 0.55;
-        float pitch = min((width - 2.0 * radius - inset) / 28.0, radius / 4.5);
-        float2 matrix = p - float2(radius - inset * 0.5, 0.0);
+        float2 matrix = p - float2(right - inset - 13.5 * pitch, 0.0);
         float head = mix(-13.0, 13.0, reveal) * pitch;
         float wake = smoothstep(-14.0, -12.0, matrix.x / pitch)
             * (1.0 - smoothstep(0.0, 1.5, (matrix.x - head) / pitch));
         float power = 4.0 * reveal * (1.0 - reveal) * wake;
         if (power > 0.0 && abs(p.y) < pitch) {
-            float3 pigment = haste::foil(0.012 * p.x / pitch + 0.058, 0.5, motion.y, motion.z);
+            float3 pigment = haste::foil(0.012 * p.x / pitch + 0.058, 0.5, motion.y, motion.z, command);
             result = haste::over(result, pigment, power * exp2(-abs(p.y) / 1.2));
         }
-        result = haste::dots(result, matrix / pitch, aa / pitch, reveal, motion, bands);
+        result = haste::dots(result, matrix / pitch, aa / pitch, reveal, motion, bands, command);
     }
-    result = haste::hare(result, mask, local / size + 0.5, 1.0, motion.y, surface);
+    result = haste::hare(result, atlas, local / size + 0.5, frames);
     return half4(result * body.a);
 }

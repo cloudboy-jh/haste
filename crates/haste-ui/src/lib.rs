@@ -19,8 +19,11 @@ macro_rules! app_label {
     };
 }
 
+#[cfg(target_os = "macos")]
+mod activity;
 pub mod cursor;
 mod dev_display;
+mod hare;
 pub mod headless;
 pub mod holo_painter;
 pub mod icons;
@@ -79,10 +82,34 @@ impl Overlay for RuneOverlay {
             PillState::NeedsApproval { .. } => "Approval needed",
             _ => "",
         };
+        let recording = match &state {
+            PillState::Listening {
+                locked, command, ..
+            } => Some(settings::home::Recording {
+                locked: *locked,
+                command: *command,
+            }),
+            _ => None,
+        };
+        let pose = hare::Pose::for_state(&state);
         self.app.update_if(move |s, _| {
-            if s.activity == activity {
+            // A completion while Home is hidden must not replay on the next visit.
+            let pose = if pose == hare::Pose::Success
+                && (s.tab != Tab::Home || !s.desktop.as_ref().is_some_and(|d| d.app.is_visible()))
+            {
+                hare::Pose::Idle
+            } else {
+                pose
+            };
+            if s.activity == activity && s.mercury.recording == recording && s.mercury.pose == pose
+            {
                 return false;
             }
+            if recording.is_none() {
+                s.mercury.level = Default::default();
+            }
+            s.mercury.recording = recording;
+            s.mercury.pose = pose;
             s.activity = activity;
             s.sync_tray();
             true
@@ -116,9 +143,7 @@ impl Overlay for RuneOverlay {
 
     fn history_changed(&self) {
         self.app.update_if(|s, _| {
-            if matches!(s.tab, Tab::Home | Tab::History)
-                && s.desktop.as_ref().is_some_and(|d| d.app.is_visible())
-            {
+            if s.tab == Tab::History && s.desktop.as_ref().is_some_and(|d| d.app.is_visible()) {
                 s.emit(UiAction::RefreshHistory);
             }
             false
@@ -130,6 +155,16 @@ impl Overlay for RuneOverlay {
     }
 
     fn set_level(&self, level: haste_core::voice::VoiceLevel) {
+        if self.app.is_visible() {
+            self.app.update_if(move |s, tx| {
+                if s.tab != Tab::Home || s.mercury.recording.is_none() || s.mercury.level == level {
+                    return false;
+                }
+                s.mercury.level = level;
+                tx.live_only();
+                true
+            });
+        }
         self.pill.update_if(move |st, tx| {
             if st.voice_level == level {
                 return false;
@@ -207,8 +242,14 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         let _ = rune::set_app_icon(icon);
     }
     let config = initial_settings.clone();
+    let home_commands = session_cmd_tx.clone();
     let mut app = App::new_with(spec, move || {
         let mut state = SettingsState::new(initial_settings, Vec::new(), actions);
+        state.mercury.commands = Some(home_commands);
+        #[cfg(target_os = "macos")]
+        {
+            state.workspace.visible = show_window_now;
+        }
         if state.settings.first_run_complete {
             if let Some(page) = page {
                 state.navigate(page);
@@ -217,9 +258,17 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         state
     })
     .standard_menus()
+    .srgb_blend(true)
+    .compositor(pill::HoloPillCompositor::new())
+    .on_visibility(|_s, _visible, _| {
+        #[cfg(target_os = "macos")]
+        _s.observe(_visible);
+    })
     .on_close(|s, _| {
         s.cancel_recording();
         s.stop_preview();
+        #[cfg(target_os = "macos")]
+        s.observe(false);
         if let Some(link) = &s.desktop {
             link.app.set_dock_icon(false);
         }
@@ -256,6 +305,11 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         on_request_permission: None,
         on_command: Arc::new(move |command| {
             let _ = session_cmd_tx.send(command);
+        }),
+        #[cfg(target_os = "macos")]
+        on_open_activity: Arc::new({
+            let h = app_handle.clone();
+            move || h.update(|s, _| s.open_desktop(Tab::Activity))
         }),
         on_open_settings: Arc::new({
             let h = app_handle.clone();
@@ -314,6 +368,11 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         commands,
         preview,
     };
+
+    #[cfg(target_os = "macos")]
+    if !preview {
+        haste_core::daemon::start(runtime.settings.clone())?;
+    }
 
     std::thread::Builder::new()
         .name("haste-runtime".into())
@@ -627,6 +686,10 @@ impl Desktop {
                         s.sync_tray();
                     });
                 } else {
+                    #[cfg(target_os = "macos")]
+                    if refresh {
+                        haste_core::daemon::prune();
+                    }
                     self.app.update_if(move |s, _| {
                         s.sync_tray();
                         if refresh {
@@ -653,11 +716,8 @@ impl Desktop {
             }),
             UiAction::RefreshHistory => {
                 let fresh = history.list();
-                let dictations =
-                    haste_core::storage::events::recent_dictations(&settings.read().unwrap());
                 let dictated = self.dictations.list();
                 app.update(move |s, _| {
-                    s.dictations = dictations;
                     s.dictated = dictated;
                     if s.selected_history_id.is_none() {
                         s.selected_history_id = fresh.first().map(|e| e.id.clone());
@@ -690,6 +750,34 @@ impl Desktop {
                     s.notice = Some(
                         "Preview mode keeps downloads, accounts and external actions off.".into(),
                     );
+                });
+            }
+            #[cfg(target_os = "macos")]
+            UiAction::WatchActivity {
+                inventory,
+                epoch,
+                closed,
+            } => {
+                activity::watch(app.clone(), inventory, epoch, closed);
+            }
+            #[cfg(target_os = "macos")]
+            UiAction::Respond {
+                id,
+                revision,
+                action,
+                text,
+            } => {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let _activity = activity;
+                    let result = haste_core::daemon::feed::respond(
+                        id.clone(),
+                        revision.clone(),
+                        action,
+                        text,
+                    )
+                    .await;
+                    app.update(move |s, _| s.workspace.finish(id, revision, result));
                 });
             }
             #[cfg(target_os = "macos")]
@@ -940,9 +1028,14 @@ impl Desktop {
                 }
             }
             UiAction::DeleteHistory(id) => {
-                let _ = history.delete(&id);
+                let result = history.delete(&id);
+                #[cfg(target_os = "macos")]
+                let result = result.and_then(|_| haste_core::daemon::forget(Some(id)));
                 let fresh = history.list();
                 app.update(move |s, _| {
+                    if let Err(e) = result {
+                        s.notice = Some(e.message);
+                    }
                     s.history = fresh;
                     s.selected_history_id = s.history.first().map(|e| e.id.clone());
                 });
@@ -969,6 +1062,10 @@ impl Desktop {
                 if let Err(e) = history.clear() {
                     app.update(move |s, _| s.notice = Some(e.message));
                     return;
+                }
+                #[cfg(target_os = "macos")]
+                if let Err(e) = haste_core::daemon::forget(None) {
+                    app.update(move |s, _| s.notice = Some(e.message));
                 }
                 app.update(|s, _| {
                     s.history.clear();

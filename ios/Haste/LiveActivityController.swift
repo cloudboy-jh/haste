@@ -11,7 +11,9 @@ final class LiveActivityController: ObservableObject {
     private var lastUpdate: ContinuousClock.Instant?
     private var peaks = SIMD32<Float>.zero
     private var nextSample = ContinuousClock.now
-    private var phase: State.Phase?
+    // ActivityKit can still be applying an earlier meter or mode change.
+    private var state: State?
+    private var phase: State.Phase? { state?.phase }
     private var runningStep = 0
     private static let steadyRunningInterval: TimeInterval = 300
     private var update: Task<Void, Never>?
@@ -23,11 +25,11 @@ final class LiveActivityController: ObservableObject {
         for orphan in Live.activities { Task { await orphan.end(nil, dismissalPolicy: .immediate) } }
     }
 
-    func listen(on computer: String, speech: Speech) {
+    func listen(on computer: String, speech: Speech, command: Bool = false) {
         endNow()
         peaks = .zero
         nextSample = .now + .milliseconds(250)
-        show(.init(phase: .listening), on: computer)
+        show(.init(phase: .listening, recording: command ? .command : .pearl), on: computer)
         RecordingControlIntent.control = { [weak self, weak speech] sessionID, cancel in
             guard let self, let speech, self.activity?.attributes.sessionID == sessionID,
                   self.phase == .listening, speech.listening else { return }
@@ -35,15 +37,22 @@ final class LiveActivityController: ObservableObject {
         }
     }
 
+    func setCommand(_ command: Bool) {
+        let recording: State.Recording = command ? .command : .pearl
+        guard let activity, var state, state.recording != nil, state.recording != recording else { return }
+        state.recording = recording
+        show(state, on: activity.attributes.computer)
+    }
+
     func meter(_ spectrum: SIMD32<Float>) {
-        guard phase == .listening, let activity else { return }
+        guard var state, state.phase == .listening, let activity else { return }
         // An ActivityKit refresh can interrupt a button press. Capture short
         // syllables between updates, but don't rebuild controls for meter jitter.
         peaks = pointwiseMax(peaks, spectrum)
         let now = ContinuousClock.now
         guard now >= nextSample else { return }
         nextSample = now + .milliseconds(500)
-        let previous = activity.content.state.bands
+        let previous = state.bands
         var bands = [Double]()
         bands.reserveCapacity(12)
         var changedRows = 0
@@ -61,12 +70,13 @@ final class LiveActivityController: ObservableObject {
         let silenceChanged = ((bands.max() ?? 0) < 1.0 / 6) != ((previous.max() ?? 0) < 1.0 / 6)
         let newPhrase = changedRows >= 8 && due(after: .seconds(2))
         guard previous.isEmpty || silenceChanged || newPhrase || due(after: .seconds(10)) else { return }
-        show(.init(phase: .listening, bands: bands), on: activity.attributes.computer)
+        state.bands = bands
+        show(state, on: activity.attributes.computer)
     }
 
     func finishing() {
         guard let activity else { return }
-        show(.init(phase: .finishing), on: activity.attributes.computer)
+        show(.init(phase: .finishing, recording: state?.recording), on: activity.attributes.computer)
     }
 
     func completed(error: Bool) {
@@ -120,7 +130,7 @@ final class LiveActivityController: ObservableObject {
         }
         let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(ttl))
         dismissal?.cancel()
-        phase = state.phase
+        self.state = state
         lastUpdate = .now
         if let activity {
             let previous = update
@@ -156,7 +166,7 @@ final class LiveActivityController: ObservableObject {
         dismissal?.cancel()
         update?.cancel()
         update = nil
-        phase = nil
+        state = nil
         if let activity {
             self.activity = nil
             Task { await activity.end(nil, dismissalPolicy: .immediate) }

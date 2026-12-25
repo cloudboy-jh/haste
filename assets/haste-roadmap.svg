@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="800" height="612" viewBox="0 0 800 612" role="img" aria-labelledby="title desc">
   <title id="title">Haste roadmap</title>
-  <desc id="desc">0.2.1 brings Mercury cards and Dynamic Island mic controls. 0.3.0 lets you start, resume and approve work on Mac or PC over cellular. 0.4.0 adds Lock Screen widgets, the Action button and task alerts.</desc>
+  <desc id="desc">Planned: 0.2.2 adds live dictation and a Command shortcut. 0.3.0 brings Activity and Machines to desktop and iPhone. 0.4.0 targets Lock Screen widgets, the Action button and alerts.</desc>
   <defs>
     <style>
       text { font-family: 'Helvetica Neue', Arial, sans-serif; fill: #c9c9d8; font-size: 25px }
@@ -69,7 +69,7 @@
       </g>
     </g>
 
-    <!-- The same connection away from home -->
+    <!-- Connected machines -->
     <g transform="translate(135 306) rotate(-22)">
       <ellipse rx="104" ry="29" stroke="#89cafc" stroke-width="2" fill="none" opacity=".5"/>
       <circle r="66" fill="url(#ocean)" stroke="#a4f7ff" stroke-width="2"/>
@@ -94,13 +94,13 @@
     </g>
 
     <g transform="translate(274 0)">
-      <text class="version" y="66" style="fill:#c1aeff">0.2.1 · CURRENT</text>
-      <text class="name" y="114">Dynamic Island</text>
-      <text y="154">Live mic controls and Mercury cards.</text>
-      <text class="version" y="249" style="fill:#85e3f6">0.3.0 · NEXT</text>
-      <text class="name" y="297">Haste Anywhere</text>
-      <text y="337">Start, resume and approve work on</text>
-      <text y="369">your Mac or PC over cellular.</text>
+      <text class="version" y="66" style="fill:#c1aeff">0.2.2 · NEXT</text>
+      <text class="name" y="114">Dictation and commands</text>
+      <text y="154">Switch to Command mid-sentence.</text>
+      <text class="version" y="249" style="fill:#85e3f6">0.3.0 · PLANNED</text>
+      <text class="name" y="297">Activity and Machines</text>
+      <text y="337">See what’s running and respond</text>
+      <text y="369">from desktop or iPhone.</text>
       <text class="version" y="454" style="fill:#ffbada">0.4.0 · PLANNED</text>
       <text class="name" y="502">Lock Screen widgets</text>
       <text y="542">Talk with the Action button.</text>

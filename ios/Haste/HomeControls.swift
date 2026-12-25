@@ -2,46 +2,36 @@ import SwiftUI
 
 struct DeviceHeader<Actions: View>: View {
     @EnvironmentObject private var remote: Remote
-    @Binding var reviewBeforeSending: Bool
+    let title: String
     @ViewBuilder let actions: () -> Actions
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "laptopcomputer")
-                .font(.title3.weight(.medium))
-                .foregroundStyle(remote.connected ? Color.mercury : .secondary)
-                .frame(width: 44, height: 44)
-                .background(Color.mercury.opacity(0.1), in: .rect(cornerRadius: 15))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.largeTitle.bold())
+                .lineLimit(1).minimumScaleFactor(0.64)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            VStack(alignment: .trailing, spacing: 3) {
                 Text(remote.computer ?? "Mac")
-                    .font(.headline).lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
+                    .font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.middle)
                     .accessibilityIdentifier("computer")
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Circle().fill(remote.connected ? Color.mint : .orange).frame(width: 6, height: 6)
                     Text(remote.connected ? "Connected" : "Disconnected")
                         .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                        .lineLimit(1).minimumScaleFactor(0.65)
+                        .lineLimit(1).minimumScaleFactor(0.7)
                         .accessibilityIdentifier("connection")
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-
-            HStack(spacing: 4) {
-                if !remote.connected {
-                    Button("Reconnect", systemImage: "arrow.clockwise") { remote.reconnect() }
-                        .accessibilityIdentifier("reconnect")
-                }
-                actions()
-                Divider().frame(height: 22).padding(.horizontal, 3)
-                SettingsButton(reviewBeforeSending: $reviewBeforeSending)
+            if !remote.connected {
+                Button("Reconnect", systemImage: "arrow.clockwise") { remote.reconnect() }
+                    .buttonStyle(HeaderButtonStyle())
+                    .accessibilityIdentifier("reconnect")
             }
-            .buttonStyle(HeaderButtonStyle())
+            actions()
         }
-        .padding(6)
-        .background(.white.opacity(0.045), in: .rect(cornerRadius: 21))
-        .overlay { RoundedRectangle(cornerRadius: 21).strokeBorder(.white.opacity(0.075)) }
     }
 }
 
@@ -101,15 +91,20 @@ struct SettingsButton: View {
     }
 }
 
-private struct VoiceSettings: View {
+struct VoiceSettings: View {
     @EnvironmentObject private var remote: Remote
     @Environment(\.dismiss) private var dismiss
     @Binding var reviewBeforeSending: Bool
     @AppStorage("hapticsEnabled") private var hapticsEnabled = true
+    @AppStorage("showLiveWords") private var showLiveWords = true
+    @AppStorage("activityAlerts") private var activityAlerts = true
+    #if HASTE_PUSH
+    @EnvironmentObject private var push: ActivityPush
+    #endif
     @State private var confirmingForget = false
 
     private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.1"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
     }
 
     private var macHint: String? {
@@ -150,9 +145,11 @@ private struct VoiceSettings: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("settingsProfile")
+                        PrivateRouteSettings()
                     }
                     preferencesCard
                     if remote.paired {
+                        activityCard
                         forgetButton
                     }
                     Text("Haste \(appVersion)")
@@ -286,10 +283,22 @@ private struct VoiceSettings: View {
             Divider().overlay(.white.opacity(0.08)).padding(.horizontal, 16)
 
             VStack(alignment: .leading, spacing: 6) {
+                Toggle("Show live words", isOn: $showLiveWords)
+                    .tint(Color.mercury)
+                    .accessibilityIdentifier("showLiveWords")
+                Text("Preview dictation in the pill when your Mac confirms a text field. Never on the Lock Screen or Dynamic Island.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(16)
+
+            Divider().overlay(.white.opacity(0.08)).padding(.horizontal, 16)
+
+            VStack(alignment: .leading, spacing: 6) {
                 Toggle("Haptics", isOn: $hapticsEnabled)
                     .tint(Color.mercury)
                     .accessibilityIdentifier("hapticsEnabled")
-                Text("Subtle feedback when talking, switching tabs, and finishing tasks.")
+                Text("Subtle feedback when talking, navigating, and finishing tasks.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -299,6 +308,55 @@ private struct VoiceSettings: View {
         .overlay {
             RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.08))
         }
+    }
+
+    private var activityCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Activity").font(.headline)
+            if remote.connected, let allowed = remote.activityAccess {
+                HStack {
+                    accessBadge("View Activity", on: allowed, id: "activityAccess")
+                    accessBadge("Direct work", on: remote.direct, id: "directAccess")
+                }
+            }
+            Text("View Activity shares thread titles, project names, models, workers and Haste status. It doesn’t share task text or logs.")
+            Text("Direct work also lets you answer questions and follow up in the original session. Always review and tap Send. Approvals stay on your Mac.")
+            Text(remote.connected && remote.activityAccess == nil
+                 ? "Update Haste on your Mac to use Activity."
+                 : "Change access in Haste → Settings → iPhone on your Mac.")
+            Divider()
+            Toggle("Activity alerts", isOn: $activityAlerts)
+                .font(.body).foregroundStyle(Color.porcelain).tint(Color.mercury)
+                .accessibilityIdentifier("activityAlerts")
+            Text("Show cards for questions, failures and finished work while Haste is open.")
+            #if HASTE_PUSH
+            Divider()
+            Toggle("Lock Screen notifications", isOn: Binding(get: { push.optedIn }, set: push.setOptIn))
+                .font(.body).foregroundStyle(Color.porcelain).tint(Color.mercury)
+                .disabled(!push.optedIn && !remote.supportsPush)
+                .accessibilityIdentifier("activityPush")
+            Text("Your paired Mac sends private alerts through Apple’s sandbox. No task titles, questions or answers appear on the Lock Screen. Unlock and tap to review.")
+            if push.denied {
+                Button("Allow notifications in iPhone Settings") {
+                    if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }.foregroundStyle(Color.lilac)
+            }
+            if !remote.connected {
+                Text("Reconnect to your Mac to sync notifications.")
+            } else if remote.activityAccess == false {
+                Text("Allow View Activity on your Mac to use notifications.")
+            } else if !remote.supportsPush {
+                Text("Use a notification-enabled build of Haste on your Mac.")
+            } else if let status = push.status {
+                Text(status).accessibilityIdentifier("activityPushStatus")
+            }
+            #endif
+        }
+        .font(.subheadline).foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(16).background(.white.opacity(0.055), in: .rect(cornerRadius: 20))
     }
 
     private var forgetButton: some View {

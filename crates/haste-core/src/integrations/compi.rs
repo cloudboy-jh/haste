@@ -6,6 +6,9 @@
 //! and as direct-control tools (`compi_list_threads`, `compi_send_message`) in
 //! Haste's agent loop.
 
+#[cfg(target_os = "macos")]
+pub mod work;
+
 use crate::agent::model::ToolSpec;
 use crate::agent::tools::LocalTool;
 use crate::error::{Error, Result};
@@ -159,7 +162,12 @@ fn windows_user_sid() -> Option<String> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+fn unix_euid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn unix_euid() -> u32 {
     let out = std::process::Command::new("id").arg("-u").output().ok();
     out.and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
@@ -177,8 +185,7 @@ pub struct CompiClient {
 
 impl CompiClient {
     /// Connect to the first reachable Compi daemon and complete the Hello
-    /// handshake (negotiates protocol 50 and falls back to 49 for installed
-    /// Compi daemons).
+    /// handshake, negotiating the daemon's supported protocol.
     pub async fn connect() -> Result<Self> {
         let endpoints = candidate_endpoints();
         if endpoints.is_empty() {
@@ -189,18 +196,9 @@ impl CompiClient {
         }
         let mut last_err = None;
         for endpoint in endpoints {
-            match Self::connect_endpoint(&endpoint, COMPI_PROTOCOL_VERSION).await {
+            match Self::negotiate(&endpoint).await {
                 Ok(client) => return Ok(client),
-                Err(e) => {
-                    if let Some(daemon_ver) = parse_daemon_protocol(&e.message) {
-                        if (48..=52).contains(&daemon_ver) {
-                            if let Ok(client) = Self::connect_endpoint(&endpoint, daemon_ver).await {
-                                return Ok(client);
-                            }
-                        }
-                    }
-                    last_err = Some(e);
-                }
+                Err(e) => last_err = Some(e),
             }
         }
         Err(last_err.unwrap_or_else(|| {
@@ -209,6 +207,18 @@ impl CompiClient {
                 "launch Compi so Haste can talk to its daemon",
             )
         }))
+    }
+
+    async fn negotiate(endpoint: &str) -> Result<Self> {
+        match Self::connect_endpoint(endpoint, COMPI_PROTOCOL_VERSION).await {
+            Err(error) => match parse_daemon_protocol(&error.message) {
+                Some(version @ 48..=52) if version != COMPI_PROTOCOL_VERSION => {
+                    Self::connect_endpoint(endpoint, version).await
+                }
+                _ => Err(error),
+            },
+            ok => ok,
+        }
     }
 
     async fn connect_endpoint(endpoint: &str, protocol_version: u32) -> Result<Self> {
@@ -237,7 +247,7 @@ impl CompiClient {
             .get("protocol_version")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
-        if ver != version {
+        if reply["type"] != "hello" || ver != version {
             return Err(Error::with_fix(
                 format!("Compi protocol mismatch (got {ver}, expected {version})"),
                 "update Haste or Compi to matching protocol versions",
@@ -246,7 +256,28 @@ impl CompiClient {
         Ok(())
     }
 
-    async fn request(&mut self, mut message: Value) -> Result<Value> {
+    async fn request(&mut self, message: Value) -> Result<Value> {
+        let value = self
+            .exchange(message, |id, value: Value| {
+                (value["request_id"].as_u64() == Some(id)).then_some(value)
+            })
+            .await?;
+        if value["type"] == "error" {
+            let msg = value["message"]
+                .as_str()
+                .unwrap_or("unknown Compi daemon error");
+            return Err(Error::new(format!("Compi daemon: {msg}")));
+        }
+        Ok(value)
+    }
+
+    // A watch delivers its initial records *before* its correlated response.
+    // Let that reader project them as they arrive rather than buffering events.
+    async fn exchange<T: serde::de::DeserializeOwned>(
+        &mut self,
+        mut message: Value,
+        mut receive: impl FnMut(u64, T) -> Option<T>,
+    ) -> Result<T> {
         let id = self.next_id;
         self.next_id += 1;
         if let Value::Object(ref mut map) = message {
@@ -265,29 +296,20 @@ impl CompiClient {
             let frame = tokio::time::timeout(remaining, read_frame(&mut self.stream))
                 .await
                 .map_err(|_| Error::new("Compi daemon request timed out"))??;
-            let value: Value = serde_json::from_slice(&frame)
+            let value = serde_json::from_slice(&frame)
                 .map_err(|e| Error::new(format!("bad Compi daemon JSON: {e}")))?;
-            // Skip unsolicited events (`chat_changed`, etc.) that omit request_id.
-            let Some(reply_id) = value.get("request_id").and_then(|v| v.as_u64()) else {
-                continue;
-            };
-            if reply_id != id {
-                continue;
+            if let Some(reply) = receive(id, value) {
+                return Ok(reply);
             }
-            if value.get("type").and_then(|v| v.as_str()) == Some("error") {
-                let msg = value
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown Compi daemon error");
-                return Err(Error::new(format!("Compi daemon: {msg}")));
-            }
-            return Ok(value);
         }
     }
 
     pub async fn list_threads(&mut self) -> Result<Vec<CompiThread>> {
         let reply = self.request(json!({ "type": "list_threads" })).await?;
-        let raw = reply.get("threads").cloned().unwrap_or(Value::Array(vec![]));
+        let raw = reply
+            .get("threads")
+            .cloned()
+            .unwrap_or(Value::Array(vec![]));
         serde_json::from_value(raw)
             .map_err(|e| Error::new(format!("could not decode Compi threads: {e}")))
     }
@@ -360,9 +382,7 @@ pub async fn send_to_latest_session(
     client
         .send_message(&target.chat, text, &[], images, delivery)
         .await?;
-    Ok(target
-        .title
-        .unwrap_or_else(|| target.chat.id.clone()))
+    Ok(target.title.unwrap_or_else(|| target.chat.id.clone()))
 }
 
 #[cfg(windows)]
@@ -379,12 +399,18 @@ async fn connect_stream(endpoint: &str) -> Result<Box<dyn PipeStream>> {
 
 #[cfg(unix)]
 async fn connect_stream(endpoint: &str) -> Result<Box<dyn PipeStream>> {
-    let sock = tokio::net::UnixStream::connect(endpoint).await.map_err(|e| {
-        Error::with_fix(
-            format!("could not connect to Compi socket {endpoint}: {e}"),
-            "make sure Compi is running",
-        )
-    })?;
+    let sock = tokio::net::UnixStream::connect(endpoint)
+        .await
+        .map_err(|e| {
+            Error::with_fix(
+                format!("could not connect to Compi socket {endpoint}: {e}"),
+                "make sure Compi is running",
+            )
+        })?;
+    #[cfg(target_os = "macos")]
+    if !sock.peer_cred().is_ok_and(|peer| peer.uid() == unix_euid()) {
+        return Err(Error::new("Could not verify the Compi socket owner"));
+    }
     Ok(Box::new(sock))
 }
 
@@ -412,6 +438,9 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> {
     r.read_exact(&mut header)
         .await
         .map_err(|e| Error::new(format!("Compi read failed: {e}")))?;
+    if header[4] != CONTROL_FRAME {
+        return Err(Error::new("Expected a Compi control frame"));
+    }
     let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
     if len > MAX_CONTROL_BYTES {
         return Err(Error::new(format!("Compi frame too large ({len} bytes)")));
@@ -425,10 +454,7 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> {
 
 /// Local agent tools exposing Compi's daemon directly to Haste's loop.
 pub fn compi_tools() -> Vec<Arc<dyn LocalTool>> {
-    vec![
-        Arc::new(CompiListThreadsTool),
-        Arc::new(CompiSendTool),
-    ]
+    vec![Arc::new(CompiListThreadsTool), Arc::new(CompiSendTool)]
 }
 
 struct CompiListThreadsTool;

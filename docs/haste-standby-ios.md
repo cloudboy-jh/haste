@@ -4,6 +4,8 @@
 
 Use one small widget when idle and one Live Activity for the recording and its result. The widget is not a permanent Live Activity. Keep drafts, replies and computer details in [Haste for iPhone](haste-remote-ios.md). Approvals stay on the Mac.
 
+This proposal covers the microphone. The separate [Activity glance](activity.md#glances-and-interruptions) would show safe counts and point to work that needs attention when not recording. Recording takes priority. Even with future phone approvals enabled, decisions belong in the authenticated app, never on StandBy.
+
 ## Start with Duo in book position
 
 | Position | What the user sees |

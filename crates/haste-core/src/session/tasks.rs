@@ -79,6 +79,8 @@ pub(super) struct Launch {
 
 struct Task {
     run: u64,
+    #[cfg(target_os = "macos")]
+    receipt: crate::daemon::Request,
     // Opaque UI capability. Rotate whenever a different question is asked,
     // even if its text is identical, so a queued click cannot authorize it.
     id: u64,
@@ -150,11 +152,20 @@ impl Task {
         .with_artifacts(self.artifacts.clone())
         .with_pause(launch.paused);
         self.model = run.model_id().to_owned();
-        tokio::spawn(run.run());
+        let work = run.run();
+        #[cfg(target_os = "macos")]
+        let work = crate::daemon::scope(Some(&self.receipt), work);
+        tokio::spawn(work);
     }
 
     fn take_approval(&mut self) -> Option<Approval> {
         let approval = self.approval.take()?;
+        #[cfg(target_os = "macos")]
+        self.receipt.progress(if *self.pause.borrow() {
+            "paused"
+        } else {
+            "running"
+        });
         #[cfg(target_os = "macos")]
         if let Some(phone) = &self.phone {
             phone.approval.send_replace(false);
@@ -239,6 +250,9 @@ impl Task {
         steps: Vec<String>,
         first: Option<Instant>,
     ) -> HistoryEntry {
+        let id = format!("{}-{}", HistoryEntry::new_id(), self.run);
+        #[cfg(target_os = "macos")]
+        self.receipt.finish_task(&outcome, Some(&id));
         #[cfg(target_os = "macos")]
         if let Some(phone) = self.phone {
             phone.finish(&outcome, first.is_some());
@@ -265,7 +279,7 @@ impl Task {
             crate::timing::record_voice(crate::timing::Metric::FirstAction, elapsed, warm);
         }
         let mut entry = HistoryEntry {
-            id: format!("{}-{}", HistoryEntry::new_id(), self.run),
+            id,
             timestamp_unix_ms: now_unix_ms(),
             transcript: self.transcript.unwrap_or_default(),
             target_window: self.target_window,
@@ -341,6 +355,11 @@ impl Tasks {
             CancellationToken::new(),
         )?;
         #[cfg(target_os = "macos")]
+        {
+            task.receipt = crate::daemon::Request::desktop();
+            task.receipt.executing();
+        }
+        #[cfg(target_os = "macos")]
         if let Some(command) = chat::parse(&launch.transcript) {
             task.launch_chat(deps, launch, command);
             return Ok(());
@@ -372,6 +391,8 @@ impl Tasks {
         let (tx, events) = mpsc::unbounded_channel();
         self.live.push(Task {
             run: id,
+            #[cfg(target_os = "macos")]
+            receipt: crate::daemon::Request::borrowed(None),
             id,
             transcript: (!mentions_clipboard(&transcript)).then(|| transcript.clone()),
             target_window: String::new(),
@@ -414,6 +435,7 @@ impl Tasks {
         capture: fn(&[String]) -> Result<WindowContext>,
     ) -> bool {
         let RemoteTask {
+            activity,
             text,
             cancel,
             approval,
@@ -433,6 +455,7 @@ impl Tasks {
                     return false;
                 }
             };
+        task.receipt = crate::daemon::Request::borrowed(activity);
         if let Some(command) = chat::parse(&launch.transcript) {
             task.phone = Some(remote_task::Phone {
                 approval,
@@ -573,6 +596,7 @@ impl Tasks {
                 let task = self.remove(run)?;
                 #[cfg(target_os = "macos")]
                 if task.chat {
+                    task.receipt.finish_task(&outcome, None);
                     // Only this fixed, approved command can share a site response.
                     // Never put prompts, drafts or replies into task history.
                     if let Some(phone) = task.phone {
@@ -640,6 +664,8 @@ impl Tasks {
         self.serial += 1;
         task.id = self.serial;
         task.approval = Some(Approval { action, respond });
+        #[cfg(target_os = "macos")]
+        task.receipt.progress("approval");
         #[cfg(target_os = "macos")]
         if let Some(phone) = &task.phone {
             phone.approval.send_replace(true);
@@ -774,6 +800,11 @@ impl Tasks {
             }
             Pause(_, paused) => {
                 task.pause.send_replace(paused);
+                #[cfg(target_os = "macos")]
+                if task.pending().is_none() {
+                    task.receipt
+                        .progress(if paused { "paused" } else { "running" });
+                }
             }
             StopTask(_) => task.stop(),
             Decide(_, yes) => {

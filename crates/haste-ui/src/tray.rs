@@ -81,6 +81,10 @@ enum Action {
 impl SettingsState {
     pub(crate) fn open_desktop(&mut self, page: Tab) {
         self.hide_tray();
+        #[cfg(target_os = "macos")]
+        {
+            self.workspace.visible = self.desktop.is_some();
+        }
         self.navigate(page);
         if let Some(link) = &self.desktop {
             link.app.set_dock_icon(true);
@@ -108,7 +112,7 @@ impl SettingsState {
         }
     }
 
-    fn hide_tray(&mut self) {
+    pub(crate) fn hide_tray(&mut self) {
         if let Some(link) = &mut self.desktop {
             if !link.open {
                 return;
@@ -361,7 +365,11 @@ mod tests {
         rt.click(app_label!("Resume "));
         desktop.tray_action(actions.try_recv().unwrap());
         assert!(matches!(events.try_recv(), Ok(UiAction::PauseVoice(false))));
-        rt.click("Recent activity");
+        rt.click(if cfg!(target_os = "macos") {
+            "History"
+        } else {
+            "Recent activity"
+        });
         desktop.tray_action(actions.try_recv().unwrap());
         assert_eq!(desktop.tab, Tab::History);
         assert!(matches!(events.try_recv(), Ok(UiAction::RefreshHistory)));

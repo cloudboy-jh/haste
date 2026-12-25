@@ -1,0 +1,270 @@
+//! Opt-in OMP TUI extension. The socket path is a hint, never identity. Match
+//! the connected peer to a permitted, live OMP instance before any data flows.
+use super::{
+    feed::{self, Item, Worker},
+    inventory::{self, ProcessId},
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use futures_util::{stream, StreamExt};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+#[cfg(test)]
+mod tests;
+
+const OFFLINE: &str = "Couldn't reach the OMP session.";
+const STALE: &str = "This OMP session changed. Check Activity before replying.";
+const UNKNOWN: &str = "unknown: Check OMP before sending another reply.";
+
+#[derive(Deserialize)]
+struct Snapshot {
+    v: u8,
+    instance: String,
+    revision: String,
+    updated_ms: u64,
+    project: Option<String>,
+    model: Option<String>,
+    state: String,
+    progress: Option<String>,
+    workers: Vec<Worker>,
+    question: Option<String>,
+    action: Option<String>,
+    choices: Vec<String>,
+}
+
+fn label(s: &str, max: usize) -> bool {
+    !s.trim().is_empty()
+        && s.len() <= max
+        && !s.contains(['/', '\\'])
+        && !s.chars().any(char::is_control)
+}
+
+impl Snapshot {
+    fn project(self, process: ProcessId) -> Result<Item, String> {
+        if self.v != 1
+            || Uuid::parse_str(&self.instance).is_err()
+            || Uuid::parse_str(&self.revision).is_err()
+            || self
+                .project
+                .iter()
+                .chain(&self.model)
+                .any(|s| !label(s, 320))
+            || self.workers.len() > 12
+            || self.workers.iter().any(|w| {
+                !label(&w.name, 320)
+                    || w.run
+                        .as_ref()
+                        .is_some_and(|id| Uuid::parse_str(id).is_err())
+                    || w.model.as_ref().is_some_and(|s| !label(s, 320))
+                    || !matches!(
+                        w.state.as_str(),
+                        "working" | "waiting" | "finished" | "failed" | "cancelled"
+                    )
+            })
+        {
+            return Err(OFFLINE.into());
+        }
+        let state = self.state;
+        let detail = match (state.as_str(), self.action.as_deref()) {
+            ("waiting", Some("answer"))
+                if (2..=5).contains(&self.choices.len())
+                    && self
+                        .choices
+                        .iter()
+                        .enumerate()
+                        .all(|(i, c)| label(c, 80) && !self.choices[..i].contains(c)) =>
+            {
+                self.question.filter(|s| label(s, 320)).ok_or(OFFLINE)?
+            }
+            _ if !self.choices.is_empty() || self.question.is_some() => return Err(OFFLINE.into()),
+            ("waiting", None) if self.progress.as_deref() == Some("asking") => {
+                "Question in OMP".into()
+            }
+            ("waiting", None) => "Review in OMP".into(),
+            ("working", None) => match self.progress.as_deref() {
+                Some("editing") => "Editing files",
+                Some("reading") => "Reading code",
+                Some("tool") => "Using a tool",
+                _ => "Working",
+            }
+            .into(),
+            ("idle", None | Some("follow_up")) => "Open in terminal".into(),
+            ("finished", None | Some("follow_up")) => "Turn ended".into(),
+            ("failed", None) => "Turn failed".into(),
+            ("cancelled", None) => "Turn cancelled".into(),
+            _ => return Err(OFFLINE.into()),
+        };
+        let key = Sha256::digest(format!("{process}:{}", self.instance));
+        let id = format!("omp:{}", URL_SAFE_NO_PAD.encode(key));
+        Ok(Item {
+            title: format!("Terminal · {}", &id[4..10]),
+            id,
+            revision: self.revision,
+            source: "OMP".into(),
+            harness: "OMP".into(),
+            model: self.model,
+            project: self.project,
+            state,
+            detail,
+            updated_ms: self.updated_ms,
+            workers: self.workers,
+            action: self.action,
+            choices: self.choices,
+        })
+    }
+}
+
+fn directory() -> PathBuf {
+    PathBuf::from(format!("/private/tmp/haste-omp-{}", unsafe {
+        libc::geteuid()
+    }))
+}
+
+fn owners() -> Result<Vec<ProcessId>, String> {
+    let dir = directory();
+    let info = match dir.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(OFFLINE.into()),
+        Ok(info) => info,
+    };
+    if !info.is_dir() || info.uid() != unsafe { libc::geteuid() } || info.mode() & 0o077 != 0 {
+        return Err(OFFLINE.into());
+    }
+    if dir.read_dir().map_err(|_| OFFLINE)?.next().is_none() {
+        return Ok(Vec::new());
+    }
+    let mut result = Vec::new();
+    for process in inventory::omp_processes()? {
+        let path = dir.join(format!("{}.sock", process.pid));
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_socket() && m.uid() == info.uid())
+        {
+            result.push(process);
+        }
+    }
+    Ok(result)
+}
+
+async fn sessions() -> Result<Vec<ProcessId>, String> {
+    tokio::task::spawn_blocking(owners)
+        .await
+        .map_err(|_| OFFLINE)?
+}
+
+fn peer(socket: &UnixStream, process: ProcessId) -> bool {
+    let mut pid: libc::pid_t = 0;
+    let mut len = size_of_val(&pid) as libc::socklen_t;
+    let status = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    status == 0
+        && len as usize == size_of_val(&pid)
+        && pid as u32 == process.pid
+        && inventory::process_start_us(process.pid) == Some(process.started_us)
+        && crate::platform::macos::executable_path(process.pid)
+            .is_some_and(|path| path.ends_with("/omp"))
+}
+
+async fn exchange(process: ProcessId, request: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let mut socket = UnixStream::connect(directory().join(format!("{}.sock", process.pid)))
+        .await
+        .map_err(|_| OFFLINE)?;
+    if !peer(&socket, process) {
+        return Err(STALE.into());
+    }
+    let (bytes, failure) = match request {
+        Some(bytes) => {
+            feed::validate_access("OMP")?;
+            (bytes, UNKNOWN)
+        }
+        None => (&b"{\"v\":1,\"op\":\"read\"}\n"[..], OFFLINE),
+    };
+    socket.write_all(bytes).await.map_err(|_| failure)?;
+    let mut line = Vec::new();
+    BufReader::new(socket.take(16384))
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|_| failure)?;
+    if line.last() != Some(&b'\n') {
+        return Err(failure.into());
+    }
+    Ok(line)
+}
+
+async fn read(process: ProcessId) -> Result<(ProcessId, String, Item), String> {
+    let line = timeout(Duration::from_millis(600), exchange(process, None))
+        .await
+        .map_err(|_| OFFLINE)??;
+    let snapshot: Snapshot = serde_json::from_slice(&line).map_err(|_| OFFLINE)?;
+    Ok((
+        process,
+        snapshot.instance.clone(),
+        snapshot.project(process)?,
+    ))
+}
+
+pub(super) async fn snapshot() -> Result<Vec<Item>, String> {
+    let sessions = sessions().await?;
+    let mut updates = stream::iter(sessions).map(read).buffer_unordered(16);
+    let mut items = Vec::new();
+    let mut failed = false;
+    while let Some(update) = updates.next().await {
+        match update {
+            Ok((_, _, item)) => items.push(item),
+            Err(_) => failed = true,
+        }
+    }
+    if failed && items.is_empty() {
+        return Err(OFFLINE.into());
+    }
+    Ok(items)
+}
+
+pub(super) async fn respond(
+    id: &str,
+    revision: &str,
+    action: &str,
+    text: &str,
+) -> Result<String, String> {
+    let mut updates = stream::iter(sessions().await?)
+        .map(read)
+        .buffer_unordered(16);
+    while let Some(update) = updates.next().await {
+        let Ok((process, instance, item)) = update else {
+            continue;
+        };
+        if item.id != id {
+            continue;
+        }
+        if !feed::matches(&item, revision, action, text) {
+            return Err(STALE.into());
+        }
+        let mut bytes = serde_json::to_vec(&serde_json::json!({"v":1,"op":action,"instance":instance,"revision":revision,"text":text})).map_err(|_| STALE)?;
+        bytes.push(b'\n');
+        let line = timeout(Duration::from_secs(2), exchange(process, Some(&bytes)))
+            .await
+            .map_err(|_| UNKNOWN)??;
+        let reply: serde_json::Value = serde_json::from_slice(&line).map_err(|_| UNKNOWN)?;
+        return match reply["status"].as_str() {
+            Some("accepted") => Ok("OMP received your reply.".into()),
+            Some("stale") => Err(STALE.into()),
+            _ => Err(UNKNOWN.into()),
+        };
+    }
+    Err(STALE.into())
+}

@@ -1,40 +1,85 @@
+import Combine
 import SwiftUI
 
 struct Home: View {
     @EnvironmentObject private var remote: Remote
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduced
     @AppStorage("reviewBeforeSending") private var reviewBeforeSending = false
+    @AppStorage("showLiveWords") private var showLiveWords = true
     @AppStorage("hapticsEnabled") private var hapticsEnabled = true
+    @AppStorage("activityAlerts") private var activityAlerts = true
+    #if HASTE_PUSH
+    @EnvironmentObject private var push: ActivityPush
+    #endif
     @State private var dismissedResult = false
     @State private var drawerBounds = CGRect.zero
     @State private var showingProfile = false
+    @State private var showingSettings = false
+    @State private var showingSidebar = false
     @StateObject private var speech = Speech()
     @StateObject private var liveActivity = LiveActivityController()
     @State private var hasHinge = false
     @State private var section = RemoteSection.remote
+    @State private var destination = Destination.home
+    @State private var selectedWork: WorkRef?
+    @State private var followUp: WorkDraft?
     @State private var draft: PhoneRequest?
-    @State private var recording: (dictation: Bool, field: UUID?)?
+    @State private var editingDictation = false
+    @State private var recording: VoiceRecording?
     @State private var selection: TextSelection?
     @State private var visibleSection: String?
     @FocusState private var editing: Bool
 
     private var reviewing: Bool { draft != nil }
     private var capturing: Bool { speech.listening || speech.finalizing }
+    private var locked: Bool { reviewing || capturing || followUp != nil }
     private var automatic: Bool {
         !reviewBeforeSending && !reviewing && remote.connected && !remote.busy && scenePhase == .active
     }
 
-    var body: some View {
+    private var layout: some View {
         GeometryReader { proxy in
             let wide = proxy.size.width >= 720
             if remote.paired {
-                workspace(wide: wide, compact: proxy.size.height < 440)
-                    .contentShape(.rect)
-                    .simultaneousGesture(SpatialTapGesture(coordinateSpace: .global).onEnded { tap in
-                        if !drawerBounds.contains(tap.location) { remote.closeSpeakers() }
-                    }, isEnabled: remote.showingSpeakers)
+                // Only insert the sidebar. Keep the detail, gesture, focused field and
+                // review state in the same hierarchy when the Duo folds.
+                HStack(spacing: 0) {
+                    if wide {
+                        sidebar(wide: true)
+                            .frame(width: min(218, proxy.size.width - 540))
+                            .background(Color(white: 0.105).ignoresSafeArea())
+                        Divider().ignoresSafeArea()
+                    }
+                    workspace(wide: wide, compact: proxy.size.height < 440)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .contentShape(.rect)
+                .simultaneousGesture(SpatialTapGesture(coordinateSpace: .global).onEnded { tap in
+                    if !drawerBounds.contains(tap.location) { remote.closeSpeakers() }
+                }, isEnabled: remote.showingSpeakers)
+                .accessibilityHidden(showingSidebar && !wide)
+                .allowsHitTesting(wide || !showingSidebar)
+                .overlay(alignment: .leading) {
+                    if showingSidebar && !wide {
+                        Color.black.opacity(0.56).ignoresSafeArea()
+                            .onTapGesture(perform: closeSidebar)
+                            .transition(.opacity)
+                        sidebar(wide: false)
+                            .frame(width: min(306, proxy.size.width * 0.86))
+                            .background(Color(white: 0.105), in: .rect(cornerRadius: 26))
+                            .clipShape(.rect(cornerRadius: 26))
+                            .padding(8)
+                            .accessibilityAction(.escape, closeSidebar)
+                            .transition(reduced ? .opacity : .move(edge: .leading))
+                    }
+                }
+                .onChange(of: wide) { _, open in if open { showingSidebar = false } }
+                #if DEBUG
+                .onAppear {
+                    if ProcessInfo.processInfo.arguments.contains("-preview-settings") { showingSettings = true }
+                }
+                #endif
             } else {
                 Pairing(wide: wide, height: proxy.size.height, reviewBeforeSending: $reviewBeforeSending)
             }
@@ -42,9 +87,9 @@ struct Home: View {
         .background {
             ZStack {
                 Color.obsidian
-                RadialGradient(colors: [.mercury.opacity(0.12), .clear],
-                               center: UnitPoint(x: 0.64, y: 0.43), startRadius: 0, endRadius: 380)
-                LinearGradient(colors: [.indigo.opacity(0.08), .clear, .black.opacity(0.22)],
+                RadialGradient(colors: [.mercury.opacity(0.08), .clear],
+                               center: UnitPoint(x: 0.54, y: 0.57), startRadius: 0, endRadius: 360)
+                LinearGradient(colors: [.white.opacity(0.035), .clear, .black.opacity(0.18)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
             }
             .ignoresSafeArea()
@@ -52,6 +97,10 @@ struct Home: View {
         .preferredColorScheme(.dark)
         .foregroundStyle(Color.porcelain)
         .tint(.porcelain)
+    }
+
+    var body: some View {
+        layout
         .sheet(isPresented: $showingProfile) {
             NavigationStack {
                 ProfileView()
@@ -62,6 +111,10 @@ struct Home: View {
             }
             .presentationSizing(.page)
         }
+        .sheet(isPresented: $showingSettings) {
+            VoiceSettings(reviewBeforeSending: $reviewBeforeSending)
+        }
+        .sensoryFeedback(.selection, trigger: destination) { _, _ in hapticsEnabled }
         .sensoryFeedback(.selection, trigger: section) { _, _ in hapticsEnabled }
         .sensoryFeedback(trigger: remote.status) { old, new in
             guard hapticsEnabled, old == "pending" || old == "approval" else { return nil }
@@ -77,11 +130,45 @@ struct Home: View {
                 visibleSection = "mic"
             }
         }
-        .onChange(of: section) { _, _ in remote.closeSpeakers() }
+        .onChange(of: selectedWork) { _, ref in remote.viewingWork = ref }
+        // Stay below the header and the closed Duo's top-edge gesture area.
+        .overlay(alignment: .top) { workAlert.padding(.top, 64) }
+        #if HASTE_PUSH
+        .onChange(of: push.review, initial: true) { _, _ in reviewNotification() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+            .merge(with: NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification))) { _ in
+            push.checkTap()
+            reviewNotification()
+        }
+        .overlay(alignment: .top) {
+            if scenePhase == .active, let notice = push.notice {
+                Button { push.notice = nil } label: {
+                    HStack {
+                        Text(notice).font(.subheadline.weight(.medium)).multilineTextAlignment(.leading)
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .padding(14).background(.regularMaterial, in: .rect(cornerRadius: 18))
+                }
+                .buttonStyle(.plain).padding(.horizontal).padding(.top, 64)
+                .accessibilityHint("Dismiss")
+                .accessibilityIdentifier("pushNotice")
+            }
+        }
+        #endif
+        .task(id: remote.workAlert) {
+            guard let alert = remote.workAlert else { return }
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            if remote.workAlert == alert { remote.dismissWorkAlert() }
+        }
         .onChange(of: remote.paired) { _, paired in
             if !paired {
                 speech.cancel()
                 showingProfile = false
+                showingSettings = false
+                showingSidebar = false
+                destination = .home
+                selectedWork = nil
+                followUp = nil
                 clearDraft()
                 section = .remote
                 visibleSection = nil
@@ -89,11 +176,15 @@ struct Home: View {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase != .active { speech.interrupt() }
+            if phase == .background, followUp != nil, capturing { speech.cancel() }
             remote.setActive(phase == .active, preservingRecording: speech.canContinue)
             if phase == .active {
                 liveActivity.releaseBackgroundTime()
+                #if HASTE_PUSH
+                reviewNotification()
+                #endif
             } else if phase == .background {
-                if speech.finalizing || remote.busy || liveActivity.displayingResult || showingDemo {
+                if speech.finalizing || (remote.busy && !remote.sendingWork) || liveActivity.displayingResult || showingDemo {
                     continueRequest()
                 } else if !speech.canContinue {
                     remote.enteredBackground()
@@ -112,8 +203,18 @@ struct Home: View {
         // between two SwiftUI frames. Never promote an in-progress recording.
         .onReceive(remote.$connected) { if !$0 { speech.requireReview() } }
         .onReceive(remote.$busy) { if $0 { speech.requireReview() } }
+        .onReceive(speech.$transcript.combineLatest(remote.$preparation)) { words, preparation in
+            guard let recording, speech.listening else { return }
+            liveActivity.setCommand(recording.mode(for: words, preparation: preparation) == .command)
+        }
         .onReceive(speech.completed) { recognition in
             defer { recording = nil }
+            // Targeted speech is never interpreted as a PhoneRequest. Even a
+            // final arriving after the source disappears only edits this draft.
+            if followUp != nil {
+                if let recognition, remote.paired { followUp?.append(recognition.text) }
+                return
+            }
             guard let recognition, remote.paired else {
                 if recording != nil { remote.discardPreparation() }
                 liveActivity.completed(error: speech.error != nil)
@@ -121,15 +222,17 @@ struct Home: View {
             }
             let request: PhoneRequest
             if let recording {
-                request = PhoneRequest(recognition.text, source: .voice(dictation: recording.dictation),
-                                       captured: recording.field)
+                request = recording.request(recognition.text)
             } else if let draft {
-                request = draft.edited(appending(recognition.text))
+                let words = recognition.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let space = draft.original.last?.isWhitespace == false && !words.isEmpty ? " " : ""
+                request = draft.edited(draft.original + space + words)
             } else {
                 return
             }
             // A late field check can enable Send, never send on its own.
             if recognition.send && !reviewBeforeSending && !reviewing && submit(request, finishingRecording: true) { return }
+            show(.home)
             draft = request
             liveActivity.endNow()
         }
@@ -151,7 +254,7 @@ struct Home: View {
             if speech.listening { liveActivity.meter(speech.bands) }
         }
         .onReceive(speech.$finalizing) { finishing in
-            guard finishing else { return }
+            guard finishing, followUp == nil else { return }
             if UIApplication.shared.applicationState != .active { continueRequest() }
             liveActivity.finishing()
         }
@@ -165,6 +268,59 @@ struct Home: View {
         }
     }
 
+    #if HASTE_PUSH
+    private func reviewNotification() {
+        guard let key = push.review, scenePhase == .active, UIApplication.shared.isProtectedDataAvailable,
+              UIApplication.shared.applicationState == .active else { return }
+        guard let ref = remote.notificationTarget(key) else {
+            push.finishTap("This work changed or is no longer shared. Check Activity for the latest update.")
+            return
+        }
+        guard !locked, recording == nil, !showingProfile, !showingSettings else {
+            push.finishTap("Finish your current review first. Check Activity for the update.")
+            return
+        }
+        push.finishTap(nil)
+        remote.dismissWorkAlert()
+        review(ref)
+    }
+    #endif
+
+    @ViewBuilder private var workAlert: some View {
+        if let alert = remote.workAlert, activityAlerts, scenePhase == .active, !locked, !showingSidebar,
+           UIApplication.shared.isProtectedDataAvailable, let item = remote.feed?.item(alert.ref),
+           item.revision == alert.ref.revision, item.state == alert.state {
+            Button {
+                remote.dismissWorkAlert()
+                review(alert.ref)
+            } label: {
+                HStack(spacing: 12) {
+                    HarnessTile(item: item)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("\(item.identity) · \(remote.computer ?? "Mac")")
+                            .font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                        Text(item.title).font(.subheadline.bold()).lineLimit(2)
+                        if item.state == "working" {
+                            Label("Workers finished", systemImage: "checkmark.circle")
+                                .font(.footnote.weight(.semibold)).foregroundStyle(.mint)
+                        } else {
+                            WorkState(state: item.state)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Text(alert.needsAttention ? "Review" : "Open")
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(Color.lilac)
+                }
+                .multilineTextAlignment(.leading).padding(14)
+                .background(.regularMaterial, in: .rect(cornerRadius: 20))
+                .contentShape(.rect(cornerRadius: 20))
+            }
+            .buttonStyle(.plain)
+            .frame(maxWidth: 520).padding(.horizontal, 14).privacySensitive()
+            .accessibilityIdentifier("workAlert")
+        }
+    }
+
     private func continueRequest() {
         liveActivity.continueBriefly {
             if speech.finalizing || showingDemo { speech.cancel() }
@@ -172,52 +328,224 @@ struct Home: View {
         }
     }
 
-    // Insert the sidebar alongside the same detail hierarchy. Folding must not re-create
-    // the focused field, its selection, the recording gesture or the scroll view.
-    private func workspace(wide: Bool, compact: Bool) -> some View {
-        HStack(spacing: 0) {
-            if wide {
-                ComputerSidebar(section: $section) { showingProfile = true }
-                    .frame(width: 224)
-                    .padding(.leading, 12).padding(.vertical, 10)
-                    .disabled(reviewing || capturing)
-            }
-            VStack(spacing: 0) {
-                DeviceHeader(reviewBeforeSending: $reviewBeforeSending) {
-                    #if DEBUG
-                    if remote.previewMode {
-                        PreviewMenu(select: preview)
-                    }
-                    #endif
-                    if wide && section != .remote {
-                        Button("Remote", systemImage: "waveform") { section = .remote }
-                            .accessibilityIdentifier("returnToRemote")
+    private func show(_ page: Destination, work: WorkRef? = nil, control: RemoteSection = .remote) {
+        remote.closeSpeakers()
+        destination = page
+        selectedWork = work
+        section = control
+        showingSidebar = false
+    }
+
+    private func review(_ ref: WorkRef) {
+        guard !locked, remote.feed?.item(ref)?.revision == ref.revision else { return }
+        show(.activity, work: ref)
+    }
+
+    private func openRemote(_ control: RemoteSection) {
+        guard !locked else { return }
+        show(control == .remote ? .home : .machines, control: control)
+    }
+
+    private func closeSidebar() {
+        withAnimation(reduced ? nil : .snappy(duration: 0.24)) { showingSidebar = false }
+    }
+
+    private func sidebar(wide: Bool) -> some View {
+        ComputerSidebar(destination: destination, navigate: { page in
+            if !locked { show(page) }
+        }, openProfile: {
+            showingSidebar = false
+            showingProfile = true
+        }, openSettings: {
+            showingSidebar = false
+            showingSettings = true
+        }, close: wide ? nil : closeSidebar)
+        .disabled(locked)
+    }
+
+    private func tools(wide: Bool) -> some View {
+        HStack(spacing: 6) {
+            if !wide {
+                let count = remote.workGroups[.needsYou]?.count ?? 0
+                Button("Navigation", systemImage: "sidebar.left") {
+                    remote.closeSpeakers()
+                    withAnimation(reduced ? nil : .snappy(duration: 0.24)) { showingSidebar = true }
+                }
+                .buttonStyle(HeaderButtonStyle())
+                .overlay(alignment: .topTrailing) {
+                    if count > 0 {
+                        Circle().fill(Color.lilac).frame(width: 9, height: 9).padding(2)
+                            .allowsHitTesting(false)
                     }
                 }
-                .padding(.horizontal, wide ? 22 : 14)
-                .padding(.vertical, compact ? 4 : 8)
-                .disabled(capturing && !showingDemo)
+                .disabled(locked)
+                .accessibilityValue(count > 0 ? "Needs you: \(count)" : "")
+                .accessibilityIdentifier("navigation")
+            }
+            #if DEBUG
+            if remote.previewMode { PreviewMenu(select: preview) }
+            #endif
+        }
+    }
 
-                if section == .remote {
-                    voice(wide: wide, compact: compact)
+    private func activityDock(compact: Bool) -> some View {
+        VStack(spacing: 7) {
+            if let receipt = remote.workReceipt {
+                HStack {
+                    Text(receipt).font(.subheadline.weight(.medium)).accessibilityIdentifier("workReceipt")
+                    if !remote.busy {
+                        Button("Dismiss", systemImage: "xmark", action: remote.dismissWorkReceipt)
+                            .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                    }
+                }
+                .padding(.horizontal, 14).frame(minHeight: 44).background(.thinMaterial, in: .rect(cornerRadius: 18))
+            }
+            if let error = speech.error { Notice(message: error, identifier: "speechError") }
+            if let followUp, scenePhase == .active { workComposer(followUp, compact: compact) }
+            HStack(alignment: .top, spacing: 8) {
+                if capturing || followUp != nil {
+                    Button("Cancel", systemImage: "xmark") {
+                        if capturing { speech.cancel() }
+                        else { editing = false; selection = nil; followUp = nil }
+                    }
+                    .accessibilityIdentifier("cancel")
                 } else {
-                    ComputerPanel(wide: wide, section: $section, runCommand: runCommand)
+                    Button("Type a request", systemImage: "keyboard") {
+                        openRemote(.remote)
+                        compose("")
+                    }.accessibilityIdentifier("keyboard")
                 }
-
-                if capturing {
-                    Button("Cancel", systemImage: "xmark") { speech.cancel() }
-                        .buttonStyle(.glass).controlSize(.large)
-                        .accessibilityIdentifier("cancel")
-                        .frame(minHeight: wide ? 68 : 76)
-                } else if let draft {
-                    composer(for: draft, compact: compact)
-                } else if section == .remote && wide {
-                    shortcutDock(wide: true)
-                } else if !wide {
-                    compactNavigation
+                VoicePill(speech: speech, status: nil, width: compact ? 180 : 200, compact: true,
+                          sendOnStop: followUp == nil && automatic,
+                          mode: recordingMode, showLiveWords: showLiveWords && scenePhase == .active,
+                          haptics: hapticsEnabled, prepare: followUp == nil ? prepareCapture : prepareFollowUpCapture,
+                          switchToCommand: followUp == nil ? switchToCommand : nil,
+                          commandOnly: followUp != nil || (remote.connected && !remote.dictation),
+                          addressed: followUp != nil,
+                          micDisabled: !capturing && (remote.busy || (followUp.map { !remote.canRespond($0.ref) } ?? false)))
+                if let followUp {
+                    Button("Send follow-up", systemImage: "arrow.up") {
+                        guard !capturing, remote.respond(followUp.ref, action: .followUp, text: followUp.text) else { return }
+                        editing = false
+                        selection = nil
+                        self.followUp = nil
+                    }
+                    .foregroundStyle(Color.obsidian)
+                    .buttonStyle(.glassProminent)
+                    .disabled(capturing || !remote.canRespond(followUp.ref) || !WorkFeed.validText(followUp.text))
+                    .accessibilityIdentifier("sendFollowUp")
+                } else {
+                    // Keep the pill centered opposite the keyboard or cancel button.
+                    Color.clear.frame(width: 48, height: 48).allowsHitTesting(false)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).labelStyle(.iconOnly)
+        }
+        .padding(.horizontal, 12).padding(.vertical, compact ? 4 : 8)
+        .frame(maxWidth: 550)
+    }
+
+    private func workComposer(_ draft: WorkDraft, compact: Bool) -> some View {
+        let item = remote.feed?.item(draft.ref)
+        let available = remote.canRespond(draft.ref) && item?.operation == .followUp
+        return VStack(alignment: .leading, spacing: 6) {
+            if available, let item {
+                Text("Follow up with \(item.identity) · \(remote.computer ?? "Mac")")
+                    .foregroundStyle(Color.lilac).font(.subheadline.weight(.medium))
+                    .accessibilityIdentifier("followUpTarget")
+            } else {
+                Text("Session changed or unavailable. This draft hasn’t been sent.")
+                    .foregroundStyle(.orange).font(.subheadline).accessibilityIdentifier("lostTarget")
+            }
+            if capturing {
+                Text(showLiveWords && !speech.transcript.isEmpty ? speech.transcript : "Recording follow-up…")
+                    .font(.headline).lineLimit(2).privacySensitive()
+            } else {
+                TextField("Follow-up", text: Binding(get: { followUp?.text ?? "" }, set: { text in
+                    if followUp?.ref == draft.ref { followUp?.text = text }
+                }), selection: $selection, prompt: Text("Speak or type, then tap Send"), axis: .vertical)
+                    .lineLimit(compact ? 1...2 : 1...4)
+                    .focused($editing).privacySensitive()
+                    .padding(12).background(.white.opacity(0.075), in: .rect(cornerRadius: 16))
+                    .accessibilityIdentifier("workDraft")
+                if draft.text.utf8.count > 4096 {
+                    Text("Shorten your reply before sending.").font(.footnote).foregroundStyle(.orange)
+                }
+            }
+        }.padding(.horizontal, 6)
+    }
+
+    private func prepareFollowUpCapture(_: PhoneRequest.Intent) -> Bool {
+        guard let followUp, scenePhase == .active, UIApplication.shared.applicationState == .active,
+              remote.canRespond(followUp.ref), remote.feed?.item(followUp.ref)?.operation == .followUp else { return false }
+        editing = false
+        selection = nil
+        remote.stopReading()
+        return true
+    }
+
+    @ViewBuilder private func workspace(wide: Bool, compact: Bool) -> some View {
+        if destination == .activity || (destination == .machines && section == .remote) {
+            ActivityBoard(wide: wide, locked: locked, selected: $selectedWork,
+                          machines: destination == .machines, followUp: $followUp,
+                          openRemote: openRemote) {
+                tools(wide: wide)
+            } dock: {
+                activityDock(compact: compact)
+            }
+            .id(destination)
+        } else if destination == .home {
+            VStack(spacing: 0) {
+                DeviceHeader(title: destination.title) { tools(wide: wide) }
+                    .padding(.horizontal, wide ? 24 : 16)
+                    .padding(.vertical, compact ? 4 : 10)
+                    .disabled(capturing && !showingDemo)
+                if let draft, draft.source == .voice(.dictation) {
+                    unsentDictation(draft)
+                } else {
+                    voice(wide: wide, compact: compact)
+                    if capturing {
+                        Button("Cancel", systemImage: "xmark") { speech.cancel() }
+                            .buttonStyle(.glass).controlSize(.large)
+                            .accessibilityIdentifier("cancel")
+                            .frame(minHeight: compact ? 56 : 76)
+                    } else if let draft {
+                        composer(for: draft, compact: compact)
+                    } else {
+                        shortcutDock(wide: wide)
+                            .padding(.horizontal, 12).padding(.vertical, compact ? 2 : 10)
+                    }
+                }
+            }
+        } else {
+            VStack(spacing: 0) {
+                HStack {
+                    if destination == .machines {
+                        Button("Machines", systemImage: "chevron.left") { show(.machines) }
+                            .buttonStyle(.plain).disabled(locked)
+                            .foregroundStyle(Color.lilac).frame(minHeight: 44)
+                            .accessibilityIdentifier("backToMachines")
+                    } else {
+                        Text(destination.title).font(.largeTitle.bold())
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    Spacer()
+                    tools(wide: wide)
+                }
+                .padding(.horizontal, wide ? 24 : 16).padding(.vertical, compact ? 4 : 10)
+                Group {
+                    if destination == .machines {
+                        ComputerPanel(wide: wide, section: $section, runCommand: runCommand)
+                    } else if destination == .history {
+                        WorkHistory(review: review)
+                    } else {
+                        DiscoverCommands(runCommand: runCommand)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .disabled(locked)
+                activityDock(compact: compact)
+            }
         }
     }
 
@@ -232,18 +560,33 @@ struct Home: View {
     #if DEBUG
     private func preview(_ scene: PreviewScene) {
         remote.closeSpeakers()
+        switch scene {
+        case .changed: remote.previewChange(); return
+        case .viewOnly: remote.previewReadOnly(); return
+        case .workFinished: remote.previewFinished(); return
+        default: break
+        }
         if capturing { speech.cancel() }
         clearDraft()
-        section = .remote
+        followUp = nil
+        show(.home)
         dismissedResult = false
         visibleSection = "mic"
         remote.preview(nil)
         switch scene {
-        case .idle: break
-        case .listening, .finishing:
-            recording = (true, remote.prepareDictation())
-            liveActivity.listen(on: remote.computer ?? "Mac", speech: speech)
-            speech.demonstrate(listening: scene == .listening, send: !reviewBeforeSending)
+        case .idle, .changed, .viewOnly, .workFinished: break
+        case .activity, .followUp:
+            remote.previewActivity()
+            if scene == .followUp, let feed = remote.feed, let item = feed.items.first(where: { $0.operation == .followUp }) {
+                let ref = item.ref(on: feed.machine)
+                show(.activity, work: ref)
+                followUp = WorkDraft(ref: ref)
+                speech.demonstrate(listening: true, send: false, sample: "Check it with three panes before we merge.")
+            }
+        case .listening, .command, .finishing, .noField:
+            guard prepareCapture(scene == .command ? .command : .dictation) else { return }
+            if scene == .noField { remote.previewMissingField() }
+            speech.demonstrate(listening: scene != .finishing, send: !reviewBeforeSending)
         case .running: remote.previewRunning()
         case .approval: remote.preview("approval", request: "Close Brave", result: "Approve or decline on your Mac.")
         case .done: remote.preview("pending"); remote.preview("verified", request: "Pause Spotify", result: "Paused Spotify")
@@ -260,76 +603,48 @@ struct Home: View {
         remote.request != nil && !dismissedResult && !reviewing && !capturing && !remote.showingSpeakers
     }
 
-    private var expandedPill: Bool {
-        showOutcome || remote.showingSpeakers
+    private func workDrawer(compact: Bool) -> HomeWorkCards? {
+        guard !capturing, !reviewing, !showOutcome, !remote.showingSpeakers,
+              let feed = remote.feed, !remote.homeWork.isEmpty else { return nil }
+        return HomeWorkCards(machine: feed.machine, items: remote.homeWork, compact: compact, review: review)
     }
 
     private func voice(wide: Bool, compact: Bool) -> some View {
         GeometryReader { proxy in
             let height = proxy.size.height
             let width = max(0, min(proxy.size.width - 36, wide ? 450 : 380))
+            let work = workDrawer(compact: compact)
             ScrollView {
                 VStack(spacing: 0) {
                     if let notice = remote.notice { Notice(message: notice).id("notice") }
                     if let error = speech.error {
                         Notice(message: error, identifier: "speechError").id("speechError")
                     }
-                    if !reviewing && !compact && !expandedPill {
-                        ComputerOverview(wide: wide, section: $section)
-                            .opacity(capturing ? 0 : 1)
-                            .disabled(capturing)
-                    }
-                    Spacer(minLength: 10)
-                    // Reserve room for partial words without displacing the
-                    // recording gesture on the shorter Duo cover display.
-                    if !expandedPill && (!reviewing || capturing) {
-                        Color.clear
-                            .frame(height: compact ? 44 : height < 500 ? 64 : wide ? 72 : 100)
-                            .overlay(alignment: .bottom) {
-                                if capturing {
-                                    Text(appending(speech.transcript))
-                                        .font(.title3.weight(.medium))
-                                        .lineLimit(compact ? 1 : height < 500 || wide ? 2 : 3)
-                                        .truncationMode(.head)
-                                        .privacySensitive().accessibilityIdentifier("transcript")
-                                        .padding(.bottom, compact ? 4 : 16)
-                                } else if remote.connected {
-                                    Button("What can you do?", systemImage: "sparkles") { runCommand("What can you do?") }
-                                        .buttonStyle(.plain).foregroundStyle(Color.mercury)
-                                        .font(.subheadline.weight(.medium))
-                                        .frame(minHeight: 44)
-                                        .disabled(remote.busy)
-                                        .accessibilityHint("Show commands available on your Mac")
-                                        .accessibilityIdentifier("shortcut-discover")
-                                }
-                            }
-                    }
-                    VoicePill(speech: speech, status: showOutcome ? (remote.busy ? "pending" : remote.webReply ? "verified" : remote.status) : nil,
+                    Spacer(minLength: 6)
+                    VoicePill(speech: speech, status: showOutcome ? remote.status : nil,
                               width: width, compact: compact, sendOnStop: automatic,
-                              dictation: remote.dictation, haptics: hapticsEnabled, unavailable: micUnavailable,
-                              prepare: prepareCapture, micDisabled: !capturing && (remote.busy || micUnavailable != nil),
+                              mode: recordingMode, showLiveWords: showLiveWords && scenePhase == .active,
+                              haptics: hapticsEnabled, unavailable: micUnavailable,
+                              prepare: prepareCapture, switchToCommand: reviewing ? nil : switchToCommand,
+                              commandOnly: reviewing || (remote.connected && !remote.dictation),
+                              micDisabled: !capturing && (remote.busy || micUnavailable != nil),
                               outcome: showOutcome ? remote.request.map { request in
                                   LatestOutcome(request: request, wide: wide, readingHeight: max(144, height - 226),
                                                 runCommand: runCommand, edit: { compose(request) }, dismiss: { dismissedResult = true })
                               } : nil,
-                              speakerDrawer: remote.showingSpeakers ? SpeakerDrawer(bounds: $drawerBounds) : nil)
+                              speakerDrawer: remote.showingSpeakers ? SpeakerDrawer(bounds: $drawerBounds) : nil,
+                              workDrawer: work)
                         .id("mic").zIndex(1)
-                    if let draft, draft.requiresField(remote.preparation) {
+                    if let draft, draft.intent == .dictation {
                         dictationHint(for: draft)
                             .padding(.top, 10).frame(maxWidth: 346)
-                    } else if !capturing && !expandedPill && remote.dictation {
-                        Text(reviewing ? "Send runs this request on your Mac."
-                             : "Speak to type in a Mac text field. Say “Haste” first for a command or question.")
+                    } else if reviewing && !capturing {
+                        Text("Send runs this request on your Mac.")
                             .font(.footnote).foregroundStyle(.secondary).padding(.top, 10)
                     }
-                    Spacer(minLength: 10)
-                    if !wide && !reviewing && !expandedPill && (remote.expanded || remote.canOpenBraveTab) {
-                        shortcutDock(wide: false)
-                            .opacity(capturing ? 0 : 1)
-                            .disabled(capturing)
-                    }
+                    Spacer(minLength: 6)
                 }
-                .animation(reduced ? nil : .smooth(duration: 0.32), value: expandedPill)
+                .animation(reduced ? nil : .smooth(duration: 0.32), value: showOutcome || remote.showingSpeakers || work != nil)
                 .scrollTargetLayout()
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 16).padding(.vertical, 8)
@@ -343,47 +658,122 @@ struct Home: View {
     }
 
     private var micUnavailable: String? {
-        draft?.requiresField(remote.preparation) == true ? "Review dictation" : nil
+        draft?.intent == .dictation ? "Review dictation" : nil
     }
 
-    private func prepareCapture() -> Bool {
+    private var recordingMode: VoiceRecording.Mode? {
+        guard capturing, !speech.meteringOnly else { return nil }
+        if let recording { return recording.mode(for: speech.transcript, preparation: remote.preparation) }
+        return reviewing ? .command : nil
+    }
+
+    private func switchToCommand() {
+        guard speech.listening, recording?.intent == .dictation else { return }
+        recording?.intent = .command
+        liveActivity.setCommand(true)
+    }
+
+    private func prepareCapture(_ intent: PhoneRequest.Intent) -> Bool {
         guard scenePhase == .active, UIApplication.shared.applicationState == .active,
               !remote.busy, micUnavailable == nil else { return false }
         editing = false
         selection = nil
         remote.closeSpeakers()
         remote.stopReading()
-        liveActivity.listen(on: remote.computer ?? "Mac", speech: speech)
         // Appending to an existing request keeps its original routing context.
-        if let draft, draft.source != .typed || !draft.text.isEmpty { return true }
-        recording = (!remote.connected || remote.dictation, remote.prepareDictation())
+        if let draft, draft.source != .typed || !draft.text.isEmpty {
+            liveActivity.listen(on: remote.computer ?? "Mac", speech: speech, command: true)
+            return true
+        }
+        recording = VoiceRecording(intent: intent, field: intent == .command ? nil : remote.prepareDictation())
+        liveActivity.listen(on: remote.computer ?? "Mac", speech: speech, command: intent == .command)
         return true
+    }
+
+    private func unsentDictation(_ request: PhoneRequest) -> some View {
+        let ready = remote.target(for: request) != nil
+        let checking = request.captured.map { remote.preparation == .waiting($0) } ?? false
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Label(ready ? "Review dictation" : "Not inserted on Mac",
+                          systemImage: ready ? "text.badge.plus" : "exclamationmark.circle")
+                        .font(.headline)
+                    Spacer()
+                    Button("Discard dictation", systemImage: "xmark", action: clearDraft)
+                        .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                        .accessibilityIdentifier("cancel")
+                }
+                if ready {
+                    Text(reviewBeforeSending ? "Review before sending is on." : "Your words haven’t been sent. Confirm to insert them in the selected Mac field.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                } else {
+                    dictationHint(for: request)
+                }
+                if editingDictation {
+                    TextField("Dictation", text: Binding(get: { draft?.original ?? "" }, set: { text in
+                        if editingDictation { draft = request.edited(text) }
+                    }), axis: .vertical)
+                    .lineLimit(1...6).focused($editing).privacySensitive()
+                    .onAppear { editing = true }
+                } else {
+                    Text(verbatim: request.original)
+                        .textSelection(.enabled).privacySensitive()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("unsentDictation")
+                }
+                HStack {
+                    Button(editingDictation ? "Done" : "Edit") { editingDictation.toggle() }
+                        .buttonStyle(.glass)
+                    Spacer()
+                    if ready {
+                        Button("Insert on Mac") { submit(request) }
+                            .foregroundStyle(Color.obsidian)
+                            .buttonStyle(.glassProminent)
+                            .accessibilityIdentifier("insertDictation")
+                    } else if !request.text.isEmpty && remote.connected && remote.dictation && !remote.busy && !checking {
+                        Button("Check Mac field") {
+                            // A new check never sends. Insertion takes a separate tap.
+                            guard let id = remote.prepareDictation() else { return }
+                            editingDictation = false
+                            draft?.captured = id
+                        }
+                        .buttonStyle(.glass)
+                        .accessibilityIdentifier("checkMacField")
+                    }
+                }
+                .controlSize(.large)
+            }
+            .padding(20)
+            .background(.thinMaterial, in: .rect(cornerRadius: 26))
+            .frame(maxWidth: 480)
+            .padding()
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func dictationHint(for request: PhoneRequest) -> some View {
         Group {
-            if request.intent == .dictation && request.text.isEmpty {
+            if request.source == .voice(.dictation) && request.text.isEmpty {
+                Text("Add the words you want to insert.")
+            } else if request.intent == .dictation && request.text.isEmpty {
                 Text("Add the words you want to insert after “Dictate”.")
             } else {
-                let automatic = request.intent == .automatic
                 switch remote.preparation?.id == request.captured ? remote.preparation : nil {
                 case .waiting:
                     Label("Checking the text field on your Mac…", systemImage: "clock")
                 case .ready:
-                    Label(automatic ? "Send inserts text in the selected Mac field. Start with “Haste” for a command."
-                          : "Keep the same text field selected on your Mac.", systemImage: "checkmark.circle")
+                    Label("Send inserts your words in the selected Mac field.", systemImage: "checkmark.circle")
                 case .noField(_, let message), .failed(_, let message):
-                    Label(automatic ? "\(message) Start with “Haste” for a command." : message,
-                          systemImage: "exclamationmark.circle").foregroundStyle(.orange)
+                    Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.orange)
                 case nil:
-                    if automatic {
-                        Text("No Mac field confirmed. Cancel and start again, or start with “Haste” for a command.")
-                    } else if !remote.connected {
+                    if !remote.connected {
                         Text("Reconnect to dictate into a text field on your Mac.")
                     } else if !remote.dictation {
                         Text("Turn on Dictation in Mac Settings → iPhone.")
                     } else {
-                        Text("The Mac field was released. Copy your words before cancelling, then start again.")
+                        Text("Click in the Mac text field, then check it again.")
                     }
                 }
             }
@@ -396,10 +786,10 @@ struct Home: View {
     private func shortcutDock(wide: Bool) -> some View {
         HStack(spacing: 2) {
             Shortcuts(wide: wide, runCommand: runCommand)
-            if wide {
-                if remote.expanded || remote.canOpenBraveTab { toolbarDivider }
-                keyboard.labelStyle(.iconOnly)
+            if remote.expanded || remote.canOpenBraveTab {
+                Divider().frame(height: 24).padding(.horizontal, 4)
             }
+            keyboard.labelStyle(.iconOnly)
         }
         .font(.subheadline.weight(.medium))
         .buttonStyle(ShortcutStyle())
@@ -408,56 +798,13 @@ struct Home: View {
         .frame(minHeight: wide ? 68 : 52)
     }
 
-    private var toolbarDivider: some View {
-        Divider().frame(height: 24).padding(.horizontal, 4)
-    }
-
-    private func appending(_ text: String) -> String {
-        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !words.isEmpty else { return draft?.original ?? "" }
-        guard let draft = draft?.original, !draft.isEmpty else { return words }
-        return draft + (draft.last?.isWhitespace == false ? " " : "") + words
-    }
-
-    private var compactNavigation: some View {
-        HStack(spacing: 0) {
-            ForEach(RemoteSection.allCases) { item in
-                let selected = section == item
-                Button { section = item } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: item.symbol).font(.system(size: 18, weight: .medium))
-                        if !typeSize.isAccessibilitySize {
-                            Text(item.title).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 48)
-                    .background(Color.mercury.opacity(selected ? 0.2 : 0), in: .capsule)
-                    .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.porcelain.opacity(selected ? 1 : 0.63))
-                .accessibilityLabel(item.title)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("section-\(item.rawValue)")
-            }
-            if section == .remote {
-                toolbarDivider
-                keyboard.labelStyle(.iconOnly).font(.title3).buttonStyle(ShortcutStyle())
-            }
-        }
-        .padding(4)
-        .frame(maxWidth: 470)
-        .glassEffect(.regular, in: .capsule)
-        .padding(.horizontal, 14).padding(.vertical, 8)
-    }
-
     private var keyboard: some View {
         Button("Type a request", systemImage: "keyboard") { compose("") }
             .accessibilityIdentifier("keyboard")
     }
 
     private func compose(_ text: String) {
-        guard !capturing, !reviewing else { return }
+        guard !locked else { return }
         remote.closeSpeakers()
         selection = nil
         editDraft(text)
@@ -478,7 +825,7 @@ struct Home: View {
     }
 
     private func runCommand(_ command: String) {
-        guard !capturing, !reviewing else { return }
+        guard !locked else { return }
         remote.closeSpeakers()
         submit(PhoneRequest(command, source: .shortcut))
     }
@@ -488,7 +835,7 @@ struct Home: View {
         guard !capturing, scenePhase == .active || finishingRecording,
               remote.send(request, finishingRecording: finishingRecording) else { return false }
         clearDraft()
-        section = .remote
+        show(.home)
         dismissedResult = false
         visibleSection = "mic"
         return true
@@ -523,7 +870,7 @@ struct Home: View {
                 .foregroundStyle(Color.obsidian)
                 .buttonStyle(.glassProminent)
                 .disabled(remote.target(for: request) == nil)
-                .accessibilityHint(request.requiresField(remote.preparation) ? "Insert this text in the captured Mac field" : "Send this request to the Mac")
+                .accessibilityHint(request.intent == .dictation ? "Insert this text in the captured Mac field" : "Send this request to the Mac")
                 .accessibilityIdentifier("send")
             }
             .controlSize(.large).labelStyle(.iconOnly).buttonBorderShape(.circle)
@@ -536,12 +883,13 @@ struct Home: View {
         editing = false
         selection = nil
         draft = nil
+        editingDictation = false
         remote.discardPreparation()
     }
 }
 
 extension Color {
     static let mercury = Color(red: 0.61, green: 0.55, blue: 1.0)
-    static let obsidian = Color(red: 0.043, green: 0.043, blue: 0.055)
+    static let obsidian = Color(red: 0.056, green: 0.056, blue: 0.065)
     static let porcelain = Color(red: 0.98, green: 0.973, blue: 0.957)
 }

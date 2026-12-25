@@ -19,6 +19,8 @@ fn attach(tasks: &mut Tasks, transcript: &str) -> Worker {
     let id = tasks.serial;
     tasks.live.push(Task {
         run: id,
+        #[cfg(target_os = "macos")]
+        receipt: crate::daemon::Request::borrowed(None),
         id,
         transcript: (!mentions_clipboard(transcript)).then(|| transcript.into()),
         target_window: format!("{transcript} window"),
@@ -70,6 +72,7 @@ mod iphone {
         (
             RemoteTask {
                 text: text.into(),
+                activity: None,
                 cancel: cancel.clone(),
                 approval,
                 result,

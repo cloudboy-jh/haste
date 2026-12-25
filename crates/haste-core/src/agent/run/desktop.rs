@@ -1,5 +1,5 @@
 use super::*;
-use crate::actions::launch;
+use crate::actions::launch::{self, named};
 use crate::error::Error;
 use crate::platform::workspace;
 use workspace::WindowCommand;
@@ -20,8 +20,20 @@ pub(super) async fn application(name: &str, policy: &dyn SafetyGate) -> Result<S
         .map_err(Failure::from)
 }
 
+pub(super) async fn named_app(op: named::Op, name: &str) -> Result<named::Prepared, Failure> {
+    #[cfg(target_os = "macos")]
+    if let Some(ticket) = crate::daemon::current() {
+        ticket.kind(op.label());
+    }
+    let label = name.to_owned();
+    tokio::task::spawn_blocking(move || named::Prepared::bind(op, &label, &named::settings()?))
+        .await
+        .map_err(|_| Failure::Recover("Application discovery failed.".into()))?
+        .map_err(|e| Failure::Recover(format!("{name}: {}", e.message)))
+}
+
 pub(super) enum Explicit {
-    Show(launch::Show),
+    App(named::Prepared),
     Window(u32, u64, WindowCommand),
     Quit(u32),
     Move(u32, u64, workspace::Display),
@@ -30,31 +42,38 @@ pub(super) enum Explicit {
 impl Explicit {
     pub(super) fn policy(&self) -> &'static str {
         match self {
-            Self::Show(_) => "show_app",
+            Self::App(app) => app.policy(),
             _ => "window_control",
         }
     }
 
     pub(super) async fn execute(
         self,
-        reservation: Option<crate::control::Reservation>,
+        reservations: named::Reservations,
         mut before_write: impl FnMut() -> Result<(), Error> + Send + 'static,
     ) -> Result<String, Error> {
-        #[cfg(any(windows, target_os = "macos"))]
-        let starting = if let Self::Show(app) = &self {
-            Some(crate::control::starting(&app.exe).await)
-        } else {
-            None
-        };
+        #[cfg(target_os = "macos")]
+        let ticket = crate::daemon::current();
         let moving = matches!(self, Self::Move(..));
         let start = Instant::now();
         let result = tokio::task::spawn_blocking(move || {
-            let _reservation = reservation;
-            #[cfg(any(windows, target_os = "macos"))]
-            let _starting = starting;
-            before_write()?;
+            let _reservations = reservations;
+            if !matches!(self, Self::App(_)) {
+                before_write()?;
+            }
             let summary = match self {
-                Self::Show(app) => return app.execute(&mut before_write),
+                Self::App(app) => {
+                    let showing = app.showing();
+                    let summary = app.execute(
+                        #[cfg(target_os = "macos")]
+                        ticket,
+                        |_, _| before_write(),
+                    )?;
+                    if showing {
+                        return Ok(summary);
+                    }
+                    summary
+                }
                 Self::Window(pid, id, command) => {
                     workspace::control_window(pid, id, command, &mut before_write)?
                 }
@@ -83,6 +102,21 @@ pub(super) async fn explicit_window(
     context: &WindowContext,
     settings: &Settings,
 ) -> Result<Explicit, Failure> {
+    #[cfg(target_os = "macos")]
+    if args["op"] == "minimize" {
+        if let Some(name) = args["application"].as_str() {
+            let op = named::Op::Minimize(named::Selection {
+                captured: (context.pid != 0 && context.window_id != 0)
+                    .then(|| (context.pid, context.window_id, context.process_name.clone())),
+                monitor: args["monitor"]
+                    .as_str()
+                    .map(|m| (m.to_owned(), context.display)),
+            });
+            let app = named_app(op, name).await?;
+            app.args(args);
+            return Ok(Explicit::App(app));
+        }
+    }
     if args["op"] == "quit" {
         let name = if let Some(name) = args["application"].as_str() {
             launch::spoken_name(name, &settings.vocabulary)?
@@ -216,7 +250,7 @@ fn select_window<'a>(
         .filter(|_| !placement)
         .map(|label| workspace::resolve(displays, label, context.display))
         .transpose()?;
-    let mut matches = windows.iter().filter(|w| {
+    let matches = windows.iter().filter(|w| {
         let identity = match target {
             WindowTarget::Named(exe) => w.process_name.eq_ignore_ascii_case(exe),
             WindowTarget::Captured => {
@@ -228,24 +262,15 @@ fn select_window<'a>(
         };
         identity && filter.is_none_or(|d| displays.get(w.display) == Some(&d))
     });
-    let mut window = matches.next().ok_or_else(|| match target {
-        WindowTarget::Named(_) => Error::new(
-            "unavailable: No matching app window is available. Open the window or name another app.",
-        ),
-        _ => Error::new(
-            "stale: I couldn't verify the original window. Bring it to the front and repeat the command.",
-        ),
-    })?;
-    if let Some(second) = matches.next() {
-        // The active window at press time disambiguates a named app. Never
-        // use the new foreground or an arbitrary minimized document instead.
-        window = [window, second].into_iter().chain(matches).find(|w| {
-            w.pid == context.pid && w.window_id == context.window_id
+    let window = named::choose_window(
+        matches,
+        |w| {
+            w.pid == context.pid
+                && w.window_id == context.window_id
                 && w.process_name.eq_ignore_ascii_case(&context.process_name)
-        }).ok_or_else(|| Error::new(
-            "ambiguous: Which window? Bring it to the front and repeat the command with “this window”.",
-        ))?;
-    }
+        },
+        matches!(target, WindowTarget::Named(_)),
+    )?;
     let destination = selector
         .filter(|_| placement)
         .map(|label| {

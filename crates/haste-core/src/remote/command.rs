@@ -1,6 +1,6 @@
 //! Narrow, pre-authorized controls. A failed action never falls through to an agent.
 use super::{desktop::Access, snapshot, Card, Outcome};
-use crate::actions::{self, Local};
+use crate::actions::{self, launch::named, Local};
 use crate::brain::{Direct, Report};
 use crate::control;
 use crate::error::{Error, Result};
@@ -20,7 +20,7 @@ pub(super) enum Request {
     Displays,
     NowPlaying,
     Brave(Value),
-    App { verb: &'static str, name: String },
+    App { verb: named::Op, name: String },
     Local(&'static str, Value),
 }
 
@@ -32,7 +32,10 @@ impl Request {
             (None, Some(false)) => json!("unmute"),
             _ => return None,
         };
-        Some(Self::Local("media_control", json!({"op":op, "player":null})))
+        Some(Self::Local(
+            "media_control",
+            json!({"op":op, "player":null}),
+        ))
     }
 
     pub(super) fn allowed(&self, access: Access) -> bool {
@@ -98,9 +101,9 @@ pub(super) fn parse(text: &str) -> Option<Request> {
         {
             return Some(Request::App {
                 verb: if verb == "minimize" {
-                    "minimize"
+                    named::Op::Minimize(named::Selection::default())
                 } else {
-                    "open"
+                    named::Op::Show
                 },
                 name: name.into(),
             });
@@ -224,7 +227,7 @@ fn window(name: Option<&str>, settings: &Settings) -> Result<(u32, u64)> {
 }
 
 fn status(request: Request) -> Result<String> {
-    let state = snapshot::capture(Vec::new()).map_err(Error::new)?;
+    let state = snapshot::status(request == Request::Displays).map_err(Error::new)?;
     if request == Request::Displays {
         return match state.displays.len() {
             0 => Err(Error::new("Could not verify the Mac’s displays.")),
@@ -248,19 +251,29 @@ fn status(request: Request) -> Result<String> {
     Ok(summary)
 }
 
-fn local(request: Request, cancelled: CancellationToken) -> Result<Outcome> {
+fn local(
+    request: Request,
+    cancelled: CancellationToken,
+    ticket: Option<crate::daemon::Ticket>,
+) -> Result<Outcome> {
     let settings = snapshot::settings().map_err(Error::new)?;
     if let Request::App { verb, name } = request {
+        let app = named::Prepared::bind(verb, &name, &settings)?;
+        let mut args = json!({});
+        app.args(&mut args);
+        let policy = app.policy();
+        authorize(&settings, policy, &args)?;
+        let _reservations = app
+            .reserve(&args)
+            .now_or_never()
+            .ok_or_else(|| Error::new("The Mac is already working on this target."))??;
         let mut attempted = false;
-        let result = actions::launch::phone(verb, &name, &settings, || {
-            let live = snapshot::settings().map_err(Error::new)?;
-            if live.excluded_apps != settings.excluded_apps
-                || live.approval_policy != settings.approval_policy
-                || cancelled.is_cancelled()
-            {
+        let result = app.execute(ticket, |live, writing| {
+            if live.excluded_apps != settings.excluded_apps || cancelled.is_cancelled() {
                 return Err(Error::new("Mac permissions changed."));
             }
-            attempted = true;
+            authorize(live, policy, &args)?;
+            attempted |= writing;
             Ok(())
         });
         return match result {
@@ -362,7 +375,8 @@ pub(super) async fn execute(request: Request) -> Outcome {
             // Keep the reservation in that worker and cancel at its write boundary.
             let cancel = CancellationToken::new();
             let _guard = cancel.clone().drop_guard();
-            tokio::task::spawn_blocking(move || local(request, cancel))
+            let ticket = crate::daemon::current();
+            tokio::task::spawn_blocking(move || local(request, cancel, ticket))
                 .await
                 .unwrap_or_else(|_| Ok(Outcome::Unknown("Could not verify the Mac action.".into())))
         }
@@ -420,7 +434,10 @@ mod tests {
             ));
         }
         assert_eq!(Request::speakers(None, Some(true)), parse("Mute speakers"));
-        assert_eq!(Request::speakers(None, Some(false)), parse("Unmute speakers"));
+        assert_eq!(
+            Request::speakers(None, Some(false)),
+            parse("Unmute speakers")
+        );
         assert!(Request::speakers(Some(101), None).is_none());
         assert!(Request::speakers(None, None).is_none());
         assert!(Request::speakers(Some(20), Some(false)).is_none());
@@ -540,9 +557,12 @@ mod tests {
             ..Default::default()
         };
         for (phrase, verb) in [
-            ("Open Spotify", "open"),
-            ("Show Spotify", "open"),
-            ("Minimize Spotify", "minimize"),
+            ("Open Spotify", named::Op::Show),
+            ("Show Spotify", named::Op::Show),
+            (
+                "Minimize Spotify",
+                named::Op::Minimize(named::Selection::default()),
+            ),
         ] {
             let request = parse(phrase).unwrap();
             assert_eq!(
@@ -579,12 +599,16 @@ mod tests {
         let brave = |s: &Settings| authorize(s, "browser_tabs", &args);
         assert!(brave(&settings).is_ok());
         let media = json!({"op":"pause","player":"spotify"});
+        let open = json!({"name":"spotify.exe"});
+        assert!(authorize(&settings, "show_app", &open).is_ok());
         settings.approval_policy = ApprovalPolicy::Strict;
+        assert!(authorize(&settings, "show_app", &open).is_err());
         assert!(brave(&settings).is_err());
         assert_eq!(brave_policy(&settings), Err(BraveTabs::Restricted));
         assert!(authorize(&settings, "media_control", &media).is_err());
         settings.approval_policy = ApprovalPolicy::Autonomous;
         settings.excluded_apps.push("Spotify.app".into());
+        assert!(authorize(&settings, "show_app", &open).is_err());
         assert!(authorize(&settings, "media_control", &media).is_err());
         settings.excluded_apps.push("Brave Browser.app".into());
         assert!(brave(&settings).is_err());

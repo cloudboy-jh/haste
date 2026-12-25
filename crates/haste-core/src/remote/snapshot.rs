@@ -5,6 +5,10 @@
 mod icons;
 
 use super::TaskInfo;
+#[cfg(test)]
+use crate::daemon::inventory::read_settings;
+pub(super) use crate::daemon::inventory::{allowed_name, settings};
+use crate::daemon::inventory::{revalidate, running_apps, Desktop, Running};
 use crate::platform::{macos, workspace};
 use crate::safety;
 use crate::storage::Settings;
@@ -12,7 +16,6 @@ use objc2::{class, msg_send, rc::autoreleasepool, runtime::AnyObject};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::ffi::CStr;
 
 #[derive(Serialize)]
 pub(super) struct Snapshot {
@@ -58,78 +61,6 @@ const MAX_WINDOWS: usize = 384;
 const MAX_DISPLAYS: usize = 16;
 const MAX_TASKS: usize = 16;
 
-// An excluded instance must still count against uniqueness, but never go on the wire.
-struct Running {
-    pid: u32,
-    name: String,
-    allowed: bool,
-}
-
-pub(super) fn allowed_name(name: &str, excluded: &[String]) -> bool {
-    let permitted = |s: &str| safety::check_app(s, excluded).is_ok();
-    !name.chars().any(char::is_control)
-        && permitted(name)
-        && (!name.eq_ignore_ascii_case("Music")
-            || (permitted("Apple Music") && permitted("AppleMusic")))
-}
-
-impl Running {
-    fn new(pid: u32, name: String, bundle: Option<&str>, excluded: &[String]) -> Self {
-        let allowed = allowed_name(&name, excluded)
-            && bundle.is_none_or(|id| safety::check_app(id, excluded).is_ok());
-        Self { pid, name, allowed }
-    }
-
-    // The caller holds a live NSRunningApplication in an autorelease pool.
-    unsafe fn from_application(app: *mut AnyObject, excluded: &[String]) -> Option<Self> {
-        let pid: libc::pid_t = msg_send![app, processIdentifier];
-        let terminated: bool = msg_send![app, isTerminated];
-        if pid <= 0 || terminated {
-            return None;
-        }
-        let pid = pid as u32;
-        let name = macos::raw_app_name(pid)?;
-        let bundle: *mut AnyObject = msg_send![app, bundleIdentifier];
-        // The NSString owns these bytes. Use them only inside this pool.
-        let id = if bundle.is_null() {
-            None
-        } else {
-            let value: *const libc::c_char = msg_send![bundle, UTF8String];
-            if value.is_null() {
-                return None;
-            }
-            Some(CStr::from_ptr(value).to_str().ok()?)
-        };
-        Some(Self::new(pid, name, id, excluded))
-    }
-}
-
-pub(super) fn settings() -> Result<Settings, String> {
-    if !workspace::interactive() {
-        return Err("Unlock your Mac to access the desktop.".into());
-    }
-    read_settings(std::fs::read(Settings::path()))
-}
-
-// A new installation has no settings file. A damaged or unreadable one must
-// not silently replace the user's exclusions or approval policy with defaults.
-fn read_settings(file: std::io::Result<Vec<u8>>) -> Result<Settings, String> {
-    const ERROR: &str = "Could not verify the Mac's privacy settings.";
-    match file {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| ERROR.into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
-        Err(_) => Err(ERROR.into()),
-    }
-}
-
-// Discard the whole result on a lock, user switch or policy change mid-read.
-fn revalidate(excluded: &[String]) -> Result<(), String> {
-    if settings()?.excluded_apps != excluded {
-        return Err("Mac app exclusions changed. Refresh to try again.".into());
-    }
-    Ok(())
-}
-
 /// Resolve “this window” against the actual front app, including non-regular apps.
 pub(super) fn foreground_pid(settings: &Settings) -> Result<u32, String> {
     if !workspace::interactive() {
@@ -149,47 +80,6 @@ pub(super) fn foreground_pid(settings: &Settings) -> Result<u32, String> {
     .filter(|app| app.allowed)
     .map(|app| app.pid)
     .ok_or_else(|| "The active Mac app is protected or unavailable.".into())
-}
-
-fn running_apps(excluded: &[String]) -> Result<Vec<Running>, String> {
-    autoreleasepool(|_| unsafe {
-        const ERROR: &str = "Could not read running Mac apps.";
-        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-        if workspace.is_null() {
-            return Err(ERROR.into());
-        }
-        let apps: *mut AnyObject = msg_send![workspace, runningApplications];
-        if apps.is_null() {
-            return Err(ERROR.into());
-        }
-        let mut running = Vec::new();
-        let count: usize = msg_send![apps, count];
-        for index in 0..count {
-            let app: *mut AnyObject = msg_send![apps, objectAtIndex: index];
-            let policy: isize = msg_send![app, activationPolicy];
-            if policy != 0 {
-                continue; // NSApplicationActivationPolicyRegular only, not helpers or agents.
-            }
-            if let Some(candidate) = Running::from_application(app, excluded) {
-                if candidate.pid != std::process::id() {
-                    running.push(candidate);
-                }
-            }
-        }
-        Ok(running)
-    })
-}
-
-/// Names of permitted running apps, without reading windows or displays.
-pub(crate) fn app_names() -> Result<Vec<String>, String> {
-    let excluded = settings()?.excluded_apps;
-    let apps = running_apps(&excluded)?;
-    revalidate(&excluded)?;
-    Ok(apps
-        .into_iter()
-        .filter(|app| app.allowed)
-        .map(|app| app.name)
-        .collect())
 }
 
 fn resolve(apps: &[Running], name: &str) -> Result<u32, String> {
@@ -212,23 +102,27 @@ pub(super) fn unique_app(name: &str) -> Result<u32, String> {
     Ok(pid)
 }
 
-fn inventory(tasks: Vec<TaskInfo>, settings: &Settings) -> Result<Snapshot, String> {
-    let apps = running_apps(&settings.excluded_apps)?;
-    let mut screens = Vec::new();
-    let windows = workspace::window_snapshot(None, Some(&mut screens));
-    Ok(project(
-        apps,
-        macos::frontmost_pid(),
-        screens,
-        windows,
-        tasks,
-    ))
-}
-
-pub(super) fn capture(tasks: Vec<TaskInfo>) -> Result<Snapshot, String> {
-    let policy = settings()?;
-    let snapshot = inventory(tasks, &policy)?;
-    revalidate(&policy.excluded_apps)?;
+/// Spoken status needs either apps or displays, never a window or process scan.
+pub(super) fn status(displays: bool) -> Result<Snapshot, String> {
+    let excluded = settings()?.excluded_apps;
+    let snapshot = if displays {
+        project(
+            Vec::new(),
+            None,
+            workspace::displays(),
+            Vec::new(),
+            Vec::new(),
+        )
+    } else {
+        project(
+            running_apps(&excluded)?,
+            macos::frontmost_pid(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    revalidate(&excluded)?;
     Ok(snapshot)
 }
 
@@ -241,7 +135,14 @@ pub(super) fn frames(
     read_speakers: bool,
 ) -> Result<Vec<Value>, String> {
     let policy = settings()?;
-    let data = inventory(tasks, &policy)?;
+    let desktop = Desktop::capture(&policy.excluded_apps)?;
+    let data = project(
+        desktop.apps,
+        desktop.frontmost,
+        desktop.screens,
+        desktop.windows,
+        tasks,
+    );
     let mut frames = Vec::new();
     if let Some(known) = known {
         for (pid, png) in icons::icons(&data.apps, &known) {

@@ -6,7 +6,7 @@
 
 **Mac upgrades:** do not advertise in-app Mac upgrades until one works from a published release. The updater requires the same signing team and a notarized app.
 
-**iPhone:** A desktop tag does not distribute the [iPhone app](haste-remote-ios.md#testing). Build the **Haste** scheme in Release, not Haste Preview. Match the app and Live Activity marketing versions to desktop and give both the same iOS build number. For 0.2.1 this is **0.2.1 (10)**. After installing on the Duo, check `xcrun devicectl device info apps --device <UDID> --bundle-id dev.haste.iphone` and confirm a real request on the paired Mac.
+**iPhone:** A desktop tag does not distribute the [iPhone app](haste-remote-ios.md#testing). Build the **Haste** scheme in Release, not Haste Preview. Match the app and Live Activity marketing versions to desktop and give both the same iOS build number. The candidate is **0.2.2 (13)**. After installing on the Duo, check `xcrun devicectl device info apps --device <UDID> --bundle-id dev.haste.iphone` and confirm a real request on the paired Mac.
 
 ## 1. Prepare the candidate
 

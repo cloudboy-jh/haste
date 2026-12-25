@@ -507,7 +507,10 @@ pub fn pointer_position() -> Option<(i32, i32)> {
 }
 
 pub(crate) fn executable_path(pid: u32) -> Option<String> {
-    let mut buf = [0u8; 4096];
+    executable_bytes(pid, &mut [0; 4096]).map(|path| String::from_utf8_lossy(path).into_owned())
+}
+
+fn executable_bytes(pid: u32, buf: &mut [u8; 4096]) -> Option<&[u8]> {
     let len = unsafe {
         proc_pidpath(
             pid as libc::c_int,
@@ -518,7 +521,43 @@ pub(crate) fn executable_path(pid: u32) -> Option<String> {
     if len <= 0 {
         return None;
     }
-    Some(String::from_utf8_lossy(&buf[..len as usize]).into_owned())
+    Some(&buf[..len as usize])
+}
+
+/// Resolve one live instance of the exact main executable. An incomplete
+/// process list can't establish uniqueness, even if we found one match.
+pub(crate) fn executable_pid(executable: &Path) -> crate::error::Result<Option<u32>> {
+    use crate::error::Error;
+    use std::os::unix::ffi::OsStrExt;
+
+    const PROC_UID_ONLY: u32 = 4;
+    let mut pids = [0i32; 4096];
+    let bytes = unsafe {
+        libc::proc_listpids(
+            PROC_UID_ONLY,
+            libc::geteuid(),
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(&pids) as i32,
+        )
+    };
+    if bytes <= 0 || bytes as usize >= std::mem::size_of_val(&pids) {
+        return Err(Error::new("Could not read the running apps on this Mac."));
+    }
+    let count = bytes as usize / std::mem::size_of::<i32>();
+    let mut buf = [0; 4096];
+    let mut found = None;
+    let expected = executable.as_os_str().as_bytes();
+    for &pid in &pids[..count] {
+        if pid <= 0 || executable_bytes(pid as u32, &mut buf) != Some(expected) {
+            continue;
+        }
+        if pid as u32 == std::process::id() || found.replace(pid as u32).is_some() {
+            return Err(Error::new(
+                "ambiguous: I couldn't verify a unique running app.",
+            ));
+        }
+    }
+    Ok(found)
 }
 
 /// Prefer the `.app` bundle name over a helper executable name.

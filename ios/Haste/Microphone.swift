@@ -17,10 +17,14 @@ final class Microphone {
             guard !stopped.withLock({ $0 }) else { return }
             let session = AVAudioSession.sharedInstance()
             do {
-                try session.setCategory(.record, mode: .measurement)
+                // Measurement mode bypasses the phone’s normal input processing,
+                // leaving a soft voice far below typical dictation levels.
+                if session.category != .record || session.mode != .default {
+                    try session.setCategory(.record, mode: .default)
+                }
                 try session.setActive(true)
-                let engine = AVAudioEngine()
                 guard !stopped.withLock({ $0 }) else { return }
+                let engine = AVAudioEngine()
                 let input = engine.inputNode
                 let format = input.outputFormat(forBus: 0)
                 guard format.sampleRate > 0, format.channelCount > 0 else {
@@ -61,8 +65,10 @@ final class Microphone {
                 engine.inputNode.removeTap(onBus: 0)
                 self.engine = nil
             }
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            // The tap is drained. Let recognition finish while the session
+            // deactivates; the next activation still waits on this queue.
             completion()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
 }

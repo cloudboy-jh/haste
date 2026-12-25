@@ -297,15 +297,9 @@ impl AgentRun {
                 .as_str()
                 .ok_or_else(|| Failure::Recover("Name the app to open.".into()))?;
             if direct {
-                let label = launch::spoken_name(name, &self.settings.vocabulary)?.to_owned();
-                let app = tokio::task::spawn_blocking(move || {
-                    launch::Show::prepare(&label, &Settings::load())
-                })
-                .await
-                .map_err(|_| Failure::Recover("Application discovery failed.".into()))?
-                .map_err(|e| Failure::Recover(format!("{name}: {}", e.message)))?;
-                args["name"] = json!(app.exe);
-                return Ok(Binding::Explicit(desktop::Explicit::Show(app)));
+                let app = desktop::named_app(launch::named::Op::Show, name).await?;
+                app.args(args);
+                return Ok(Binding::Explicit(desktop::Explicit::App(app)));
             }
             args["name"] = json!(desktop::application(name, self.gate.as_ref()).await?);
         }
@@ -402,9 +396,12 @@ impl AgentRun {
             self.authorize(policy_name, &policy).await?;
             assessment
         };
-        let _reservation = loop {
+        let _reservations = loop {
             self.wait_running().await;
-            let guard = crate::control::acquire(name, &policy).await;
+            let guard = match &binding {
+                Binding::Explicit(desktop::Explicit::App(app)) => app.reserve(&policy).await?,
+                _ => (crate::control::acquire(name, &policy).await, None),
+            };
             if !self
                 .pause
                 .as_ref()
@@ -484,7 +481,7 @@ impl AgentRun {
                 let _on_drop = cancel.clone().drop_guard();
                 let policy_name = command.policy();
                 command
-                    .execute(_reservation, move || {
+                    .execute(_reservations, move || {
                         if cancel.is_cancelled() || gate.assess(policy_name, &args) != assessed {
                             return Err(crate::error::Error::new(
                                 "Blocked: task or permissions changed.",

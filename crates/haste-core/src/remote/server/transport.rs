@@ -57,6 +57,34 @@ pub(super) enum Request {
         id: String,
     },
     WatchTabs,
+    Push {
+        #[serde(rename = "pushVersion")]
+        version: u32,
+        token: String,
+    },
+    #[serde(rename = "watch_workers")]
+    WatchWorkers {
+        #[serde(rename = "pushVersion")]
+        version: u32,
+        work: String,
+        revision: String,
+    },
+    #[serde(rename = "watch_activity")]
+    WatchActivity {
+        #[serde(rename = "activityVersion")]
+        version: u32,
+    },
+    #[serde(rename = "unwatch_activity")]
+    UnwatchActivity {
+        #[serde(rename = "activityVersion")]
+        version: u32,
+    },
+    #[serde(rename = "direct_work")]
+    DirectWork {
+        id: String,
+        #[serde(flatten)]
+        direction: super::activity::Direction,
+    },
     Profile {
         id: String,
     },
@@ -116,7 +144,16 @@ impl Endpoint {
             socket.set_only_v6(false)?;
             socket.set_nonblocking(true)?;
             socket.set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(30)))?;
-            socket.bind(&std::net::SocketAddr::from(([0u16; 8], 0)).into())?;
+            // Bonjour advertises the actual port. Prefer a stable one for a
+            // paired phone on a private network, without a second listener.
+            let port = if simulator.is_some() { 48979 } else { 48978 };
+            let bind = |port| socket.bind(&std::net::SocketAddr::from(([0u16; 8], port)).into());
+            if let Err(error) = bind(port) {
+                if error.kind() != std::io::ErrorKind::AddrInUse {
+                    return Err(error);
+                }
+                bind(0)?;
+            }
             socket.listen(32)?;
             Ok(socket)
         };
@@ -210,23 +247,32 @@ impl Peer {
         }
     }
 
-    pub async fn reply(&mut self, mut frame: Value) -> bool {
+    pub(super) fn encode(mut frame: Value) -> Option<Vec<u8>> {
         frame["version"] = VERSION.into();
-        let Ok(mut bytes) = serde_json::to_vec(&frame) else {
-            return false;
-        };
+        let mut bytes = serde_json::to_vec(&frame).ok()?;
         // Incoming commands stay limited to 8 KiB. A desktop inventory can
         // include many visible windows and needs a larger reply budget.
         if bytes.len() > REPLY_LIMIT {
             // Escaping control characters can expand even a bounded answer.
             // Don't force a reconnect loop looking up the same oversized result.
             if frame["type"] != "result" {
-                return false;
+                return None;
             }
             bytes = json!({"version":VERSION, "type":"result", "id":frame["id"],
                 "status":"unknown", "message":"The response is too long to display. Check your Mac."})
                 .to_string().into_bytes();
         }
+        Some(bytes)
+    }
+
+    pub async fn reply(&mut self, frame: Value) -> bool {
+        let Some(bytes) = Self::encode(frame) else {
+            return false;
+        };
+        self.send(bytes).await
+    }
+
+    pub(super) async fn send(&mut self, mut bytes: Vec<u8>) -> bool {
         bytes.push(b'\n');
         let stream = self.stream.get_mut();
         let write = async {

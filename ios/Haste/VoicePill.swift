@@ -7,16 +7,21 @@ struct VoicePill: View {
     let width: CGFloat
     let compact: Bool
     var sendOnStop = false
-    var dictation = false
+    var mode: VoiceRecording.Mode?
+    var showLiveWords = false
     var haptics = true
     var unavailable: String?
-    var prepare: (() -> Bool)?
+    var prepare: ((PhoneRequest.Intent) -> Bool)?
+    var switchToCommand: (() -> Void)?
+    var commandOnly = false
+    var addressed = false
     var micDisabled = false
     var outcome: LatestOutcome?
     var speakerDrawer: SpeakerDrawer?
+    var workDrawer: HomeWorkCards?
 
     @Environment(\.accessibilityReduceMotion) private var reduced
-    private var expanded: Bool { outcome != nil || speakerDrawer != nil }
+    private var expanded: Bool { outcome != nil || speakerDrawer != nil || workDrawer != nil }
 
     private var test: Bool { prepare == nil }
 
@@ -27,35 +32,60 @@ struct VoicePill: View {
     }
 
     @State private var press: Press?
+    @State private var switched = false
     @GestureState private var touching = false
     @GestureState private var discard = false
+
+    private var words: String? {
+        guard showLiveWords, mode == .dictation, speech.listening, !discard,
+              !speech.transcript.isEmpty else { return nil }
+        return speech.transcript
+    }
 
     private var label: String {
         if discard { return "Release to cancel" }
         if speech.finalizing { return "Finishing…" }
         if speech.listening {
-            let action = speech.meteringOnly ? "stop" : speech.sendOnStop ? "send" : "review"
-            if case .recording = press { return "Release to \(action)" }
-            return "Tap to \(action)"
+            let canSend = speech.sendOnStop && mode != .unconfirmed && mode != .checking
+            let action = speech.meteringOnly ? "stop" : canSend ? "send" : "review"
+            let prefix = addressed ? "Follow-up · " : mode.map { "\($0.rawValue) · " } ?? ""
+            if case .recording = press { return "\(prefix)Release to \(action)" }
+            return "\(prefix)Tap to \(action)"
         }
         if status == "pending" { return "Working…" }
+        if status == "approval" { return "Waiting for approval…" }
         if test { return "Tap to test microphone" }
+        if addressed { return "Tap or hold to follow up" }
         if let unavailable { return unavailable }
-        if status == "answer" { return dictation ? "Say “Haste” for a follow-up" : "Ask a follow-up" }
-        return "Tap or hold to speak"
+        return commandOnly ? "Tap or hold for Command" : "Tap or hold to dictate"
     }
 
     private var hint: String {
         if test { return "Test audio input without sending anything." }
-        if speech.listening { return "Slide up and release to cancel." }
         if unavailable != nil { return "" }
+        if !commandOnly && mode != .command && switchToCommand != nil {
+            return speech.listening ? "Slide right for Command · Up to cancel" : "Slide right for Command"
+        }
+        if speech.listening { return "Slide up and release to cancel." }
         return sendOnStop ? "Sends when you stop" : "Review before sending"
     }
 
-    private var mercuryStatus: String? {
+    private var mercuryStatus: Mercury.Status {
         switch status {
-        case "answer", "reply", "discover": "verified"
-        default: status
+        case "pending": return .pending
+        case "approval": return .approval
+        // Remote only accepts these reply kinds on verified results.
+        case "verified", "answer", "reply", "discover": return .verified
+        case "blocked", "unknown": return .blocked
+        case nil: break
+        default: return .attention
+        }
+        if speech.error != nil { return .attention }
+        // Remote orders the deck by urgency: needs you, working, then recent.
+        switch workDrawer?.items.first?.group {
+        case .needsYou: return .attention
+        case .working: return .working
+        default: return .idle
         }
     }
 
@@ -75,12 +105,18 @@ struct VoicePill: View {
                     .id("request")
                     .transition(reduced ? .identity : .modifier(
                         active: MercuryReveal(progress: 0), identity: MercuryReveal(progress: 1)))
+            } else if let workDrawer {
+                workDrawer
+                    .frame(maxWidth: 492)
+                    .transition(reduced ? .identity : .modifier(
+                        active: MercuryReveal(progress: 0), identity: MercuryReveal(progress: 1)))
             }
         }
         .frame(minWidth: width)
         .background {
             Mercury(listening: speech.listening, finalizing: speech.finalizing, spectrum: speech.bands,
-                    status: mercuryStatus, pillWidth: width, pillHeight: height, expansion: expanded ? 1 : 0)
+                    status: mercuryStatus, pillWidth: width, pillHeight: height, expansion: expanded ? 1 : 0,
+                    command: addressed || mode == .command, showsWords: words != nil)
         }
         .animation(reduced ? nil : .smooth(duration: expanded ? 0.46 : 0.30), value: expanded)
         .animation(reduced ? nil : .smooth(duration: 0.24), value: status)
@@ -90,12 +126,30 @@ struct VoicePill: View {
     private func microphone(height: CGFloat) -> some View {
         VStack(spacing: 0) {
             Color.clear.frame(height: height)
+                .overlay {
+                    if let words {
+                        Text(words)
+                            .font(.callout.weight(.medium))
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            .padding(.leading, 12)
+                            .frame(width: width * 0.38, alignment: .trailing)
+                            .mask(LinearGradient(stops: [.init(color: .clear, location: 0),
+                                                        .init(color: .white, location: 0.09)],
+                                                 startPoint: .leading, endPoint: .trailing))
+                            .offset(x: width * 0.23)
+                            .privacySensitive()
+                            .allowsHitTesting(false)
+                            .transition(.asymmetric(insertion: .opacity, removal: .identity))
+                    }
+                }
+                .animation(reduced || words == nil ? nil : .easeOut(duration: 0.12).delay(0.20), value: words != nil)
             VStack(spacing: 3) {
                 Text(label)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(discard ? Color.orange : .porcelain.opacity(0.85))
                     .contentTransition(.opacity)
-                if !expanded && !test && !speech.finalizing && !discard && unavailable == nil {
+                if (!expanded || workDrawer != nil) && !test && !speech.finalizing && !discard && unavailable == nil {
                     Text(hint).font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -109,21 +163,32 @@ struct VoicePill: View {
             .updating($touching) { _, down, _ in down = true }
             .updating($discard) { value, cancel, _ in cancel = shouldCancel(value) }
             .onChanged { value in
-                guard press == nil, !speech.finalizing else { return }
-                if speech.listening {
-                    press = .stop
-                } else if speech.needsPermission(test: test) {
-                    press = .permission(value.time)
-                } else {
-                    press = .recording(value.time)
-                    start()
+                guard !speech.finalizing else { return }
+                if press == nil {
+                    switched = false
+                    if speech.listening {
+                        press = .stop
+                    } else if speech.needsPermission(test: test) {
+                        press = .permission(value.time)
+                    } else {
+                        press = .recording(value.time)
+                        start()
+                    }
+                }
+                let drag = value.translation
+                if !switched, !commandOnly, mode != .command, let switchToCommand,
+                   drag.width >= 78, drag.width > abs(drag.height) * 1.5, !shouldCancel(value) {
+                    switched = true
+                    switchToCommand()
                 }
             }
             .onEnded { value in
                 defer { press = nil }
                 if shouldCancel(value) { return speech.cancel() }
                 switch press {
-                case .stop: speech.stop()
+                case .stop:
+                    // A swipe on a tap-started recording changes mode, not duration.
+                    if !switched { speech.stop() }
                 case .permission(let down):
                     let held = value.time.timeIntervalSince(down) >= 0.35
                     start(prepareOnly: held)
@@ -143,30 +208,51 @@ struct VoicePill: View {
         }
         .sensoryFeedback(.impact(weight: .light), trigger: speech.listening) { _, _ in haptics }
         .sensoryFeedback(.warning, trigger: discard) { _, cancel in haptics && cancel }
+        .sensoryFeedback(.selection, trigger: switched) { _, new in new && haptics }
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
         .accessibilityLabel(label)
+        .accessibilityValue(words ?? "")
         .accessibilityHint(hint)
         .accessibilityAction {
             if speech.listening {
                 speech.stop()
             } else if !speech.finalizing {
+                switched = false
                 start()
                 allowBackground()
+            }
+        }
+        .accessibilityActions {
+            if !commandOnly, let switchToCommand, mode != .command, !speech.finalizing {
+                Button("Command") {
+                    if speech.listening {
+                        switchToCommand()
+                    } else {
+                        start(command: true)
+                        allowBackground()
+                    }
+                }
             }
         }
         .accessibilityIdentifier(test ? "testMicrophone" : "speak")
     }
 
     private func shouldCancel(_ value: DragGesture.Value) -> Bool {
-        abs(value.translation.width) > 110 || value.translation.height < -96
+        value.translation.width < -110 || value.translation.height < -96
     }
 
     private func allowBackground() {
-        if !test && speech.listening && !speech.meteringOnly { speech.allowBackground() }
+        if !test && !addressed && speech.listening && !speech.meteringOnly { speech.allowBackground() }
     }
 
-    private func start(prepareOnly: Bool = false) {
-        speech.start(prepare: prepare, prepareOnly: prepareOnly, sendOnStop: sendOnStop)
+    private func start(prepareOnly: Bool = false, command: Bool = false) {
+        // Capture the default at press time. Permission prompts can outlive a
+        // connection change, but must not promote dictation to a command.
+        let useCommand = command || commandOnly
+        let begin = prepare.map { prepare in
+            { prepare(useCommand || switched ? .command : .dictation) }
+        }
+        speech.start(prepare: begin, prepareOnly: prepareOnly, sendOnStop: sendOnStop)
     }
 }

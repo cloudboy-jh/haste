@@ -1,0 +1,373 @@
+use super::inventory;
+use super::{data_dir, now_unix_ms, Error, File, Result, Settings, State};
+use rusqlite::{params, Connection, OpenFlags};
+use serde::Serialize;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::RwLock;
+
+const DB: &str = "activity.sqlite3";
+const KEEP: usize = 500;
+
+pub(super) fn error(e: impl std::fmt::Display) -> Error {
+    Error::with_fix(
+        format!("Could not access Haste Activity: {e}"),
+        "check the Haste data directory",
+    )
+}
+
+pub(super) enum Change {
+    Begin(&'static str, &'static str),
+    Kind(&'static str),
+    Progress(&'static str),
+    Dispatch(&'static str, String),
+    History(String),
+    Finish(State),
+}
+
+#[derive(Debug, Serialize)]
+pub struct Activity {
+    pub machine: String,
+    pub online: bool,
+    pub records: Vec<Record>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Record {
+    pub id: String,
+    pub source: String,
+    pub kind: String,
+    pub target: Option<String>,
+    pub requested_ms: u64,
+    pub executing_ms: Option<u64>,
+    pub dispatched_ms: Option<u64>,
+    pub finished_ms: Option<u64>,
+    pub state: String,
+    pub revision: u64,
+}
+
+fn cutoff(days: u32) -> u64 {
+    now_unix_ms().saturating_sub(u64::from(days) * 86_400_000)
+}
+
+pub(super) struct Journal(Connection);
+
+impl Journal {
+    pub(super) fn open(dir: &Path, days: u32) -> Result<Self> {
+        let path = dir.join(DB);
+        File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(error)?;
+        let db = Connection::open(path).map_err(error)?;
+        db.execute_batch(
+            "PRAGMA secure_delete=ON;
+             CREATE TABLE IF NOT EXISTS machine (id TEXT PRIMARY KEY);
+             INSERT INTO machine SELECT lower(hex(randomblob(16))) WHERE NOT EXISTS (SELECT 1 FROM machine);
+             CREATE TABLE IF NOT EXISTS activity (
+                id TEXT PRIMARY KEY, source TEXT NOT NULL, kind TEXT NOT NULL, target TEXT,
+                requested INTEGER NOT NULL, executing INTEGER, dispatched INTEGER, finished INTEGER,
+                state TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, history TEXT);
+             CREATE INDEX IF NOT EXISTS finished ON activity(finished);
+             CREATE TABLE IF NOT EXISTS work_claims (key BLOB PRIMARY KEY) WITHOUT ROWID;"
+        ).map_err(error)?;
+        // Only the exclusive owner can conclude the prior runtime is gone.
+        db.execute("UPDATE activity SET state='unknown', finished=?1, revision=revision+1 WHERE finished IS NULL", [now_unix_ms()]).map_err(error)?;
+        let journal = Self(db);
+        journal.prune(days)?;
+        Ok(journal)
+    }
+
+    // Only a digest of an opaque source revision. Deleting history cannot
+    // re-enable a reply that may already have crossed the source boundary.
+    pub(super) fn claim(&self, key: &[u8; 32]) -> Result<bool> {
+        self.0
+            .execute(
+                "INSERT OR IGNORE INTO work_claims VALUES (?)",
+                [key.as_slice()],
+            )
+            .map(|n| n == 1)
+            .map_err(error)
+    }
+
+    pub(super) fn prune(&self, days: u32) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM activity WHERE finished <= ?1 OR rowid IN (
+                SELECT rowid FROM activity WHERE finished IS NOT NULL ORDER BY finished DESC, rowid DESC LIMIT -1 OFFSET ?2)",
+            params![cutoff(days), if days == 0 { 0 } else { KEEP }],
+        ).map_err(error)?;
+        Ok(())
+    }
+
+    pub(super) fn forget(&self, history: Option<&str>) -> Result<()> {
+        self.0
+            .execute(
+                "DELETE FROM activity WHERE (?1 IS NULL AND finished IS NOT NULL) OR history=?1",
+                [history],
+            )
+            .map_err(error)?;
+        Ok(())
+    }
+
+    pub(super) fn apply(
+        &self,
+        id: &str,
+        at: u64,
+        change: Change,
+        settings: &RwLock<Settings>,
+    ) -> Result<()> {
+        // No upserts for progress: an expired or finished request cannot be
+        // revived by a delayed callback, even after history is cleared.
+        match change {
+            Change::Begin(source, kind) => self.0.execute(
+                "INSERT INTO activity(id,source,kind,requested,state) VALUES(?1,?2,?3,?4,'requested')",
+                params![id, source, kind, at],
+            ),
+            Change::Progress(state) => self.0.execute(
+                "UPDATE activity SET state=?2, executing=coalesce(executing,?3), revision=revision+1 WHERE id=?1 AND finished IS NULL AND state!=?2",
+                params![id, state, at],
+            ),
+            Change::Kind(kind) => self.0.execute(
+                "UPDATE activity SET kind=?2, revision=revision+1 WHERE id=?1 AND finished IS NULL AND dispatched IS NULL AND kind!=?2",
+                params![id, kind],
+            ),
+            Change::History(history) => self.0.execute(
+                "UPDATE activity SET history=?2 WHERE id=?1 AND finished IS NULL", params![id, history],
+            ),
+            Change::Dispatch(op, exe) => {
+                let target = crate::storage::events::application(&exe, &settings.read().unwrap());
+                self.0.execute(
+                    "UPDATE activity SET kind=CASE WHEN dispatched IS NULL THEN ?2 ELSE 'multiple' END,
+                     target=CASE WHEN dispatched IS NULL THEN ?3 END, dispatched=coalesce(dispatched,?4), revision=revision+1
+                     WHERE id=?1 AND finished IS NULL", params![id, op, target, at],
+                )
+            }
+            Change::Finish(state) => {
+                let days = settings.read().unwrap().retention_days;
+                if days == 0 {
+                    self.0.execute("DELETE FROM activity WHERE id=?1 AND finished IS NULL", [id])
+                } else {
+                    // Cancelling the wait cannot undo a native write.
+                    self.0.execute("UPDATE activity SET state=CASE WHEN ?2='cancelled' AND dispatched IS NOT NULL THEN 'unknown' ELSE ?2 END,
+                        finished=?3, revision=revision+1 WHERE id=?1 AND finished IS NULL",
+                        params![id, state.label(), at]).map_err(error)?;
+                    return self.prune(days);
+                }
+            }
+        }.map_err(error)?;
+        Ok(())
+    }
+
+    fn read(&self, settings: &Settings, online: bool, live: bool) -> Result<Activity> {
+        let machine = self
+            .0
+            .query_row("SELECT id FROM machine", [], |row| row.get(0))
+            .map_err(error)?;
+        let mut stmt = self.0.prepare(
+            "SELECT id,source,kind,target,requested,executing,dispatched,finished,state,revision FROM activity
+             WHERE (?4 AND finished IS NULL) OR (?1>0 AND finished>?2) ORDER BY rowid DESC LIMIT ?3"
+        ).map_err(error)?;
+        let days = if live { 0 } else { settings.retention_days };
+        let records = stmt
+            .query_map(params![days, cutoff(days), KEEP, !live || online], |row| {
+                let target: Option<String> = row.get(3)?;
+                let finished_ms = row.get(7)?;
+                Ok(Record {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    kind: row.get(2)?,
+                    target: target
+                        .filter(|app| inventory::allowed_app(app, None, &settings.excluded_apps)),
+                    requested_ms: row.get(4)?,
+                    executing_ms: row.get(5)?,
+                    dispatched_ms: row.get(6)?,
+                    finished_ms,
+                    state: if !online && finished_ms.is_none() {
+                        "unknown".into()
+                    } else {
+                        row.get(8)?
+                    },
+                    revision: row.get(9)?,
+                })
+            })
+            .map_err(error)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(error)?;
+        Ok(Activity {
+            machine,
+            online,
+            records,
+        })
+    }
+}
+
+/// A separate CLI reader never starts a second listener or recovers active rows.
+pub fn activity() -> Result<Activity> {
+    snapshot(false)
+}
+
+pub(super) fn filter_claimed(
+    items: &mut [super::feed::Item],
+    read_only: bool,
+) -> Result<(), String> {
+    if !items.iter().any(|item| item.action.is_some()) {
+        return Ok(());
+    }
+    let mut check = || -> rusqlite::Result<()> {
+        let db =
+            Connection::open_with_flags(data_dir().join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut claimed = db.prepare("SELECT 1 FROM work_claims WHERE key=?")?;
+        for item in items.iter_mut().filter(|item| item.action.is_some()) {
+            if read_only
+                || claimed.exists([super::feed::claim_key(&item.id, &item.revision).as_slice()])?
+            {
+                item.action = None;
+                item.choices.clear();
+                if item.state == "waiting" {
+                    item.detail = "Check the original session on your Mac.".into();
+                }
+            }
+        }
+        Ok(())
+    };
+    check().map_err(|e| error(e).message)
+}
+
+pub(super) fn live() -> Result<Option<Activity>> {
+    if !data_dir().join(DB).try_exists().map_err(error)? {
+        return Ok(None);
+    }
+    snapshot(true).map(Some)
+}
+
+fn snapshot(live: bool) -> Result<Activity> {
+    let settings = inventory::settings().map_err(Error::new)?;
+    let dir = data_dir();
+    let lock = File::open(dir.join("daemon.lock"))
+        .map_err(|_| Error::with_fix("No local Activity yet.", "start Haste on this Mac"))?;
+    let online = match lock.try_lock_shared() {
+        Ok(()) => {
+            lock.unlock().map_err(error)?;
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(e) => return Err(error(e)),
+    };
+    let db = Connection::open_with_flags(dir.join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(error)?;
+    let snapshot = Journal(db).read(&settings, online, live)?;
+    let current = inventory::settings().map_err(Error::new)?;
+    if current.excluded_apps != settings.excluded_apps
+        || current.retention_days != settings.retention_days
+    {
+        return Err(Error::new(
+            "Mac app exclusions changed. Refresh to try again.",
+        ));
+    }
+    Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_after_dispatch_does_not_claim_the_app_was_stopped() {
+        let dir = std::env::temp_dir().join(HistoryEntry::new_id());
+        std::fs::create_dir(&dir).unwrap();
+        let db = Journal::open(&dir, 30).unwrap();
+        let settings = RwLock::new(Settings::default());
+        let now = now_unix_ms();
+        for id in ["before", "after"] {
+            db.apply(id, now, Change::Begin("iphone", "command"), &settings)
+                .unwrap();
+            db.apply(id, now, Change::Kind("open"), &settings).unwrap();
+            if id == "after" {
+                db.apply(
+                    id,
+                    now,
+                    Change::Dispatch("open", "spotify.exe".into()),
+                    &settings,
+                )
+                .unwrap();
+            }
+            db.apply(id, now, Change::Finish(State::Cancelled), &settings)
+                .unwrap();
+        }
+        let result = db.read(&settings.read().unwrap(), true, false).unwrap();
+        assert_eq!(result.records[0].state, "unknown");
+        assert_eq!(result.records[1].state, "cancelled");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interruption_never_becomes_success_and_late_writes_cannot_revive_work() {
+        let dir = std::env::temp_dir().join(HistoryEntry::new_id());
+        std::fs::create_dir(&dir).unwrap();
+        let settings = RwLock::new(Settings::default());
+        let db = Journal::open(&dir, 30).unwrap();
+        let now = now_unix_ms();
+        assert!(db.claim(&[7; 32]).unwrap());
+        assert!(!db.claim(&[7; 32]).unwrap());
+        let send = |id, change| db.apply(id, now, change, &settings).unwrap();
+        send("a", Change::Begin("desktop", "task"));
+        send("a", Change::Progress("running"));
+        send("a", Change::Dispatch("open", "spotify.exe".into()));
+        send("a", Change::History("run-1".into()));
+        send("b", Change::Begin("iphone", "command"));
+        send("b", Change::Finish(State::Blocked));
+        send("b", Change::Progress("running"));
+        let live = db.read(&settings.read().unwrap(), true, false).unwrap();
+        let tasks = db.read(&settings.read().unwrap(), true, true).unwrap();
+        assert_eq!(tasks.records.len(), 1);
+        assert_eq!(tasks.records[0].id, "a");
+        assert_eq!(live.records[0].state, "blocked");
+        assert_eq!(live.records[0].executing_ms, None);
+        assert_eq!(live.records[1].state, "running");
+        assert_eq!(live.records[1].target.as_deref(), Some("spotify.exe"));
+        assert_eq!(live.records[1].dispatched_ms, Some(now));
+        assert_eq!(
+            db.read(&settings.read().unwrap(), false, false)
+                .unwrap()
+                .records[1]
+                .state,
+            "unknown"
+        );
+        assert!(db
+            .read(&settings.read().unwrap(), false, true)
+            .unwrap()
+            .records
+            .is_empty());
+        drop(db);
+        let db = Journal::open(&dir, 30).unwrap();
+        db.apply("a", now, Change::Finish(State::Verified), &settings)
+            .unwrap();
+        let mut restricted = settings.into_inner().unwrap();
+        restricted.excluded_apps.push("spotify".into());
+        let recovered = db.read(&restricted, true, false).unwrap();
+        assert_eq!(live.machine, recovered.machine);
+        assert_eq!(recovered.records[1].state, "unknown");
+        assert_eq!(recovered.records[1].target, None);
+        db.forget(Some("run-1")).unwrap();
+        assert_eq!(
+            db.read(&restricted, true, false).unwrap().records[0].id,
+            "b"
+        );
+        db.prune(0).unwrap();
+        assert!(!db.claim(&[7; 32]).unwrap());
+        assert!(db.claim(&[8; 32]).unwrap());
+        assert!(db
+            .read(&restricted, true, false)
+            .unwrap()
+            .records
+            .is_empty());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    use crate::storage::HistoryEntry;
+}

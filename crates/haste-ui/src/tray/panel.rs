@@ -7,7 +7,14 @@ use rune::{
 use rune_kit::Switch;
 use std::sync::Arc;
 
-pub(crate) const SIZE: (f32, f32) = (318.0, 356.0);
+pub(crate) const SIZE: (f32, f32) = (
+    318.0,
+    if cfg!(target_os = "macos") {
+        392.0
+    } else {
+        356.0
+    },
+);
 
 #[derive(Default)]
 pub(super) struct Data {
@@ -296,7 +303,7 @@ pub(crate) fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
         .font(k.ty.text_xsmall)
         .color(k.c.text_faint)
     };
-    shell
+    let shell = shell
         .child(top)
         .child(divider(p))
         .child(mic)
@@ -326,10 +333,24 @@ pub(crate) fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
             )
             .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Pause)),
         )
-        .child(divider(p))
+        .child(divider(p));
+    #[cfg(target_os = "macos")]
+    let shell = shell.child(
+        item(p, &crate::settings::controls::ACTIVITY, "Activity")
+            .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Open(Tab::Activity))),
+    );
+    shell
         .child(
-            item(p, &HISTORY, "Recent activity")
-                .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Open(Tab::History))),
+            item(
+                p,
+                &HISTORY,
+                if cfg!(target_os = "macos") {
+                    "History"
+                } else {
+                    "Recent activity"
+                },
+            )
+            .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Open(Tab::History))),
         )
         .child(
             item(p, &SLIDERS, "Settings")

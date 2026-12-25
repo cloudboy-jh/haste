@@ -23,6 +23,10 @@ struct Phone(BufReader<TlsStream<TcpStream>>);
 
 impl Mac {
     async fn launch() -> Self {
+        Self::launch_with(|_| {}).await
+    }
+
+    async fn launch_with(configure: impl FnOnce(&mut Server)) -> Self {
         let (desktop, commands) = Desktop::test();
         let mut server = Server::new(Store::ephemeral(), desktop).unwrap();
         // Never read the test machine's activity, settings or vocabulary.
@@ -42,6 +46,7 @@ impl Mac {
             socket.set_nonblocking(true).unwrap();
             Endpoint::new(identity, socket.into())
         };
+        configure(&mut server);
         let cert = server.store.identity(false).await.unwrap().cert;
         let mut hash = Sha256::new();
         hash.update(&cert);
@@ -96,6 +101,14 @@ impl Mac {
         .unwrap()
         .unwrap();
         Phone(BufReader::new(stream))
+    }
+
+    async fn reconnect(&self, auth: &Value) -> (Phone, Value) {
+        let mut phone = self.phone().await;
+        phone.send(auth.clone()).await;
+        let ready = phone.receive().await;
+        assert_eq!(ready["type"], "ready");
+        (phone, ready)
     }
 
     async fn compare(&mut self) -> Phone {
@@ -238,6 +251,11 @@ async fn tls_disconnect_keeps_execution_and_revoke_ends_access() {
     assert_eq!(pending["kind"], "approval");
     assert!(pending["message"].as_str().unwrap().contains("Approve"));
     assert!(!task.cancel.is_cancelled());
+    let busy = Uuid::from_u128(9002).to_string();
+    phone
+        .send(json!({"type":"speakers","id":busy,"volume":25}))
+        .await;
+    assert_eq!(phone.receive().await["status"], "blocked");
     task.result
         .send(Ok("Completed on your Mac.".into()))
         .unwrap();
@@ -249,6 +267,36 @@ async fn tls_disconnect_keeps_execution_and_revoke_ends_access() {
         .send(json!({"type":"command", "id":ID, "text":"one"}))
         .await;
     assert_eq!(phone.receive().await, result);
+
+    // Lose the final reply to a later command. Completing another request
+    // evicts its rich result, but reconnect can still recover the status.
+    let lost = Uuid::from_u128(9003).to_string();
+    phone
+        .send(json!({"type":"command","id":lost,"text":"Hello"}))
+        .await;
+    assert_eq!(phone.receive().await["status"], "pending");
+    assert_eq!(phone.ask("Who are you?").await["status"], "verified");
+    drop(phone);
+    mac.wait(|s| s.device.as_ref().is_some_and(|d| !d.connected))
+        .await;
+    let mut phone = mac.phone().await;
+    phone.send(auth.clone()).await;
+    assert_eq!(phone.receive().await["type"], "ready");
+    phone.send(json!({"type":"lookup","id":lost})).await;
+    let receipt = phone.receive().await;
+    assert_eq!(receipt["status"], "verified");
+    assert!(receipt.get("kind").is_none());
+    assert_ne!(receipt["message"], "Hey. What can I help with?");
+    phone
+        .send(json!({"type":"command","id":busy,"text":"Hello"}))
+        .await;
+    assert_eq!(phone.receive().await["status"], "blocked");
+    phone
+        .send(json!({"type":"command","id":ID,"text":"Hello"}))
+        .await;
+    let older = phone.receive().await;
+    assert_eq!(older["status"], "verified");
+    assert_ne!(older["message"], result["message"]);
     assert!(mac.commands.try_recv().is_err());
 
     phone
@@ -455,7 +503,10 @@ async fn profile_requires_its_own_grant_and_never_dispatches_or_reserves_a_comma
             assert!(reply.get("message").is_none());
         } else {
             assert!(reply.get("profile").is_none());
-            assert!(reply["message"].as_str().unwrap().contains("Enable Profile"));
+            assert!(reply["message"]
+                .as_str()
+                .unwrap()
+                .contains("Enable Profile"));
         }
     }
     assert!(mac.commands.try_recv().is_err());
@@ -473,6 +524,9 @@ async fn tls_rejects_bad_frames_and_commands_before_authentication() {
         json!({"type":"snapshot"}),
         json!({"type":"profile","id":ID}),
         json!({"type":"watchtabs"}),
+        json!({"type":"watch_activity","activityVersion":1}),
+        json!({"type":"unwatch_activity","activityVersion":1}),
+        json!({"type":"direct_work","id":ID,"work":"a","revision":"1","action":"answer","text":"A"}),
         json!({"type":"prepare","id":ID}),
         json!({"type":"discard","id":ID}),
         json!({"type":"dictate","id":ID,"text":"Hello"}),
@@ -489,6 +543,8 @@ async fn tls_rejects_bad_frames_and_commands_before_authentication() {
         .await;
     phone.ended().await;
 }
+
+pub(super) mod activity;
 
 #[tokio::test]
 async fn chat_reads_use_desktop_intelligence_without_background_tabs() {
@@ -550,7 +606,9 @@ async fn discover_requires_live_tabs_even_when_browser_access_is_enabled() {
             panic!("expected Discover")
         };
         assert_eq!(
-            examples.iter().any(|e| e.phrase == "Open one new tab in Brave"),
+            examples
+                .iter()
+                .any(|e| e.phrase == "Open one new tab in Brave"),
             status == BraveTabs::Ready,
         );
     }
@@ -630,6 +688,70 @@ fn card_lookup_keeps_the_original_plain_result_and_action_state() {
         )
         .unwrap(),
         reply
+    );
+}
+
+#[tokio::test]
+async fn restart_recovers_only_non_dictation_status_until_authority_changes() {
+    let mut store = Store::ephemeral();
+    store.load().unwrap();
+    store.pair(&[42; 32], &Device::default()).await.unwrap();
+    let mut mac = Server::new(store, Desktop::test().0).unwrap();
+    let command = |text: &str| Input::Command {
+        text: text.into(),
+        automatic: false,
+    };
+    let blocked = Uuid::from_u128(1).to_string();
+    let dictate = Uuid::from_u128(2).to_string();
+    let legacy = Uuid::from_u128(3).to_string();
+    for (id, input) in [
+        (ID, command("Hello")),
+        (
+            blocked.as_str(),
+            Input::Speakers {
+                volume: Some(25),
+                muted: None,
+            },
+        ),
+        (dictate.as_str(), Input::Dictate("private text".into())),
+        (legacy.as_str(), command("Haste, Dictate: private text")),
+    ] {
+        assert_eq!(mac.answer(id, Some(input)).unwrap()["status"], "pending");
+        let (outcome, conversation) = mac.running.as_mut().unwrap().execution.as_mut().await;
+        mac.complete(outcome, conversation);
+    }
+
+    let mut mac = Server::new(mac.store, Desktop::test().0).unwrap();
+    for (id, status) in [
+        (ID, "verified"),
+        (blocked.as_str(), "blocked"),
+        (dictate.as_str(), "unknown"),
+        (legacy.as_str(), "unknown"),
+    ] {
+        let receipt = mac.answer(id, None).unwrap();
+        assert_eq!(receipt["status"], status);
+        assert_eq!(mac.answer(id, Some(command("Hello"))).unwrap(), receipt);
+    }
+
+    for grant in [true, false] {
+        mac.control(Control::SetProfile(grant)).await.unwrap();
+        assert_eq!(mac.answer(ID, None).unwrap()["status"], "unknown");
+        assert_eq!(
+            mac.answer(&blocked, Some(command("Hello"))).unwrap()["status"],
+            "unknown"
+        );
+    }
+    let fresh = Uuid::from_u128(4).to_string();
+    mac.answer(&fresh, Some(command("Hello"))).unwrap();
+    let (outcome, conversation) = mac.running.as_mut().unwrap().execution.as_mut().await;
+    mac.complete(outcome, conversation);
+    mac.control(Control::Revoke).await.unwrap();
+    mac.store.pair(&[43; 32], &Device::default()).await.unwrap();
+    let mut paired = Server::new(mac.store, Desktop::test().0).unwrap();
+    assert_eq!(paired.answer(&fresh, None).unwrap()["status"], "unknown");
+    assert_eq!(
+        paired.answer(&fresh, Some(command("Hello"))).unwrap()["status"],
+        "unknown"
     );
 }
 

@@ -9,6 +9,8 @@ struct HoloUniforms {
     panel: vec4<f32>,      // center relative to pill, size
     join: vec4<f32>,       // progress, direction, radius, throat width
     mercury: vec4<f32>,    // idle weight (-1 off), hover, pointer x, direction
+    hare: vec4<f32>,       // first tile, second tile, blend
+    slot: vec4<f32>,       // Rune slot center and extent outside Mercury
 };
 
 @group(0) @binding(0) var<uniform> u: HoloUniforms;
@@ -175,11 +177,28 @@ fn chevron(p: vec2<f32>, hover: f32, aa: f32) -> f32 {
     return hover * (1.0 - smoothstep(0.73 - aa, 0.73 + aa, length(edge)));
 }
 
+fn tile(index: f32, uv: vec2<f32>) -> vec4<f32> {
+    let row = floor(index / 12.0);
+    let origin = vec2<f32>(index - row * 12.0, row);
+    return textureSampleLevel(hare_art, hare_sampler, (origin + uv) / 12.0, 0.0);
+}
+
+fn mascot(local: vec2<f32>, size: f32, base: vec3<f32>) -> vec3<f32> {
+    if (size <= 0.0 || any(abs(local) >= vec2<f32>(0.496 * size))) { return base; }
+    let uv = local / size + vec2<f32>(0.5);
+    var art = tile(u.hare.x, uv);
+    if (u.hare.z > 0.0) {
+        art = mix(art, tile(u.hare.y, uv), u.hare.z);
+    }
+    return art.rgb + base * (1.0 - art.a);
+}
+
 fn face(p: vec2<f32>, base: vec3<f32>, aa: f32) -> vec3<f32> {
     let matrix = u.anim.z >= 2.0;
     if (u.mercury.x < 0.0) {
-        if (matrix) { return dots(p, base, aa); }
-        return base;
+        var body = base;
+        if (matrix) { body = dots(p, base, aa); }
+        return mascot(p - u.slot.xy, u.slot.z * 1.25, body);
     }
 
     let t = 1.0 - u.mercury.x;
@@ -189,7 +208,8 @@ fn face(p: vec2<f32>, base: vec3<f32>, aa: f32) -> vec3<f32> {
     let x = -(0.5 * u.size.z - radius) * glide;
     let local = p - vec2<f32>(x, -1.6 * hover * u.mercury.w);
     let gather = smoothstep(0.0, 0.21, t) * (1.0 - smoothstep(0.21, 0.53, t));
-    let size = radius * (1.94 - 0.08 * gather - 0.66 * glide);
+    // The seated pose fills the tile vertically. Keep both ears inside the rim.
+    let size = radius * (1.88 - 0.08 * gather - 0.28 * glide);
     var body = base;
 
     // A single filament unspools behind the hare and resolves into columns.
@@ -218,21 +238,7 @@ fn face(p: vec2<f32>, base: vec3<f32>, aa: f32) -> vec3<f32> {
         body = mix(body, PEARL, 0.88 * chevron(p, hover, aa));
     }
 
-    let uv = local / size + vec2<f32>(0.5);
-    if (any(abs(local) > vec2<f32>(0.5 * size))) { return body; }
-    let art = textureSampleLevel(hare_art, hare_sampler, uv, 0.0);
-    let pearl = mix(art.rgb, vec3<f32>(0.933, 0.949, 0.973), 0.5);
-    var hare = pearl;
-    if (u.bands[6].w > 0.0) {
-        let light = dot(art.rgb, vec3<f32>(0.21, 0.72, 0.07));
-        hare = mix(AMETHYST, SILVER, smoothstep(0.43, 0.77, light)) * min(1.0, 0.24 + 1.8 * light);
-    } else if (u.anim.z > 0.0 && t < 1.0 && art.a > 0.0) {
-        let turn = 0.37 * (uv.x - 0.5) + 0.16 * (uv.y - 0.5);
-        let glint = 1.0 - smoothstep(0.0, 0.05, abs(turn - 0.23 * hover * u.mercury.z - 0.35 * glide));
-        let metal = mix(art.rgb, PEARL, 0.16 * glint * smoothstep(0.12, 0.65, art.b));
-        hare = mix(metal, pearl, smoothstep(0.64, 1.0, t));
-    }
-    return mix(body, hare, art.a);
+    return mascot(local, size, body);
 }
 
 fn rounded(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
@@ -307,7 +313,7 @@ fn holo_fragment(in: VsOut) -> @location(0) vec4<f32> {
     let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
     if (u.join.x > 0.0 && u.anim.w > 0.0 && r > 0.0) {
         var surface = liquid(p, d);
-        if ((u.anim.z >= 2.0 || u.mercury.x >= 0.0) && d < 0.0) {
+        if (d < 0.0) {
             surface = vec4<f32>(face(p, surface.rgb, 0.60 / u.geom.w), surface.a);
         }
         return surface;
@@ -337,7 +343,7 @@ fn holo_fragment(in: VsOut) -> @location(0) vec4<f32> {
     let y = clamp(0.5 - p.y / u.size.w, 0.0, 1.0);
     let ink = vec3<f32>(0.035, 0.037, 0.056) + vec3<f32>(0.043, 0.040, 0.053) * y * y;
     if (d < -16.0) {
-        return vec4<f32>(ink, 1.0);
+        return vec4<f32>(face(p, ink, aa), 1.0);
     }
 
     let work = u.weights.x;
@@ -404,5 +410,5 @@ fn holo_fragment(in: VsOut) -> @location(0) vec4<f32> {
     let inward = max(-d - width, 0.0);
     let sheen = (0.043 + 0.043 * y + 0.45 * bloom) * exp(-inward * 0.36);
     let body = ink + rim * sheen * smoothstep(-16.0, -10.0, d);
-    return mix(air, vec4<f32>(mix(body, rim, edge), 1.0), coverage);
+    return mix(air, vec4<f32>(face(p, mix(body, rim, edge), aa), 1.0), coverage);
 }

@@ -8,8 +8,8 @@ mod tasks;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use tasks::watch_dismissal;
 
+use crate::hare::{Playback, Pose, LEAP};
 use crate::holo_painter::{HoloMode, HoloPainter, HoloUniforms};
-use crate::icons::{hare_active_pixels, hare_command_pixels, hare_pearl_pixels};
 use crate::palette::{
     CAPTION, CORAL, CORAL_SOFT, GOLD, OBSIDIAN_BG, OBSIDIAN_BORDER, OBSIDIAN_CARD, PEARL_TEXT,
     SLATE_MUTED, VIOLET, VIOLET_BORDER, VIOLET_SOFT,
@@ -26,7 +26,7 @@ use rune::tok::{Family, TextStyle};
 use rune::{
     col, el, row, spacer, text, Align, Anim, Color, Cursor, Curve, Cx, Drag, Easing, El, KeyPolicy,
     Live, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Phase,
-    Pixels, ScreenEdge, Spring, Tx,
+    ScreenEdge, Spring, Tx,
 };
 use std::f32::consts::TAU;
 use std::sync::Arc;
@@ -70,6 +70,8 @@ pub struct PillCallbacks {
     pub on_command: Arc<dyn Fn(SessionCommand) + Send + Sync>,
     pub preview: bool,
     pub on_request_permission: Option<PermissionCallback>,
+    #[cfg(target_os = "macos")]
+    pub on_open_activity: Arc<dyn Fn() + Send + Sync>,
     pub on_open_settings: Arc<dyn Fn() + Send + Sync>,
     pub on_pin_changed: Arc<dyn Fn(bool) + Send + Sync>,
     pub on_position: PositionCallback,
@@ -81,6 +83,8 @@ impl Default for PillCallbacks {
             on_command: Arc::new(|_| {}),
             preview: false,
             on_request_permission: None,
+            #[cfg(target_os = "macos")]
+            on_open_activity: Arc::new(|| {}),
             on_open_settings: Arc::new(|| {}),
             on_pin_changed: Arc::new(|_| {}),
             on_position: Arc::new(|_, _, _| {}),
@@ -376,8 +380,8 @@ pub struct PillOverlayState {
     pub height: f32,
     pub drag_offset: (f32, f32),
     pub auto_hide_at: Option<Instant>,
-    pub hare_active: Pixels,
-    pub hare_pearl: Pixels,
+    hare_rect: Live<[f32; 4]>,
+    pose: Pose,
     pub callbacks: PillCallbacks,
     pub handle: Option<OverlayHandle<PillOverlayState>>,
     holographic: bool,
@@ -421,8 +425,8 @@ impl PillOverlayState {
             height: IDLE_SIZE.1,
             drag_offset: (0.0, 0.0),
             auto_hide_at: None,
-            hare_active: hare_active_pixels(),
-            hare_pearl: hare_pearl_pixels(),
+            hare_rect: Live::new([0.0; 4]),
+            pose: Pose::Idle,
             callbacks,
             handle: None,
             holographic: true,
@@ -509,6 +513,7 @@ impl PillOverlayState {
             // Do not replace the final message with a frame of “Haste ready”.
             self.outgoing = Some(old);
         }
+        self.pose = Pose::for_state(self.display_state());
         self.reset_deadline();
         if self.drawer_mounted() {
             self.place();
@@ -520,7 +525,13 @@ impl PillOverlayState {
             _ if self.dragging.is_some() => None,
             PillState::Reply { .. } => Some(REPLY),
             _ if self.expanded => None,
-            PillState::Done { artifacts, .. } if quick_result(artifacts) => Some(CONFIRMATION),
+            PillState::Done { artifacts, .. } if quick_result(artifacts) => {
+                Some(if self.pose == Pose::Success {
+                    LEAP
+                } else {
+                    CONFIRMATION
+                })
+            }
             PillState::Cancelled => Some(CONFIRMATION),
             PillState::Done { .. } => Some(RESULT),
             PillState::Stuck { .. } | PillState::Limit { .. } | PillState::Error { .. } => {
@@ -904,6 +915,22 @@ impl PillOverlayState {
         ]
     }
 
+    fn hare(&self, side: f32) -> El {
+        el().key("hare")
+            .size(side, side)
+            .drawn_rect_into(&self.hare_rect)
+    }
+
+    pub(crate) fn hare_pose(&self) -> Pose {
+        if !matches!(self.display_state(), PillState::Idle) {
+            self.pose
+        } else if self.repair().is_some() {
+            Pose::Attention
+        } else {
+            Pose::Idle.with_tasks(self.capsule_tasks())
+        }
+    }
+
     pub fn uniforms(&self, viewport: (f32, f32), scale: f32) -> HoloUniforms {
         let [x, y, w, h] = self.drawn.get();
         let mut matrix = [0.0; 4];
@@ -954,7 +981,15 @@ impl PillOverlayState {
                 neck_width(w),
             ];
         }
+        let [left, top, width, height] = self.hare_rect.get();
         HoloUniforms {
+            hare: self.hare_pose().sample(0.0, reduced),
+            slot: [
+                left - x + (width - w) * 0.5,
+                top - y + (height - h) * 0.5,
+                width,
+                height,
+            ],
             panel,
             join,
             size: [viewport.0, viewport.1, w, h],
@@ -1375,19 +1410,21 @@ fn details() -> El {
     })
 }
 
-fn alert(label: &str) -> El {
+fn alert(s: &PillOverlayState, label: &str) -> El {
     line()
-        .child(dot(CORAL))
+        .child(s.hare(22.0))
         .child(status(label.lines().next().unwrap_or(label), PEARL_TEXT))
         .child(details())
 }
 
-fn permission_repair(permission: Permission) -> El {
+fn permission_repair(s: &PillOverlayState, permission: Permission) -> El {
     let message = match permission {
         Permission::Accessibility => "Shortcuts off",
         Permission::Microphone => "Microphone access needed",
     };
-    let mut row = line().child(dot(CORAL)).child(status(message, PEARL_TEXT));
+    let mut row = line()
+        .child(s.hare(22.0))
+        .child(status(message, PEARL_TEXT));
     if permission == Permission::Accessibility {
         row = row.child(action("pill-command", "Command", NEUTRAL, |s, _| {
             if s.repair() == Some(Permission::Accessibility) {
@@ -1414,14 +1451,7 @@ fn listening(s: &PillOverlayState, locked: bool) -> El {
     let matrix = s.uses_matrix() || s.retracting();
     let speaking = matches!(s.display_state(), PillState::Listening { .. });
     let words = s.live_words();
-    let hare = el()
-        .key("hare")
-        .size(24.0, 24.0)
-        .pixels(if s.command_mode() {
-            hare_command_pixels()
-        } else {
-            &s.hare_pearl
-        });
+    let hare = s.hare(24.0);
     let mut content = line()
         // Center the hare in the end cap without moving the matrix.
         .gap(7.0)
@@ -1485,12 +1515,7 @@ fn live_words(spoken: &str) -> El {
 fn working(s: &PillOverlayState, label: &str) -> El {
     let content = line()
         .pl(10.0)
-        .child(
-            el().key("hare")
-                .size(24.0, 24.0)
-                .pixels(&s.hare_active)
-                .pixels_tint(VIOLET),
-        )
+        .child(s.hare(24.0))
         .child(status(label, PEARL_TEXT))
         .child(spacer().key("space"));
     with_stop(s, content)
@@ -1514,7 +1539,7 @@ fn with_stop(s: &PillOverlayState, content: El) -> El {
     }
 }
 
-fn usage_limit(reason: &str) -> El {
+fn usage_limit(s: &PillOverlayState, reason: &str) -> El {
     col()
         .px(17.0)
         .gap(6.0)
@@ -1525,7 +1550,7 @@ fn usage_limit(reason: &str) -> El {
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(dot(CORAL))
+                .child(s.hare(20.0))
                 .child(status(reason, PEARL_TEXT)),
         )
         .child(
@@ -1565,9 +1590,7 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
     let tasks = s.capsule_tasks();
     let content = match s.display_state() {
         _ if s.compact_anchor() => {
-            let mut anchor = line()
-                .gap(4.0)
-                .child(el().key("hare").size(18.0, 18.0).pixels(&s.hare_pearl));
+            let mut anchor = line().gap(4.0).child(s.hare(18.0));
             if s.problem().is_some() {
                 anchor = anchor.child(glyph(Glyph::Alert, CORAL)).child(icon_button(
                     "pill-details",
@@ -1584,10 +1607,10 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
                 .iter()
                 .find(|t| t.selected)
                 .map_or("Tasks", |t| t.activity.as_str());
-            line().child(dot(VIOLET)).child(status(label, PEARL_TEXT))
+            line().child(s.hare(22.0)).child(status(label, PEARL_TEXT))
         }
         PillState::Idle => match s.permission {
-            Some(permission) => permission_repair(permission),
+            Some(permission) => permission_repair(s, permission),
             None => row()
                 .center()
                 .label(app_label!(
@@ -1629,15 +1652,17 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
         PillState::Discover => conversation::controls(s, None),
         PillState::ToolRunning { activity, .. } => working(s, activity),
         PillState::NeedsApproval { action } => line()
-            .child(dot(GOLD))
+            .child(s.hare(22.0))
             .child(text("Review").font(LABEL).color(GOLD))
             .child(status(action, PEARL_TEXT)),
         PillState::Done { summary, artifacts } if quick_result(artifacts) => line()
             .px(16.0)
-            .child(dot(VIOLET))
+            .child(s.hare(22.0))
             .child(status(summary, PEARL_TEXT)),
         PillState::Done { summary, artifacts } => {
-            let mut result = line().child(dot(VIOLET)).child(status(summary, PEARL_TEXT));
+            let mut result = line()
+                .child(s.hare(22.0))
+                .child(status(summary, PEARL_TEXT));
             if !artifacts.is_empty() {
                 result = result.child(action("pill-copy", "Copy", ACCENT, |s, _| {
                     if let PillState::Done { summary, artifacts } = &s.state {
@@ -1650,14 +1675,14 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
         PillState::Limit {
             reason,
             manage_usage_url: Some(_),
-        } => usage_limit(reason),
-        PillState::Limit { reason, .. } => alert(reason),
+        } => usage_limit(s, reason),
+        PillState::Limit { reason, .. } => alert(s, reason),
         PillState::Cancelled => line()
             .px(17.0)
-            .child(dot(SLATE_MUTED))
+            .child(s.hare(20.0))
             .child(status("Cancelled", SLATE_MUTED)),
-        PillState::Stuck { note } => alert(&format!("Stuck: {note}")),
-        PillState::Error { message } => alert(message),
+        PillState::Stuck { note } => alert(s, &format!("Stuck: {note}")),
+        PillState::Error { message } => alert(s, message),
     };
 
     let content = if tasks.is_empty() {
@@ -1809,6 +1834,7 @@ fn rounded_hit(mut capsule: El, radius: f32) -> El {
 pub struct HoloPillCompositor {
     painter: Option<(rune::compose::DeviceKey, HoloPainter)>,
     layer_painter: Option<HoloPainter>,
+    playback: Playback,
     animating: bool,
 }
 
@@ -1816,19 +1842,14 @@ impl HoloPillCompositor {
     pub fn new() -> Self {
         Self::default()
     }
-}
 
-impl Compositor<PillOverlayState> for HoloPillCompositor {
-    fn animating(&self) -> bool {
-        self.animating
-    }
-
-    fn release_gpu(&mut self) {
-        self.painter = None;
-        self.layer_painter = None;
-    }
-
-    fn render(&mut self, f: &mut Frame<'_, PillOverlayState>) {
+    fn draw<S: 'static>(
+        &mut self,
+        f: &mut Frame<'_, S>,
+        uniforms: HoloUniforms,
+        clear: [f32; 4],
+        listening: bool,
+    ) {
         let key = f.device_key();
         let format = f.format;
         if self
@@ -1836,26 +1857,16 @@ impl Compositor<PillOverlayState> for HoloPillCompositor {
             .as_ref()
             .is_none_or(|(k, p)| *k != key || p.format != format)
         {
-            self.painter = Some((key, HoloPainter::new(f.device, format)));
+            let painter = HoloPainter::new(f.device, format);
             let layer_format = f.ui.layer_format();
-            self.layer_painter =
-                (layer_format != format).then(|| HoloPainter::new(f.device, layer_format));
+            self.layer_painter = (layer_format != format).then(|| painter.for_layer(layer_format));
+            self.painter = Some((key, painter));
         }
 
-        let scale = f.rt.window_scale();
-        let logical = (f.size.0 as f32 / scale, f.size.1 as f32 / scale);
-        let dt = (f.dt as f32).clamp(0.0, 0.05);
-        let reduce = f.rt.reduced_motion();
-        let system_reduce_motion = f.rt.system_reduced_motion();
-        let s = &mut f.rt.state;
-        s.system_reduce_motion = system_reduce_motion;
-        self.animating = s.advance(dt, reduce);
-        let uniforms = s.uniforms(logical, scale);
-        let listening = matches!(s.state, PillState::Listening { .. })
-            && (reduce || s.motion.pill.value.get() > 0.0);
+        let scale = uniforms.geom[3];
         let queue = f.queue;
         f.prepare_ui();
-        f.ui.draw_with(f.encoder, f.target, [0.0; 4], &mut |pass, site| {
+        f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
             if site.mark == HOLO_EFFECT_MARK {
                 // During a group fade Rune may use a different format and a
                 // cropped or padded target. Keep both pipelines warm.
@@ -1878,6 +1889,65 @@ impl Compositor<PillOverlayState> for HoloPillCompositor {
                 }
             }
         });
+    }
+}
+
+impl Compositor<crate::settings::SettingsState> for HoloPillCompositor {
+    fn animating(&self) -> bool {
+        self.animating
+    }
+
+    fn release_gpu(&mut self) {
+        *self = Self::default();
+    }
+
+    fn render(&mut self, f: &mut Frame<'_, crate::settings::SettingsState>) {
+        let s = &f.rt.state;
+        if s.tab != crate::settings::Tab::Home || !s.settings.first_run_complete {
+            self.animating = false;
+            f.draw_ui();
+            return;
+        }
+        let reduced = f.rt.reduced_motion();
+        let mut uniforms = s.mercury.uniforms(f.size, f.rt.window_scale(), reduced);
+        let pose = s.mercury.pose.with_tasks(&s.tasks);
+        uniforms.hare = self.playback.frame(pose, Instant::now(), reduced);
+        let [_, center, _, _] = uniforms.geom;
+        let half_height = uniforms.size[3] * 0.5;
+        self.animating = !reduced
+            && center + half_height > 0.0
+            && center - half_height < uniforms.size[1]
+            && s.desktop.as_ref().is_none_or(|d| d.app.is_visible());
+        let clear = f.rt.clear_color();
+        self.draw(f, uniforms, clear, false);
+    }
+}
+
+impl Compositor<PillOverlayState> for HoloPillCompositor {
+    fn animating(&self) -> bool {
+        self.animating
+    }
+
+    fn release_gpu(&mut self) {
+        *self = Self::default();
+    }
+
+    fn render(&mut self, f: &mut Frame<'_, PillOverlayState>) {
+        let scale = f.rt.window_scale();
+        let logical = (f.size.0 as f32 / scale, f.size.1 as f32 / scale);
+        let dt = (f.dt as f32).clamp(0.0, 0.05);
+        let reduce = f.rt.reduced_motion();
+        let system_reduce_motion = f.rt.system_reduced_motion();
+        let s = &mut f.rt.state;
+        s.system_reduce_motion = system_reduce_motion;
+        self.animating = s.advance(dt, reduce);
+        let mut uniforms = s.uniforms(logical, scale);
+        let still = reduce || s.reduce_motion || system_reduce_motion;
+        uniforms.hare = self.playback.frame(s.hare_pose(), Instant::now(), still);
+        self.animating = s.shown && (self.animating || (!still && s.is_visible()));
+        let listening = matches!(s.state, PillState::Listening { .. })
+            && (reduce || s.motion.pill.value.get() > 0.0);
+        self.draw(f, uniforms, [0.0; 4], listening);
     }
 }
 
@@ -2362,7 +2432,7 @@ mod tests {
         rt.frame(0.0);
         rt.click("pill-pin");
         assert!(rt.state.pinned);
-        let (x, y) = rt.find("status-dot").unwrap();
+        let (x, y) = rt.find("hare").unwrap();
         // A moving native host ends the gesture at the original *local*
         // coordinates. Supply its desktop origin at both ends, at 150% DPI.
         let (x, y) = ((x / 2.0).round() * 2.0, (y / 2.0).round() * 2.0);

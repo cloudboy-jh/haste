@@ -10,12 +10,14 @@ final class VoiceSpectrum {
     struct Reading {
         var bands = SIMD32<Float>.zero
         var amplitude: Float = 0
+        var heardInput = false
     }
 
     private var filters: [vDSP.Biquad<Float>]
     private var mono: [Float]
     private var filtered: [Float]
     private var filled = 0
+    private var audibleWindows = 0
 
     init(sampleRate: Double) {
         // voice/capture/spectrum.rs: unity-gain constant-Q (Q = 4) filters,
@@ -72,9 +74,10 @@ final class VoiceSpectrum {
     }
 
     private func analyze(_ samples: UnsafeBufferPointer<Float>, into reading: inout Reading) {
-        let rms = vDSP.rootMeanSquare(samples)
-        let drive = min(1, log1p(max(0, rms - 0.0008) * 600) / 3.7)
-        reading.amplitude = max(reading.amplitude, min(1, rms * 6.5))
+        let power = vDSP.sumOfSquares(samples)
+        let rms = (power / Float(samples.count)).squareRoot()
+        let drive = min(1, log1p(max(0, rms - 0.0003) * 1100) / 4.25)
+        reading.amplitude = max(reading.amplitude, drive)
         var energy = SIMD32<Float>.zero
         var peak: Float = 1e-12
         for i in filters.indices {
@@ -82,6 +85,19 @@ final class VoiceSpectrum {
             energy[i] = vDSP.sumOfSquares(filtered)
             peak = max(peak, energy[i])
         }
+        // Confirm 50 ms of speech-band energy, not a single peak from a tap.
+        // Columns 4…22 span ~170 Hz–3.6 kHz at phone rates. Require a distinct
+        // band above the broadband noise, even for very quiet input.
+        if audibleWindows < 5 {
+            var speechPeak: Float = 0
+            for i in 4...22 { speechPeak = max(speechPeak, energy[i]) }
+            if rms > 0.00035 && speechPeak > power * 0.08 {
+                audibleWindows += 1
+            } else {
+                audibleWindows = max(0, audibleWindows - 1)
+            }
+        }
+        reading.heardInput = audibleWindows == 5
         for i in filters.indices {
             let relative = (energy[i] / peak).squareRoot().squareRoot()
             reading.bands[i] = max(reading.bands[i], drive * relative)

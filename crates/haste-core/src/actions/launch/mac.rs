@@ -9,6 +9,7 @@ use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -104,19 +105,67 @@ fn owns_bundle(pid: u32, bundle: &Path) -> bool {
     })
 }
 
-fn running(app: &App) -> Result<Option<u32>> {
-    let mut found = None;
+#[derive(PartialEq, Eq)]
+struct Image {
+    executable: PathBuf,
+    bundle_id: Option<String>,
+    file: (u64, u64, i64, i64),
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Target {
+    image: Image,
+    instance: Option<(u32, u64)>,
+}
+
+fn instance(pid: u32) -> Result<(u32, u64)> {
+    crate::daemon::inventory::process_start_us(pid)
+        .map(|start| (pid, start))
+        .ok_or_else(|| Error::new("stale: Could not verify the running application."))
+}
+
+impl Target {
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.instance.map(|(pid, _)| pid)
+    }
+
+    pub(super) fn check(&self, app: &App, excluded: &[String]) -> Result<()> {
+        if !crate::daemon::inventory::allowed_app(
+            &app.display,
+            self.image.bundle_id.as_deref(),
+            excluded,
+        ) {
+            return Err(Error::new("This app is excluded or protected."));
+        }
+        crate::safety::check_app(&self.image.executable.to_string_lossy(), excluded)
+            .map_err(Error::new)
+    }
+
+    fn confirm(&self, image: &Image, running: (u32, u64)) -> Result<()> {
+        if self.instance.is_some_and(|expected| expected != running) || self.image != *image {
+            return Err(Error::new(
+                "unverified: The application changed while opening.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// AppKit's list may still contain a previous instance. Use it to reject
+// conflicting bundles, never to choose a process for a window action.
+pub(super) fn live_target(app: &App) -> Result<Target> {
+    let image = main_executable(app)?;
     let mut conflict = false;
     running_bundles(|pid, path| {
-        if path == app.path {
-            if pid == std::process::id() || found.replace(pid).is_some() || !owns_bundle(pid, path)
-            {
-                conflict = true;
-            }
-        } else if path
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .is_some_and(|label| label.eq_ignore_ascii_case(&app.display))
+        if path != app.path
+            && path
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .is_some_and(|label| {
+                    crate::safety::executable(label)
+                        .eq_ignore_ascii_case(crate::safety::executable(&app.display))
+                })
+            && owns_bundle(pid, path)
         {
             conflict = true;
         }
@@ -126,16 +175,27 @@ fn running(app: &App) -> Result<Option<u32>> {
             "ambiguous: I couldn't verify a unique running app.",
         ));
     }
-    Ok(found)
+    let pid = macos::executable_pid(&image.executable)?;
+    if !app.installed && pid.is_none() {
+        return Err(Error::new(
+            "This app is no longer running and has no verified installation.",
+        ));
+    }
+    Ok(Target {
+        image,
+        instance: pid.map(instance).transpose()?,
+    })
 }
 
 pub(super) fn running_pid(_: &str, app: &App) -> Result<u32> {
-    running(app)?.ok_or_else(|| Error::new(format!("{} is not running.", app.display)))
+    live_target(app)?
+        .pid()
+        .ok_or_else(|| Error::new(format!("{} is not running.", app.display)))
 }
 
 // Never pass a label, document, URL or user-supplied path to Launch Services.
 // Require an actual app bundle and a main executable inside that bundle.
-pub(super) fn preflight_show(_: &str, app: &App) -> Result<()> {
+fn main_executable(app: &App) -> Result<Image> {
     use core_foundation::base::TCFType;
     use core_foundation::string::CFString;
 
@@ -148,46 +208,60 @@ pub(super) fn preflight_show(_: &str, app: &App) -> Result<()> {
         return Err(invalid());
     }
     let bundle_path = CFString::new(path.to_str().ok_or_else(invalid)?);
-    let valid = autoreleasepool(|_| unsafe {
+    autoreleasepool(|_| unsafe {
         let bundle: *mut AnyObject = msg_send![class!(NSBundle),
             bundleWithPath: bundle_path.as_concrete_TypeRef() as *const AnyObject];
         if bundle.is_null() {
-            return false;
+            return None;
         }
         let url: *mut AnyObject = msg_send![bundle, executableURL];
         if url.is_null() {
-            return false;
+            return None;
         }
         let file: *const libc::c_char = msg_send![url, fileSystemRepresentation];
         if file.is_null() {
-            return false;
+            return None;
         }
         let exe = Path::new(OsStr::from_bytes(CStr::from_ptr(file).to_bytes()));
-        exe.parent() == Some(path.join("Contents/MacOS").as_path())
-            && exe.is_file()
-            && std::fs::canonicalize(exe).is_ok_and(|actual| actual == exe)
-    });
-    if !valid {
-        return Err(invalid());
-    }
-    if !app.installed && running(app)?.is_none() {
-        return Err(Error::new(
-            "This app is no longer running and has no verified installation.",
-        ));
-    }
-    Ok(())
+        let metadata = exe.metadata().ok()?;
+        if exe.parent() != Some(path.join("Contents/MacOS").as_path())
+            || !metadata.is_file()
+            || std::fs::canonicalize(exe).ok()? != exe
+        {
+            return None;
+        }
+        let identifier: *mut AnyObject = msg_send![bundle, bundleIdentifier];
+        let bundle_id = if identifier.is_null() {
+            None
+        } else {
+            let value: *const libc::c_char = msg_send![identifier, UTF8String];
+            if value.is_null() {
+                return None;
+            }
+            Some(CStr::from_ptr(value).to_str().ok()?.to_owned())
+        };
+        Some(Image {
+            executable: exe.to_owned(),
+            bundle_id,
+            file: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+            ),
+        })
+    })
+    .ok_or_else(invalid)
 }
 
 pub(super) fn show(
-    exe: &str,
     app: &App,
+    target: &Target,
     before_write: &mut dyn FnMut() -> Result<()>,
 ) -> Result<String> {
-    preflight_show(exe, app)?;
-    let original = running(app)?;
     // Reopening an app with only minimized documents can create a new untitled
     // document. Restore the existing window first, without synthetic input.
-    if let Some(pid) = original.filter(|_| macos::accessibility_trusted()) {
+    if let Some(pid) = target.pid().filter(|_| macos::accessibility_trusted()) {
         if let Some(application) = macos::ax_application(pid) {
             let windows = macos::ax_windows(&application);
             let mut minimized = None;
@@ -235,23 +309,22 @@ pub(super) fn show(
     if !status.success() {
         return Err(Error::new(format!("Could not open {}.", app.display)));
     }
+    // A successful reopen and a live main process are enough. The user may
+    // switch away immediately, and some apps don't create a window at all.
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(5) {
-        if let Some(pid) = macos::frontmost_pid() {
-            if original.is_none_or(|expected| expected == pid)
-                && owns_bundle(pid, &app.path)
-                && macos::frontmost_window(pid).is_some()
-                && macos::frontmost_pid() == Some(pid)
-            {
-                return Ok(format!("Showing {}.", app.display));
-            }
+    loop {
+        if let Some(pid) = macos::executable_pid(&target.image.executable)? {
+            target.confirm(&main_executable(app)?, instance(pid)?)?;
+            return Ok(format!("Opened {}.", app.display));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        if start.elapsed() >= Duration::from_secs(5) {
+            return Err(Error::new(format!(
+                "unverified: I couldn't confirm that {} started.",
+                app.display
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    Err(Error::new(format!(
-        "unverified: I couldn't confirm a visible {} window in front.",
-        app.display
-    )))
 }
 
 pub(super) fn quit(
@@ -367,6 +440,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reopen_cannot_be_verified_by_a_replacement_process_or_image() {
+        let image = |inode| Image {
+            executable: "/Applications/Reader.app/Contents/MacOS/Reader".into(),
+            bundle_id: Some("org.example.reader".into()),
+            file: (1, inode, 3, 4),
+        };
+        let mut target = Target {
+            image: image(2),
+            instance: None,
+        };
+        assert!(target.confirm(&image(2), (11, 12)).is_ok());
+        assert!(target.confirm(&image(5), (11, 12)).is_err());
+        let mut other = image(2);
+        other.executable.set_file_name("Helper");
+        assert!(target.confirm(&other, (11, 12)).is_err());
+        target.instance = Some((11, 12));
+        assert!(target.confirm(&image(2), (11, 13)).is_err());
+        assert!(target.confirm(&image(2), (21, 12)).is_err());
+        assert!(target.confirm(&image(2), (11, 12)).is_ok());
+
+        let app = App {
+            path: "/Applications/Reader.app".into(),
+            display: "Reader".into(),
+            installed: true,
+        };
+        assert!(target.check(&app, &["org.example.reader".into()]).is_err());
+        assert!(target.check(&app, &["Reader.app".into()]).is_err());
+    }
+
+    #[test]
     fn discovery_finds_nested_apps_but_not_helpers_or_linked_directories() {
         let root = std::env::temp_dir().join(format!("haste-apps-{}", getrandom::u64().unwrap()));
         let bundle = root.join("Vendor/Example App.app");
@@ -427,6 +530,72 @@ mod tests {
         index.add_bundle(path.clone(), true);
         index.add_bundle(path, false);
         assert!(index.target("notes.exe").unwrap().installed);
+    }
+
+    #[test]
+    fn launch_confirmation_tracks_a_windowless_process_and_its_exit() {
+        use std::process::{Command, Stdio};
+
+        // NSBundle rewrites /private/var temporary paths to the /var symlink.
+        // Use the test output directory to exercise a canonical bundle path.
+        let dir = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("haste-launch-{}", getrandom::u64().unwrap()));
+        let bundle = dir.join("Reader.app");
+        std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        std::fs::write(
+            bundle.join("Contents/Info.plist"),
+            r#"<plist version="1.0"><dict>
+                <key>CFBundleExecutable</key><string>Reader</string>
+                <key>CFBundlePackageType</key><string>APPL</string>
+            </dict></plist>"#,
+        )
+        .unwrap();
+        let app = App {
+            path: bundle.canonicalize().unwrap(),
+            display: "Reader".into(),
+            installed: true,
+        };
+        let executable = app.path.join("Contents/MacOS/Reader");
+        let source = dir.join("reader.c");
+        std::fs::write(
+            &source,
+            "#include <stdio.h>\nint main(void) { return getchar() != EOF; }\n",
+        )
+        .unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .arg(source)
+            .arg("-o")
+            .arg(&executable)
+            .status()
+            .unwrap()
+            .success());
+        let start = || {
+            Command::new(&executable)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        assert!(running_pid("reader.exe", &app).is_err());
+        let mut first = start();
+        assert_eq!(running_pid("reader.exe", &app).unwrap(), first.id());
+        let mut second = start();
+        assert!(running_pid("reader.exe", &app).is_err());
+        assert!(first.wait().unwrap().success());
+        assert_eq!(running_pid("reader.exe", &app).unwrap(), second.id());
+        assert!(second.wait().unwrap().success());
+        assert!(running_pid("reader.exe", &app).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Spotify running on a Mac desktop"]
+    fn spotify_launch_confirmation_does_not_require_focus_or_a_window() {
+        let exe = super::super::resolve_target("Spotify").unwrap();
+        let app = catalog(|index| index.target(&exe).cloned()).unwrap();
+        let pid = running_pid(&exe, &app).unwrap();
+        assert!(owns_bundle(pid, &app.path));
+        assert_eq!(macos::process_name_for_pid(pid).as_deref(), Some("spotify"));
     }
 
     #[test]

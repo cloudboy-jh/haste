@@ -72,6 +72,12 @@ enum Cmd {
         #[command(subcommand)]
         action: AuthCmd,
     },
+    /// Manage personal sandbox notifications. Restart Haste after changing the key.
+    #[cfg(target_os = "macos")]
+    Push {
+        #[command(subcommand)]
+        action: PushCmd,
+    },
     /// Manage Haste Voice (on-device NVIDIA Parakeet)
     Model {
         #[command(subcommand)]
@@ -86,6 +92,23 @@ enum Cmd {
         #[arg(long)]
         failed: bool,
     },
+    /// Show permitted running applications, processes, windows, terminals and agents
+    #[cfg(target_os = "macos")]
+    Machine {
+        /// Refresh on change until interrupted
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Read the same Activity and idle sessions as the desktop, without directing work.
+    #[cfg(target_os = "macos")]
+    Work {
+        /// Stream changes until interrupted.
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Show local desktop and iPhone command receipts, newest first
+    #[cfg(target_os = "macos")]
+    Activity,
     /// Print the active foreground window (title, process, pid)
     Context,
     /// Check voice model, microphones, Cua Driver MCP, Compi daemon, hotkeys, and auth
@@ -105,6 +128,27 @@ enum AuthCmd {
     Status,
     /// Sign out and revoke tokens from the OS keychain
     Signout,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Subcommand)]
+enum PushCmd {
+    /// Save a sandbox APNs signing key in Mac Keychain. Restart Haste to use it.
+    Configure {
+        /// Path to Apple's .p8 file, not its contents
+        #[arg(long)]
+        key: PathBuf,
+        /// Apple Developer key ID
+        #[arg(long)]
+        key_id: String,
+        /// Apple Developer team ID
+        #[arg(long)]
+        team_id: String,
+    },
+    /// Check the local Keychain configuration without contacting Apple
+    Status,
+    /// Remove the key from Keychain. Restart Haste to stop using the cached key.
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -163,6 +207,8 @@ fn main() {
             haste_ui::run_desktop_app(settings.then_some(haste_ui::settings::Tab::General))
         }
         Cmd::Snap { out } => cmd_snap(cli.json, out),
+        #[cfg(target_os = "macos")]
+        Cmd::Activity => cmd_activity(cli.json),
         Cmd::Context => cmd_context(cli.json),
         Cmd::Replay { text, failed } => cmd_replay(cli.json, text, failed),
         other => {
@@ -178,8 +224,16 @@ fn main() {
                         model,
                     } => cmd_run(cli.json, hotkey, kill_hotkey, model).await,
                     Cmd::Auth { action } => cmd_auth(cli.json, action).await,
+                    #[cfg(target_os = "macos")]
+                    Cmd::Push { action } => cmd_push(cli.json, action).await,
                     Cmd::Model { action } => cmd_model(cli.json, action).await,
                     Cmd::Doctor => doctor::run(cli.json).await,
+                    #[cfg(target_os = "macos")]
+                    Cmd::Machine { watch } => cmd_machine(cli.json, watch).await,
+                    #[cfg(target_os = "macos")]
+                    Cmd::Work { watch } => cmd_work(cli.json, watch).await,
+                    #[cfg(target_os = "macos")]
+                    Cmd::Activity => unreachable!(),
                     Cmd::ExtensionInstall { .. }
                     | Cmd::App { .. }
                     | Cmd::Snap { .. }
@@ -197,6 +251,98 @@ fn main() {
         }
         std::process::exit(1);
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn cmd_machine(json: bool, watch: bool) -> Result<()> {
+    let mut snapshots = haste_core::daemon::subscribe();
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            update = snapshots.changed() => update.map_err(|_| Error::new("Machine observation stopped."))?,
+        }
+        let snapshot = snapshots.borrow_and_update();
+        let machine = snapshot.as_ref().unwrap().as_ref().map_err(Error::new)?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(machine).map_err(|e| Error::new(e.to_string()))?
+            );
+        } else {
+            let inventory = &machine.inventory;
+            println!("{} apps · {} processes · {} windows · {} terminals · {} agent processes · {} Haste tasks",
+                inventory.apps.len(), inventory.processes.len(), inventory.windows.len(),
+                inventory.terminals.len(), inventory.agents.len(), machine.tasks.len());
+            for app in &inventory.apps {
+                println!("{}  {}", app.process.pid, app.name);
+            }
+        }
+        if !watch {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn cmd_work(json: bool, watch: bool) -> Result<()> {
+    let mut updates = haste_core::daemon::feed::subscribe();
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            result = updates.changed() => result.map_err(|_| Error::new("Activity stopped."))?,
+        }
+        let snapshot = updates.borrow_and_update();
+        let feed = snapshot.as_ref().unwrap().as_ref().map_err(Error::new)?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(feed).map_err(|e| Error::new(e.to_string()))?
+            );
+        } else {
+            println!("{} items · {}", feed.items.len(), feed.sources.join(" · "));
+            for item in &feed.items {
+                println!(
+                    "{} · {} · {} · {}",
+                    item.state, item.harness, item.title, item.detail
+                );
+            }
+            for source in &feed.unavailable {
+                println!("{source} unavailable");
+            }
+        }
+        if !watch {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cmd_activity(json: bool) -> Result<()> {
+    let activity = haste_core::daemon::activity()?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&activity).map_err(|e| Error::new(e.to_string()))?
+        );
+    } else {
+        println!(
+            "{} · {} · {} requests",
+            activity.machine,
+            if activity.online { "online" } else { "offline" },
+            activity.records.len()
+        );
+        for row in activity.records {
+            println!(
+                "{}  {}  {} {}  {}",
+                row.requested_ms,
+                row.source,
+                row.kind,
+                row.target.as_deref().unwrap_or(""),
+                row.state
+            );
+        }
+    }
+    Ok(())
 }
 
 fn replay_result(text: &str) -> serde_json::Value {
@@ -383,6 +529,46 @@ async fn cmd_auth(json_out: bool, action: AuthCmd) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+async fn cmd_push(json_out: bool, action: PushCmd) -> Result<()> {
+    use haste_core::remote::push;
+
+    let (configured, restart) = match action {
+        PushCmd::Configure {
+            key,
+            key_id,
+            team_id,
+        } => {
+            push::configure(&key, &key_id, &team_id)
+                .await
+                .map_err(Error::new)?;
+            (true, true)
+        }
+        PushCmd::Status => (push::configured().await.map_err(Error::new)?, false),
+        PushCmd::Clear => {
+            push::clear().await.map_err(Error::new)?;
+            (false, true)
+        }
+    };
+    if json_out {
+        println!(
+            "{}",
+            json!({"environment":"sandbox","configured":configured,"restart_required":restart})
+        );
+    } else {
+        let status = if configured {
+            "configured in Mac Keychain"
+        } else {
+            "not configured"
+        };
+        println!("Sandbox APNs: {status}");
+        if restart {
+            println!("Restart Haste to apply this change.");
+        }
+    }
+    Ok(())
+}
+
 async fn cmd_model(json_out: bool, action: ModelCmd) -> Result<()> {
     match action {
         ModelCmd::Licenses => {
@@ -531,6 +717,8 @@ async fn cmd_run(
         history,
         dictations: Arc::new(HistoryStore::dictations()),
     };
+    #[cfg(target_os = "macos")]
+    haste_core::daemon::start(deps.settings.clone())?;
     let result = session::run(deps, rx, None).await;
     drop(hotkeys);
     result
