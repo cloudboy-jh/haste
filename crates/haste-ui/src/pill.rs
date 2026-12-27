@@ -1,25 +1,24 @@
 //! Non-activating status pill. Rune owns the content, layout spring and input
 //! regions. The shader follows the rectangle Rune actually drew this frame.
 
+#[cfg(target_os = "macos")]
+pub(crate) mod companion;
 mod conversation;
 mod glyph;
-mod motion;
+pub(crate) mod motion;
 mod tasks;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use tasks::watch_dismissal;
 
 use crate::hare::{Playback, Pose, LEAP};
 use crate::holo_painter::{HoloMode, HoloPainter, HoloUniforms};
-use crate::palette::{
-    CAPTION, CORAL, CORAL_SOFT, GOLD, OBSIDIAN_BG, OBSIDIAN_BORDER, OBSIDIAN_CARD, PEARL_TEXT,
-    SLATE_MUTED, VIOLET, VIOLET_BORDER, VIOLET_SOFT,
-};
+use crate::palette::{self, PillColors, CAPTION};
 use glyph::{glyph, icon_button, Glyph};
 use haste_core::auth::open_browser;
 use haste_core::clipboard;
 use haste_core::overlay::{PillState, TaskView};
 use haste_core::session::SessionCommand;
-use haste_core::storage::{ListeningStyle, PillConfig};
+use haste_core::storage::{ListeningStyle, PillConfig, Theme};
 use haste_core::voice::{VoiceLevel, VOICE_BANDS};
 use rune::compose::{Compositor, Frame};
 use rune::tok::{Family, TextStyle};
@@ -48,7 +47,6 @@ const SUBHEAD: TextStyle = geist(16.0, 550.0).tracking(-0.25).lh(21.0);
 const BODY: TextStyle = geist(14.0, 400.0).lh(21.0);
 const LABEL: TextStyle = geist(14.0, 500.0).tracking(-0.12).lh(19.0);
 const SECONDARY: TextStyle = geist(12.0, 400.0).lh(16.0);
-const TITLE_INK: Color = crate::palette::rgba8(247, 246, 253, 255);
 
 pub const PILL_SURFACE: (f32, f32) = (520.0, 124.0);
 pub const HOLO_EFFECT_MARK: u32 = 0x484F_4C4F;
@@ -385,10 +383,16 @@ pub struct PillOverlayState {
     playback: Playback,
     pub callbacks: PillCallbacks,
     pub handle: Option<OverlayHandle<PillOverlayState>>,
+    pub(crate) theme: Theme,
+    pearl: std::cell::Cell<bool>,
     holographic: bool,
     pub(crate) listening: ListeningStyle,
     pub(crate) reduce_motion: bool,
     system_reduce_motion: bool,
+    #[cfg(target_os = "macos")]
+    companion: Option<rune::AppHandle<crate::settings::SettingsState>>,
+    #[cfg(target_os = "macos")]
+    revision: u64,
     shown: bool,
     hide_armed: bool,
     motion: motion::Motion,
@@ -431,10 +435,16 @@ impl PillOverlayState {
             playback: Playback::default(),
             callbacks,
             handle: None,
+            theme: Theme::System,
+            pearl: std::cell::Cell::new(false),
             holographic: true,
             listening: ListeningStyle::default(),
             reduce_motion: false,
             system_reduce_motion: false,
+            #[cfg(target_os = "macos")]
+            companion: None,
+            #[cfg(target_os = "macos")]
+            revision: 0,
             shown: false,
             hide_armed: false,
             motion: motion::Motion::new(),
@@ -517,6 +527,8 @@ impl PillOverlayState {
         }
         self.pose = Pose::for_state(self.display_state());
         self.reset_deadline();
+        #[cfg(target_os = "macos")]
+        self.publish();
         if self.drawer_mounted() {
             self.place();
         }
@@ -613,6 +625,14 @@ impl PillOverlayState {
         }
     }
 
+    fn colors(&self) -> &'static PillColors {
+        if self.pearl.get() {
+            &palette::PEARL
+        } else {
+            &palette::OBSIDIAN
+        }
+    }
+
     fn painted(&self) -> bool {
         self.is_visible() || self.motion.pill.value.get() > 0.0
     }
@@ -693,6 +713,10 @@ impl PillOverlayState {
     }
 
     pub fn is_visible(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.companion.is_some() {
+            return false;
+        }
         self.pinned
             || self.permission.is_some()
             || self.dragging.is_some()
@@ -947,8 +971,7 @@ impl PillOverlayState {
             .map_or(-1.0, |_| 1.0 - transfer.activation);
         let finish = if self.uses_matrix() || self.retracting() || (0.0..1.0).contains(&idle) {
             matrix = if idle >= 0.0 {
-                let reveal = motion::smooth(0.100, 0.220, transfer.activation * 0.280);
-                [14.0, 0.0, 108.0 / VOICE_BANDS as f32, reveal]
+                [14.0, 0.0, 108.0 / VOICE_BANDS as f32, transfer.reveal()]
             } else {
                 let [left, top, width, height] = self.matrix_rect.get();
                 [
@@ -990,7 +1013,7 @@ impl PillOverlayState {
                 left - x + (width - w) * 0.5,
                 top - y + (height - h) * 0.5,
                 width,
-                height,
+                f32::from(self.pearl.get()),
             ],
             panel,
             join,
@@ -1009,7 +1032,7 @@ impl PillOverlayState {
             weights: self.material.weights,
             mercury: [
                 idle,
-                transfer.hover.value.get(),
+                transfer.highlight(),
                 if reduced { 0.0 } else { self.pointer_x },
                 self.direction(),
             ],
@@ -1290,8 +1313,7 @@ impl PillOverlayState {
         if self.step_motion(clock) {
             tx.wake_after(Duration::ZERO);
         }
-        // This host is deliberately non-activating. Only the overlay's own
-        // visibility matters, never the focus or visibility of the Home window.
+        // The floating host is non-activating: it never needs keyboard focus.
         self.playback.poll(
             self.hare_pose(),
             clock,
@@ -1320,6 +1342,7 @@ pub fn configure(
     handle: &OverlayHandle<PillOverlayState>,
     previous: Option<&PillConfig>,
     config: &PillConfig,
+    theme: Theme,
 ) {
     let saved = Anchor::saved(config);
     let reset = previous.is_some_and(|p| Anchor::saved(p).is_some() && saved.is_none());
@@ -1328,6 +1351,7 @@ pub fn configure(
         (config.pinned, config.holographic, config.reduce_motion);
     let listening = config.listening;
     handle.update(move |s, _| {
+        s.theme = theme;
         s.holographic = holographic;
         s.listening = listening;
         s.reduce_motion = reduce_motion;
@@ -1365,21 +1389,18 @@ fn action(
         .radius(13.0)
         .fill(bg)
         .border(1.0, line)
-        .hover(PEARL_TEXT.alpha(0.09))
-        .press(OBSIDIAN_BG.alpha(0.22))
+        .hover(fg.alpha(0.09))
+        .press(fg.alpha(0.15))
         .cursor(Cursor::Pointer)
         .on_press(handler)
         .child(text(label).font(LABEL).color(fg))
 }
 
-const NEUTRAL: (Color, Color, Color) = (OBSIDIAN_CARD, PEARL_TEXT, OBSIDIAN_BORDER);
-const ACCENT: (Color, Color, Color) = (VIOLET_SOFT, VIOLET, VIOLET_BORDER);
-
-fn pin(pinned: bool) -> El {
+fn pin(pinned: bool, c: &PillColors) -> El {
     action(
         "pill-pin",
         if pinned { "Auto-hide" } else { "Always show" },
-        if pinned { ACCENT } else { NEUTRAL },
+        if pinned { c.accent } else { c.neutral },
         |s, _| {
             s.set_pinned(!s.pinned);
             (s.callbacks.on_pin_changed)(s.pinned);
@@ -1414,8 +1435,8 @@ fn quick_result(artifacts: &haste_core::storage::DevArtifacts) -> bool {
         && artifacts.repro_steps.is_empty()
 }
 
-fn details() -> El {
-    action("pill-details", "Details", NEUTRAL, |s, _| {
+fn details(c: &PillColors) -> El {
+    action("pill-details", "Details", c.neutral, |s, _| {
         s.expand(!s.expanded)
     })
 }
@@ -1423,20 +1444,22 @@ fn details() -> El {
 fn alert(s: &PillOverlayState, label: &str) -> El {
     line()
         .child(s.hare(22.0))
-        .child(status(label.lines().next().unwrap_or(label), PEARL_TEXT))
-        .child(details())
+        .child(status(
+            label.lines().next().unwrap_or(label),
+            s.colors().text,
+        ))
+        .child(details(s.colors()))
 }
 
 fn permission_repair(s: &PillOverlayState, permission: Permission) -> El {
+    let c = s.colors();
     let message = match permission {
         Permission::Accessibility => "Shortcuts off",
         Permission::Microphone => "Microphone access needed",
     };
-    let mut row = line()
-        .child(s.hare(22.0))
-        .child(status(message, PEARL_TEXT));
+    let mut row = line().child(s.hare(22.0)).child(status(message, c.text));
     if permission == Permission::Accessibility {
-        row = row.child(action("pill-command", "Command", NEUTRAL, |s, _| {
+        row = row.child(action("pill-command", "Command", c.neutral, |s, _| {
             if s.repair() == Some(Permission::Accessibility) {
                 (s.callbacks.on_command)(SessionCommand::StartListening { command: true });
             }
@@ -1445,7 +1468,7 @@ fn permission_repair(s: &PillOverlayState, permission: Permission) -> El {
     row.child(action(
         "pill-permission",
         "Open Settings",
-        ACCENT,
+        c.accent,
         move |s, _| {
             // A new task or a grant can arrive between pointer down and up.
             if !s.callbacks.preview && s.repair() == Some(permission) {
@@ -1458,6 +1481,7 @@ fn permission_repair(s: &PillOverlayState, permission: Permission) -> El {
 }
 
 fn listening(s: &PillOverlayState, locked: bool) -> El {
+    let c = s.colors();
     let matrix = s.uses_matrix() || s.retracting();
     let speaking = matches!(s.display_state(), PillState::Listening { .. });
     let words = s.live_words();
@@ -1487,7 +1511,7 @@ fn listening(s: &PillOverlayState, locked: bool) -> El {
         );
     }
     if let Some(spoken) = words {
-        content = content.child(live_words(spoken));
+        content = content.child(live_words(spoken, c.text));
     } else if !matrix {
         content = content.child(status(
             if s.command_mode() {
@@ -1495,11 +1519,11 @@ fn listening(s: &PillOverlayState, locked: bool) -> El {
             } else {
                 "Listening…"
             },
-            PEARL_TEXT,
+            c.text,
         ));
     }
     if locked {
-        content = content.child(dot(VIOLET).key("lock-dot").pin(
+        content = content.child(dot(c.violet).key("lock-dot").pin(
             Some(29.0),
             Some(26.0),
             None,
@@ -1509,7 +1533,7 @@ fn listening(s: &PillOverlayState, locked: bool) -> El {
     content
 }
 
-fn live_words(spoken: &str) -> El {
+fn live_words(spoken: &str, ink: Color) -> El {
     // Right-align overflow so corrections never push the newest word offscreen.
     // The matching inset keeps short phrases out of the fade.
     const FADE: f32 = 28.0;
@@ -1519,14 +1543,14 @@ fn live_words(spoken: &str) -> El {
         .center_y()
         .justify_end()
         .clip_fade_x_edges(FADE, 0.0)
-        .child(text(spoken).nowrap().pl(FADE).font(BODY).color(PEARL_TEXT))
+        .child(text(spoken).nowrap().pl(FADE).font(BODY).color(ink))
 }
 
 fn working(s: &PillOverlayState, label: &str) -> El {
     let content = line()
         .pl(10.0)
         .child(s.hare(24.0))
-        .child(status(label, PEARL_TEXT))
+        .child(status(label, s.colors().text))
         .child(spacer().key("space"));
     with_stop(s, content)
 }
@@ -1537,11 +1561,11 @@ fn with_stop(s: &PillOverlayState, content: El) -> El {
         content.child(action(
             &format!("pill-stop-{id}"),
             "Stop",
-            tasks::STOP,
+            s.colors().stop,
             move |s, _| (s.callbacks.on_command)(SessionCommand::StopTask(id)),
         ))
     } else if s.callbacks.preview {
-        content.child(action("pill-stop", "Stop", tasks::STOP, |s, _| {
+        content.child(action("pill-stop", "Stop", s.colors().stop, |s, _| {
             (s.callbacks.on_command)(SessionCommand::Cancel)
         }))
     } else {
@@ -1550,6 +1574,7 @@ fn with_stop(s: &PillOverlayState, content: El) -> El {
 }
 
 fn usage_limit(s: &PillOverlayState, reason: &str) -> El {
+    let c = s.colors();
     col()
         .px(17.0)
         .gap(6.0)
@@ -1561,7 +1586,7 @@ fn usage_limit(s: &PillOverlayState, reason: &str) -> El {
                 .center_y()
                 .gap(8.0)
                 .child(s.hare(20.0))
-                .child(status(reason, PEARL_TEXT)),
+                .child(status(reason, c.text)),
         )
         .child(
             row()
@@ -1569,13 +1594,13 @@ fn usage_limit(s: &PillOverlayState, reason: &str) -> El {
                 .key("limit-actions")
                 .center_y()
                 .gap(8.0)
-                .child(text("ChatGPT plan").font(CAPTION).color(SLATE_MUTED))
+                .child(text("ChatGPT plan").font(CAPTION).color(c.muted))
                 .child(spacer())
-                .child(details())
+                .child(details(c))
                 .child(action(
                     "pill-manage-usage",
                     "Manage usage",
-                    ACCENT,
+                    c.accent,
                     |s, _| {
                         if let PillState::Limit {
                             manage_usage_url: Some(url),
@@ -1590,6 +1615,13 @@ fn usage_limit(s: &PillOverlayState, reason: &str) -> El {
 }
 
 pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
+    // Resolve System on the same frame as the labels and the GPU shell.
+    s.pearl.set(
+        !crate::settings::controls::Paint::new(cx.env(), s.theme)
+            .k
+            .dark,
+    );
+    let c = s.colors();
     if s.reduce_motion {
         cx.reduced_motion(true);
     }
@@ -1602,13 +1634,15 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
         _ if s.compact_anchor() => {
             let mut anchor = line().gap(4.0).child(s.hare(18.0));
             if s.problem().is_some() {
-                anchor = anchor.child(glyph(Glyph::Alert, CORAL)).child(icon_button(
-                    "pill-details",
-                    "Collapse",
-                    Glyph::Collapse,
-                    PEARL_TEXT,
-                    |s, _| s.expand(false),
-                ));
+                anchor = anchor
+                    .child(glyph(Glyph::Alert, c.coral))
+                    .child(icon_button(
+                        "pill-details",
+                        "Collapse",
+                        Glyph::Collapse,
+                        c.text,
+                        |s, _| s.expand(false),
+                    ));
             }
             anchor
         }
@@ -1617,7 +1651,7 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
                 .iter()
                 .find(|t| t.selected)
                 .map_or("Tasks", |t| t.activity.as_str());
-            line().child(s.hare(22.0)).child(status(label, PEARL_TEXT))
+            line().child(s.hare(22.0)).child(status(label, c.text))
         }
         PillState::Idle => match s.permission {
             Some(permission) => permission_repair(s, permission),
@@ -1641,7 +1675,7 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
                     .h_full(),
             );
             if *locked {
-                voice = voice.child(dot(VIOLET).key("lock-dot").pin(
+                voice = voice.child(dot(c.violet).key("lock-dot").pin(
                     Some(29.0),
                     Some(26.0),
                     None,
@@ -1663,24 +1697,22 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
         PillState::ToolRunning { activity, .. } => working(s, activity),
         PillState::NeedsApproval { action } => line()
             .child(s.hare(22.0))
-            .child(text("Review").font(LABEL).color(GOLD))
-            .child(status(action, PEARL_TEXT)),
+            .child(text("Review").font(LABEL).color(c.gold))
+            .child(status(action, c.text)),
         PillState::Done { summary, artifacts } if quick_result(artifacts) => line()
             .px(16.0)
             .child(s.hare(22.0))
-            .child(status(summary, PEARL_TEXT)),
+            .child(status(summary, c.text)),
         PillState::Done { summary, artifacts } => {
-            let mut result = line()
-                .child(s.hare(22.0))
-                .child(status(summary, PEARL_TEXT));
+            let mut result = line().child(s.hare(22.0)).child(status(summary, c.text));
             if !artifacts.is_empty() {
-                result = result.child(action("pill-copy", "Copy", ACCENT, |s, _| {
+                result = result.child(action("pill-copy", "Copy", c.accent, |s, _| {
                     if let PillState::Done { summary, artifacts } = &s.state {
                         let _ = clipboard::copy_text(&artifacts.to_markdown("Haste run", summary));
                     }
                 }));
             }
-            result.child(pin(s.pinned))
+            result.child(pin(s.pinned, c))
         }
         PillState::Limit {
             reason,
@@ -1690,7 +1722,7 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
         PillState::Cancelled => line()
             .px(17.0)
             .child(s.hare(20.0))
-            .child(status("Cancelled", SLATE_MUTED)),
+            .child(status("Cancelled", c.muted)),
         PillState::Stuck { note } => alert(s, &format!("Stuck: {note}")),
         PillState::Error { message } => alert(s, message),
     };
@@ -1911,7 +1943,7 @@ impl Compositor<crate::settings::SettingsState> for HoloPillCompositor {
     }
 
     fn render(&mut self, f: &mut Frame<'_, crate::settings::SettingsState>) {
-        if f.rt.state.tab != crate::settings::Tab::Home || !f.rt.state.settings.first_run_complete {
+        if !crate::settings::home::mounted(&f.rt.state) {
             self.animating = false;
             f.draw_ui();
             return;
@@ -1921,7 +1953,7 @@ impl Compositor<crate::settings::SettingsState> for HoloPillCompositor {
             f.rt.state.mercury.system_reduce_motion = system;
             f.request_redraw();
         }
-        let reduced = f.rt.reduced_motion() || system;
+        let reduced = f.rt.reduced_motion() || system || f.rt.state.settings.pill.reduce_motion;
         let mercury = &f.rt.state.mercury;
         let mut uniforms = mercury.uniforms(f.size, f.rt.window_scale(), reduced);
         uniforms.hare = if reduced {
@@ -1929,9 +1961,10 @@ impl Compositor<crate::settings::SettingsState> for HoloPillCompositor {
         } else {
             mercury.playback.frame()
         };
-        self.animating = !reduced && mercury.playback.animating();
+        self.animating = !reduced && mercury.visible() && mercury.playback.animating();
+        let listening = mercury.visible() && mercury.recording.is_some();
         let clear = f.rt.clear_color();
-        self.draw(f, uniforms, clear, false);
+        self.draw(f, uniforms, clear, listening);
     }
 }
 
@@ -1999,6 +2032,39 @@ pub fn install<S: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floating_pill_switches_theme_during_dictation_without_losing_the_transcript() {
+        for system_dark in [true, false] {
+            let mut s = PillOverlayState::new(true, PillCallbacks::default());
+            s.listening = ListeningStyle::Both;
+            s.set_pill_state(PillState::Listening {
+                locked: false,
+                command: false,
+                partial: "Keep typing".into(),
+            });
+            s.settle_geometry();
+            let mut rt = rune::Runtime::with_text(
+                s,
+                pill_view,
+                PILL_SURFACE,
+                rune::Env::new(system_dark, 1.0),
+                rune::text::TextSystem::new(FONTS, rune_theme_opencode::FAMILIES),
+            );
+            for (theme, light) in [
+                (Theme::Light, true),
+                (Theme::Dark, false),
+                (Theme::System, !system_dark),
+            ] {
+                rt.update(move |s, _| s.theme = theme);
+                rt.frame(0.0);
+                let shell = rt.state.uniforms(PILL_SURFACE, 1.0);
+                assert_eq!(shell.slot[3], f32::from(light));
+                assert_eq!(rt.state.colors().text.r < 0.2, light);
+                assert_eq!(rt.state.live_words(), Some("Keep typing"));
+            }
+        }
+    }
 
     #[test]
     fn terminal_text_and_rim_survive_the_hold_and_exit_until_the_last_frame() {

@@ -1,4 +1,4 @@
-//! Rune owns the platform icon. The popover reads the same state as Home;
+//! Rune owns the platform icon. The popover reads the same state as the companion;
 //! all mutations go through the desktop's normal settings and session paths.
 pub(crate) mod panel;
 #[cfg(windows)]
@@ -241,6 +241,10 @@ fn position((w, h): (f32, f32), (x, y): (f32, f32)) -> (f32, f32) {
 pub(crate) fn desktop_key(s: &mut SettingsState, event: &KeyEvent, _: &mut Tx) -> bool {
     if s.recording_shortcut() || event.mods.shift || event.mods.alt {
         return false;
+    }
+    #[cfg(target_os = "macos")]
+    if event.key == rune::Key::Escape && crate::settings::home::dismiss(s) {
+        return true;
     }
     if event.is_command(',') {
         s.navigate(Tab::General);

@@ -194,6 +194,9 @@ async fn observation_uses_only_metadata_and_binds_pane_reports_to_process_lifeti
     let done = item(&list, &settings);
     assert_eq!(done.title, "Restore panes");
     assert_eq!(done.state, "finished");
+    let evidence = done.evidence.as_ref().unwrap();
+    assert_eq!(evidence.steps, ["Finished"]);
+    assert!(evidence.passed.is_none() && evidence.failed.is_none() && evidence.artifact.is_none());
     list.reports.chats.clear();
     assert_eq!(
         list.target(ENDPOINT, &settings, &done.id, &done.revision)
@@ -204,6 +207,25 @@ async fn observation_uses_only_metadata_and_binds_pane_reports_to_process_lifeti
     panes::append(&list, ENDPOINT, &settings, &mut terminals);
     assert_eq!(terminals[0].state, "idle");
     assert!(terminals[0].action.is_none());
+    assert!(terminals[0].evidence.is_none());
+    list.reports.panes.insert(
+        "terminal".into(),
+        (
+            "life".into(),
+            vec![serde_json::from_value(json!({
+                "id":"run", "app":"claude", "state":"working",
+                "message":"42 passed /private/log https://github.com/example/repo/pull/42"
+            }))
+            .unwrap()],
+        ),
+    );
+    terminals.clear();
+    panes::append(&list, ENDPOINT, &settings, &mut terminals);
+    let terminal = &terminals[0];
+    assert_eq!(terminal.workers[0].harness.as_deref(), Some("Claude Code"));
+    assert_eq!(terminal.evidence.as_ref().unwrap().steps, ["Working"]);
+    let view = serde_json::to_string(terminal).unwrap();
+    assert!(!view.contains("private") && !view.contains("github.com") && !view.contains("42 passed"));
 }
 
 #[tokio::test]

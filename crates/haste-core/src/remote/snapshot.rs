@@ -4,6 +4,8 @@
 
 mod icons;
 
+pub(crate) use icons::{app_icon, bundle_icon};
+
 use super::TaskInfo;
 #[cfg(test)]
 use crate::daemon::inventory::read_settings;

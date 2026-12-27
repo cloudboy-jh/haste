@@ -220,6 +220,9 @@ pub struct Settings {
     pub statistics: bool,
     pub learning: bool,
     pub retention_days: u32,
+    /// Bounded, opaque receipt keys. Never store session names or text here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_activity: Vec<[u8; 32]>,
     pub local_model: String,
     pub browser: String,
     pub browser_access: bool,
@@ -228,6 +231,10 @@ pub struct Settings {
     pub output_price: f64,
     pub sound: crate::sound::SoundSettings,
     pub project_roots: Vec<String>,
+    /// SSH config aliases only. Credentials and host keys stay with OpenSSH.
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub machine_hosts: std::collections::BTreeMap<String, bool>,
     pub repo_aliases: std::collections::BTreeMap<String, String>,
 }
 
@@ -269,6 +276,7 @@ impl Default for Settings {
             statistics: true,
             learning: true,
             retention_days: 30,
+            dismissed_activity: Vec::new(),
             local_model: String::new(),
             browser: "brave".into(),
             browser_access: false,
@@ -277,6 +285,8 @@ impl Default for Settings {
             output_price: 0.0,
             sound: Default::default(),
             project_roots: Vec::new(),
+            #[cfg(target_os = "macos")]
+            machine_hosts: Default::default(),
             repo_aliases: Default::default(),
         }
     }

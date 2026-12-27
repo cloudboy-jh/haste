@@ -14,8 +14,8 @@ mod shell;
 mod win;
 #[cfg(target_os = "macos")]
 pub(crate) use mac::{
-    arrange, arrange_checked, command_press, control_window, display_for, interactive, move_checked,
-    move_window, pointer_display, voice_press, windows_for_pid,
+    arrange, arrange_checked, command_press, control_window, display_for, interactive,
+    move_checked, move_window, named_displays, pointer_display, voice_press, windows_for_pid,
 };
 #[cfg(windows)]
 pub(crate) use shell::{command_press, interactive, voice_press};
@@ -35,7 +35,9 @@ pub(crate) fn control_window(
     _: WindowCommand,
     _: &mut dyn FnMut() -> Result<()>,
 ) -> Result<String> {
-    Err(Error::new("unsupported: window control requires macOS or Windows."))
+    Err(Error::new(
+        "unsupported: window control requires macOS or Windows.",
+    ))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -45,7 +47,9 @@ pub(crate) fn arrange(
     _: crate::brain::Layout,
     _: Option<Display>,
 ) -> Result<String> {
-    Err(Error::new("unsupported: window layouts require macOS or Windows."))
+    Err(Error::new(
+        "unsupported: window layouts require macOS or Windows.",
+    ))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -141,15 +145,16 @@ pub(crate) fn resolve_destination(
     current: Option<usize>,
     source: Option<usize>,
 ) -> Result<Display> {
-    let missing = || {
-        Error::new("unavailable: No display matches. Choose a connected display by number.")
-    };
+    let missing =
+        || Error::new("unavailable: No display matches. Choose a connected display by number.");
     let ambiguous = || {
         Error::new("ambiguous: More than one display matches. Which display number should I use?")
     };
     let reference = |index: Option<usize>| {
         index.and_then(|i| displays.get(i)).ok_or_else(|| {
-            Error::new("unavailable: I couldn't verify the reference display. Choose a display by number.")
+            Error::new(
+                "unavailable: I couldn't verify the reference display. Choose a display by number.",
+            )
         })
     };
     let text = selector.trim().to_ascii_lowercase();
@@ -279,7 +284,12 @@ mod tests {
     #[test]
     fn other_uses_the_source_window_not_the_pointer_and_never_guesses() {
         let pair = [LEFT, MAIN];
-        for selector in ["other", "the other monitor", "other screen", "display other"] {
+        for selector in [
+            "other",
+            "the other monitor",
+            "other screen",
+            "display other",
+        ] {
             assert_eq!(
                 resolve_destination(&pair, selector, Some(1), Some(0)).unwrap(),
                 MAIN

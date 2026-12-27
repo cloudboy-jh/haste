@@ -63,23 +63,38 @@ impl Reveal {
 
 /// A single reversible clock for the chrome, shell, hare and matrix. Only a
 /// direct handoff between the two shapes should play the transfer.
-pub(super) struct Mercury {
+pub(crate) struct Mercury {
     pub width: Live<f32>,
-    pub hover: Reveal,
+    pub(super) hover: Reveal,
+    widths: (f32, f32),
     pub activation: f32,
     target: Option<bool>,
     last: f64,
 }
 
 impl Mercury {
-    fn new() -> Self {
+    pub(crate) fn new(idle: f32, listening: f32) -> Self {
         Self {
-            width: Live::new(super::IDLE_SIZE.0),
+            width: Live::new(idle),
+            widths: (idle, listening),
             hover: Reveal::closed(),
             activation: 0.0,
             target: None,
             last: 0.0,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_widths(&mut self, idle: f32, listening: f32) {
+        self.widths = (idle, listening);
+    }
+
+    pub(crate) fn highlight(&self) -> f32 {
+        self.hover.value.get()
+    }
+
+    pub(crate) fn reveal(&self) -> f32 {
+        smooth(0.100, 0.220, self.activation * 0.280)
     }
 
     pub fn step(&mut self, now: f64, target: Option<bool>, hover: bool, reduced: bool) -> bool {
@@ -98,8 +113,8 @@ impl Mercury {
         self.target = target;
         self.last = now;
         let spread = smooth(0.060, 0.160, self.activation * 0.280);
-        let idle = super::IDLE_SIZE.0;
-        self.width.set(idle + (super::MATRIX_SIZE.0 - idle) * spread);
+        let (idle, listening) = self.widths;
+        self.width.set(idle + (listening - idle) * spread);
         hovering || self.activation != goal
     }
 }
@@ -123,7 +138,7 @@ impl Motion {
             pill: Reveal::closed(),
             drawer: Reveal::closed(),
             matrix: Reveal::closed(),
-            mercury: Mercury::new(),
+            mercury: Mercury::new(super::IDLE_SIZE.0, super::MATRIX_SIZE.0),
             scale: Live::new(1.0),
             offset: Live::new([0.0; 2]),
             stack_offset: Live::new([0.0; 2]),

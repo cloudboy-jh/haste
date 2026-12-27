@@ -92,11 +92,11 @@ pub(super) fn export_json(label: &str, value: &impl serde::Serialize) -> String 
     })
 }
 
-pub(super) fn export_history(s: &mut SettingsState) {
+pub(crate) fn export_history(s: &mut SettingsState) {
     s.notice = Some(export_json("history", &s.history));
 }
 
-pub(super) fn export_dictated(s: &mut SettingsState) {
+pub(crate) fn export_dictated(s: &mut SettingsState) {
     s.notice = Some(export_json("dictation", &s.dictated));
 }
 
@@ -182,7 +182,7 @@ pub(super) fn diagnostics(p: Paint) -> El {
     )
 }
 
-pub(super) fn copy_report(s: &mut SettingsState, id: &str) {
+pub(crate) fn copy_report(s: &mut SettingsState, id: &str) {
     if let Some(entry) = s.history.iter().find(|e| e.id == id) {
         s.notice = Some(copy(s, Some(&entry.artifacts.report)));
     }
@@ -606,7 +606,7 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
     page.child(system_details(s, p))
 }
 
-pub(super) fn strategies(report: &Report, p: Paint) -> El {
+pub(crate) fn strategies(report: &Report, p: Paint) -> El {
     let mut attempts = col().gap(8.0);
     if report.attempts.is_empty() {
         attempts = attempts.child(p.caption("No strategy attempts recorded."));

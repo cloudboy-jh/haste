@@ -376,10 +376,10 @@ impl Running {
 
 #[derive(serde::Serialize)]
 pub(crate) struct NowPlaying {
-    player: &'static str,
-    title: String,
-    artist: String,
-    playing: bool,
+    pub(crate) player: &'static str,
+    pub(crate) title: String,
+    pub(crate) artist: String,
+    pub(crate) playing: bool,
     #[serde(rename = "artID", skip_serializing_if = "Option::is_none")]
     art_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -388,16 +388,17 @@ pub(crate) struct NowPlaying {
     artwork_url: Option<String>,
 }
 
-fn art_id(player: &Player, track: &str) -> Option<String> {
-    if track.trim().is_empty() || track.bytes().all(|b| b == b'0') {
-        return None;
-    }
+fn valid_track(track: &str) -> bool {
+    !track.trim().is_empty() && !track.bytes().all(|b| b == b'0')
+}
+
+fn art_id(player: &Player, track: &str) -> String {
     let digest = Sha256::new()
         .chain_update(player.ids[0])
         .chain_update([0])
         .chain_update(track)
         .finalize();
-    Some(URL_SAFE_NO_PAD.encode(digest))
+    URL_SAFE_NO_PAD.encode(digest)
 }
 
 pub(crate) fn now_playing(
@@ -414,25 +415,31 @@ pub(crate) fn now_playing(
             State::Paused => false,
             State::Other => return None,
         };
-        let id = art_id(player, track.to_str(pool))?;
+        let track_key = track.to_str(pool);
+        if !valid_track(track_key) {
+            return None;
+        }
         let title = app.text(Event::Title).ok()?.to_string();
         if title.trim().is_empty() {
             return None;
         }
         let artist = app.text(Event::Artist).ok()?.to_string();
-        // Only the local JPEG is cached by the phone. A Spotify URL remains
-        // part of the current metadata even when the track hasn't changed.
-        let cached = player.label != "Spotify" && known_art == Some(id.as_str());
+        // Only the phone supplies a cache key. Desktop metadata reads never
+        // request or decode cover art. Spotify URLs aren't cached locally.
+        let id = known_art.map(|_| art_id(player, track_key));
+        let cached = player.label != "Spotify" && id.is_some() && known_art == id.as_deref();
         let mut artwork_url = None;
         let mut raw = None;
-        if player.label == "Spotify" {
-            artwork_url = app
-                .text(Event::Artwork)
-                .ok()
-                .map(ToString::to_string)
-                .filter(|url| artwork::spotify_url(url));
-        } else if !cached {
-            raw = app.value(Event::Artwork).ok();
+        if known_art.is_some() && !cached {
+            if player.label == "Spotify" {
+                artwork_url = app
+                    .text(Event::Artwork)
+                    .ok()
+                    .map(ToString::to_string)
+                    .filter(|url| artwork::spotify_url(url));
+            } else {
+                raw = app.value(Event::Artwork).ok();
+            }
         }
 
         // Every property above targets "current track". Discard the entire
@@ -448,7 +455,7 @@ pub(crate) fn now_playing(
             title,
             artist,
             playing,
-            art_id: has_art.then_some(id),
+            art_id: id.filter(|_| has_art),
             artwork,
             artwork_url,
         })
@@ -711,7 +718,11 @@ pub(crate) fn verified(
 ) -> Result<String> {
     let mute = matches!(command, Media::Mute | Media::Unmute);
     if target.is_none()
-        && (mute || matches!(command, Media::Louder | Media::Quieter | Media::Volume(0..=100)))
+        && (mute
+            || matches!(
+                command,
+                Media::Louder | Media::Quieter | Media::Volume(0..=100)
+            ))
     {
         let device = default_output()?;
         let address = output_address(mute);
@@ -861,11 +872,11 @@ mod tests {
         let music = player_named("Music", &settings).unwrap();
         let spotify = player_named("Spotify", &settings).unwrap();
         let track = "FA428176001EEA20";
-        let key = art_id(music, track).unwrap();
+        let key = art_id(music, track);
         assert!(!key.to_ascii_uppercase().contains(track));
-        assert_ne!(key, art_id(music, "FA428176001EEA21").unwrap());
-        assert_ne!(key, art_id(spotify, track).unwrap());
-        assert!(art_id(music, "0000000000000000").is_none());
-        assert!(art_id(spotify, "  ").is_none());
+        assert_ne!(key, art_id(music, "FA428176001EEA21"));
+        assert_ne!(key, art_id(spotify, track));
+        assert!(!valid_track("0000000000000000"));
+        assert!(!valid_track("  "));
     }
 }

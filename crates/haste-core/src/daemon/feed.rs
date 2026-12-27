@@ -30,6 +30,7 @@ pub struct Item {
     pub detail: String,
     pub updated_ms: u64,
     pub workers: Vec<Worker>,
+    pub evidence: Option<Evidence>,
     pub action: Option<String>,
     pub choices: Vec<String>,
 }
@@ -40,8 +41,69 @@ pub struct Worker {
     #[serde(default, skip_serializing)]
     pub run: Option<String>,
     pub name: String,
+    pub harness: Option<String>,
     pub model: Option<String>,
     pub state: String,
+}
+
+/// The last one to four observed milestones, including the current one.
+/// Counts are reported results, never inferred from a successful turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Evidence {
+    pub steps: Vec<String>,
+    pub passed: Option<u32>,
+    pub failed: Option<u32>,
+    pub artifact: Option<String>,
+}
+
+impl Evidence {
+    pub(crate) fn status(state: &str) -> Option<Self> {
+        let step = match state {
+            "working" => "Working",
+            "waiting" => "Waiting",
+            "finished" => "Finished",
+            "failed" => "Failed",
+            "cancelled" => "Stopped",
+            _ => return None,
+        };
+        Some(Self {
+            steps: vec![step.into()],
+            passed: None,
+            failed: None,
+            artifact: None,
+        })
+    }
+}
+
+/// Accept only the literal GitHub pull-request route. Don't normalize an
+/// untrusted URL (userinfo, escapes, traversal, redirects or tracking fields).
+pub fn valid_artifact(url: &str) -> bool {
+    let Some(path) = url.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    let mut parts = path.split('/');
+    let (Some(owner), Some(repo), Some("pull"), Some(number), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    (1..=39).contains(&owner.len())
+        && !owner.starts_with('-')
+        && !owner.ends_with('-')
+        && !owner.contains("--")
+        && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && (1..=100).contains(&repo.len())
+        && !matches!(repo, "." | "..")
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && (1..=10).contains(&number.len())
+        && !number.starts_with('0')
+        && number.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl From<Record> for Item {
@@ -50,7 +112,7 @@ impl From<Record> for Item {
             "open" => "Open app",
             "minimize" => "Minimize window",
             "speakers" => "Mac volume",
-            "direct_work" => "Session reply",
+            "direct_work" => "Session request",
             "multiple" => "Multiple actions",
             "command" => "Command",
             _ => "Haste task",
@@ -68,6 +130,20 @@ impl From<Record> for Item {
             "cancelled" => ("cancelled", "Cancelled"),
             _ => ("unknown", "Outcome unknown"),
         };
+        let mut steps = Vec::with_capacity(4);
+        steps.push("Requested".into());
+        if row.executing_ms.is_some() {
+            steps.push("Started".into());
+        }
+        if row.dispatched_ms.is_some() {
+            steps.push("Dispatched".into());
+        }
+        match row.state.as_str() {
+            "requested" | "running" => {}
+            "approval" | "question" => steps.push("Waiting".into()),
+            "paused" => steps.push("Paused".into()),
+            _ => steps.push(detail.into()),
+        }
         let origin = if row.source == "iphone" {
             "iPhone"
         } else {
@@ -89,6 +165,12 @@ impl From<Record> for Item {
                 .or(row.executing_ms)
                 .unwrap_or(row.requested_ms),
             workers: Vec::new(),
+            evidence: Some(Evidence {
+                steps,
+                passed: None,
+                failed: None,
+                artifact: None,
+            }),
             action: None,
             choices: Vec::new(),
         }
@@ -251,12 +333,32 @@ pub(super) fn claim_key(id: &str, revision: &str) -> [u8; 32] {
         .into()
 }
 
-pub(super) fn matches(item: &Item, revision: &str, action: &str, text: &str) -> bool {
+impl Item {
+    pub fn available_action(&self) -> Option<&str> {
+        match self.action.as_deref()? {
+            "answer" if self.state == "waiting" && !self.choices.is_empty() => Some("answer"),
+            "follow_up" if matches!(self.state.as_str(), "idle" | "finished") => Some("follow_up"),
+            "stop"
+                if self.state == "working"
+                    && self.source == "OMP"
+                    && self.harness == "OMP"
+                    && self.id.starts_with("omp:")
+                    && self.choices.is_empty() =>
+            {
+                Some("stop")
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn matches(item: &Item, revision: &str, action: &str, text: &str) -> bool {
     revision == item.revision
-        && item.action.as_deref() == Some(action)
+        && item.available_action() == Some(action)
         && match action {
-            "answer" => item.state == "waiting" && item.choices.iter().any(|choice| choice == text),
-            "follow_up" => matches!(item.state.as_str(), "idle" | "finished"),
+            "answer" => item.choices.iter().any(|choice| choice == text),
+            "follow_up" => true,
+            "stop" => text == "stop",
             _ => false,
         }
 }
@@ -297,7 +399,7 @@ pub async fn respond(
         .is_some_and(|item| matches(item, &revision, &action, &text))
         || candidates.next().is_some()
     {
-        return Err("This session changed or already received a reply. Refresh Activity.".into());
+        return Err("This session changed or already received a request. Refresh Activity.".into());
     }
     let (tx, rx) = oneshot::channel();
     let offline = || "Open Haste on your Mac before replying.".to_string();
@@ -307,7 +409,7 @@ pub async fn respond(
         .try_send(Message::Claim(claim_key(&id, &revision), tx))
         .map_err(|_| offline())?;
     if !rx.await.map_err(|_| offline())?.map_err(|e| e.message)? {
-        return Err("This session already received a reply.".into());
+        return Err("This session already received a request.".into());
     }
     validate_access(source)?;
     let local = super::current().is_none().then(|| {

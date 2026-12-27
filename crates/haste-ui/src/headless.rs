@@ -13,7 +13,7 @@ use crate::settings::{view as settings_view, SettingsState, Tab, UiActions, WIND
 use haste_core::auth::chatgpt::{ChatGptSession, MANAGE_USAGE_URL, PLAN_SCOPE};
 use haste_core::error::{Error, Result};
 use haste_core::overlay::{PillState, TaskView};
-use haste_core::storage::{DevArtifacts, HistoryEntry, ListeningStyle, Settings};
+use haste_core::storage::{DevArtifacts, HistoryEntry, ListeningStyle, Settings, Theme};
 use haste_core::voice::MicrophoneMode;
 use rune::render::{write_png, Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
 use rune::text::TextSystem;
@@ -129,6 +129,7 @@ fn render_cursor_png(gpu: &Gpu, painter: &CursorPainter, path: &Path, elapsed: f
 }
 
 fn render_settings_png(
+    holo: &HoloPainter,
     gpu: &Gpu,
     renderer: &mut Renderer,
     path: &Path,
@@ -142,7 +143,10 @@ fn render_settings_png(
         settings_view,
         WINDOW_SIZE,
         Env::default(),
-        |_, _| None,
+        |s, size| {
+            (cfg!(target_os = "macos") && s.settings.first_run_complete)
+                .then(|| (holo, s.mercury.uniforms(size, Env::default().scale, false)))
+        },
     )
 }
 
@@ -168,22 +172,22 @@ fn render_view<'a, S: 'static>(
     rt.settle_all();
     rt.frame(0.0);
 
-    renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
-    renderer.prepare(
-        &gpu.device,
-        &gpu.queue,
-        &mut rt.text.atlas,
-        &rt.instances,
-        (w, h),
-    );
+    // The companion's embedded Mercury uses the same compositing pass as live.
     let pixels = if let Some((painter, uniforms)) = effect(&rt.state, (w, h)) {
+        // Draw at the effect marker, behind the card's text and controls.
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+        renderer.set_fade_stops(rt.fade_stops());
+        renderer.prepare(
+            &gpu.device,
+            &gpu.queue,
+            &mut rt.text.atlas,
+            &rt.instances,
+            (w, h),
+        );
         painter.write_uniforms(&gpu.queue, &uniforms);
         draw_pill(gpu, renderer, painter, &target, rt.clear_color())
     } else {
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        renderer.draw(&mut encoder, &target.view, rt.clear_color());
-        target.copy(&mut encoder);
-        gpu.queue.submit([encoder.finish()]);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
         target.read(&gpu.device)
     };
     write_png(path, w, h, &pixels).map_err(|e| Error::new(format!("write {}: {e}", path.display())))
@@ -254,7 +258,7 @@ fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
     st.speech_checking = false;
     st.snapshot_connections();
     #[cfg(target_os = "macos")]
-    if tab == Tab::Devices {
+    if matches!(tab, Tab::Devices | Tab::Machines) {
         st.set_remote(haste_core::remote::Status {
             enabled: true,
             device: Some(haste_core::remote::Device {
@@ -414,19 +418,29 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
 
     let desktop = Env::new(true, 1.0);
     for (file, pill_state, pinned, phase) in pill_cases {
-        let mut st = PillOverlayState::new(
-            pinned,
-            PillCallbacks {
-                preview: true,
-                ..Default::default()
-            },
-        );
-        st.set_tasks(crate::preview::approval_tasks(&pill_state));
-        st.set_pill_state(pill_state);
-        st.phase = phase;
-        let path = out_dir.join(file);
-        render_pill_png(&gpu, &mut renderer, &holo, &path, st, desktop)?;
-        written.push(path);
+        // Exercise a light app on a dark desktop, not just System on a light desktop.
+        for (theme, state, path) in [
+            (
+                Theme::Light,
+                pill_state.clone(),
+                out_dir.join(file.replace(".png", "-pearl.png")),
+            ),
+            (Theme::System, pill_state, out_dir.join(file)),
+        ] {
+            let mut st = PillOverlayState::new(
+                pinned,
+                PillCallbacks {
+                    preview: true,
+                    ..Default::default()
+                },
+            );
+            st.theme = theme;
+            st.set_tasks(crate::preview::approval_tasks(&state));
+            st.set_pill_state(state);
+            st.phase = phase;
+            render_pill_png(&gpu, &mut renderer, &holo, &path, st, desktop)?;
+            written.push(path);
+        }
     }
 
     for (file, command, partial) in [
@@ -620,6 +634,10 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         let mut st = PillOverlayState::new(false, PillCallbacks::default());
         st.set_tasks(vec![
             TaskView {
+                #[cfg(target_os = "macos")]
+                can_follow_up: false,
+                #[cfg(target_os = "macos")]
+                stopping: false,
                 id: 1,
                 title: "Check the checkout page".into(),
                 activity: "Reading console errors".into(),
@@ -628,6 +646,10 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                 selected: true,
             },
             TaskView {
+                #[cfg(target_os = "macos")]
+                can_follow_up: false,
+                #[cfg(target_os = "macos")]
+                stopping: false,
                 id: 2,
                 title: "Register the GitHub app".into(),
                 activity: "Waiting for approval".into(),
@@ -638,6 +660,10 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                 selected: false,
             },
             TaskView {
+                #[cfg(target_os = "macos")]
+                can_follow_up: false,
+                #[cfg(target_os = "macos")]
+                stopping: false,
                 id: 3,
                 title: "Review the last deployment".into(),
                 activity: "Checking build logs".into(),
@@ -700,19 +726,26 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
     }
     for (name, dark, size) in [
         ("home.png", true, WINDOW_SIZE),
-        ("home-light.png", false, crate::settings::WINDOW_MIN_SIZE),
+        ("home-light.png", false, WINDOW_SIZE),
         ("home-command.png", true, crate::settings::WINDOW_MIN_SIZE),
-        ("home-idle.png", true, WINDOW_SIZE),
+        (
+            "home-command-light.png",
+            false,
+            crate::settings::WINDOW_MIN_SIZE,
+        ),
+        ("home-idle.png", true, crate::settings::WINDOW_MIN_SIZE),
+        (
+            "home-light-small.png",
+            false,
+            crate::settings::WINDOW_MIN_SIZE,
+        ),
     ] {
         let path = out_dir.join(name);
         let mut home = demo_settings_state(Tab::Home, false);
         home.speech_model.installed = true;
-        home.preview = true;
         #[cfg(target_os = "macos")]
-        if name != "home-idle.png" {
-            home.workspace.sample(false);
-        }
-        if name == "home-command.png" {
+        home.snapshot_voice_ready();
+        if name.starts_with("home-command") {
             home.mercury.recording = Some(crate::settings::home::Recording {
                 locked: true,
                 command: true,
@@ -739,43 +772,127 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
     }
 
     #[cfg(target_os = "macos")]
-    for (file, machines, dark, size) in [
-        ("activity.png", false, true, WINDOW_SIZE),
-        ("machines.png", true, true, WINDOW_SIZE),
-        (
-            "activity-light.png",
-            false,
-            false,
-            crate::settings::WINDOW_MIN_SIZE,
-        ),
-        (
-            "machines-light.png",
-            true,
-            false,
-            crate::settings::WINDOW_MIN_SIZE,
-        ),
-    ] {
-        let path = out_dir.join(file);
-        let mut state = demo_settings_state(
-            if machines {
-                Tab::Machines
-            } else {
-                Tab::Activity
-            },
-            false,
-        );
-        state.workspace.sample(machines);
-        render_view(
-            &gpu,
-            &mut renderer,
-            &path,
-            state,
-            settings_view,
-            size,
-            Env::new(dark, 1.0),
-            |_, _| None,
-        )?;
-        written.push(path);
+    for (theme, dark) in [("obsidian", true), ("pearl", false)] {
+        for (case, tab, selection) in [
+            ("workers", Tab::Home, "tests"),
+            ("decision", Tab::Home, "split"),
+            ("editing", Tab::Home, "omp:reconnect"),
+            ("action", Tab::Home, "haste:pause"),
+            ("finished", Tab::Home, "review"),
+            ("dictation", Tab::Home, "split"),
+            ("action", Tab::Activity, "haste:pause"),
+            ("dictation", Tab::History, ""),
+            ("editing", Tab::Activity, "omp:reconnect"),
+            ("workers", Tab::Activity, "tests"),
+            ("decision", Tab::Activity, "split"),
+            ("follow-up", Tab::Activity, "review"),
+            ("single", Tab::Activity, "search"),
+            ("machines", Tab::Machines, ""),
+            ("apps", Tab::Machines, ""),
+            ("files", Tab::Machines, ""),
+            ("windows", Tab::Machines, ""),
+            ("windows-agents", Tab::Machines, ""),
+            ("windows-terminal", Tab::Machines, ""),
+            ("windows-offline", Tab::Machines, ""),
+            ("ubuntu", Tab::Machines, ""),
+            ("ubuntu-terminals", Tab::Machines, ""),
+            ("ubuntu-system", Tab::Machines, ""),
+            ("ubuntu-pane", Tab::Machines, ""),
+            ("ubuntu-voice", Tab::Machines, ""),
+            ("terminals", Tab::Machines, ""),
+            ("agents", Tab::Machines, ""),
+            ("idle", Tab::Machines, "idle"),
+            ("command", Tab::Activity, "split"),
+        ] {
+            for (suffix, size) in [
+                ("", WINDOW_SIZE),
+                ("-small", crate::settings::WINDOW_MIN_SIZE),
+            ] {
+                let page = if tab == Tab::Home { "home" } else { "activity" };
+                let path = out_dir.join(format!("{page}-{case}-{theme}{suffix}.png"));
+                let mut state = demo_settings_state(tab, false);
+                state.speech_model.installed = true;
+                if tab == Tab::Home {
+                    state.snapshot_voice_ready();
+                }
+                state.workspace.sample(tab == Tab::Machines);
+                if tab == Tab::Machines {
+                    state.settings.machine_hosts.insert("desktop".into(), true);
+                    state.settings.machine_hosts.insert("server".into(), false);
+                    state.workspace.sample_inventory(case);
+                }
+                state.history.insert(
+                    0,
+                    HistoryEntry {
+                        id: "paused".into(),
+                        timestamp_unix_ms: haste_core::storage::now_unix_ms(),
+                        transcript: "Pause playback".into(),
+                        target_window: String::new(),
+                        model: String::new(),
+                        status: "done".into(),
+                        summary: "Spotify is paused.".into(),
+                        duration_ms: 350,
+                        first_action_ms: Some(120),
+                        steps: vec!["Send playback or speaker command".into()],
+                        artifacts: Default::default(),
+                    },
+                );
+                if tab == Tab::Activity && selection == "review" {
+                    state.collapsed = true;
+                }
+                if !selection.is_empty() {
+                    state.workspace.select(Some(selection.into()));
+                }
+                if tab == Tab::History {
+                    crate::activity::Workspace::sample_history(&mut state, !suffix.is_empty());
+                } else if case == "dictation" {
+                    state.mercury.recording = Some(crate::settings::home::Recording {
+                        locked: false,
+                        command: false,
+                    });
+                    state.mercury.level = example_level(0.56);
+                    state.mercury.pose = crate::hare::Pose::Listening;
+                    state.mercury.feedback = Some(crate::pill::companion::Feedback {
+                        revision: 1,
+                        body:
+                            "Let’s review the shortcut changes after the regression tests finish."
+                                .into(),
+                        partial: true,
+                        deadline: None,
+                        usage: false,
+                        copied: None,
+                    });
+                    state.activity = "Recording";
+                } else if case == "decision" {
+                    state.workspace.choose_answer(1);
+                } else if matches!(case, "command" | "ubuntu-voice") {
+                    state.mercury.recording = Some(crate::settings::home::Recording {
+                        locked: true,
+                        command: true,
+                    });
+                    state.mercury.level = example_level(0.72);
+                    state.mercury.pose = crate::hare::Pose::Command;
+                    state.activity = "Recording a command";
+                }
+                state.settings.pill.reduce_motion = !suffix.is_empty();
+                render_view(
+                    &gpu,
+                    &mut renderer,
+                    &path,
+                    state,
+                    settings_view,
+                    size,
+                    Env::new(dark, 1.0),
+                    |s, size| {
+                        let reduced = s.settings.pill.reduce_motion;
+                        let mut uniforms = s.mercury.uniforms(size, 1.0, reduced);
+                        uniforms.hare = s.mercury.pose.with_tasks(&s.tasks).sample(0.55, reduced);
+                        Some((&holo, uniforms))
+                    },
+                )?;
+                written.push(path);
+            }
+        }
     }
 
     // 3. Settings tabs + First-Run onboarding
@@ -804,6 +921,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
     for (file, tab, first_run) in window_cases {
         let path = out_dir.join(file);
         render_settings_png(
+            &holo,
             &gpu,
             &mut renderer,
             &path,
@@ -817,19 +935,24 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         let path = out_dir.join("settings-browser-setup.png");
         let mut state = demo_settings_state(Tab::Browser, false);
         state.settings.browser_access = false;
-        render_settings_png(&gpu, &mut renderer, &path, state)?;
+        render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
         written.push(path);
 
         let path = out_dir.join("settings-iphone-setup.png");
         let mut state = demo_settings_state(Tab::Devices, false);
         state.set_remote(Default::default());
-        render_settings_png(&gpu, &mut renderer, &path, state)?;
+        render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
         written.push(path);
     }
 
     let path = out_dir.join("settings-history-dictation.png");
     let mut state = demo_settings_state(Tab::History, false);
-    state.show_dictated = true;
+    #[cfg(target_os = "macos")]
+    state.history_filter(true);
+    #[cfg(not(target_os = "macos"))]
+    {
+        state.show_dictated = true;
+    }
     let now = haste_core::storage::now_unix_ms();
     state.dictated = [
         (
@@ -858,13 +981,13 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         },
     )
     .collect();
-    render_settings_png(&gpu, &mut renderer, &path, state)?;
+    render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
     written.push(path);
 
     let path = out_dir.join("settings-voice-compare.png");
     let mut state = demo_settings_state(Tab::Voice, false);
     state.mic.mode = Some(MicrophoneMode::Compare);
-    render_settings_png(&gpu, &mut renderer, &path, state)?;
+    render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
     written.push(path);
 
     let mut ready = demo_settings_state(Tab::General, true);
@@ -872,7 +995,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
     ready.speech_model.name = haste_core::voice::MODEL_DISPLAY_NAME.into();
     ready.speech_model.source = "Hex models".into();
     let ready_path = out_dir.join("onboarding-local.png");
-    render_settings_png(&gpu, &mut renderer, &ready_path, ready)?;
+    render_settings_png(&holo, &gpu, &mut renderer, &ready_path, ready)?;
     written.push(ready_path);
 
     Ok(written)

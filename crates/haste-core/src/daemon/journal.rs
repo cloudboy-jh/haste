@@ -209,6 +209,23 @@ pub fn activity() -> Result<Activity> {
     snapshot(false)
 }
 
+/// Join desktop receipts to the private local history without adding a
+/// history identifier, summary or transcript to any shared snapshot.
+pub fn desktop_history() -> Result<std::collections::HashMap<String, String>> {
+    let path = data_dir().join(DB);
+    if !path.try_exists().map_err(error)? {
+        return Ok(Default::default());
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(error)?;
+    let mut query = db.prepare(
+        "SELECT id,history FROM activity WHERE history IS NOT NULL ORDER BY rowid DESC LIMIT 16"
+    ).map_err(error)?;
+    let links = query.query_map([], |row| {
+        Ok((format!("haste:{}", row.get::<_, String>(0)?), row.get(1)?))
+    }).map_err(error)?;
+    links.collect::<rusqlite::Result<_>>().map_err(error)
+}
+
 pub(super) fn filter_claimed(
     items: &mut [super::feed::Item],
     read_only: bool,
@@ -300,6 +317,15 @@ mod tests {
         let result = db.read(&settings.read().unwrap(), true, false).unwrap();
         assert_eq!(result.records[0].state, "unknown");
         assert_eq!(result.records[1].state, "cancelled");
+        let mut rows = result.records.into_iter().map(crate::daemon::feed::Item::from);
+        assert_eq!(
+            rows.next().unwrap().evidence.unwrap().steps,
+            ["Requested", "Dispatched", "Outcome unknown"]
+        );
+        assert_eq!(
+            rows.next().unwrap().evidence.unwrap().steps,
+            ["Requested", "Cancelled"]
+        );
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

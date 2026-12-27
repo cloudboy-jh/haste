@@ -1,14 +1,13 @@
 import SwiftUI
 
 enum RemoteSection: String, CaseIterable, Identifiable {
-    case remote, apps, displays, tasks
+    case apps, displays, tasks
 
     var id: Self { self }
     var title: String { rawValue.capitalized }
 
     var symbol: String {
         switch self {
-        case .remote: "waveform"
         case .apps: "square.grid.2x2"
         case .displays: "display"
         case .tasks: "checklist"
@@ -29,84 +28,6 @@ enum Destination: String, CaseIterable, Identifiable {
         case .history: "clock.arrow.circlepath"
         case .discover: "sparkles"
         }
-    }
-}
-
-struct ComputerSidebar: View {
-    @EnvironmentObject private var remote: Remote
-    @Environment(\.dynamicTypeSize) private var typeSize
-    let destination: Destination
-    let navigate: (Destination) -> Void
-    let openProfile: () -> Void
-    let openSettings: () -> Void
-    var close: (() -> Void)?
-
-    var body: some View {
-        GeometryReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 7) {
-                        Wordmark(connected: remote.connected).frame(width: 100, height: 44)
-                        if let close {
-                            Spacer(minLength: 0)
-                            Button("Close navigation", systemImage: "xmark", action: close)
-                                .labelStyle(.iconOnly).frame(width: 44, height: 44)
-                                .accessibilityIdentifier("closeNavigation")
-                        }
-                    }
-                    .padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 18)
-                    ForEach(Destination.allCases) { page in
-                        let count = page == .activity ? remote.workGroups[.needsYou]?.count ?? 0 : 0
-                        row(page.title, symbol: page.symbol, selected: page == destination, count: count) {
-                            navigate(page)
-                        }
-                        .accessibilityIdentifier(page.rawValue)
-                    }
-                    Spacer(minLength: 24)
-                    Divider().padding(.horizontal, 10).padding(.bottom, 6)
-                    row("Profile", symbol: "person.crop.circle", action: openProfile)
-                        .accessibilityIdentifier("sidebarProfile")
-                    row("Settings", symbol: "gearshape", action: openSettings)
-                        .accessibilityIdentifier("voiceSettings")
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .topLeading)
-            }
-            .scrollBounceBehavior(.basedOnSize)
-        }
-    }
-
-    private func row(_ title: String, symbol: String, selected: Bool = false, count: Int = 0,
-                     action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                if !typeSize.isAccessibilitySize {
-                    Image(systemName: symbol).frame(width: 20)
-                        .foregroundStyle(selected ? Color.lilac : .porcelain.opacity(0.62))
-                }
-                Text(title)
-                    .font(.body.weight(selected ? .semibold : .medium))
-                    .multilineTextAlignment(.leading)
-                    .minimumScaleFactor(0.8)
-                Spacer(minLength: 0)
-                if count > 0 {
-                    Text(count, format: .number)
-                        .font(.caption.monospacedDigit().bold())
-                        .padding(.horizontal, 6).frame(minWidth: 23, minHeight: 23)
-                        .foregroundStyle(Color.obsidian)
-                        .background(Color.lilac, in: .capsule)
-                }
-            }
-            .foregroundStyle(Color.porcelain.opacity(selected ? 1 : 0.8))
-            .padding(.horizontal, 10).padding(.vertical, 8)
-            .frame(minHeight: 48)
-            .background(Color.mercury.opacity(selected ? 0.17 : 0), in: .rect(cornerRadius: 14))
-            .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityValue(count > 0 ? "Needs you: \(count)" : "")
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -200,7 +121,7 @@ private struct NamedAppControls: View {
                             dismiss()
                             runCommand("\(action) \(name)")
                         }
-                        .disabled(name.isEmpty || !remote.apps || remote.busy)
+                        .disabled(name.isEmpty || !remote.connected || !remote.apps || remote.busy)
                     }
                 } footer: {
                     Text("Open and Show bring the app to the front on your Mac.")
@@ -231,6 +152,7 @@ struct InventoryCard: View {
     @State private var columns = 1
     @State private var expandedApp: String?
     @State private var topApp: String?
+    @State private var search = ""
     @State private var displayPosition: String?
     @State private var taskPosition: UInt64?
 
@@ -263,8 +185,6 @@ struct InventoryCard: View {
                         .scrollTargetLayout()
                     }
                 }
-            case .remote:
-                EmptyView()
             }
         }
         .foregroundStyle(Color.porcelain)
@@ -296,7 +216,8 @@ struct InventoryCard: View {
     }
 
     private var apps: some View {
-        let groups = snapshot.appGroups
+        let all = snapshot.appGroups
+        let groups = search.isEmpty ? all : all.filter { $0.app.name.localizedCaseInsensitiveContains(search) }
         let rowWidth = columns
         let minimum = tileWidth * (inline ? 1 : 1.55)
         let maximum = typeSize.isAccessibilitySize ? 1 : (wide ? 4 : 3)
@@ -307,6 +228,10 @@ struct InventoryCard: View {
             return groups[index - index % rowWidth].id
         } set: { topApp = $0 }
         return page(position: position) {
+            if !inline {
+                TextField("Search running apps", text: $search)
+                    .textFieldStyle(.roundedBorder).autocorrectionDisabled().submitLabel(.search)
+            }
             if !inline && !remote.apps {
                 Label("Turn on App control in Mac Settings → iPhone.",
                       systemImage: "lock")
@@ -314,7 +239,7 @@ struct InventoryCard: View {
                     .accessibilityIdentifier("appControlHint")
             }
             if groups.isEmpty {
-                InventoryEmpty(title: "No apps shared", section: section)
+                InventoryEmpty(title: search.isEmpty ? "No apps shared" : "No matching apps", section: section)
             } else {
                 let rows = stride(from: 0, to: groups.count, by: rowWidth).map { start in
                     (id: groups[start].id, apps: groups[start..<min(start + rowWidth, groups.count)])

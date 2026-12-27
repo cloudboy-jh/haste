@@ -61,6 +61,17 @@ pub(super) enum Request {
         #[serde(rename = "pushVersion")]
         version: u32,
         token: String,
+        #[serde(default, rename = "liveIDs")]
+        live_ids: Vec<String>,
+    },
+    #[serde(rename = "work_live")]
+    WorkLive {
+        #[serde(rename = "liveVersion")]
+        version: u32,
+        id: String,
+        token: String,
+        work: Option<String>,
+        revision: Option<String>,
     },
     #[serde(rename = "watch_workers")]
     WatchWorkers {
@@ -78,6 +89,7 @@ pub(super) enum Request {
     UnwatchActivity {
         #[serde(rename = "activityVersion")]
         version: u32,
+        id: Option<String>,
     },
     #[serde(rename = "direct_work")]
     DirectWork {

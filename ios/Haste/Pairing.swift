@@ -67,7 +67,7 @@ struct Pairing: View {
                 .controlSize(.large)
                 .frame(maxWidth: 340)
                 .padding(wide ? 24 : 0)
-                .background(.white.opacity(wide ? 0.05 : 0), in: .rect(cornerRadius: 32))
+                .background(Color.porcelain.opacity(wide ? 0.05 : 0), in: .rect(cornerRadius: 32))
             }
             .multilineTextAlignment(.center)
             .padding(24)
@@ -134,7 +134,7 @@ struct Pairing: View {
             Text(code)
                 .font(.title.monospaced().weight(.medium)).lineLimit(1).minimumScaleFactor(0.55)
                 .padding(.horizontal, 18).padding(.vertical, 12)
-                .background(.white.opacity(0.06), in: .rect(cornerRadius: 16))
+                .background(Color.porcelain.opacity(0.06), in: .rect(cornerRadius: 16))
                 .privacySensitive().accessibilityIdentifier("pairingCode")
             if remote.confirming {
                 ProgressView("Confirm on your Mac")
@@ -168,7 +168,7 @@ struct PrivateRouteSettings: View {
             }
             .font(.body.weight(.medium))
             .padding(16)
-            .background(.white.opacity(0.055), in: .rect(cornerRadius: 20))
+            .background(Color.porcelain.opacity(0.055), in: .rect(cornerRadius: 20))
             .contentShape(.rect)
         }
         .buttonStyle(.plain)

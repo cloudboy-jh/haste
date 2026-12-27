@@ -6,7 +6,7 @@ struct Wordmark: View {
     @State private var swept = false
 
     var body: some View {
-        let mark = Image("Wordmark").resizable().scaledToFit()
+        let mark = Image("Wordmark").renderingMode(.template).resizable().scaledToFit().foregroundStyle(Color.porcelain)
         mark.overlay {
             if !reduced {
                 GeometryReader { proxy in

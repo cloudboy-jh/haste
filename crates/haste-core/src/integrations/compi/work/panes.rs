@@ -3,7 +3,7 @@
 
 use super::wire::{Layout, Listing, Record};
 use super::{basename, digest, harness, permitted, scope, Item, Settings};
-use crate::daemon::feed::Worker;
+use crate::daemon::feed::{Evidence, Worker};
 use std::collections::HashMap;
 
 impl Layout {
@@ -76,13 +76,15 @@ pub(super) fn append(list: &Listing, endpoint: &str, policy: &Settings, items: &
                     .iter()
                     .filter(|r| r.id.is_some())
                     .filter_map(|r| {
+                        let agent = harness(r.app.as_deref()?)?;
                         Some(Worker {
                             run: r
                                 .id
                                 .as_ref()
                                 .filter(|run| !run.is_empty())
                                 .map(|run| digest((&id, &ws.server_generation, run, &r.app))),
-                            name: harness(r.app.as_deref()?)?.into(),
+                            name: agent.into(),
+                            harness: Some(agent.into()),
                             state: self::state(r).into(),
                             model: None,
                         })
@@ -129,6 +131,7 @@ pub(super) fn append(list: &Listing, endpoint: &str, policy: &Settings, items: &
                     // terminal's creation time is not a turn's update time.
                     updated_ms: 0,
                     workers,
+                    evidence: Evidence::status(state),
                     action: None,
                     choices: Vec::new(),
                 });

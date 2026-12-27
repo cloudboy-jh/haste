@@ -1,19 +1,22 @@
 //! The paired Mac owns the watch, not the phone connection. Dropping the
 //! monitor cancels queued and in-flight sends without touching the work.
+mod live;
 #[cfg(test)]
 mod tests;
 use super::{activity, now, Result, Server, Store};
 use crate::daemon::feed::{Feed, Item};
-use crate::remote::push::{Provider, SendError};
+use crate::remote::push::{Category, Payload, Progress, Provider, SendError};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
-use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
 
 pub(super) const VERSION: u32 = 1;
+pub(super) const LIVE_VERSION: u32 = 1;
 const UNAVAILABLE: &str = "Push alerts unavailable. Check the Haste push key on your Mac.";
 const EXPIRED: &str = "Push registration expired. Reopen Haste on your iPhone.";
 const LIMIT: usize = 32;
@@ -60,10 +63,21 @@ impl Server {
         if !valid_token(&token) {
             return Err(EXPIRED);
         }
-        if self.alerts.as_ref().is_some_and(|m| *m.token == token) {
+        if let Some(monitor) = self.alerts.as_mut() {
+            if monitor.token != token {
+                if let Err(error) = self.store.register_token(&trust, &token).await {
+                    self.end_alerts();
+                    self.store.stop_alerts()?;
+                    return Err(error);
+                }
+                // ActivityKit tokens are independent of the device token.
+                if monitor.sending.as_ref().is_some_and(|d| d.live.is_none()) {
+                    monitor.sending = None;
+                }
+                monitor.token = token;
+            }
             return Ok(());
         }
-        self.alerts = None;
         let provider = Provider::load()
             .await
             .map_err(|_| UNAVAILABLE)?
@@ -78,19 +92,37 @@ impl Server {
         }
         self.alerts = Some(Monitor {
             updates,
-            token: token.into(),
-            provider: Some(provider),
+            token,
+            provider,
+            direct: self.status.device.as_ref().is_some_and(|d| d.direct),
+            live: HashMap::new(),
             sending: None,
             tracker: Tracker::new(trust, watches),
         });
         Ok(())
     }
 
-    pub(super) async fn register_alerts(&mut self, version: u32, token: String) -> Value {
+    pub(super) fn end_alerts(&mut self) {
+        if let Some(mut monitor) = self.alerts.take() {
+            monitor.sending = None;
+            // Revoke synchronously. Only a blank dismissal can outlive access.
+            for watch in monitor.live.values() {
+                let end = monitor.provider.send(&watch.token, Payload::Live(&Progress::unavailable()));
+                tokio::spawn(async move { let _ = end.await; });
+            }
+        }
+    }
+
+    pub(super) async fn register_alerts(
+        &mut self,
+        version: u32,
+        token: String,
+        live_ids: &[String],
+    ) -> Value {
         let result = if version != VERSION {
             Err("Update Haste on both devices to use push alerts.")
         } else if token.is_empty() {
-            self.alerts = None;
+            self.end_alerts();
             self.store.clear_token().await
         } else if !self.activity_access() {
             Err("Enable View Activity on your Mac for push alerts.")
@@ -99,6 +131,11 @@ impl Server {
         } else {
             Err(EXPIRED)
         };
+        if result.is_ok() {
+            if let Some(monitor) = &mut self.alerts {
+                monitor.reconcile(live_ids);
+            }
+        }
         json!({"type":"push", "pushVersion":VERSION, "enabled":result.is_ok() && self.alerts.is_some(), "message":result.err()})
     }
 
@@ -164,7 +201,19 @@ impl Workers {
 struct Notice {
     id: String,
     reference: String,
-    collapse: String,
+    group: String,
+    category: Category,
+}
+
+impl Notice {
+    fn payload(&self, direct: bool) -> Payload<'_> {
+        let category = match (direct, self.category) {
+            (false, Category::FollowUp) => Category::Finished,
+            (false, Category::Question) => Category::Mac,
+            _ => self.category,
+        };
+        Payload::Alert { reference: &self.reference, group: &self.group, category }
+    }
 }
 
 struct Seen {
@@ -270,7 +319,15 @@ impl Tracker {
                 self.queue.push_back(Notice {
                     id: item.id.clone(),
                     reference: reference(&self.trust, &feed.machine, item),
-                    collapse: opaque(&self.trust, &[&feed.machine, &item.id]),
+                    group: opaque(&self.trust, &[&feed.machine, &item.id]),
+                    category: match item.state.as_str() {
+                        "waiting" if question.is_some() => Category::Question,
+                        "waiting" => Category::Mac,
+                        "failed" => Category::Failed,
+                        "finished" if item.action.as_deref() == Some("follow_up") => Category::FollowUp,
+                        "finished" => Category::Finished,
+                        _ => Category::Workers,
+                    },
                 });
             }
             next.insert(
@@ -290,34 +347,54 @@ impl Tracker {
     }
 }
 
-type Delivery = BoxFuture<'static, (Provider, std::result::Result<(), SendError>)>;
+struct Delivery {
+    live: Option<(Uuid, bool)>,
+    result: BoxFuture<'static, std::result::Result<(), SendError>>,
+}
 
 pub(super) struct Monitor {
     updates: activity::Updates,
-    token: Arc<str>,
+    token: String,
     tracker: Tracker,
-    provider: Option<Provider>,
+    direct: bool,
+    live: HashMap<Uuid, live::Watch>,
+    provider: Provider,
     sending: Option<Delivery>,
 }
 
 impl Monitor {
+    pub(super) fn set_direct(&mut self, direct: bool) {
+        if !direct && self.sending.as_ref().is_some_and(|d| d.live.is_none()) {
+            self.sending = None;
+        }
+        self.direct = direct;
+    }
+
     // Keep the HTTP future across select! cancellations. A slow network never
     // blocks a phone request or prevents the owner from revoking this grant.
     pub(super) async fn next(&mut self, store: &mut Store) -> Result<()> {
+        let mut delay = None;
         if self.sending.is_none() && matches!(self.updates.has_changed(), Ok(false)) {
-            while let Some(notice) = self.tracker.queue.pop_front() {
-                if !store.reserve_alert(&notice.reference)? {
-                    continue;
+            let current = now();
+            if let Some((id, watch)) = self.live.iter_mut().min_by_key(|(_, watch)| watch.due()) {
+                if watch.due() <= current {
+                    watch.dispatch(current);
+                    self.sending = Some(Delivery {
+                        live: Some((*id, watch.state.terminal())),
+                        result: Box::pin(self.provider.send(&watch.token, Payload::Live(&watch.state))),
+                    });
+                } else {
+                    delay = Some(Duration::from_secs(watch.due() - current));
                 }
-                let token = self.token.clone();
-                let mut provider = self.provider.take().unwrap();
-                self.sending = Some(Box::pin(async move {
-                    let result = provider
-                        .send(&token, &notice.reference, &notice.collapse)
-                        .await;
-                    (provider, result)
-                }));
-                break;
+            }
+            while self.sending.is_none() {
+                let Some(notice) = self.tracker.queue.pop_front() else { break };
+                if store.reserve_alert(&notice.reference)? {
+                    self.sending = Some(Delivery {
+                        live: None,
+                        result: Box::pin(self.provider.send(&self.token, notice.payload(self.direct))),
+                    });
+                }
             }
         }
         tokio::select! {
@@ -325,24 +402,31 @@ impl Monitor {
             changed = self.updates.changed() => {
                 changed.map_err(|_| activity::UNAVAILABLE)?;
                 let update = self.updates.borrow_and_update();
-                if let Some(Ok(feed)) = update.as_ref() {
+                let feed = update.as_ref().and_then(|value| value.as_ref().ok());
+                for watch in self.live.values_mut() {
+                    watch.observe(&self.tracker.trust, feed, now());
+                }
+                if let Some(feed) = feed {
                     self.tracker.observe(store, feed)?;
                 } else {
                     self.tracker.queue.clear();
                 }
             }
-            (provider, result) = async { self.sending.as_mut().unwrap().await }, if self.sending.is_some() => {
-                self.sending = None;
-                self.provider = Some(provider);
-                match result {
-                    Ok(()) => (),
-                    Err(SendError::InvalidToken) => {
-                        store.clear_token().await?;
-                        return Err(EXPIRED);
+            result = async { self.sending.as_mut().unwrap().result.as_mut().await }, if self.sending.is_some() => {
+                let target = self.sending.take().unwrap().live;
+                if let Some((id, terminal)) = target {
+                    if terminal || result == Err(SendError::InvalidToken) {
+                        self.live.remove(&id);
                     }
-                    Err(SendError::Unavailable) => eprintln!("Haste: Apple didn't confirm delivery. Check Activity on your Mac."),
+                } else if result == Err(SendError::InvalidToken) {
+                    store.clear_token().await?;
+                    return Err(EXPIRED);
+                }
+                if result == Err(SendError::Unavailable) {
+                    eprintln!("Haste: Apple didn't confirm delivery. Check Activity on your Mac.");
                 }
             }
+            _ = async { tokio::time::sleep(delay.unwrap()).await }, if delay.is_some() => (),
         }
         Ok(())
     }

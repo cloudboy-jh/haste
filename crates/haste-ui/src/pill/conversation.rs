@@ -22,20 +22,18 @@ impl PillOverlayState {
 }
 
 fn anchor(s: &PillOverlayState) -> El {
-    line()
-        .gap(8.0)
-        .pl(14.0)
-        .pr(8.0)
-        .child(s.hare(18.0))
+    line().gap(8.0).pl(14.0).pr(8.0).child(s.hare(18.0))
 }
 
 pub(super) fn reply(s: &PillOverlayState, message: &str) -> El {
-    anchor(s).pr(16.0).child(status(message, PEARL_TEXT))
+    let c = s.colors();
+    anchor(s).pr(16.0).child(status(message, c.text))
 }
 
 const PROMPT: &str = "What can I help with?";
 
 pub(super) fn controls(s: &PillOverlayState, answer: Option<&str>) -> El {
+    let c = s.colors();
     // On dismissal keep the icon anchor until the entire silhouette is gone.
     let open = (s.expanded || s.outgoing.is_some()) && s.panel == Panel::Reading;
     let mut bar = anchor(s);
@@ -44,15 +42,15 @@ pub(super) fn controls(s: &PillOverlayState, answer: Option<&str>) -> El {
             Some(body) => body.trim_start().lines().next().unwrap_or("Answer"),
             None => PROMPT,
         };
-        bar = bar.child(status(preview, PEARL_TEXT).max_w(184.0));
+        bar = bar.child(status(preview, c.text).max_w(184.0));
     }
 
     let mut buttons = row().center_y().gap(2.0);
     if answer.is_some() {
         let (label, icon, tint) = match s.answer_copied {
-            None => ("Copy", Glyph::Copy, PEARL_TEXT),
-            Some(true) => ("Copied", Glyph::Check, VIOLET),
-            Some(false) => ("Retry copy", Glyph::Alert, CORAL),
+            None => ("Copy", Glyph::Copy, c.text),
+            Some(true) => ("Copied", Glyph::Check, c.violet),
+            Some(false) => ("Retry copy", Glyph::Alert, c.coral),
         };
         buttons = buttons.child(icon_button("answer-copy", label, icon, tint, |s, _| {
             if let PillState::Answer { text } = &s.state {
@@ -66,14 +64,14 @@ pub(super) fn controls(s: &PillOverlayState, answer: Option<&str>) -> El {
                 "pill-expand",
                 if open { "Collapse" } else { "Expand" },
                 if open { Glyph::Collapse } else { Glyph::Expand },
-                PEARL_TEXT,
+                c.text,
                 move |s, _| s.expand(!open),
             ))
             .child(icon_button(
                 "pill-dismiss",
                 "Dismiss",
                 Glyph::Close,
-                SLATE_MUTED,
+                c.muted,
                 |s, _| {
                     if s.has_reading() {
                         s.set_pill_state(PillState::Idle);
@@ -86,8 +84,8 @@ pub(super) fn controls(s: &PillOverlayState, answer: Option<&str>) -> El {
 
 pub(super) fn contents(s: &PillOverlayState, shell: El) -> El {
     let (key, content) = match s.display_state() {
-        PillState::Answer { text: body } => ("answer-panel", answer_content(body)),
-        PillState::Discover => ("discover-panel", discover()),
+        PillState::Answer { text: body } => ("answer-panel", answer_content(body, s.colors())),
+        PillState::Discover => ("discover-panel", discover(s.colors())),
         // An incoming recording can retire a reader before the host shrinks.
         _ => return el(),
     };
@@ -105,7 +103,7 @@ pub(super) fn contents(s: &PillOverlayState, shell: El) -> El {
     )
 }
 
-fn answer_content(body: &str) -> El {
+fn answer_content(body: &str, c: &PillColors) -> El {
     let mut content = col().w_full().px(22.0).py(18.0).gap(12.0);
     let mut detail = body;
     if let Some((lead, rest)) = body.split_once("\n\n") {
@@ -118,7 +116,7 @@ fn answer_content(body: &str) -> El {
                 text(lead)
                     .w_full()
                     .font(SUBHEAD)
-                    .color(TITLE_INK)
+                    .color(c.title)
                     .wrap_anywhere(),
             );
             detail = rest;
@@ -129,20 +127,20 @@ fn answer_content(body: &str) -> El {
             .key("answer-text")
             .w_full()
             .font(BODY)
-            .color(PEARL_TEXT)
+            .color(c.text)
             .wrap_anywhere(),
     )
 }
 
-fn discover() -> El {
+fn discover(c: &PillColors) -> El {
     let mut examples = col().w_full().px(10.0).py(10.0)
-        .child(text(PROMPT).pl(12.0).font(HEADING).color(TITLE_INK))
+        .child(text(PROMPT).pl(12.0).font(HEADING).color(c.title))
         .child(
             text("Speak in a text field to type. Use the Command shortcut to ask or run a command anywhere.")
                 .px(12.0)
                 .py(4.0)
                 .font(LABEL)
-                .color(PEARL_TEXT)
+                .color(c.text)
                 .wrap(),
         );
     for (key, icon, phrase) in [
@@ -175,8 +173,8 @@ fn discover() -> El {
                 .center_y()
                 .gap(12.0)
                 .radius(14.0)
-                .hover(PEARL_TEXT.alpha(0.07))
-                .press(VIOLET_SOFT)
+                .hover(c.text.alpha(0.07))
+                .press(c.accent.0)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut PillOverlayState| {
                     // A recording or dismissal can interrupt a press before release.
@@ -187,9 +185,9 @@ fn discover() -> El {
                         (s.callbacks.on_command)(SessionCommand::Example(phrase));
                     }
                 })
-                .child(glyph(icon, VIOLET))
-                .child(text(phrase).font(LABEL).color(PEARL_TEXT).grow(1.0))
-                .child(glyph(Glyph::Arrow, SLATE_MUTED)),
+                .child(glyph(icon, c.violet))
+                .child(text(phrase).font(LABEL).color(c.text).grow(1.0))
+                .child(glyph(Glyph::Arrow, c.muted)),
         );
     }
     examples

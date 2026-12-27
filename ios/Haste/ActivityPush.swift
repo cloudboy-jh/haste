@@ -8,6 +8,10 @@ import UserNotifications
 @MainActor
 final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNUserNotificationCenterDelegate {
     let remote = Remote()
+    lazy var live = WorkLiveController(remote: remote)
+    nonisolated private static let reviewAction = "HASTE_REVIEW"
+    nonisolated private static let draftAction = "HASTE_DRAFT"
+    nonisolated private static let draftCategory = "HASTE_FOLLOW_UP"
     private static let preference = "activityPush"
     @Published private(set) var optedIn = UserDefaults.standard.bool(forKey: ActivityPush.preference)
     @Published private var registration = PushSubscription()
@@ -19,6 +23,7 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
     private var token: String?
 
     @Published private(set) var review: String?
+    private(set) var followUpRequested = false
     @Published var notice: String?
     private var pendingTap: String?
     private var fresh = false
@@ -28,7 +33,17 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         remote.push = self
-        UNUserNotificationCenter.current().delegate = self
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let actionOptions: UNNotificationActionOptions = [.authenticationRequired, .foreground]
+        let review = UNNotificationAction(identifier: Self.reviewAction, title: "Review", options: actionOptions)
+        let draft = UNNotificationAction(identifier: Self.draftAction, title: "Follow up", options: actionOptions)
+        let ids = ["HASTE_QUESTION", "HASTE_MAC", "HASTE_FAILED", "HASTE_FINISHED", "HASTE_WORKERS", Self.draftCategory]
+        center.setNotificationCategories(Set(ids.map { id in
+            UNNotificationCategory(identifier: id, actions: id == Self.draftCategory ? [review, draft] : [review],
+                                   intentIdentifiers: [], options: [])
+        }))
+        if !optedIn { live.endAll() }
         return true
     }
 
@@ -45,6 +60,7 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
     }
 
     func activated() {
+        live.activated()
         if optedIn, remote.paired { authorize(prompt: false) }
         else { synchronize() }
         checkTap()
@@ -103,6 +119,7 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
     }
 
     private func disable() {
+        live.endAll()
         authorization?.cancel()
         authorization = nil
         authorized = false
@@ -120,7 +137,7 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
     }
 
     func forget() {
-        if optedIn { disable() }
+        if optedIn { disable() } else { live.endAll() }
         UserDefaults.standard.removeObject(forKey: Self.preference)
         status = nil
         handled.removeAll()
@@ -128,6 +145,7 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
     }
 
     func disconnected() {
+        live.disconnected()
         registration = PushSubscription()
         fresh = false
         review = nil
@@ -144,7 +162,10 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
             desired = ""
         }
         guard registration.submit(desired) else {
-            if enabled { status = "Notifications enabled on your Mac." }
+            if enabled {
+                status = "Notifications enabled on your Mac."
+                live.synchronize()
+            }
             return
         }
         status = desired.isEmpty ? "Removing this iPhone from Mac notifications…" : "Waiting for confirmation from your Mac…"
@@ -153,6 +174,8 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
 
     func confirmed(enabled: Bool, message: String?) {
         guard registration.acknowledge(enabled: enabled) else { return }
+        if self.enabled { live.synchronize() }
+        else if !enabled { live.endAll() }
         if !optedIn, !enabled, registration.sent == "" {
             UserDefaults.standard.removeObject(forKey: Self.preference)
             status = message
@@ -161,18 +184,29 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
         }
     }
 
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        if let key = notification.request.content.userInfo["haste"] as? String {
-            await receiveForeground(key)
+    // UIKit updates the scene snapshot in the completion handler. The async
+    // delegate bridge can resume that handler off the main thread on iOS 27.
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                            withCompletionHandler completion: @escaping @Sendable (UNNotificationPresentationOptions) -> Void) {
+        let key = notification.request.content.userInfo["haste"] as? String
+        Task { @MainActor in
+            if let key { receiveForeground(key) }
+            completion([]) // In-app cards already present the update.
         }
-        // In-app cards own presentation while unlocked, never a second banner.
-        return []
     }
 
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
-        let key = response.notification.request.content.userInfo["haste"] as? String
-        await receiveTap(key)
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completion: @escaping @Sendable () -> Void) {
+        let content = response.notification.request.content
+        let key = content.userInfo["haste"] as? String
+        let action = response.actionIdentifier
+        let draft = action == Self.draftAction && content.categoryIdentifier == Self.draftCategory
+        Task { @MainActor in
+            if action == UNNotificationDefaultActionIdentifier || action == Self.reviewAction || draft {
+                receiveTap(key, draft: draft)
+            }
+            completion()
+        }
     }
 
     private func accept(_ key: String) -> Bool {
@@ -195,20 +229,30 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
         if milestone.expiry <= .now || remote.showWorkerMilestone(milestone.key) { self.milestone = nil }
     }
 
-    private func receiveTap(_ key: String?) {
-        guard let key, key.utf8.count == 64 else {
+    func open(_ url: URL) {
+        guard url.scheme == "haste-work", url.host == "review", url.pathComponents.count == 2,
+              url.query == nil, url.fragment == nil else { return }
+        // An external URL can ask only to review, never to compose or send.
+        receiveTap(url.lastPathComponent, draft: false, live: true)
+    }
+
+    private func receiveTap(_ key: String?, draft: Bool, live: Bool = false) {
+        guard let key, key.utf8.count == 64,
+              key.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             finishTap("This notification is invalid. Check Activity on your Mac.")
             return
         }
-        guard accept(key) else { return }
+        guard live || accept(key) else { return }
         finishTap(nil)
         pendingTap = key
+        followUpRequested = draft
         remote.refreshForNotification()
         checkTap()
     }
 
     func receivedSnapshot() {
-        fresh = true
+        live.synchronize()
+        fresh = remote.feed != nil && remote.feedError == nil
         checkTap()
         checkMilestone()
     }
@@ -225,6 +269,13 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
             return
         }
         if fresh, authorized, remote.supportsPush {
+            if followUpRequested {
+                guard let ref = remote.notificationTarget(pendingTap), remote.canRespond(ref),
+                      remote.feed?.item(ref)?.operation == .followUp else {
+                    finishTap("Follow-up is no longer available. Review the latest task in Activity.")
+                    return
+                }
+            }
             deadline?.cancel()
             deadline = nil
             review = pendingTap
@@ -241,6 +292,7 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
         deadline = nil
         fresh = false
         pendingTap = nil
+        followUpRequested = false
         review = nil
         notice = message
     }

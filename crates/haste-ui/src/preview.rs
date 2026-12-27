@@ -62,6 +62,10 @@ pub(crate) fn approval_tasks(state: &PillState) -> Vec<TaskView> {
         approval: Some(action.clone()),
         paused: false,
         selected: true,
+        #[cfg(target_os = "macos")]
+        can_follow_up: false,
+        #[cfg(target_os = "macos")]
+        stopping: false,
     }]
 }
 

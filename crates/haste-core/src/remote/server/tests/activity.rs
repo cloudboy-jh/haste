@@ -1,5 +1,5 @@
 use super::*;
-use crate::daemon::feed::{Feed, Item, Worker};
+use crate::daemon::feed::{Evidence, Feed, Item, Worker};
 
 type Source = watch::Sender<Option<Result<Feed, String>>>;
 const QUESTION: &str = "Restore the previous folder too?";
@@ -21,9 +21,16 @@ pub(in crate::remote::server) fn feed() -> Feed {
         workers: vec![Worker {
             run: Some("test-run".into()),
             name: "Tests".into(),
+            harness: Some("OMP".into()),
             model: None,
             state: "working".into(),
         }],
+        evidence: Some(Evidence {
+            steps: vec!["Edited".into(), "Tests".into(), "Waiting".into()],
+            passed: Some(4),
+            failed: Some(1),
+            artifact: Some("https://github.com/example/project/pull/42".into()),
+        }),
         action: Some("answer".into()),
         choices: vec![CHOICE.into(), "Both".into()],
     };
@@ -31,6 +38,7 @@ pub(in crate::remote::server) fn feed() -> Feed {
         id: "idle".into(),
         state: "idle".into(),
         detail: "Ready".into(),
+        evidence: None,
         action: Some("follow_up".into()),
         choices: vec![],
         ..item.clone()
@@ -70,6 +78,7 @@ async fn pair_mac() -> (Mac, Phone, Value, Source) {
                     ("question", "answer", "Both") => Err("private source reason".into()),
                     ("idle", "follow_up", FOLLOW_UP) => Err(format!("unknown: {FOLLOW_UP}")),
                     ("idle", "follow_up", "Wait") => std::future::pending().await,
+                    ("omp:active", "stop", "stop") => Ok("stop requested".into()),
                     _ => panic!("unreviewed input reached the source"),
                 }
             })
@@ -181,6 +190,16 @@ async fn tls_subscription_is_per_connection_and_viewing_does_not_grant_answers()
     assert_eq!(frame["activityVersion"], 1);
     let items = &frame["feed"]["items"];
     assert_eq!(items[0]["workers"][0]["state"], "working");
+    assert_eq!(items[0]["workers"][0]["harness"], "OMP");
+    assert!(items[0]["workers"][0].get("run").is_none());
+    assert_eq!(items[0]["evidence"]["steps"], json!(["Edited", "Tests", "Waiting"]));
+    assert_eq!(items[0]["evidence"]["passed"], 4);
+    assert_eq!(items[0]["evidence"]["failed"], 1);
+    assert_eq!(
+        items[0]["evidence"]["artifact"],
+        "https://github.com/example/project/pull/42"
+    );
+    assert!(items[1]["evidence"].is_null());
     assert_eq!(items[0]["title"], "Restore split panes");
     assert!(items[0]["action"].is_null() && items[1]["action"].is_null());
     assert!(!frame.to_string().contains(CHOICE) && !frame.to_string().contains(QUESTION));
@@ -208,6 +227,50 @@ async fn tls_subscription_is_per_connection_and_viewing_does_not_grant_answers()
     phone.send(direct(103, "answer", CHOICE)).await;
     assert_eq!(phone.receive().await["status"], "blocked");
     assert!(mac.commands.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn tls_stop_requires_an_explicit_current_omp_capability() {
+    let (_mac, mut phone, _, source) = direct_mac().await;
+    let mut latest = feed();
+    let item = &mut latest.items[1];
+    item.id = "omp:active".into();
+    item.state = "working".into();
+    item.action = Some("stop".into());
+    let mut request = direct(401, "stop", "stop");
+    request["work"] = json!("omp:active");
+    // A Compi session can be running OMP without owning an abort capability.
+    source.send_replace(Some(Ok(latest.clone())));
+    assert!(phone.receive().await["feed"]["items"][1]["action"].is_null());
+    phone.send(request.clone()).await;
+    assert_eq!(phone.receive().await["status"], "blocked");
+
+    latest.items[1].source = "OMP".into();
+    source.send_replace(Some(Ok(latest)));
+    assert_eq!(phone.receive().await["feed"]["items"][1]["action"], "stop");
+    for (i, (key, value)) in [
+        ("automatic", json!(true)),
+        ("text", json!("Stop")),
+        ("text", json!("stop ")),
+        ("revision", json!("old")),
+        ("action", json!("follow_up")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut invalid = request.clone();
+        invalid["id"] = direct(402 + i as u128, "stop", "stop")["id"].clone();
+        invalid[key] = value;
+        phone.send(invalid).await;
+        assert_eq!(phone.receive().await["status"], "blocked");
+    }
+    request["id"] = direct(407, "stop", "stop")["id"].clone();
+    phone.send(request.clone()).await;
+    assert_eq!(phone.receive().await["status"], "pending");
+    phone.send(json!({"type":"lookup","id":request["id"]})).await;
+    let result = phone.receive().await;
+    assert_eq!(result["status"], "verified");
+    assert_eq!(result["message"], "OMP accepted the stop request.");
 }
 
 #[tokio::test]

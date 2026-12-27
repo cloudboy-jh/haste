@@ -3,6 +3,14 @@ pub(crate) mod launch;
 mod media;
 #[cfg(target_os = "macos")]
 pub use media::media_access;
+
+/// A desktop result can only resume the named, running player. Use the
+/// non-prompting, state-verified path; never fall back to global play.
+#[cfg(target_os = "macos")]
+pub fn resume_playback(player: &str) -> Result<String> {
+    let settings = Settings::load();
+    verified_media(Media::Play, Some(player), &settings, || Ok(()))
+}
 #[cfg(target_os = "macos")]
 pub(crate) use media::{now_playing, speakers, verified as verified_media, Duck, Speakers};
 pub(crate) mod report;

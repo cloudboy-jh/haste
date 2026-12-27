@@ -91,6 +91,8 @@ struct Task {
     voice_warm: Option<bool>,
     artifacts: Arc<Mutex<DevArtifacts>>,
     steer: mpsc::UnboundedSender<SteerMsg>,
+    #[cfg(target_os = "macos")]
+    accepts_drafts: bool,
     pause: watch::Sender<bool>,
     cancel: CancellationToken,
     events: mpsc::UnboundedReceiver<RunEvent>,
@@ -151,6 +153,10 @@ impl Task {
         )
         .with_artifacts(self.artifacts.clone())
         .with_pause(launch.paused);
+        #[cfg(target_os = "macos")]
+        {
+            self.accepts_drafts = self.phone.is_none() && run.supports_follow_up();
+        }
         self.model = run.model_id().to_owned();
         let work = run.run();
         #[cfg(target_os = "macos")]
@@ -211,6 +217,18 @@ impl Task {
             self.stop();
             return true;
         }
+        self.steer(text)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn can_follow_up(&self) -> bool {
+        self.accepts_drafts
+            && self.pending().is_none()
+            && !self.cancel.is_cancelled()
+            && !self.steer.is_closed()
+    }
+
+    fn steer(&mut self, text: String) -> bool {
         // Queue the instruction before withdrawing approval. Dispatch gives
         // steering priority when both channels become ready together.
         if self.steer.send(SteerMsg::Steer(text)).is_err() {
@@ -401,6 +419,8 @@ impl Tasks {
             voice_warm,
             artifacts: Arc::new(Mutex::new(DevArtifacts::default())),
             steer,
+            #[cfg(target_os = "macos")]
+            accepts_drafts: false,
             pause,
             cancel: cancel.clone(),
             events,
@@ -725,6 +745,10 @@ impl Tasks {
                 approval: task.pending().map(|a| a.action.clone()),
                 paused: *task.pause.borrow(),
                 selected: self.selected == Some(task.run),
+                #[cfg(target_os = "macos")]
+                can_follow_up: task.can_follow_up(),
+                #[cfg(target_os = "macos")]
+                stopping: task.cancel.is_cancelled(),
             })
             .collect()
     }
@@ -774,6 +798,22 @@ impl Tasks {
         } else {
             Err(Failure::ReplyChanged)
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn follow_up(&mut self, id: u64, text: String) -> Result<(), Failure> {
+        // The UI capability changes with each approval. Never re-resolve a
+        // stale address through the current selection or arm a voice reply.
+        let task = self.live.iter_mut()
+            .find(|t| t.id == id && t.can_follow_up())
+            .ok_or(Failure::ReplyChanged)?;
+        if text.trim().is_empty() || text.len() > 4096 || is_cancel_phrase(&text) || !task.steer(text) {
+            return Err(Failure::ReplyChanged);
+        }
+        if self.armed.is_some_and(|reply| reply.id == id) {
+            self.armed = None;
+        }
+        Ok(())
     }
 
     pub(super) fn command(&mut self, command: SessionCommand) {

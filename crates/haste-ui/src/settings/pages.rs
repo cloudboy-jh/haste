@@ -1032,7 +1032,7 @@ fn apps(s: &SettingsState, p: Paint, excluded: bool) -> El {
 }
 
 // Private phone tasks and voice errors from older versions carry no transcript.
-pub(super) fn history_title(e: &HistoryEntry) -> &str {
+pub(crate) fn history_title(e: &HistoryEntry) -> &str {
     if e.transcript.is_empty() {
         &e.summary
     } else {
@@ -1040,6 +1040,7 @@ pub(super) fn history_title(e: &HistoryEntry) -> &str {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn history_list(key: &'static str) -> El {
     col()
         .key(key)
@@ -1051,6 +1052,7 @@ fn history_list(key: &'static str) -> El {
         })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn history_item(
     p: Paint,
     id: &str,
@@ -1086,6 +1088,7 @@ fn history_item(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn history_nav(s: &SettingsState, p: Paint, list: El) -> El {
     let kind = SegmentedControl::new(&["Tasks", "Dictation"], Some(usize::from(s.show_dictated)))
         .label("History type")
@@ -1106,6 +1109,7 @@ fn history_nav(s: &SettingsState, p: Paint, list: El) -> El {
         .child(list)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn history_page(p: Paint, nav: El, detail: El) -> El {
     row()
         .key("history")
@@ -1119,6 +1123,7 @@ fn history_page(p: Paint, nav: El, detail: El) -> El {
         .child(detail)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn dictated(s: &SettingsState, p: Paint) -> El {
     let k = p.k;
     let query = s.search.text.trim().to_lowercase();
@@ -1214,6 +1219,7 @@ fn dictated(s: &SettingsState, p: Paint) -> El {
     history_page(p, nav, detail)
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(super) fn history(s: &SettingsState, p: Paint) -> El {
     if s.show_dictated {
         return dictated(s, p);
@@ -1466,6 +1472,17 @@ fn onboarding_can_finish_without_grants_and_screen_access_is_only_in_privacy() {
 
 #[cfg(target_os = "macos")]
 impl SettingsState {
+    pub(crate) fn snapshot_voice_ready(&self) {
+        self.permissions.set(Some((
+            self.permission_rev,
+            Grants {
+                accessibility: true,
+                microphone: MicrophoneStatus::Authorized,
+                screen: false,
+            },
+        )));
+    }
+
     // Recheck on the permission watcher's signal, not every animation frame.
     fn grants(&self) -> Grants {
         if let Some((rev, grants)) = self.permissions.get() {

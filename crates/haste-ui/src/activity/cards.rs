@@ -1,9 +1,8 @@
 use super::*;
-use crate::settings::controls::{Paint, NEXT};
-use rune::{col, el, icon, row, spacer, text, El, ScrollSnapAlign, ScrollSnapType, TextStyle, Tx};
-
-const WIDTH: f32 = 500.0;
-const GAP: f32 = 16.0;
+use crate::settings::controls::{Paint, ACTIVITY};
+use haste_core::storage::HistoryEntry;
+use rune::{col, el, icon, row, text, Color, El, Icon, TextStyle, Tx};
+use rune_theme_opencode::icons;
 
 impl Workspace {
     pub(crate) fn attention(&self) -> usize {
@@ -13,154 +12,220 @@ impl Workspace {
     }
 }
 
-pub(crate) fn cards(s: &SettingsState, p: Paint) -> Option<El> {
-    let w = &s.workspace;
-    let feed = w.snapshot()?;
-    let now = haste_core::storage::now_unix_ms();
-    let mut strip = row().gap(GAP);
-    let mut index = 0;
-    let mut count = 0;
-    for item in feed
-        .items
-        .iter()
-        .filter(|i| match i.state.as_str() {
-            "idle" => false,
-            "finished" | "cancelled" => {
-                i.updated_ms > 0 && now.saturating_sub(i.updated_ms) < 3_600_000
-            }
-            _ => true,
-        })
-        .take(8)
-    {
-        if w.card.as_deref() == Some(&item.id) {
-            index = count;
-        }
-        strip = strip.child(card(item, p));
-        count += 1;
+pub(super) fn worker_tile(worker: &feed::Worker, p: Paint, size: f32) -> El {
+    match worker.harness.as_deref().filter(|name| !name.is_empty()) {
+        Some(name) => panes::tile(name, size),
+        None => el()
+            .size(size, size)
+            .center()
+            .radius(size * 0.28)
+            .fill(p.k.c.layer_03)
+            .child(
+                icon(&ACTIVITY, size * 0.66)
+                    .color(p.k.c.icon_base)
+                    .a11y_hidden(),
+            ),
     }
-    if count == 0 {
-        return None;
-    }
-    let viewport = col()
-        .key("home-cards")
-        .size(WIDTH, 132.0)
-        .scroll_x()
-        .scroll_x_wheel(true)
-        .scroll_snap_type(ScrollSnapType::x_mandatory())
-        .scroll_padding(0.0)
-        .on_scroll_snap_if(|s: &mut SettingsState, key| {
-            if s.workspace.card.as_deref() == key {
-                return false;
-            }
-            s.workspace.card = key.map(str::to_owned);
-            true
-        })
-        .child(strip);
-    let mut deck = col().center().gap(6.0).child(viewport);
-    if count > 1 {
-        let mut pages = row().center_y().gap(3.0);
-        for n in 0..count {
-            let active = index == n;
-            pages = pages.child(
-                el().key(format!("card-{n}"))
-                    .size(26.0, 26.0)
-                    .center()
-                    .role("button")
-                    .label(format!("Task {} of {count}", n + 1))
-                    .checked(active)
-                    .focusable(true)
-                    .focus_ring(1.5, -1.0, p.k.c.border_focus)
-                    .radius(13.0)
-                    .hover(p.k.c.hover)
-                    .on_press(move |_: &mut SettingsState, tx: &mut Tx| {
-                        tx.scroll_to_x("home-cards", n as f32 * (WIDTH + GAP))
-                    })
-                    .child(
-                        el().size(if active { 18.0 } else { 6.0 }, 6.0)
-                            .radius(3.0)
-                            .fill(if active {
-                                p.k.c.text_accent
-                            } else {
-                                p.k.c.icon_muted.alpha(0.55)
-                            }),
-                    ),
-            );
-        }
-        deck = deck.child(pages);
-    }
-    Some(deck)
 }
 
-fn card(item: &Item, p: Paint) -> El {
-    let k = p.k;
-    let ink = panes::ink(p, &item.state);
-    let identity = panes::identity(item);
-    let mut byline = identity.to_owned();
-    if let Some(project) = &item.project {
-        byline.push_str("  ·  ");
-        byline.push_str(project);
+pub(super) fn age(item: &Item) -> String {
+    match elapsed(item) {
+        None => String::new(),
+        Some(0..60) => "Just now".into(),
+        Some(n @ 60..3600) => format!("{}m", n / 60),
+        Some(n @ 3600..86400) => format!("{}h", n / 3600),
+        Some(n) => format!("{}d", n / 86400),
     }
-    byline.push_str("  ·  This Mac");
-    let id = item.id.clone();
-    let revision = item.revision.clone();
-    let header = row()
-        .center_y()
-        .gap(12.0)
-        .child(panes::tile(identity, 36.0))
-        .child(
-            text(byline)
-                .font(k.ty.ui_medium)
-                .color(k.c.text_muted)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(spacer())
-        .child(
-            text(panes::status(&item.state))
-                .font(k.ty.ui_medium)
-                .color(ink)
-                .px(10.0)
-                .py(4.0)
-                .radius(10.0)
-                .fill(ink.alpha(0.10)),
-        )
-        .child(icon(&NEXT, 14.0).color(k.c.icon_muted));
-    col()
-        .key(&item.id)
-        .size(WIDTH, 128.0)
-        .scroll_snap_align(ScrollSnapAlign::Start)
-        .role("button")
-        .label(format!("Open {} in Activity", item.title))
-        .focusable(true)
-        .focus_ring(1.5, -1.0, k.c.border_focus)
-        .radius(20.0)
-        .border(p.hair, ink.alpha(0.25))
-        .fill(k.c.layer_01)
-        .hover(k.c.layer_02)
-        .press(k.c.pressed)
-        .px(22.0)
-        .py(16.0)
-        .gap(6.0)
-        .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
-            s.navigate(Tab::Activity);
-            s.workspace.select(Some(id.clone()));
-            // The source may have changed between pointer down and release.
-            if s.workspace.reviewed.as_ref() != Some(&revision) {
-                s.workspace.reviewed = None;
+}
+
+/// Only a journal-linked local command can supply a result. A matching title,
+/// timestamp or an agent's claim is not evidence that Haste paused a player.
+pub(super) struct Card<'a> {
+    pub item: &'a Item,
+    pub entry: Option<&'a HistoryEntry>,
+    pub app: &'a str,
+    pub player: Option<&'static str>,
+}
+
+impl<'a> Card<'a> {
+    pub fn new(s: &'a SettingsState, item: &'a Item) -> Self {
+        let entry = s
+            .workspace
+            .links
+            .get(&item.id)
+            .and_then(|id| s.history.iter().find(|e| e.id == *id));
+        let player = entry
+            .filter(|e| {
+                item.state == "finished"
+                    && e.status == "done"
+                    && e.steps
+                        .iter()
+                        .any(|step| step == "Send playback or speaker command")
+            })
+            .and_then(|e| match e.summary.as_str() {
+                "Spotify is paused." => Some("Spotify"),
+                "Apple Music is paused." => Some("Apple Music"),
+                _ => None,
+            });
+        let app = match player {
+            Some(name) => name,
+            None => panes::identity(item),
+        };
+        Self {
+            item,
+            entry,
+            app,
+            player,
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        if self.player.is_some() {
+            return "Pause playback";
+        }
+        self.entry
+            .map(crate::settings::pages::history_title)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.item.title)
+    }
+
+    pub fn matches(&self, query: &str) -> bool {
+        let i = self.item;
+        query.is_empty()
+            || [
+                self.title(),
+                self.app,
+                &i.source,
+                &i.detail,
+                panes::status(&i.state),
+                i.project.as_deref().unwrap_or_default(),
+                i.model.as_deref().unwrap_or_default(),
+                self.entry.map_or("", |e| &e.summary),
+            ]
+            .into_iter()
+            .any(|v| v.to_lowercase().contains(query))
+    }
+
+    pub fn row(&self, p: Paint, active: bool) -> El {
+        static RUNNING: Icon = Icon { name: "activity-running", view: 24.0,
+            body: "<circle cx='12' cy='12' r='9' fill='none' stroke='currentColor' stroke-width='2'/><circle cx='12' cy='12' r='5' fill='currentColor'/>" };
+        let k = p.k;
+        let item = self.item;
+        let id = item.id.clone();
+        let revision = item.revision.clone();
+        let title = self.title();
+        let small = TextStyle::new(13.0, 410.0).lh(18.0);
+        let mut agent = row()
+            .center_y()
+            .gap(7.0)
+            .min_w(0.0)
+            .grow(1.0)
+            .child(panes::tile(self.app, 22.0))
+            .child(
+                text(self.app)
+                    .font(TextStyle::new(13.0, 510.0))
+                    .color(k.c.text_base)
+                    .truncate(),
+            );
+        if let Some(model) = &item.model {
+            agent = agent.child(
+                text(format!("·  {model}"))
+                    .font(small)
+                    .color(k.c.text_muted)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        }
+        let (glyph, description) = match item.state.as_str() {
+            "working" => (
+                &RUNNING,
+                item.detail
+                    .lines()
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("Working"),
+            ),
+            "waiting" if item.available_action() == Some("answer") => {
+                (&icons::SPEECH_BUBBLE, "Needs an answer")
             }
-            tx.scroll_into_view_in("work", format!("work-{id}"));
-        })
-        .child(header)
-        .child(
-            text(&item.title)
-                .font(TextStyle::new(20.0, 620.0).lh(26.0))
-                .color(k.c.text_base)
-                .truncate(),
-        )
-        .child(
-            text(&item.detail)
-                .font(k.ty.ui)
-                .color(k.c.text_muted)
-                .truncate(),
-        )
+            "waiting" => (&icons::SPEECH_BUBBLE, "Needs attention"),
+            "finished" => (
+                &icons::CIRCLE_CHECK,
+                if self.player.is_some() {
+                    "Paused"
+                } else {
+                    "Finished"
+                },
+            ),
+            "cancelled" => (&icons::CIRCLE_BAN_SIGN, "Cancelled"),
+            "idle" => (&icons::OUTLINE_DOTS, "Idle"),
+            state => (&icons::CIRCLE_EXCLAMATION, panes::status(state)),
+        };
+        let ink = panes::ink(p, &item.state);
+        let mut bottom = row()
+            .center_y()
+            .gap(8.0)
+            .child(icon(glyph, 16.0).color(ink).a11y_hidden())
+            .child(
+                text(description)
+                    .font(small)
+                    .color(if section(item) == 0 {
+                        ink
+                    } else {
+                        k.c.text_muted
+                    })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        if let Some(project) = item
+            .project
+            .as_deref()
+            .or((item.source == "Haste").then_some("Haste"))
+        {
+            bottom = bottom.child(
+                text(project)
+                    .font(small)
+                    .color(k.c.text_muted)
+                    .max_w(90.0)
+                    .truncate(),
+            );
+        }
+        let mut card = col()
+            .key(format!("work-{id}"))
+            .role("button")
+            .checked(active)
+            .label(format!("{title}, {}, {description}", self.app))
+            .focusable(true)
+            .focus_ring(1.5, -1.0, k.c.border_focus)
+            .hover(k.c.layer_02)
+            .press(k.c.pressed)
+            .radius(15.0)
+            .px(14.0)
+            .py(12.0)
+            .gap(3.0)
+            .on_press(move |s: &mut SettingsState, _: &mut Tx| {
+                s.workspace.select_presented(&id, &revision)
+            })
+            .child(
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .child(agent)
+                    .child(text(age(item)).font(small).color(k.c.text_faint)),
+            )
+            .child(
+                text(title.lines().next().unwrap_or_default())
+                    .font(TextStyle::new(16.5, 555.0).lh(21.0))
+                    .color(k.c.text_base)
+                    .truncate(),
+            )
+            .child(bottom);
+        if active {
+            card = card
+                .fill(Color::srgb(if k.dark { 0x282337 } else { 0xeae7fa }))
+                .border(1.0, k.c.text_accent.alpha(0.28));
+        }
+        card
+    }
 }

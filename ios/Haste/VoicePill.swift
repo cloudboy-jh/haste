@@ -11,6 +11,7 @@ struct VoicePill: View {
     var showLiveWords = false
     var haptics = true
     var unavailable: String?
+    var machineTarget: String?
     var prepare: ((PhoneRequest.Intent) -> Bool)?
     var switchToCommand: (() -> Void)?
     var commandOnly = false
@@ -42,28 +43,37 @@ struct VoicePill: View {
         return speech.transcript
     }
 
+    private var canSwitch: Bool {
+        !commandOnly && mode != .command && switchToCommand != nil
+    }
+
+    private var stopAction: String {
+        let canSend = speech.sendOnStop && mode != .unconfirmed && mode != .checking
+        let action = speech.meteringOnly ? "stop" : canSend ? "send" : "review"
+        if case .recording = press { return "Release to \(action)" }
+        return "Tap to \(action)"
+    }
+
     private var label: String {
         if discard { return "Release to cancel" }
         if speech.finalizing { return "Finishing…" }
         if speech.listening {
-            let canSend = speech.sendOnStop && mode != .unconfirmed && mode != .checking
-            let action = speech.meteringOnly ? "stop" : canSend ? "send" : "review"
             let prefix = addressed ? "Follow-up · " : mode.map { "\($0.rawValue) · " } ?? ""
-            if case .recording = press { return "\(prefix)Release to \(action)" }
-            return "\(prefix)Tap to \(action)"
+            return prefix + stopAction
         }
         if status == "pending" { return "Working…" }
         if status == "approval" { return "Waiting for approval…" }
         if test { return "Tap to test microphone" }
         if addressed { return "Tap or hold to follow up" }
         if let unavailable { return unavailable }
+        if let machineTarget { return "Talk to \(machineTarget)" }
         return commandOnly ? "Tap or hold for Command" : "Tap or hold to dictate"
     }
 
     private var hint: String {
         if test { return "Test audio input without sending anything." }
         if unavailable != nil { return "" }
-        if !commandOnly && mode != .command && switchToCommand != nil {
+        if canSwitch {
             return speech.listening ? "Slide right for Command · Up to cancel" : "Slide right for Command"
         }
         if speech.listening { return "Slide up and release to cancel." }
@@ -90,7 +100,7 @@ struct VoicePill: View {
     }
 
     var body: some View {
-        let height = min(width * 0.30, compact || expanded ? 66 : 108)
+        let height = min(width * 0.265, compact ? 66 : expanded ? 78 : 98)
         VStack(spacing: 0) {
             microphone(height: height)
                 .disabled(micDisabled)
@@ -122,6 +132,33 @@ struct VoicePill: View {
         .animation(reduced ? nil : .smooth(duration: 0.24), value: status)
     }
 
+    @ViewBuilder private var instructions: some View {
+        if speech.listening, !speech.finalizing, !discard, !compact, !expanded, let mode {
+            VStack(spacing: 8) {
+                Text(mode == .dictation ? "Dictation" : mode.rawValue)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(mode == .command ? Color.lilac : .porcelain)
+                Text(canSwitch ? "Slide right for Command" : stopAction)
+                    .font(.callout).foregroundStyle(.secondary)
+                Text(canSwitch ? "\(stopAction) · Slide up to cancel" : "Slide up to cancel")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            .padding(.top, 32)
+        } else {
+            VStack(spacing: 3) {
+                Text(label)
+                    .font((compact ? Font.subheadline : .callout).weight(.semibold))
+                    .foregroundStyle(discard ? Color.orange : mode == .command ? .lilac : .porcelain)
+                    .contentTransition(.opacity)
+                if (!expanded || workDrawer != nil || status == "verified") && !test && !speech.finalizing && !discard && unavailable == nil && machineTarget == nil {
+                    Text(hint).font(compact ? .caption : .subheadline).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.top, expanded ? Mercury.neck + 12 : compact ? 6 : 16)
+            .padding(.horizontal, expanded ? 18 : 0)
+        }
+    }
+
     // Keep the same gesture alive as the drawer retreats on touch-down.
     private func microphone(height: CGFloat) -> some View {
         VStack(spacing: 0) {
@@ -129,33 +166,24 @@ struct VoicePill: View {
                 .overlay {
                     if let words {
                         Text(words)
-                            .font(.callout.weight(.medium))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Color.porcelain)
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                            .padding(.leading, 12)
-                            .frame(width: width * 0.38, alignment: .trailing)
+                            .frame(width: width * 0.40, alignment: .trailing)
                             .mask(LinearGradient(stops: [.init(color: .clear, location: 0),
                                                         .init(color: .white, location: 0.09)],
                                                  startPoint: .leading, endPoint: .trailing))
-                            .offset(x: width * 0.23)
+                            .offset(x: width * 0.25)
                             .privacySensitive()
                             .allowsHitTesting(false)
                             .transition(.asymmetric(insertion: .opacity, removal: .identity))
                     }
                 }
                 .animation(reduced || words == nil ? nil : .easeOut(duration: 0.12).delay(0.20), value: words != nil)
-            VStack(spacing: 3) {
-                Text(label)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(discard ? Color.orange : .porcelain.opacity(0.85))
-                    .contentTransition(.opacity)
-                if (!expanded || workDrawer != nil) && !test && !speech.finalizing && !discard && unavailable == nil {
-                    Text(hint).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            .modifier(MercuryReveal(progress: expanded ? 1 : 0, visibleAtRest: true))
-            .padding(.top, expanded ? Mercury.neck + 14 : compact ? 6 : 12)
-            .padding(.horizontal, expanded ? 18 : 0)
+            instructions
+                .multilineTextAlignment(.center)
+                .modifier(MercuryReveal(progress: expanded ? 1 : 0, visibleAtRest: true))
         }
         .frame(width: speech.listening || expanded ? width : min(width, max(218, height * 2.42)))
         .contentShape(.rect)

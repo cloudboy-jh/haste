@@ -1,9 +1,212 @@
-//! In-memory data only for `snap`, Preview and the headless input tests.
+//! In-memory data only for `snap` and the headless input tests.
 use super::*;
 use daemon::inventory::{Agent, App, Process, ProcessId, Terminal, Window};
-use feed::Worker;
+use feed::{Evidence, Worker};
+use haste_core::machines::{files, mac, ssh::Host, terminal::Pane};
 
 impl Workspace {
+    pub(crate) fn sample_inventory(&mut self, case: &str) {
+        use InventoryPage::*;
+        let d = &mut self.machine;
+        d.local_name = "MacBook Pro".into();
+        d.names.insert("desktop".into(), "Windows PC".into());
+        d.names.insert("server".into(), "Ubuntu VPS".into());
+        let windows = case.starts_with("windows");
+        let ubuntu = case.starts_with("ubuntu");
+        d.target = if windows {
+            Some(Host::new("desktop", true).unwrap())
+        } else if ubuntu {
+            Some(Host::new("server", false).unwrap())
+        } else {
+            None
+        };
+        if case == "windows-offline" {
+            d.data = Some(Err(
+                "Work may still be running. Reconnect to check progress on this PC.".into(),
+            ));
+            return;
+        }
+        let mut data = d.data.take().unwrap().unwrap();
+        data.name = d.name().into();
+        data.description = if windows {
+            "Windows 11 Pro · 64 GB · SSH: desktop"
+        } else if ubuntu {
+            "Ubuntu 24.04 LTS · 4 vCPU · 8 GB · SSH: server"
+        } else {
+            "macOS · Apple M4 Pro · 48 GB"
+        }
+        .into();
+        data.displays = vec![
+            "Built-in display · 3024 × 1964".into(),
+            "Studio Display · 5120 × 2880".into(),
+        ];
+        data.system = haste_core::machines::System {
+            cpu: Some(36),
+            memory: Some(59),
+            disk: Some(43),
+            services: ["mimir", "postgresql", "nginx", "sshd"]
+                .map(String::from)
+                .into(),
+            processes: ["bash", "tmux", "nginx", "postgres", "opencode"]
+                .map(String::from)
+                .into(),
+            network: vec!["eth0".into(), "tailscale0".into()],
+        };
+        if windows || ubuntu {
+            data.apps.clear();
+            data.terminals.clear();
+            data.panes.clear();
+            data.displays.clear();
+            let mut task = self.feed.as_ref().unwrap().as_ref().unwrap().items[1].clone();
+            task.id = "remote-job".into();
+            task.action = None;
+            if windows {
+                task.title = "Build the Windows installer".into();
+                task.workers.truncate(2);
+                task.workers[0].name = "Package the app".into();
+                task.workers[1].name = "Check the installer".into();
+                task.workers[1].state = "working".into();
+                data.apps = [
+                    "Explorer",
+                    "VS Code",
+                    "Windows Terminal",
+                    "Brave",
+                    "Obsidian",
+                    "Spotify",
+                    "Haste",
+                ]
+                .into_iter()
+                .map(|name| machine::Application {
+                    name: name.into(),
+                    icon: None,
+                    process: None,
+                    windows: vec![],
+                    frontmost: false,
+                })
+                .collect();
+                data.displays = vec!["Studio monitor".into(), "Side monitor".into()];
+                data.agents = vec!["OpenCode".into()];
+                data.terminals = vec![
+                    ("Windows Terminal".into(), "Host".into()),
+                    ("PowerShell".into(), "Shell".into()),
+                ];
+            } else {
+                task.title = "Rebuild the search index".into();
+                task.project = Some("Mimir".into());
+                task.harness = "OpenCode".into();
+                task.model = None;
+                task.workers.clear();
+                data.agents = vec!["OpenCode".into()];
+            }
+            data.sessions = vec![task];
+        } else {
+            data.playback = Some(mac::Playback {
+                player: "Spotify".into(),
+                title: "Midnight City".into(),
+                artist: "M83".into(),
+                playing: true,
+                volume: Some(58),
+            });
+        }
+        for app in &mut data.apps {
+            app.icon = machine::known_icon(&app.name, &[]);
+        }
+        d.page = match case {
+            "apps" => {
+                d.expanded = Some(data.apps[0].process.unwrap().to_string());
+                Apps
+            }
+            "files" => {
+                d.query = TextEdit::new("release");
+                let hits = [
+                    "Haste/docs/release-runbook.md",
+                    "Haste/docs/Release notes.md",
+                    "Compi/tools/release",
+                    "Compi/workflows/release.yml",
+                    "Mimir/docs/Release checklist.pdf",
+                ]
+                .iter()
+                .enumerate()
+                .map(|(idx, &path)| files::Hit {
+                    path: path.into(),
+                    relative: path.into(),
+                    folder: idx == 2,
+                    modified: 1798300000 - idx as u64 * 86400,
+                })
+                .collect();
+                d.files = Some((
+                    "release".into(),
+                    Some(Ok(files::Results {
+                        hits,
+                        partial: false,
+                    })),
+                ));
+                Files
+            }
+            "terminals" | "windows-terminal" | "ubuntu-terminals" | "ubuntu-pane" => Terminals,
+            "windows-agents" | "agents" => {
+                d.expanded = Some(if windows { "remote-job" } else { "tests" }.into());
+                Agents
+            }
+            "ubuntu-system" => System,
+            _ => Overview,
+        };
+        if ubuntu || d.page == Terminals {
+            if windows {
+                data.compi_icon = machine::known_icon("Compi", &[]);
+            }
+            let (app, session, window, shell, content) = if ubuntu {
+                ("tmux","mimir","Window 1 · Index","bash","dev@ubuntu:~/mimir$ mimir index --rebuild\n14:32:01  INFO  Opened local workspace\n14:32:01  INFO  Scanning files in ./src\n14:32:02  INFO  Found 1,248 documents\n14:32:03  INFO  Rebuilding search index\n14:32:05  INFO  Processed 400 documents")
+            } else if windows {
+                ("Compi","Haste","Installer","PowerShell","PS C:\\Projects\\Haste> .\\build.ps1 -Target installer\n   Compiling haste-cli v0.3.0\n    Finished release profile in 42.1s\n\n[1/3] Stage desktop files       done\n[2/3] Create installer          done\n[3/3] Check installer           running")
+            } else {
+                ("Compi","Haste","Tests","zsh","~/Haste main > cargo test -p haste-core voice::\n    Finished test profile in 0.84s\n     Running unittests src/lib.rs\nrunning 18 tests\ntest voice::tests::preserves_short_pauses ... ok\ntest voice::tests::ignores_silence ......... ok")
+            };
+            let pane = Pane {
+                app: app.into(),
+                session: session.into(),
+                window: window.into(),
+                label: shell.into(),
+                id: "one".into(),
+                attached: true,
+            };
+            data.panes = vec![
+                pane.clone(),
+                Pane {
+                    session: if ubuntu { "deploy" } else { "Compi" }.into(),
+                    attached: false,
+                    id: "two".into(),
+                    ..pane.clone()
+                },
+                Pane {
+                    session: if ubuntu { "backups" } else { "Mimir" }.into(),
+                    attached: false,
+                    id: "three".into(),
+                    ..pane.clone()
+                },
+            ];
+            if d.page == Terminals {
+                d.expanded = Some(format!("{app}:{session}"));
+                if case == "ubuntu-terminals" {
+                    data.panes.push(Pane {
+                        id: "four".into(),
+                        label: "OpenCode".into(),
+                        ..pane.clone()
+                    });
+                    data.panes.push(Pane {
+                        id: "five".into(),
+                        window: "Window 2 · Logs".into(),
+                        label: "journalctl".into(),
+                        ..pane
+                    });
+                } else {
+                    d.preview = Some((pane, Some(Ok(content.into()))));
+                }
+            }
+        }
+        d.data = Some(Ok(data));
+    }
+
     pub(crate) fn sample(&mut self, machines: bool) {
         let item =
             |id: &str, title: &str, harness: &str, project: &str, state: &str, detail: &str| Item {
@@ -18,6 +221,7 @@ impl Workspace {
                 detail: detail.into(),
                 updated_ms: haste_core::storage::now_unix_ms() - 120_000,
                 workers: vec![],
+                evidence: None,
                 action: None,
                 choices: vec![],
             };
@@ -27,25 +231,114 @@ impl Workspace {
             "OMP",
             "Compi",
             "waiting",
-            "Restore the previous working folder for each pane, too?",
+            "Restore each pane’s working folder too?\nThe split layout is ready. All 42 layout tests passed.",
         );
         question.action = Some("answer".into());
-        question.choices = vec!["Layout only".into(), "Layout and folder".into()];
+        question.choices = vec![
+            "Layout only\nOpen every pane in the project folder.".into(),
+            "Layout and folders\nReopen each pane where you left it.".into(),
+        ];
         question.model = Some("GPT-6.3 Astra".into());
-        question.workers = ["Layout", "Persistence", "Regression tests"]
+        let workers = || {
+            [
+                ("Shortcut bindings", "OMP", "GPT-6.3 Astra", "finished"),
+                ("Menu commands", "Claude Code", "Opus 4.6", "finished"),
+                ("Regression tests", "OpenCode", "Kimi K2.5", "working"),
+            ]
             .into_iter()
-            .map(|name| Worker {
+            .map(|(name, harness, model, state)| Worker {
                 run: None,
                 name: name.into(),
-                model: Some("GPT-6.3 Astra".into()),
-                state: if name == "Regression tests" {
-                    "working"
-                } else {
-                    "finished"
-                }
-                .into(),
+                harness: Some(harness.into()),
+                model: Some(model.into()),
+                state: state.into(),
             })
-            .collect();
+            .collect()
+        };
+        let report = |steps: &[&str], passed, failed| {
+            Some(Evidence {
+                steps: steps.iter().map(|s| (*s).to_owned()).collect(),
+                passed,
+                failed,
+                artifact: None,
+            })
+        };
+        question.evidence = Some(Evidence {
+            artifact: Some("https://github.com/example/compi/pull/248".into()),
+            ..report(&["Plan", "Build", "Test", "Question"], None, None).unwrap()
+        });
+        let now = haste_core::storage::now_unix_ms();
+        let mut tests = item(
+            "tests",
+            "Voice shortcuts",
+            "Claude Code",
+            "Haste",
+            "working",
+            "Running regression tests",
+        );
+        tests.model = Some("Opus 4.6".into());
+        tests.updated_ms = now - 272_000;
+        tests.workers = workers();
+        tests.evidence = report(&["Plan", "Edit", "Test"], Some(18), None);
+        let mut reconnect = item(
+            "omp:reconnect",
+            "Fix reconnects",
+            "OMP",
+            "Compi",
+            "working",
+            "Editing retry logic\nReconnect the terminal when the Mac wakes from sleep.",
+        );
+        reconnect.source = "OMP".into();
+        reconnect.model = Some("GPT-6.3 Astra".into());
+        reconnect.updated_ms = now - 428_000;
+        reconnect.evidence = report(
+            &[
+                "session.rs\nPreserved the session ID across sleep",
+                "connection.rs\nRetrying after the network comes back online",
+                "Edit",
+            ],
+            None,
+            None,
+        );
+        reconnect.action = Some("stop".into());
+        let mut search = item(
+            "search",
+            "Rebuild the search index",
+            "OpenCode",
+            "Mimir",
+            "working",
+            "Indexing files",
+        );
+        search.model = Some("Kimi K2.5".into());
+        search.updated_ms = now - 540_000;
+        search.evidence = report(&["Indexing"], None, None);
+        let mut paused = item(
+            "haste:pause",
+            "Command",
+            "Haste",
+            "",
+            "finished",
+            "Completed · Mac",
+        );
+        paused.updated_ms = now;
+        self.links.insert(paused.id.clone(), "paused".into());
+        let mut review = item(
+            "review",
+            "Review sign-in flow",
+            "OMP",
+            "Compi",
+            "finished",
+            "Sign-in now restores the last workspace.",
+        );
+        review.model = Some("GPT-6.3 Astra".into());
+        review.updated_ms = now - 840_000;
+        review.action = Some("follow_up".into());
+        review.evidence = Some(Evidence {
+            steps: ["Plan", "Build", "Test", "Done"].map(String::from).into(),
+            passed: Some(42),
+            failed: Some(0),
+            artifact: Some("https://github.com/example/compi/pull/482".into()),
+        });
         let mut idle = item(
             "idle",
             "Voice shortcuts",
@@ -60,71 +353,37 @@ impl Workspace {
             machine: "local".into(),
             sources: vec!["Compi".into(), "Haste".into()],
             unavailable: vec![],
-            items: vec![
-                question,
-                item(
-                    "reconnect",
-                    "Fix reconnects",
-                    "Claude Code",
-                    "Compi",
-                    "working",
-                    "Editing",
-                ),
-                item(
-                    "search",
-                    "Search index",
-                    "OpenCode",
-                    "Mimir",
-                    "working",
-                    "Rebuilding",
-                ),
-                item(
-                    "tests",
-                    "Check audio routing",
-                    "OMP",
-                    "Haste",
-                    "working",
-                    "Running tests",
-                ),
-                item(
-                    "task",
-                    "Desktop task",
-                    "Haste",
-                    "",
-                    "finished",
-                    "Haste reported completion.",
-                ),
-                item(
-                    "review",
-                    "Review sign-in flow",
-                    "OMP",
-                    "Compi",
-                    "cancelled",
-                    "Stopped by the user.",
-                ),
-                idle,
-            ],
+            items: vec![question, tests, reconnect, search, paused, review, idle],
         }));
         let process = |pid| ProcessId {
             boot: Default::default(),
             pid,
             started_us: 1,
         };
-        self.local = Some(Ok(Local::from(&Inventory {
-            apps: ["Compi", "Haste", "Terminal"]
-                .into_iter()
-                .enumerate()
-                .map(|(index, name)| App {
-                    name: name.into(),
-                    process: process(200 + index as u32),
-                    frontmost: index == 0,
-                })
-                .collect(),
-            windows: vec![Window {
-                process: process(200),
-                id: 12,
-                display: 1,
-            }],
+        self.machine.data = Some(Ok(Computer::local(&Inventory {
+            apps: [
+                "Compi", "Brave", "Terminal", "Notes", "Obsidian", "Xcode", "Haste", "Spotify",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| App {
+                name: name.into(),
+                process: process(200 + index as u32),
+                frontmost: index == 0,
+            })
+            .collect(),
+            windows: vec![
+                Window {
+                    process: process(200),
+                    id: 12,
+                    display: 1,
+                },
+                Window {
+                    process: process(200),
+                    id: 13,
+                    display: 2,
+                },
+            ],
             processes: vec![Process {
                 id: process(202),
                 executable: "Terminal".into(),
@@ -135,6 +394,7 @@ impl Workspace {
                 },
                 Terminal::TmuxPane {
                     server: process(203),
+                    child: process(206),
                     session: 1,
                     window: 2,
                     pane: 3,
@@ -152,6 +412,24 @@ impl Workspace {
                 },
             ],
         })));
+        self.machine.data.as_mut().unwrap().as_mut().unwrap().panes = vec![
+            Pane {
+                app: "tmux".into(),
+                session: "Deploy".into(),
+                window: "Window 2".into(),
+                label: "Pane 3".into(),
+                id: "deploy".into(),
+                attached: false,
+            },
+            Pane {
+                app: "Compi".into(),
+                session: "Haste".into(),
+                window: "Tab 1".into(),
+                label: "Pane 1".into(),
+                id: "haste".into(),
+                attached: true,
+            },
+        ];
     }
 }
 
@@ -179,12 +457,8 @@ mod tests {
     }
 
     #[test]
-    fn home_pages_to_the_exact_session_and_never_replies_on_open() {
-        let (mut state, received) = desktop();
-        state.navigate(Tab::Home);
-        state.preview = true;
-        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
-        state.mercury.commands = Some(tx);
+    fn navigating_searching_and_collapsing_never_retargets_a_task() {
+        let (state, received) = desktop();
         let mut rt = Runtime::with_text(
             state,
             view,
@@ -193,26 +467,332 @@ mod tests {
             rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.frame(0.0);
-        rt.click("home-talk");
-        assert!(matches!(
-            commands.try_recv(),
-            Ok(haste_core::session::SessionCommand::StartListening { command: true })
-        ));
-        assert!(rt
-            .find_all_by_role("button", "Open Voice shortcuts in Activity")
-            .is_empty());
-        rt.click("card-1");
-        rt.settle_all();
-        rt.frame(0.0);
-        rt.click_by_role("button", "Open Fix reconnects in Activity");
-        assert_eq!(rt.state.tab, Tab::Activity);
-        assert_eq!(rt.state.workspace.id(), Some("reconnect"));
+        rt.click("work-omp:reconnect");
+        rt.click("toggle-sidebar");
         rt.click("Machines");
         assert!(rt.state.workspace.machines);
         rt.click("Activity");
-        assert_eq!(rt.state.workspace.id(), Some("reconnect"));
+        rt.click("Search activity");
+        rt.update(|s, _| s.workspace.search = Some(TextEdit::new("KIMI")));
+        rt.frame(0.0);
+        assert!(rt.find("work-search").is_some());
+        assert!(rt.find("work-omp:reconnect").is_none());
+        rt.click("Filter activity");
+        rt.click_by_role("button", "Results");
+        rt.frame(0.0);
+        assert!(rt.find("work-search").is_none());
+        assert_eq!(rt.state.workspace.id(), Some("omp:reconnect"));
         assert!(received.try_recv().is_err());
-        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn machine_search_is_local_to_one_category_and_cannot_redirect_a_reply() {
+        let (mut state, received) = desktop();
+        state.navigate(Tab::Machines);
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            WINDOW_MIN_SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.0);
+        rt.click("inventory-Terminals");
+        rt.update(|s, _| s.workspace.machine.query = TextEdit::new("DETACHED"));
+        rt.frame(0.0);
+        assert!(rt.find("terminal-deploy").is_some());
+        assert!(rt.find("terminal-haste").is_none());
+        rt.click("inventory-Agents");
+        rt.frame(0.0);
+        assert!(rt.find("Agents-0").is_some());
+        rt.update(|s, _| s.workspace.machine.query = TextEdit::new("Available for a follow-up"));
+        rt.frame(0.0);
+        rt.click("work-idle");
+        assert_eq!(rt.state.workspace.id(), Some("idle"));
+        rt.click("this-mac");
+        rt.frame(0.0);
+        assert_eq!(rt.state.workspace.id(), None);
+        assert!(rt.find("work-idle").is_some());
+        rt.click("inventory-Overview");
+        rt.frame(0.);
+        rt.click("mac-activity");
+        assert_eq!(rt.state.tab, Tab::Activity);
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn offline_machine_drops_the_screen_and_never_starts_a_mac_command() {
+        let (mut state, received) = desktop();
+        state.navigate(Tab::Machines);
+        state.settings.machine_hosts.insert("server".into(), false);
+        state.workspace.sample_inventory("ubuntu-pane");
+        state.workspace.machine.review = Some("Show system status".into());
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        state.mercury.commands = Some(tx);
+        state.sync_machine_voice(true);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(haste_core::session::SessionCommand::MachineTarget(true))
+        ));
+        state.workspace.machine.accept(Err("Offline".into()));
+        assert!(state.workspace.machine.preview.is_none());
+        assert!(state.workspace.machine.review.is_none());
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            WINDOW_MIN_SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.);
+        assert!(rt.find("inventory-Terminals").is_none());
+        assert_eq!(rt.find_all_by_role("button", "Reconnect").len(), 1);
+        assert!(rt.find_all_by_role("button", "Click to speak").is_empty());
+        assert!(rt.state.remote_machine());
+        rt.update(|s, _| s.workspace.visible = true);
+        rt.click_by_role("button", "Reconnect");
+        assert!(
+            matches!(received.try_recv(),Ok(UiAction::Machine(MachineRequest::Watch{host:Some(host),..})) if host.alias=="server")
+        );
+        assert!(!matches!(
+            commands.try_recv(),
+            Ok(haste_core::session::SessionCommand::StartListening { .. })
+        ));
+    }
+
+    #[test]
+    fn remote_review_can_only_refresh_the_selected_host() {
+        let (mut state, received) = desktop();
+        state.navigate(Tab::Machines);
+        state.workspace.sample_inventory("ubuntu");
+        state.workspace.machine.review = Some("Show system status.".into());
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.);
+        rt.click_by_role("button", "Refresh System");
+        assert_eq!(rt.state.workspace.machine.page, InventoryPage::System);
+        assert!(rt.state.workspace.machine.review.is_none());
+        assert_eq!(
+            rt.state.workspace.machine.target.as_ref().unwrap().alias,
+            "server"
+        );
+        rt.update(|s, _| s.workspace.machine.review = Some("Start the build".into()));
+        rt.frame(0.);
+        assert!(rt.find_all_by_role("button", "Refresh System").is_empty());
+        rt.click_by_role("button", "Discard");
+        assert!(rt.state.workspace.machine.review.is_none());
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn terminal_preview_requires_explicit_selection_and_cannot_follow_a_machine_change() {
+        let (mut state, received) = desktop();
+        state.navigate(Tab::Machines);
+        state.workspace.visible = true;
+        let _closed = state.workspace.inventory.start();
+        state.workspace.machine.page = InventoryPage::Terminals;
+        state.settings.machine_hosts.insert("server".into(), false);
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.);
+        rt.click("terminal-deploy");
+        rt.frame(0.);
+        assert!(received.try_recv().is_err());
+        rt.click_by_role("button", "Preview");
+        let Ok(UiAction::Machine(MachineRequest::Capture {
+            host: None,
+            pane,
+            epoch,
+            ..
+        })) = received.try_recv()
+        else {
+            panic!("expected local preview")
+        };
+        assert_eq!(pane.id, "deploy");
+        rt.frame(0.);
+        rt.click("host-server");
+        assert!(rt.state.workspace.machine.preview.is_none());
+        assert!(!rt.state.workspace.inventory.current(epoch));
+        assert!(
+            matches!(received.try_recv(),Ok(UiAction::Machine(MachineRequest::Watch{host:Some(host),..})) if host.alias=="server")
+        );
+    }
+
+    fn pause_entry() -> haste_core::storage::HistoryEntry {
+        haste_core::storage::HistoryEntry {
+            id: "paused".into(),
+            timestamp_unix_ms: haste_core::storage::now_unix_ms(),
+            transcript: "Pause Spotify".into(),
+            target_window: String::new(),
+            model: String::new(),
+            status: "done".into(),
+            summary: "Spotify is paused.".into(),
+            duration_ms: 350,
+            first_action_ms: Some(120),
+            steps: vec!["Send playback or speaker command".into()],
+            artifacts: Default::default(),
+        }
+    }
+
+    #[test]
+    fn home_dictation_temporarily_replaces_a_decision_without_answering_it() {
+        let (mut state, received) = desktop();
+        state.tab = Tab::Home;
+        state.speech_model.installed = true;
+        state.speech_checking = false;
+        state.snapshot_voice_ready();
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            WINDOW_MIN_SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.0);
+        rt.click("choice-1");
+        rt.update(|s, _| {
+            s.mercury.recording = Some(crate::settings::home::Recording {
+                locked: false,
+                command: false,
+            });
+            s.mercury.feedback = Some(crate::pill::companion::Feedback {
+                revision: 1,
+                body: "Private words ".repeat(80),
+                partial: true,
+                deadline: None,
+                usage: false,
+                copied: None,
+            });
+        });
+        rt.frame(0.0);
+        assert!(rt.find("live-dictation").is_some());
+        assert!(rt.find("send-answer").is_none());
+        rt.update(|s, _| s.settings.pill.listening = haste_core::storage::ListeningStyle::Matrix);
+        rt.frame(0.0);
+        assert!(rt.find("live-dictation").is_none());
+        rt.update(|s, _| {
+            s.mercury.recording = None;
+            s.mercury.feedback = None;
+        });
+        rt.frame(0.0);
+        assert!(received.try_recv().is_err());
+        assert!(rt.state.dictated.is_empty());
+        rt.click_by_role("button", "Send answer");
+        assert!(
+            matches!(received.try_recv(), Ok(UiAction::Respond { id, revision, text, .. })
+            if id == "split" && revision == "v1" && text == "Layout and folders\nReopen each pane where you left it.")
+        );
+    }
+
+    #[test]
+    fn home_switches_tasks_and_opens_the_same_result_after_resize() {
+        let (mut state, received) = desktop();
+        state.tab = Tab::Home;
+        state.speech_model.installed = true;
+        state.speech_checking = false;
+        state.snapshot_voice_ready();
+        state.history.push(pause_entry());
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.0);
+        rt.click_by_role("button", "Next task");
+        assert_eq!(rt.state.workspace.id(), Some("tests"));
+        rt.frame(0.0);
+        assert!(rt.find("milestones").is_some());
+        rt.wheel_xy(700.0, 360.0, -70.0, 0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.workspace.id(), Some("omp:reconnect"));
+        rt.click("home-task-haste:pause");
+        rt.set_viewport(WINDOW_MIN_SIZE, 1.0);
+        rt.frame(0.0);
+        rt.click_by_role("button", "Resume");
+        assert!(
+            matches!(received.try_recv(), Ok(UiAction::ResumePlayback { id, player: "Spotify" }) if id == "haste:pause")
+        );
+        rt.click_by_role("button", "Open in Activity");
+        assert_eq!(rt.state.tab, Tab::Activity);
+        assert_eq!(rt.state.workspace.id(), Some("haste:pause"));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn resume_needs_the_verified_local_player_and_does_not_repeat() {
+        let (mut state, received) = desktop();
+        state.workspace.select(Some("haste:pause".into()));
+        state.history.push(pause_entry());
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            WINDOW_MIN_SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("milestones").is_none());
+        rt.click_by_role("button", "Resume");
+        assert!(
+            matches!(received.try_recv(), Ok(UiAction::ResumePlayback { id, player: "Spotify" }) if id == "haste:pause")
+        );
+        rt.frame(0.0);
+        assert!(rt.find_all_by_role("button", "Resume").is_empty());
+        rt.update(|s, _| {
+            s.workspace.playback.clear();
+            s.history[0].steps.clear();
+        });
+        rt.frame(0.0);
+        assert!(rt.find_all_by_role("button", "Resume").is_empty());
+        rt.update(|s, _| s.workspace.select(Some("search".into())));
+        rt.frame(0.0);
+        assert!(rt.find("milestones").is_none());
+        assert!(rt.find("request-stop").is_none());
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn remove_only_presented_results_without_touching_live_work_or_history() {
+        let (mut state, received) = desktop();
+        state.history.push(pause_entry());
+        let mut feed = state.workspace.snapshot().unwrap().clone();
+        let failed = feed.items.iter_mut().find(|i| i.id == "review").unwrap();
+        failed.state = "failed".into();
+        let old_key = result_key(failed);
+        failed.revision = "newer".into();
+        state.workspace.update(Ok(feed));
+        assert_eq!(state.workspace.attention(), 1);
+        state.workspace.select(Some("review".into()));
+        state.dismiss_results(&[old_key]);
+        assert!(state.workspace.item().is_some());
+        let keys: Vec<_> = state
+            .workspace
+            .snapshot()
+            .unwrap()
+            .items
+            .iter()
+            .map(result_key)
+            .collect();
+        state.dismiss_results(&keys);
+        let items = &state.workspace.snapshot().unwrap().items;
+        assert!(items.iter().any(|i| can_stop(i)));
+        assert!(items.iter().any(|i| i.id == "split"));
+        assert!(!items.iter().any(|i| dismissible(i)));
+        assert_eq!(state.history[0].summary, "Spotify is paused.");
+        assert!(matches!(received.try_recv(), Ok(UiAction::SaveSettings(_))));
+        assert!(received.try_recv().is_err());
     }
 
     #[test]
@@ -233,28 +813,98 @@ mod tests {
             s.workspace.update(Ok(next));
         });
         rt.frame(0.0);
-        assert!(rt
-            .find_all_by_role("button", "Send answer: Layout only")
-            .is_empty());
+        assert!(rt.find_all_by_role("button", "Send answer").is_empty());
         rt.try_click_by_role("button", "Review updated actions")
             .unwrap();
-        rt.try_click_by_role("button", "Send answer: Restore nothing")
-            .unwrap();
+        rt.click("choice-0");
+        assert!(received.try_recv().is_err());
+        rt.click_by_role("button", "Send answer");
         assert!(
             matches!(received.try_recv(), Ok(UiAction::Respond { id, revision, action, text })
             if id == "split" && revision == "v2" && action == "answer" && text == "Restore nothing")
         );
-        rt.state.respond("split", "v2", Some("Restore nothing"));
+        rt.state
+            .respond("split", "v2", Reply::Answer("Restore nothing"));
         rt.state.workspace.finish(
             "split".into(),
             "v2".into(),
             Err("unknown: lost reply".into()),
         );
         rt.frame(0.0);
-        assert!(rt
-            .find_all_by_role("button", "Send answer: Restore nothing")
-            .is_empty());
+        assert!(rt.find_all_by_role("button", "Send answer").is_empty());
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn stop_requires_confirmation_for_the_same_turn_and_is_not_replayed() {
+        let (mut state, received) = desktop();
+        state.workspace.select(Some("omp:reconnect".into()));
+        state.respond("omp:reconnect", "v1", Reply::Stop);
+        assert!(received.try_recv().is_err());
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.0);
+        rt.click("request-stop");
+        assert!(received.try_recv().is_err());
+        rt.update(|s, _| {
+            let mut next = s.workspace.snapshot().unwrap().clone();
+            let item = next
+                .items
+                .iter_mut()
+                .find(|i| i.id == "omp:reconnect")
+                .unwrap();
+            item.revision = "v2".into();
+            s.workspace.update(Ok(next));
+            s.respond("omp:reconnect", "v1", Reply::Stop);
+        });
+        rt.frame(0.0);
+        rt.click_by_role("button", "Review updated actions");
+        rt.click("request-stop");
+        rt.click_by_role("button", "Cancel");
+        rt.state.respond("omp:reconnect", "v2", Reply::Stop);
+        assert!(received.try_recv().is_err());
+        rt.click("request-stop");
+        rt.click("confirm-stop");
+        assert!(
+            matches!(received.try_recv(), Ok(UiAction::Respond { id, revision, action, text })
+            if id == "omp:reconnect" && revision == "v2" && action == "stop" && text == "stop")
+        );
+        rt.state.request_stop("omp:reconnect", "v2");
+        rt.state.respond("omp:reconnect", "v2", Reply::Stop);
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn untrusted_or_preview_artifacts_never_offer_a_browser_action() {
+        let (mut state, _) = desktop();
+        state.workspace.select(Some("review".into()));
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.find_all_by_role("button", "Open PR").len(), 1);
+        rt.update(|s, _| s.preview = true);
+        rt.frame(0.0);
+        assert!(rt.find_all_by_role("button", "Open PR").is_empty());
+        rt.update(|s, _| {
+            s.preview = false;
+            let mut next = s.workspace.snapshot().unwrap().clone();
+            let item = next.items.iter_mut().find(|i| i.id == "review").unwrap();
+            item.evidence.as_mut().unwrap().artifact =
+                Some("https://github.com.evil.test/org/repo/pull/1".into());
+            s.workspace.update(Ok(next));
+        });
+        rt.frame(0.0);
+        assert!(rt.find_all_by_role("button", "Open PR").is_empty());
     }
 
     #[test]
@@ -304,8 +954,8 @@ mod tests {
         let original = feed.items.last_mut().unwrap();
         original.id = "another".into();
         state.workspace.update(Ok(feed));
-        state.respond("idle", "v1", None);
-        state.respond("another", "v1", None);
+        state.respond("idle", "v1", Reply::FollowUp);
+        state.respond("another", "v1", Reply::FollowUp);
         assert!(received.try_recv().is_err());
         assert_eq!(state.workspace.drafts["idle"].text, "Check the mic");
         assert!(state.workspace.item().is_none());

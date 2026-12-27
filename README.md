@@ -15,7 +15,7 @@
 
 1. Download the latest [GitHub Release](https://github.com/cloudboy-jh/haste/releases/latest) (Windows x64 or Apple silicon Mac). Grant microphone access and macOS Accessibility when prompted.
 2. Hold **Left Alt** (**Left Option** on Mac), speak, and release—or click the Mercury pill to listen without the keyboard. **Ctrl+Alt+K** cancels on desktop.
-3. Try **“Haste, what can you do?”** In a text field, plain speech types; say **“Haste, …”** anywhere to run a command.
+3. Try **“What can you do?”** outside a text field. To give a command while editing, hold **Option+Command** on Mac or **Ctrl+Shift+Space** on Windows.
 
 Step-by-step install, voice routing, privacy, and media controls: **[Getting started](docs/getting-started.md)**. [Pair Brave or Chrome](docs/browser-setup.md) for tabs and Grok/ChatGPT chat commands.
 
@@ -33,7 +33,7 @@ cargo dev --settings   # Start with Settings open
 cargo dev --stop       # Stop this checkout’s dev instance
 ```
 
-In Haste Dev, hold **Option+Command** on Mac or **Ctrl+Shift+Space** on Windows to give a command while editing. The [wake word is optional](docs/getting-started.md#voice-and-the-pill).
+In the 0.3.0 candidate, open **Activity** on Mac to follow Compi and connected OMP sessions, or **Machines** to inspect a computer. [Try it with a paired iPhone](docs/haste-remote-ios.md#test-activity-and-machines-030).
 
 Contributor commands, layout, and verify steps: **[AGENTS.md](AGENTS.md)**.
 

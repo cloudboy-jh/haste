@@ -135,7 +135,7 @@ fn save(s: &mut SettingsState) {
     s.library.refresh();
 }
 
-pub(super) fn promote(s: &mut SettingsState, id: &str) {
+pub(crate) fn promote(s: &mut SettingsState, id: &str) {
     if s.library.draft.is_some() {
         s.notice = Some("Save or cancel the open skill before creating another.".into());
         s.navigate(Tab::Skills);

@@ -82,7 +82,7 @@ fn permissions(p: Paint, device: &Device) -> El {
         p.action_switch(
             &ACTIVITY,
             "View Activity",
-            "Share thread titles, project labels, models, workers and Haste task status. This doesn’t share task text, logs or your list of apps. Turning it off also turns off Direct work.",
+            "Share titles, project labels, models, workers, task status, reported milestones and test counts. GitHub pull request links require separate opt-in. Task text, logs and your app list stay private. Turning this off also turns off Direct work.",
             device.activity,
             |s| {
                 if let Some(phone) = &s.remote.device {
@@ -94,7 +94,7 @@ fn permissions(p: Paint, device: &Device) -> El {
             p.action_switch(
                 &CURSOR,
                 "Direct work",
-                "Send follow-ups and answer questions in supported live sessions. This can start work. Permissions and approvals stay on this Mac.",
+                "Send follow-ups and answers that can start work. A supported OMP turn can also be stopped if that session enables HASTE_ALLOW_STOP=1. Permissions and approvals stay on this Mac.",
                 device.direct,
                 |s| {
                     if let Some(phone) = &s.remote.device {
@@ -105,7 +105,7 @@ fn permissions(p: Paint, device: &Device) -> El {
                 },
             )
         } else {
-            p.item(&CURSOR, "Direct work", "Turn on View Activity first to allow follow-ups and answers. This never grants approval authority.", p.value("Off"))
+            p.item(&CURSOR, "Direct work", "Turn on View Activity first to allow follow-ups, answers and supported stop requests. Approvals stay on this Mac.", p.value("Off"))
         },
         p.action_switch(
             &MONITOR,

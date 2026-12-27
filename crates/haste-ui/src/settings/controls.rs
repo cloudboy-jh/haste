@@ -35,6 +35,10 @@ glyph!(
     "M17 12a5 5 0 1 1-10 0a5 5 0 1 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4L19 5"
 );
 glyph!(MOON, "M21 13.2A9 9 0 0 1 10.8 3A9.1 9.1 0 1 0 21 13.2Z");
+glyph!(SIDEBAR, "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM9 4v16M5 8h1m-1 4h1");
+glyph!(PROFILE, "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM15 9a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM5 19q7-9 14 0");
+glyph!(GEAR, "M10 2h4l.6 2.5 2 1.1L19 5l2 3.5-1.9 1.8v3.4l1.9 1.8-2 3.5-2.4-.6-2 1.1L14 22h-4l-.6-2.5-2-1.1L5 19l-2-3.5 1.9-1.8v-3.4L3 8.5 5 5l2.4.6 2-1.1ZM16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z");
+glyph!(SPARKLES, "M14 7q0 8 7 8-7 0-7 8 0-8-7-8 7 0 7-8ZM7 2v7M4 5.5h6M18 3v2m-1-1h2");
 glyph!(
     HOME,
     "M3 10l9-7 9 7v10a1 1 0 0 1-1 1h-5v-8H9v8H4a1 1 0 0 1-1-1Z"
@@ -141,23 +145,28 @@ impl Paint {
         let k = KITS[index].get_or_init(|| {
             let mut k = rune_theme_opencode::kit(dark).clone();
             if dark {
-                k.c.bg_deep = Color::srgb(0x111115);
-                k.c.bg_base = Color::srgb(0x18181d);
+                k.c.bg_deep = Color::srgb(0x131318);
+                k.c.bg_base = Color::srgb(0x16161c);
                 k.c.layer_01 = Color::srgb(0x202026);
                 k.c.layer_02 = Color::srgb(0x292930);
                 k.c.layer_03 = Color::srgb(0x36363f);
                 k.c.bg_button_neutral = k.c.layer_03;
                 k.c.border_muted = Color::srgb(0x313139);
                 k.c.border_base = Color::srgb(0x42414c);
-                k.c.text_base = Color::srgb(0xefeff3);
+                k.c.text_base = Color::srgb(0xf7f7fc);
                 k.c.text_muted = Color::srgb(0xb1b0bc);
                 k.c.text_faint = Color::srgb(0x9594a4);
                 k.c.icon_muted = k.c.text_faint;
                 k.c.icon_base = Color::srgb(0xc3c2d0);
-                k.c.text_accent = Color::srgb(0xc8b5ff);
+                k.c.text_accent = Color::srgb(0xcbbfff);
             } else {
-                k.c.bg_deep = Color::srgb(0xf0eff5);
-                k.c.bg_base = Color::srgb(0xfaf9fc);
+                k.c.bg_deep = Color::srgb(0xf7f7fb);
+                k.c.bg_base = Color::srgb(0xfdfdff);
+                k.c.text_base = Color::srgb(0x191a28);
+                k.c.text_muted = Color::srgb(0x55576a);
+                k.c.text_faint = Color::srgb(0x656679);
+                k.c.icon_muted = k.c.text_muted;
+                k.c.border_muted = Color::srgb(0xe1e2eb);
                 k.c.layer_01 = Color::srgb(0xffffff);
                 k.c.layer_02 = Color::srgb(0xf1eff7);
                 k.c.layer_03 = Color::srgb(0xe7e4f1);
@@ -179,7 +188,7 @@ impl Paint {
     }
 
     pub fn success(self) -> Color {
-        Color::srgb(if self.k.dark { 0x75cc98 } else { 0x197246 })
+        Color::srgb(if self.k.dark { 0x77dabc } else { 0x09755c })
     }
 
     pub fn page(self, key: &str) -> El {

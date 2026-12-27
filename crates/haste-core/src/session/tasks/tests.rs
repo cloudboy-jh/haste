@@ -29,6 +29,8 @@ fn attach(tasks: &mut Tasks, transcript: &str) -> Worker {
         voice_warm: None,
         artifacts: Arc::new(Mutex::new(DevArtifacts::default())),
         steer: tx,
+        #[cfg(target_os = "macos")]
+        accepts_drafts: true,
         pause,
         cancel: cancel.clone(),
         events: rx,
@@ -458,6 +460,30 @@ fn changing_selection_mid_sentence_never_redirects_steering_or_voice_approval() 
     assert!(first.steer.try_recv().is_err());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn reviewed_follow_up_never_retargets_approves_or_stops() {
+    let mut tasks = Tasks::default();
+    let mut first = attach(&mut tasks, "first");
+    let mut second = attach(&mut tasks, "second");
+    tasks.follow_up(1, "check the patch".into()).unwrap();
+    assert!(matches!(first.steer.try_recv(), Ok(SteerMsg::Steer(s)) if s == "check the patch"));
+    assert!(second.steer.try_recv().is_err());
+    assert!(tasks.follow_up(1, "Never mind!".into()).is_err());
+    assert!(!first.cancel.is_cancelled());
+    let (id, mut answer) = prompt(&mut tasks, 1, "Publish?");
+    assert!(tasks.follow_up(1, "approve".into()).is_err());
+    assert!(tasks.follow_up(id, "yes".into()).is_err());
+    assert!(matches!(
+        answer.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(first.steer.try_recv().is_err());
+    tasks.command(StopTask(2));
+    assert!(tasks.follow_up(2, "try again".into()).is_err());
+    assert!(second.steer.try_recv().is_err());
+}
+
 #[test]
 fn task_end_preserves_other_selection_and_falls_back_to_a_waiting_approval() {
     let mut tasks = Tasks::default();
@@ -548,6 +574,8 @@ fn session(overlay: Arc<Display>, history: HistoryStore) -> Session {
         deps,
         mic: mic::Mic::default(),
         voice_paused: false,
+        #[cfg(target_os = "macos")]
+        machine_target: false,
         preview: None,
         tasks: Tasks::default(),
         answers: Default::default(),
@@ -556,6 +584,48 @@ fn session(overlay: Arc<Display>, history: HistoryStore) -> Session {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn machines_review_keeps_explicit_dictation_verbatim_and_blocks_local_shortcuts() {
+    let overlay = Arc::new(Display::default());
+    let mut s = session(overlay.clone(), HistoryStore::default_store());
+    s.command(MachineTarget(true));
+    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    s.start_from_pill(true, None);
+    assert!(!s.mic.busy());
+    let (result, mut review) = oneshot::channel();
+    s.command(MachineSpeech { result });
+    s.hotkey(HotkeyEvent::Down(Talk::Command), None);
+    assert!(matches!(
+        overlay.states.lock().unwrap().last(),
+        Some(PillState::Listening {
+            locked: true,
+            command: true,
+            ..
+        })
+    ));
+    s.command(StopListening);
+    assert!(!s.mic.recording());
+    let text = "Haste, dictate cancel";
+    s.input(mic::Input::MachineFinal(Ok(StopOutcome::Transcript(
+        text.into(),
+    ))));
+    assert_eq!(review.try_recv().unwrap().unwrap(), text);
+    assert!(!s.mic.busy());
+    assert!(s.tasks.is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn machines_cancel_during_recognition_discards_the_review() {
+    let mut s = session(Arc::new(Display::default()), HistoryStore::default_store());
+    let (result, mut review) = oneshot::channel();
+    s.command(MachineSpeech { result });
+    s.command(StopListening);
+    s.command(Cancel);
+    assert!(review.try_recv().unwrap().is_err());
+    assert!(!s.mic.owns_pill());
+}
 #[test]
 fn voice_setup_cannot_take_the_microphone_from_a_pending_approval() {
     let overlay = Arc::new(Display::default());

@@ -1,7 +1,7 @@
 //! Opt-in OMP TUI extension. The socket path is a hint, never identity. Match
 //! the connected peer to a permitted, live OMP instance before any data flows.
 use super::{
-    feed::{self, Item, Worker},
+    feed::{self, Evidence, Item, Worker},
     inventory::{self, ProcessId},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -21,8 +21,8 @@ use uuid::Uuid;
 mod tests;
 
 const OFFLINE: &str = "Couldn't reach the OMP session.";
-const STALE: &str = "This OMP session changed. Check Activity before replying.";
-const UNKNOWN: &str = "unknown: Check OMP before sending another reply.";
+const STALE: &str = "This OMP session changed. Check Activity before trying again.";
+const UNKNOWN: &str = "unknown: Check OMP before sending another request.";
 
 #[derive(Deserialize)]
 struct Snapshot {
@@ -35,6 +35,7 @@ struct Snapshot {
     state: String,
     progress: Option<String>,
     workers: Vec<Worker>,
+    evidence: Option<Evidence>,
     question: Option<String>,
     action: Option<String>,
     choices: Vec<String>,
@@ -47,8 +48,26 @@ fn label(s: &str, max: usize) -> bool {
         && !s.chars().any(char::is_control)
 }
 
+// The extension may report only event categories, not arbitrary step text.
+fn valid_report(report: &Evidence) -> bool {
+    (1..=4).contains(&report.steps.len())
+        && report.steps.iter().all(|s| {
+            matches!(
+                s.as_str(),
+                "Started" | "Read" | "Edited" | "Tests" | "PR" | "Answered"
+                    | "Working" | "Reading" | "Editing" | "Waiting" | "Stopping"
+                    | "Finished" | "Failed" | "Stopped" | "Unknown"
+            )
+        })
+        && matches!(
+            (report.passed, report.failed),
+            (None, None) | (Some(0..=1_000_000), Some(0..=1_000_000))
+        )
+        && report.artifact.as_deref().is_none_or(feed::valid_artifact)
+}
+
 impl Snapshot {
-    fn project(self, process: ProcessId) -> Result<Item, String> {
+    fn project(mut self, process: ProcessId) -> Result<Item, String> {
         if self.v != 1
             || Uuid::parse_str(&self.instance).is_err()
             || Uuid::parse_str(&self.revision).is_err()
@@ -57,6 +76,7 @@ impl Snapshot {
                 .iter()
                 .chain(&self.model)
                 .any(|s| !label(s, 320))
+            || self.evidence.as_ref().is_some_and(|r| !valid_report(r))
             || self.workers.len() > 12
             || self.workers.iter().any(|w| {
                 !label(&w.name, 320)
@@ -71,6 +91,10 @@ impl Snapshot {
             })
         {
             return Err(OFFLINE.into());
+        }
+        // This adapter observes OMP subagents, not arbitrary program names.
+        for worker in &mut self.workers {
+            worker.harness = Some("OMP".into());
         }
         let state = self.state;
         let detail = match (state.as_str(), self.action.as_deref()) {
@@ -89,7 +113,15 @@ impl Snapshot {
                 "Question in OMP".into()
             }
             ("waiting", None) => "Review in OMP".into(),
-            ("working", None) => match self.progress.as_deref() {
+            ("working", None) if self.progress.as_deref() == Some("stopping") => {
+                "Stop requested".into()
+            }
+            ("working", Some("stop"))
+                if matches!(self.progress.as_deref(), Some("asking" | "stopping")) =>
+            {
+                return Err(OFFLINE.into());
+            }
+            ("working", None | Some("stop")) => match self.progress.as_deref() {
                 Some("editing") => "Editing files",
                 Some("reading") => "Reading code",
                 Some("tool") => "Using a tool",
@@ -100,6 +132,7 @@ impl Snapshot {
             ("finished", None | Some("follow_up")) => "Turn ended".into(),
             ("failed", None) => "Turn failed".into(),
             ("cancelled", None) => "Turn cancelled".into(),
+            ("unknown", None) => "Check the outcome in OMP".into(),
             _ => return Err(OFFLINE.into()),
         };
         let key = Sha256::digest(format!("{process}:{}", self.instance));
@@ -112,6 +145,7 @@ impl Snapshot {
             harness: "OMP".into(),
             model: self.model,
             project: self.project,
+            evidence: self.evidence.or_else(|| Evidence::status(&state)),
             state,
             detail,
             updated_ms: self.updated_ms,
@@ -261,6 +295,7 @@ pub(super) async fn respond(
             .map_err(|_| UNKNOWN)??;
         let reply: serde_json::Value = serde_json::from_slice(&line).map_err(|_| UNKNOWN)?;
         return match reply["status"].as_str() {
+            Some("accepted") if action == "stop" => Ok("OMP received your stop request.".into()),
             Some("accepted") => Ok("OMP received your reply.".into()),
             Some("stale") => Err(STALE.into()),
             _ => Err(UNKNOWN.into()),

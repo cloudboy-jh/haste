@@ -97,6 +97,12 @@ pub struct TaskView {
     pub approval: Option<String>,
     pub paused: bool,
     pub selected: bool,
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub can_follow_up: bool,
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub stopping: bool,
 }
 
 pub trait Overlay: Send + Sync {

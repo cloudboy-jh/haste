@@ -5,9 +5,12 @@ final class HomeTests: XCTestCase {
     private func navigate(_ id: String, in app: XCUIApplication) {
         let button = app.buttons[id]
         if !button.exists {
-            let navigation = app.buttons["navigation"]
-            XCTAssertTrue(navigation.waitForExistence(timeout: 4))
-            navigation.tap()
+            if app.buttons["backToActivity"].exists { app.buttons["backToActivity"].tap() }
+            if id == "keyboard" {
+                app.buttons["machines"].tap()
+            } else if !button.exists {
+                app.buttons["navigation"].tap()
+            }
         }
         XCTAssertTrue(button.waitForExistence(timeout: 3))
         button.tap()
@@ -17,34 +20,70 @@ final class HomeTests: XCTestCase {
     func testLiveHomeOpensSwipedItemAndHistoryRoutesToItsOwnResult() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-preview-activity"]
+        app.launchArguments = ["-preview-activity", "-dockPlacement", "Automatic"]
         app.launch()
         let first = app.buttons["homeWork-restore"]
         XCTAssertTrue(first.waitForExistence(timeout: 5))
         let mic = app.buttons["speak"]
         XCTAssertTrue(mic.isHittable)
         XCTAssertGreaterThanOrEqual(first.frame.minY, mic.frame.maxY)
-        XCTAssertFalse(app.buttons["sendAnswer"].exists)
+        let send = app.buttons["sendAnswer"]
+        XCTAssertTrue(send.isHittable)
+        XCTAssertFalse(send.isEnabled)
+        let choice = app.buttons["choice-1"]
+        choice.tap()
+        XCTAssertTrue(choice.isSelected)
+        XCTAssertTrue(send.isEnabled)
+        XCTAssertFalse(app.staticTexts["workReceipt"].exists)
         func capture(_ name: String) {
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
             shot.name = name
             shot.lifetime = .keepAlways
             add(shot)
         }
+        let home = app.buttons["home"]
+        let machines = app.buttons["machines"]
+        if let hinge = XCUIDevice.shared.hinge {
+            let initial = hinge.angle
+            defer { hinge.angle = initial }
+            hinge.angle = 0
+            XCTAssertTrue(app.buttons["otherActivity"].waitForNonExistence(timeout: 5))
+            XCTAssertEqual(home.frame.midX, machines.frame.midX, accuracy: 2)
+            XCTAssertGreaterThan(home.frame.minX, first.frame.maxX)
+            capture("Closed decision")
+            hinge.angle = .pi
+            XCTAssertTrue(app.buttons["otherActivity"].waitForExistence(timeout: 5))
+            XCTAssertEqual(home.frame.midY, machines.frame.midY, accuracy: 2)
+            XCTAssertTrue(choice.isSelected)
+            XCTAssertTrue(send.isHittable)
+            capture("Unfolded decision")
+            hinge.angle = 0
+            XCTAssertTrue(app.buttons["otherActivity"].waitForNonExistence(timeout: 5))
+            XCTAssertTrue(choice.isSelected)
+            XCTAssertFalse(app.staticTexts["workReceipt"].exists)
+        } else {
+            XCTAssertEqual(home.frame.midY, machines.frame.midY, accuracy: 2)
+        }
         capture("Home tasks")
         first.swipeLeft()
         let second = app.buttons["homeWork-voice"]
         XCTAssertTrue(second.wait(for: \.isHittable, toEqual: true, timeout: 3))
+        XCTAssertTrue(second.label.contains("18 tests passed"), second.label)
+        XCTAssertTrue(second.label.contains("Shortcut bindings"), second.label)
+        XCTAssertFalse(send.exists && send.isHittable)
+        capture("Workers")
         if let hinge = XCUIDevice.shared.hinge {
             let original = hinge.angle
             defer { hinge.angle = original }
             hinge.angle = .pi
-            XCTAssertTrue(app.buttons["sidebarProfile"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["otherActivity"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["other-restore"].waitForExistence(timeout: 3))
+            XCTAssertFalse(app.buttons["other-voice"].exists)
             XCTAssertTrue(second.isHittable)
             XCTAssertTrue(mic.isHittable)
             capture("Unfolded Home tasks")
             hinge.angle = 0
-            XCTAssertTrue(app.buttons["navigation"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["otherActivity"].waitForNonExistence(timeout: 5))
             XCTAssertTrue(second.isHittable)
             capture("Closed Home tasks")
         }
@@ -52,7 +91,7 @@ final class HomeTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Voice shortcuts"].waitForExistence(timeout: 3))
         XCTAssertFalse(app.buttons["sendAnswer"].exists)
         XCTAssertFalse(app.buttons["followUp"].exists)
-        if app.buttons["navigation"].exists { app.buttons["navigation"].tap() }
+        app.buttons["backToActivity"].tap()
         let activity = app.buttons["activity"]
         XCTAssertTrue(activity.waitForExistence(timeout: 3))
         XCTAssertTrue(activity.isSelected)
@@ -66,10 +105,60 @@ final class HomeTests: XCTestCase {
         XCTAssertTrue(app.buttons["followUp"].waitForExistence(timeout: 3))
         XCTAssertFalse(app.staticTexts["workReceipt"].exists)
         navigate("home", in: app)
-        XCTAssertTrue(first.waitForExistence(timeout: 3))
-        first.tap()
-        XCTAssertTrue(app.buttons["sendAnswer"].waitForExistence(timeout: 3))
-        XCTAssertFalse(app.buttons["sendAnswer"].isEnabled)
+        if second.exists && second.isHittable { second.swipeRight() }
+        XCTAssertTrue(first.wait(for: \.isHittable, toEqual: true, timeout: 3))
+        XCTAssertFalse(send.isEnabled)
+        choice.tap()
+        send.tap()
+        XCTAssertTrue(app.staticTexts["workReceipt"].wait(for: \.label, toEqual: "Preview · Reply accepted.", timeout: 4))
+        XCTAssertFalse(send.exists)
+    }
+
+    func testChangingDockPlacementKeepsHomeAndTheRemoteReachable() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-preview-activity"]
+        app.launch()
+        let machines = app.buttons["machines"]
+        let home = app.buttons["home"]
+        XCTAssertTrue(home.waitForExistence(timeout: 5))
+        func changePlacement(to next: String) {
+            navigate("voiceSettings", in: app)
+            let picker = app.segmentedControls["dockPlacement"]
+            if !picker.isHittable {
+                // On open Duo the Home scroll views are also on screen.
+                let settings = app.scrollViews.containing(.segmentedControl, identifier: "dockPlacement").firstMatch
+                let start = settings.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.82))
+                let end = settings.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.23))
+                start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+            }
+            XCTAssertTrue(picker.wait(for: \.isHittable, toEqual: true, timeout: 3))
+            let option = picker.buttons[next]
+            option.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = "Navigation \(next)"
+            shot.lifetime = .keepAlways
+            add(shot)
+            XCTAssertTrue(option.wait(for: \.isSelected, toEqual: true, timeout: 3))
+            app.buttons["doneVoiceSettings"].tap()
+            XCTAssertTrue(picker.waitForNonExistence(timeout: 3))
+            XCTAssertTrue(home.wait(for: \.isHittable, toEqual: true, timeout: 3))
+        }
+        changePlacement(to: "Side")
+        XCTAssertEqual(home.frame.midX, machines.frame.midX, accuracy: 2)
+        machines.tap()
+        XCTAssertTrue(app.buttons["openMachines"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["keyboard"].isHittable)
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "Moved remote"
+        shot.lifetime = .keepAlways
+        add(shot)
+        machines.tap()
+        changePlacement(to: "Bottom")
+        XCTAssertEqual(home.frame.midY, machines.frame.midY, accuracy: 2)
+        changePlacement(to: "Automatic")
+        XCTAssertTrue(app.buttons["homeWork-restore"].isHittable)
+        XCTAssertFalse(app.staticTexts["request"].exists)
     }
 
     func testActivityUpdatesCannotReplaceHomeDraftAcrossFolds() throws {
@@ -82,7 +171,7 @@ final class HomeTests: XCTestCase {
         let hinge = XCUIDevice.shared.hinge
         let initial = hinge?.angle
         defer { if let initial { hinge?.angle = initial } }
-        app.buttons["keyboard"].tap()
+        navigate("keyboard", in: app)
         let draft = app.descendants(matching: .any)["draft"].firstMatch
         XCTAssertTrue(draft.waitForExistence(timeout: 3))
         draft.tap()
@@ -93,14 +182,14 @@ final class HomeTests: XCTestCase {
         XCTAssertFalse(app.buttons["workAlert"].exists)
         if let hinge {
             hinge.angle = .pi
-            XCTAssertTrue(app.buttons["activity"].waitForExistence(timeout: 5))
-            XCTAssertFalse(app.buttons["activity"].isEnabled)
+            XCTAssertTrue(app.buttons["otherActivity"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["otherActivity"].isEnabled)
             XCTAssertEqual(draft.value as? String, "Keep this unsent")
             hinge.angle = 0
-            XCTAssertTrue(app.buttons["navigation"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["otherActivity"].waitForNonExistence(timeout: 5))
         }
-        let navigation = app.buttons["navigation"]
-        XCTAssertFalse(navigation.exists ? navigation.isEnabled : app.buttons["activity"].isEnabled)
+        XCTAssertFalse(app.buttons["navigation"].exists)
+        XCTAssertFalse(app.buttons["activity"].exists)
         XCTAssertEqual(draft.value as? String, "Keep this unsent")
         XCTAssertFalse(app.staticTexts["request"].exists)
         app.buttons["cancel"].tap()
@@ -112,17 +201,17 @@ final class HomeTests: XCTestCase {
     func testPreviewKeepsSpeechWhenSwitchingToCommandAndFolding() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-preview-paired", "-showLiveWords", "YES", "-reviewBeforeSending", "YES"]
+        app.launchArguments = ["-preview-activity", "-showLiveWords", "YES", "-reviewBeforeSending", "YES"]
         app.launch()
         let menu = app.buttons["previewMenu"]
         XCTAssertTrue(menu.waitForExistence(timeout: 5))
         let hinge = XCUIDevice.shared.hinge
         let originalAngle = hinge?.angle
         defer { if let originalAngle { hinge?.angle = originalAngle } }
-        let sidebar = app.buttons["sidebarProfile"]
+        let otherActivity = app.buttons["otherActivity"]
         if let hinge {
             hinge.angle = 0
-            XCTAssertTrue(sidebar.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(otherActivity.waitForNonExistence(timeout: 5))
         }
         func capture(_ name: String) {
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
@@ -143,7 +232,7 @@ final class HomeTests: XCTestCase {
         capture("Dictation")
         if let hinge {
             hinge.angle = .pi
-            XCTAssertTrue(sidebar.waitForExistence(timeout: 5))
+            XCTAssertTrue(otherActivity.waitForExistence(timeout: 5))
             XCTAssertTrue(mic.label.hasPrefix("Dictating"))
             capture("Unfolded dictation")
         }
@@ -153,7 +242,7 @@ final class HomeTests: XCTestCase {
         capture("Command")
         if let hinge {
             hinge.angle = 0
-            XCTAssertTrue(sidebar.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(otherActivity.waitForNonExistence(timeout: 5))
             XCTAssertTrue(mic.label.hasPrefix("Command"))
         }
         mic.tap()
@@ -173,10 +262,10 @@ final class HomeTests: XCTestCase {
             XCTAssertTrue(request.waitForExistence(timeout: 4))
             let original = request.label
             hinge.angle = .pi
-            XCTAssertTrue(sidebar.waitForExistence(timeout: 5))
+            XCTAssertTrue(otherActivity.waitForExistence(timeout: 5))
             XCTAssertEqual(request.label, original)
             hinge.angle = 0
-            XCTAssertTrue(sidebar.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(otherActivity.waitForNonExistence(timeout: 5))
             XCTAssertEqual(request.label, original)
             XCTAssertFalse(mic.isEnabled)
         }
@@ -185,7 +274,7 @@ final class HomeTests: XCTestCase {
     func testUnconfirmedDictationStaysOutOfComposerAndRequiresExplicitInsertion() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-preview-paired", "-reviewBeforeSending", "NO"]
+        app.launchArguments = ["-preview-paired", "-reviewBeforeSending", "NO", "-showLiveWords", "YES"]
         app.launch()
         let menu = app.buttons["previewMenu"]
         XCTAssertTrue(menu.waitForExistence(timeout: 5))
@@ -213,6 +302,12 @@ final class HomeTests: XCTestCase {
         insert.tap()
         XCTAssertTrue(app.staticTexts["result"].wait(for: \.label, toEqual: "Preview · Text inserted.", timeout: 5))
         XCTAssertFalse(words.exists)
+        XCTAssertEqual(app.staticTexts["insertedText"].label, original)
+        XCTAssertTrue(app.buttons["copyDictation"].isHittable)
+        let inserted = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        inserted.name = "Dictation result"
+        inserted.lifetime = .keepAlways
+        add(inserted)
     }
 
     func testHiddenWordsDoNotDisableDictationOrSurviveCancellation() {
@@ -242,6 +337,8 @@ final class HomeTests: XCTestCase {
             } else {
                 mic.tap()
                 XCTAssertTrue(app.staticTexts["result"].wait(for: \.label, toEqual: "Preview · Text inserted.", timeout: 5))
+                XCTAssertFalse(app.staticTexts["insertedText"].exists)
+                XCTAssertFalse(app.buttons["copyDictation"].exists)
             }
         }
     }
@@ -253,7 +350,7 @@ final class HomeTests: XCTestCase {
         try XCTSkipIf(app.buttons["startPairing"].waitForExistence(timeout: 2), "Requires a paired Mac")
 
         func openSettings() -> XCUIElement {
-            XCTAssertTrue(app.buttons["keyboard"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["machines"].waitForExistence(timeout: 5))
             navigate("voiceSettings", in: app)
             let toggle = app.switches["reviewBeforeSending"].firstMatch
             XCTAssertTrue(toggle.waitForExistence(timeout: 3))
@@ -311,10 +408,9 @@ final class HomeTests: XCTestCase {
         app.launch()
         try XCTSkipIf(app.buttons["startPairing"].waitForExistence(timeout: 2), "Requires a paired Mac")
         let mic = app.buttons["speak"]
-        let keyboard = app.buttons["keyboard"]
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
         XCTAssertTrue(mic.isEnabled)
-        keyboard.tap()
+        navigate("keyboard", in: app)
         let draft = app.descendants(matching: .any)["draft"].firstMatch
         XCTAssertTrue(draft.waitForExistence(timeout: 3))
         draft.tap()
@@ -333,7 +429,7 @@ final class HomeTests: XCTestCase {
         XCTAssertFalse(app.staticTexts["request"].exists)
         app.buttons["cancel"].tap()
         XCTAssertTrue(hint.waitForNonExistence(timeout: 3))
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["machines"].waitForExistence(timeout: 3))
         XCTAssertTrue(mic.isEnabled)
         XCTAssertFalse(app.buttons["send"].exists)
     }
@@ -350,10 +446,10 @@ final class HomeTests: XCTestCase {
             return
         }
         let keyboard = app.buttons["keyboard"]
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["machines"].waitForExistence(timeout: 5))
         XCTAssertFalse(draft.exists)
         XCTAssertFalse(send.exists)
-        keyboard.tap()
+        navigate("keyboard", in: app)
         XCTAssertTrue(draft.waitForExistence(timeout: 5))
         XCTAssertFalse(send.isEnabled)
         draft.tap()

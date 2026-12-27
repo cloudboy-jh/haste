@@ -5,5 +5,6 @@ import WidgetKit
 struct HasteLiveActivityBundle: WidgetBundle {
     var body: some Widget {
         HasteLiveActivityWidget()
+        WorkLiveWidget()
     }
 }

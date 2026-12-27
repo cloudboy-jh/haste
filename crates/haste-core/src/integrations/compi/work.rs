@@ -8,7 +8,10 @@ mod tests;
 mod wire;
 
 use super::{candidate_endpoints, unix_euid, CompiClient};
-use crate::daemon::{feed::Item, inventory};
+use crate::daemon::{
+    feed::{Evidence, Item},
+    inventory,
+};
 use crate::storage::{ApprovalPolicy, Settings};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures_util::{stream, StreamExt};
@@ -312,6 +315,7 @@ impl Listing {
                     detail: detail.into(),
                     updated_ms: thread.updated_ms,
                     workers: Vec::new(),
+                    evidence: Evidence::status(state),
                     action: actionable.then(|| "follow_up".into()),
                     choices: Vec::new(),
                 },

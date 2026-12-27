@@ -78,6 +78,12 @@ pub(crate) fn displays() -> Vec<Display> {
     ordered_screens().iter().map(to_display).collect()
 }
 
+pub(crate) fn named_displays() -> impl Iterator<Item = (Display, Option<String>)> {
+    ordered_screens()
+        .into_iter()
+        .map(|screen| (to_display(&screen), macos::screen_name(&screen)))
+}
+
 pub(crate) fn pointer_display((x, y): (f64, f64)) -> Option<usize> {
     ordered_screens().iter().position(|s| s.contains(x, y))
 }

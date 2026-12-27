@@ -25,11 +25,11 @@ pub struct HoloUniforms {
     pub panel: [f32; 4],
     /// Expansion, direction, corner radius and attachment width.
     pub join: [f32; 4],
-    /// Linear idle weight (negative disables Mercury), hover, pointer x, expansion direction.
+    /// Linear idle weight (negative disables Mercury), hover, pointer x, expansion direction (0 in window).
     pub mercury: [f32; 4],
     /// Atlas tiles and interpolation weight.
     pub hare: [f32; 4],
-    /// Rune slot center relative to the shell and extent outside Mercury.
+    /// Hare center relative to the capsule, width, Pearl theme flag.
     pub slot: [f32; 4],
 }
 
@@ -219,38 +219,5 @@ impl HoloPainter {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..4, 0..1);
-    }
-
-    pub fn draw(
-        &self,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        uniforms: &HoloUniforms,
-        clear: bool,
-    ) {
-        self.write_uniforms(queue, uniforms);
-        let load = if clear {
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-        } else {
-            wgpu::LoadOp::Load
-        };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("haste-holo-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        self.draw_in_pass(&mut pass);
     }
 }

@@ -45,6 +45,38 @@ final class WorkFeedTests: XCTestCase {
         XCTAssertFalse(feed.valid)
     }
 
+    func testStopIsBoundToAnOptedInRunningTerminalTurn() {
+        let item = WorkItem(id: "one", revision: "turn", title: "Build", source: "OMP", harness: "OMP",
+                            model: nil, project: nil, state: "working", detail: "", updated_ms: 0,
+                            workers: [], action: "stop", choices: [])
+        var feed = WorkFeed(machine: "mac", items: [item], sources: ["OMP"], unavailable: [])
+        let ref = item.ref(on: feed.machine)
+        XCTAssertTrue(feed.permits(ref, action: .stop, text: "stop", direct: true))
+        XCTAssertFalse(feed.permits(ref, action: .stop, text: "stop", direct: false))
+        XCTAssertFalse(feed.permits(ref, action: .stop, text: "another", direct: true))
+        feed.items[0].revision = "next"
+        XCTAssertFalse(feed.permits(ref, action: .stop, text: "stop", direct: true))
+        feed.items[0].state = "finished"
+        XCTAssertNil(feed.items[0].operation)
+    }
+
+    func testReportedEvidenceRejectsPartialCountsAndUntrustedLinks() throws {
+        var feed = try snapshot()
+        let path = "https://github.com/org-name/my.repo/pull/42"
+        feed.items[0].evidence = .init(steps: ["Test"], passed: 4, failed: 1, artifact: path)
+        XCTAssertTrue(feed.valid)
+        XCTAssertEqual(feed.items[0].evidence?.pullRequest?.absoluteString, path)
+        for invalid in [path + "?url=evil", path + "/files", "https://github.com@elsewhere.com/a/b/pull/1",
+                        "https://github.com/a/../pull/2", "https://github.com/a/b/pull/01", path + "\n"] {
+            feed.items[0].evidence?.artifact = invalid
+            XCTAssertFalse(feed.valid, invalid)
+        }
+        feed.items[0].evidence = .init(steps: [], passed: 22)
+        XCTAssertFalse(feed.valid)
+        feed.items[0].evidence = .init(steps: [], passed: -1, failed: 0)
+        XCTAssertFalse(feed.valid)
+    }
+
     func testPushRotationAndOptOutIgnoreSupersededConfirmations() {
         var registration = PushSubscription()
         XCTAssertFalse(registration.acknowledge(enabled: true))
@@ -86,6 +118,20 @@ final class WorkFeedTests: XCTestCase {
         XCTAssertNil(target(key, state: "working"))
         XCTAssertNil(target(key.uppercased()))
         XCTAssertNil(target("work"))
+    }
+
+    func testLiveActivityLinksOnlyExposeTheCurrentOpaqueReference() throws {
+        let key = String(repeating: "af", count: 32)
+        func link(_ ref: String?, phase: WorkLiveAttributes.ContentState.Phase = .working) -> URL? {
+            WorkLiveAttributes.ContentState(phase: phase, reference: ref, steps: 2, workers: 3,
+                                            passed: 7, failed: 0).reviewURL
+        }
+        XCTAssertEqual(link(key)?.absoluteString, "haste-work://review/\(key)")
+        XCTAssertNil(link(key, phase: .unavailable))
+        XCTAssertNil(link(nil))
+        XCTAssertNil(link("work"))
+        XCTAssertNil(link(String(key.dropLast()) + "?"))
+        XCTAssertNil(link(key.uppercased()))
     }
 
     func testWorkerRequestRequiresActiveSessionAndActiveWorkers() {

@@ -116,6 +116,14 @@ pub enum SessionCommand {
         command: bool,
     },
     StopListening,
+    /// Transcribe for review only. Never route these words as a local request.
+    #[cfg(target_os = "macos")]
+    MachineSpeech {
+        result: oneshot::Sender<Result<String, String>>,
+    },
+    /// Inhibit local voice shortcuts independently of the user's pause setting.
+    #[cfg(target_os = "macos")]
+    MachineTarget(bool),
     /// Suspend global voice shortcuts for this session, not submitted work.
     PauseVoice(bool),
     TestMicrophone(MicrophoneMode, oneshot::Sender<Result<f32>>),
@@ -127,6 +135,12 @@ pub enum SessionCommand {
     StopTask(u64),
     Decide(u64, bool),
     SteerTask(u64),
+    /// A reviewed desktop draft, never parsed as a spoken approval or stop.
+    #[cfg(target_os = "macos")]
+    FollowUp {
+        id: u64,
+        text: String,
+    },
     /// An explicit Discover selection starts new work, never a steering reply.
     Example(&'static str),
     #[cfg(target_os = "macos")]
@@ -438,6 +452,8 @@ struct Session {
     deps: SessionDeps,
     mic: mic::Mic,
     voice_paused: bool,
+    #[cfg(target_os = "macos")]
+    machine_target: bool,
     preview: Option<mic_test::MicTest>,
     tasks: tasks::Tasks,
     answers: answers::Answers,
@@ -472,6 +488,8 @@ pub async fn run(
         deps,
         mic: mic::Mic::default(),
         voice_paused: false,
+        #[cfg(target_os = "macos")]
+        machine_target: false,
         preview: None,
         tasks: tasks::Tasks::default(),
         answers: answers::Answers::default(),
@@ -618,6 +636,21 @@ impl Session {
             SessionCommand::StopMicrophoneTest => self.stop_preview(),
             SessionCommand::StopListening => self.mic.stop_from_pill(&self.deps),
             #[cfg(target_os = "macos")]
+            SessionCommand::MachineSpeech { result } => self.machine_speech(result),
+            #[cfg(target_os = "macos")]
+            SessionCommand::MachineTarget(selected) => {
+                if self.machine_target != selected {
+                    self.machine_target = selected;
+                    self.mic.discard(&self.deps);
+                    self.project(None);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            SessionCommand::Cancel if self.mic.machine_speech() => {
+                self.mic.discard(&self.deps);
+                self.project(None);
+            }
+            #[cfg(target_os = "macos")]
             SessionCommand::Remote(request) => {
                 if self
                     .tasks
@@ -662,6 +695,11 @@ impl Session {
                     Err(error) => self.error(Failure::Access(error)),
                 }
             }
+            #[cfg(target_os = "macos")]
+            SessionCommand::FollowUp { id, text } => match self.tasks.follow_up(id, text) {
+                Ok(()) => self.refresh(None),
+                Err(error) => self.error(error),
+            },
             SessionCommand::SimulateUtterance(text) => {
                 if text.trim().is_empty() {
                     return;

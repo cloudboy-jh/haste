@@ -1,7 +1,7 @@
 //! Haste Rune desktop UI:
 //! - Bottom-center moving-holographic `wgpu` pill overlay (draggable & pinnable)
 //! - Click-through gliding agent cursor overlay with iridescent ribbon trail
-//! - Tray controls and desktop Home, Settings and first-run setup
+//! - Tray controls, desktop companion, Settings and first-run setup
 //! - Headless GPU PNG renderer (`headless::render_all_snapshots`)
 
 // The dev runner and the installed app can use the same binary.
@@ -93,9 +93,9 @@ impl Overlay for RuneOverlay {
         };
         let pose = hare::Pose::for_state(&state);
         self.app.update_if(move |s, tx| {
-            // A completion while Home is hidden must not replay on the next visit.
+            // Never replay a completion that happened off screen.
             let pose = if pose == hare::Pose::Success
-                && (s.tab != Tab::Home || !s.mercury.visible() || !tx.window_visible())
+                && (!settings::home::mounted(s) || !s.mercury.visible() || !tx.window_visible())
             {
                 hare::Pose::Idle
             } else {
@@ -132,6 +132,10 @@ impl Overlay for RuneOverlay {
         });
         let live = tasks.clone();
         self.app.update(move |s, _| {
+            #[cfg(target_os = "macos")]
+            if live.is_empty() && !s.tasks.is_empty() {
+                s.mercury.tasks_finished();
+            }
             s.tasks = live;
             s.sync_tray();
         });
@@ -143,7 +147,10 @@ impl Overlay for RuneOverlay {
 
     fn history_changed(&self) {
         self.app.update_if(|s, _| {
-            if s.tab == Tab::History && s.desktop.as_ref().is_some_and(|d| d.app.is_visible()) {
+            let refresh = s.tab == Tab::History;
+            #[cfg(target_os = "macos")]
+            let refresh = refresh || matches!(s.tab, Tab::Home | Tab::Activity);
+            if refresh && s.desktop.as_ref().is_some_and(|d| d.app.is_visible()) {
                 s.emit(UiAction::RefreshHistory);
             }
             false
@@ -157,7 +164,10 @@ impl Overlay for RuneOverlay {
     fn set_level(&self, level: haste_core::voice::VoiceLevel) {
         if self.app.is_visible() {
             self.app.update_if(move |s, tx| {
-                if s.tab != Tab::Home || s.mercury.recording.is_none() || s.mercury.level == level {
+                if !settings::home::mounted(s)
+                    || s.mercury.recording.is_none()
+                    || s.mercury.level == level
+                {
                     return false;
                 }
                 s.mercury.level = level;
@@ -174,7 +184,7 @@ impl Overlay for RuneOverlay {
             }
             st.voice_level = level;
             tx.live_only();
-            true
+            st.is_visible()
         });
     }
 
@@ -187,7 +197,7 @@ impl Overlay for RuneOverlay {
     }
 }
 
-/// A login launch has no destination; explicit launches open Home or Settings.
+/// A login launch has no destination; explicit launches open the companion or Settings.
 pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
     #[cfg(target_os = "macos")]
     settings::wait_for_previous_app();
@@ -264,16 +274,27 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
     .standard_menus()
     .srgb_blend(true)
     .compositor(pill::HoloPillCompositor::new())
-    .on_focus(|s, focused, _| s.mercury.focused = focused)
+    .on_focus(|s, focused, _tx| {
+        s.mercury.focused = focused;
+        #[cfg(target_os = "macos")]
+        settings::home::sync_host(s, _tx.window_visible());
+    })
     .on_visibility(|_s, _visible, _| {
         #[cfg(target_os = "macos")]
-        _s.observe(_visible);
+        {
+            settings::home::sync_host(_s, _visible);
+            _s.observe(_visible);
+        }
     })
     .on_close(|s, _| {
         s.cancel_recording();
         s.stop_preview();
+        s.mercury.focused = false;
         #[cfg(target_os = "macos")]
-        s.observe(false);
+        {
+            settings::home::sync_host(s, false);
+            s.observe(false);
+        }
         if let Some(link) = &s.desktop {
             link.app.set_dock_icon(false);
         }
@@ -338,10 +359,18 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
     // open let Rune paint that window first and bring up the GPU in parallel.
     let pill_handle = pill::install(&mut app, pill_callbacks, !cfg!(windows) || !show_window_now);
     let cursor_handle = cursor::install(&mut app);
-    pill::configure(&pill_handle, None, &config.pill);
+    pill::configure(&pill_handle, None, &config.pill, config.theme);
     cursor::configure(&cursor_handle, &config.pill);
 
     tray::install(&mut app);
+    #[cfg(target_os = "macos")]
+    {
+        let pill = pill_handle.clone();
+        app_handle.update(move |s, tx| {
+            s.mercury.floating = Some(pill);
+            settings::home::sync_host(s, tx.window_visible());
+        });
+    }
 
     #[cfg(target_os = "macos")]
     let (remote_tasks, task_state) = tokio::sync::watch::channel(Vec::new());
@@ -422,7 +451,15 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
                     let (hotkey_tx, hotkey_rx) = mpsc::unbounded_channel::<HotkeyEvent>();
                     tokio::spawn(session::run(deps, hotkey_rx, Some(controls)));
                     #[cfg(target_os = "macos")]
-                    macos_permissions::watch(&runtime, hotkey_tx);
+                    {
+                        // The focused window can still discard a recording if
+                        // macOS has not granted global shortcut access.
+                        let escape = hotkey_tx.downgrade();
+                        runtime
+                            .app
+                            .update(move |s, _| s.mercury.escape = Some(escape));
+                        macos_permissions::watch(&runtime, hotkey_tx);
+                    }
                     #[cfg(not(target_os = "macos"))]
                     if let Some(mut input) =
                         attach_hotkeys(&runtime.hotkeys, &runtime.settings, &runtime.app)
@@ -647,8 +684,10 @@ impl Desktop {
         {
             *self.model.write().unwrap() = resolve_initial_model(&next);
         }
+        if current.pill != next.pill || current.theme != next.theme {
+            pill::configure(&self.pill, Some(&current.pill), &next.pill, next.theme);
+        }
         if current.pill != next.pill {
-            pill::configure(&self.pill, Some(&current.pill), &next.pill);
             cursor::configure(&self.cursor, &next.pill);
         }
         if !self.preview
@@ -722,7 +761,13 @@ impl Desktop {
             UiAction::RefreshHistory => {
                 let fresh = history.list();
                 let dictated = self.dictations.list();
+                #[cfg(target_os = "macos")]
+                let links = haste_core::daemon::desktop_history().unwrap_or_default();
                 app.update(move |s, _| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        s.workspace.links = links;
+                    }
                     s.dictated = dictated;
                     if s.selected_history_id.is_none() {
                         s.selected_history_id = fresh.first().map(|e| e.id.clone());
@@ -758,12 +803,10 @@ impl Desktop {
                 });
             }
             #[cfg(target_os = "macos")]
-            UiAction::WatchActivity {
-                inventory,
-                epoch,
-                closed,
-            } => {
-                activity::watch(app.clone(), inventory, epoch, closed);
+            UiAction::Machine(request) => request.run(app.clone(), activity),
+            #[cfg(target_os = "macos")]
+            UiAction::WatchActivity { epoch, closed } => {
+                activity::watch(app.clone(), epoch, closed);
             }
             #[cfg(target_os = "macos")]
             UiAction::Respond {
@@ -795,6 +838,13 @@ impl Desktop {
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            UiAction::ResumePlayback { id, player } => settings::background(
+                app.clone(),
+                activity,
+                move || haste_core::actions::resume_playback(player),
+                move |s, result| s.workspace.playback_result(id, result),
+            ),
             #[cfg(target_os = "macos")]
             UiAction::MediaAccess { player, prompt } => {
                 player.check_access(prompt, app.clone(), activity);

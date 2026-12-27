@@ -50,13 +50,17 @@ At a glance, show the work, who is doing it, the machine and the most useful fac
 
 Keep the floating pill fast. Idle is the hare. Dictation shows a pearl hare, the live matrix and optional words; Command switches to purple and silver without losing the start of the recording. Don’t wait for animation or discovery to start the mic. A compact status can show the current source and a count. Pin a decision rather than cycling it away. Expand for a quick answer, pause or follow-up. Ordinary dictation never answers a decision.
 
-Open to **Home**, with the current task above Mercury. Swipe between cards and click one to see that task in **Activity**. The pill and tray open Activity in the same window. Use the sidebar for Home, Activity, Machines, History and Discover, with Profile and Settings below. The center list and right detail pane let you compare work without losing your place. Closing the window doesn’t stop a job. Background updates never open a window, move the pointer or take focus. Only an explicit open/show action brings an app forward.
+Open **Home** and click Mercury to start a command. Swipe across the card or use the arrows and dots to switch between live tasks and recent results. While you dictate, Home temporarily replaces the task with a recording view. Live words follow your Appearance setting. Finishing or cancelling brings the task back without submitting a choice.
+
+Choose **Open in Activity** for the selected task. Search or filter the center list and select a card to inspect its result, follow live work or answer a question. Choose an answer, then **Send answer**. Check the destination and message before sending a follow-up. The clock shows time since the source’s last update. Use the result’s menu to dismiss it, or the **Recent results** menu to clear the results shown. Neither action stops work or deletes History.
+
+Use the collapsible sidebar for Home, Activity, Machines, History and Discover, with Profile and Settings below. Dictation stays in local History. Mercury is centered on Home and sits below the detail pane in Activity. Both the window and floating pill follow your Appearance setting. Closing the window doesn’t stop a job. Background updates never open a window, move the pointer or take focus.
 
 ### iPhone and Duo
 
 ![Unfolded Duo with Activity beside the selected change and a spoken follow-up](../assets/activity/Duo.webp)
 
-On iPhone and Duo, open to **Home** with swipeable tasks inside Mercury, below the hare. Tap a task to open it in Activity. Recording folds the tasks away. Results and volume controls use the same space until dismissed. Open the sidebar on a standard iPhone or closed Duo; keep it visible on open Duo. Keep keyboard input, dictation, Command, volume and playback easy to reach. The phone is the main remote away from the desk, not the only place that can answer.
+On iPhone and Duo, open to **Home** with swipeable tasks inside Mercury, below the hare. Show worker updates and let people answer short questions with an explicit **Send answer**. Tap the task title to open it in Activity. Recording folds the tasks away. On open Duo, show other activity beside the pill without repeating the current task. By default navigation sits on the side of closed Duo and along the bottom elsewhere. Tap **Machines** for playback, volume, apps, Brave and typing. Swipe up for the full view. The phone is the main remote away from the desk, not the only place that can answer.
 
 On open Duo, keep Activity beside the selected item. Show the destination above Mercury: **Follow up with OMP · Compi · MacBook Pro**. A follow-up goes to that session, not the current text field. Preserve selection, draft, mic ownership, request ID and review state through folding, rotation and reconnects. A layout change never sends, approves or restarts anything. If the target disappears, keep an unsent draft and say why.
 
@@ -83,7 +87,13 @@ Use a stable list with a hardware glyph, friendly name, connection and a few use
 | Agents | Live sessions, workers, confirmed models and available actions, linked back to their host |
 | System | Resource use, permitted processes, services, containers and connectivity where supported |
 
-Keep that order and omit unsupported sections. Don’t rearrange the interface based on guesses about the foreground app. A headless server has no display controls. A shell with no known job stays in Terminals. A long build with a reliable start and result belongs in Activity too. **Machines still needs a dedicated visual study.**
+Keep that order and omit unsupported sections. Don’t rearrange the interface based on guesses about the foreground app. A headless server has no display controls. A shell with no known job stays in Terminals. A long build with a reliable start and result belongs in Activity too.
+
+On Mac, choose **Machines → This Mac** to see activity, playback and displays. Expand an app to minimize a visible window without bringing it forward. **Files** searches names inside configured project folders only. Open **Agents** to review a follow-up for a live session. A running process alone doesn’t mean you can send it a message. The machine menu opens voice, media and privacy settings. iPhone sharing stays below the computer list.
+
+Use **+** to add a Windows PC or Ubuntu server by its trusted SSH alias. Set up key access and verify the host key in OpenSSH first. Only the selected computer refreshes. Windows uses PowerShell; Ubuntu uses Python 3. Mercury names its destination. Click it to record a request such as “Show system status,” click again to finish and review before refreshing. Remote requests can only read status. They never run shell commands or switch to the Mac if the computer goes offline.
+
+**Terminals** lists detected hosts and shells. Where Compi or tmux can identify a live pane, expand the session and choose **Preview** for a read-only snapshot of its visible text. **Refresh** reads it again. Haste never attaches, types, reads scrollback or saves the preview. A Windows Terminal process alone cannot provide a screen over SSH.
 
 ### Glances and interruptions
 

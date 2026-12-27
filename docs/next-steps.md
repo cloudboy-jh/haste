@@ -1,6 +1,6 @@
 # Haste next steps
 
-**Published: 0.2.1. Next: 0.2.2 — Dictation and commands.** The iPhone remote works on the same network as one Mac. Cellular access, Windows pairing and approvals on the phone are planned, not available today.
+**Published: 0.2.1. Candidate: 0.3.0 — Activity and Machines.** This includes the dictation and command changes originally planned for 0.2.2. Pair one iPhone with one Mac. Desktop SSH connections to Windows and Ubuntu do not pair those computers with the phone.
 
 [Control behavior](control-layer-plan.md) · [Release runbook](release-runbook.md) · [Product spec](../spec.md)
 
@@ -27,7 +27,7 @@
 
 - Mac development builds: `haste --json machine` lists permitted apps, processes, windows, terminals, agent processes and live Haste tasks. Add `--watch` for changes. An open terminal or agent isn't evidence of work.
 - `haste activity` shows local command outcomes. Add `--json` for request, execution, app dispatch and completion times. This isn't the Activity screen or a phone permission.
-- `haste --json work --watch` shows the Mac Activity feed including open Compi sessions and connected OMP terminals. [Try Activity with a paired iPhone](haste-remote-ios.md#test-activity-and-machines-030). Only **View Activity** shares status. **Direct work** adds replies, not approvals.
+- `haste --json work --watch` shows the Mac Activity feed including open Compi sessions and connected OMP terminals. [Try Activity with a paired iPhone](haste-remote-ios.md#test-activity-and-machines-030). **View Activity** shares status and reported results. **Direct work** adds replies and Stop for opted-in OMP turns, not approvals.
 - [ ] Connect Compi and OMP. Identify the actual session, machine, checkout and workers. Never guess progress from a process name.
 - [ ] Build desktop Activity and Machines alongside Mercury. Show **Needs you**, **Working** and **Recently finished** on iPhone and both Duo displays. Keep the selected work and draft when folding.
 - [ ] Share only permitted Activity details. Allow follow-ups and specific decisions separately. Existing pairings gain no new permissions. Test competing answers, expired requests, access changes and offline recovery.

@@ -14,9 +14,13 @@ final class ActivityTests: XCTestCase {
 
     private func navigate(_ app: XCUIApplication, to page: String) {
         let destination = app.buttons[page]
-        if !destination.exists { app.buttons["navigation"].tap() }
         XCTAssertTrue(destination.waitForExistence(timeout: 3))
         destination.tap()
+        if page == "machines" {
+            let full = app.buttons["openMachines"]
+            XCTAssertTrue(full.waitForExistence(timeout: 3))
+            full.tap()
+        }
     }
 
     private func openDecision(_ app: XCUIApplication) {
@@ -25,6 +29,61 @@ final class ActivityTests: XCTestCase {
         XCTAssertTrue(restore.waitForExistence(timeout: 3))
         restore.tap()
         XCTAssertTrue(app.buttons["sendAnswer"].waitForExistence(timeout: 3))
+    }
+
+    func testWalkthroughKeepsTheTaskOpenAndDropsOldChoicesWhenRewinding() {
+        let app = launch()
+        func choose(_ label: String) {
+            app.buttons["previewMenu"].tap()
+            app.buttons[label].tap()
+        }
+        func capture(_ stage: String) {
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = stage
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        choose("Start walkthrough")
+        let card = app.buttons["homeWork-restore"]
+        XCTAssertTrue(card.label.contains("Planning the layout"), card.label)
+        capture("Plan")
+        card.tap()
+        let detail = app.scrollViews["workDetail"]
+        XCTAssertTrue(detail.staticTexts["Planning the layout"].waitForExistence(timeout: 3))
+        for (stage, message) in [("Build", "Building pane and folder restore"),
+                                 ("Test", "Running regression tests"),
+                                 ("Blocked", "Two regression tests failed"),
+                                 ("Review", "Restore each pane’s previous working folder too?"),
+                                 ("Finished", "Split panes restored")] {
+            choose("Next: \(stage)")
+            XCTAssertTrue(detail.staticTexts[message].waitForExistence(timeout: 3))
+            XCTAssertFalse(app.buttons["reviewChange"].exists)
+            XCTAssertFalse(app.buttons["workAlert"].exists)
+            if stage == "Review" {
+                app.buttons["choice-0"].tap()
+                XCTAssertTrue(app.buttons["sendAnswer"].isEnabled)
+            }
+            capture(stage)
+            if stage == "Test" {
+                let workers = detail.descendants(matching: .any)["workers"].firstMatch
+                let regression = detail.descendants(matching: .any)
+                    .matching(NSPredicate(format: "label BEGINSWITH 'Regression tests'")).firstMatch
+                XCTAssertTrue(regression.exists)
+                workers.tap()
+                XCTAssertTrue(regression.waitForNonExistence(timeout: 3))
+                workers.tap()
+                XCTAssertTrue(regression.waitForExistence(timeout: 3))
+            }
+        }
+        XCTAssertTrue(app.buttons["followUp"].exists)
+        choose("Task steps")
+        app.buttons["Review"].tap()
+        XCTAssertTrue(app.buttons["sendAnswer"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["sendAnswer"].isEnabled)
+        XCTAssertFalse(app.staticTexts["workReceipt"].exists)
+        choose("preview-Activity")
+        XCTAssertTrue(app.buttons["homeWork-restore"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["homeWork-restore"].label.contains("3 workers"))
     }
 
     func testDisconnectedAndIdleActivityUseOnePaneUntilOpeningWork() {
@@ -38,7 +97,7 @@ final class ActivityTests: XCTestCase {
         XCTAssertTrue(app.buttons["speak"].waitForExistence(timeout: 5))
         if let hinge {
             hinge.angle = .pi
-            XCTAssertTrue(app.buttons["sidebarProfile"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["activity"].wait(for: \.isHittable, toEqual: true, timeout: 5))
         }
         navigate(app, to: "activity")
         func checkOverview(_ name: String) {
@@ -79,11 +138,68 @@ final class ActivityTests: XCTestCase {
         navigate(app, to: "machines")
         let list = app.scrollViews["machineList"]
         XCTAssertTrue(list.waitForExistence(timeout: 3))
-        XCTAssertTrue(list.buttons["machine-remote"].exists)
+        XCTAssertTrue(list.sliders["macVolume"].exists)
         XCTAssertTrue(list.buttons["machine-apps"].exists)
         XCTAssertTrue(list.buttons["activeDisplays"].exists)
         XCTAssertTrue(list.buttons["activeTasks"].exists)
-        XCTAssertTrue(list.buttons["work-reconnect"].label.contains("Terminal"))
+        XCTAssertTrue(app.staticTexts["machineCounts"].label.contains("2 working"))
+        XCTAssertFalse(app.buttons["machine-Files"].exists)
+        XCTAssertEqual(app.buttons["speak"].label, "Talk to MacBook Pro")
+        func capture(_ name: String) {
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = name
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        app.buttons["machine-Apps"].tap()
+        let compi = app.buttons["app-102"]
+        XCTAssertTrue(compi.waitForExistence(timeout: 3))
+        compi.tap()
+        XCTAssertTrue(app.staticTexts["Window 2 · Display 1"].waitForExistence(timeout: 3))
+        capture("Running apps")
+        app.buttons["machine-System"].tap()
+        XCTAssertTrue(list.buttons["activeDisplays"].waitForExistence(timeout: 3))
+        capture("System")
+        list.buttons["activeDisplays"].tap()
+        XCTAssertTrue(app.buttons["refreshSnapshot"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.descendants(matching: .any)["displayMap"].firstMatch.waitForExistence(timeout: 3))
+        app.buttons["machine-Terminals"].tap()
+        let terminal = list.buttons["work-reconnect"]
+        XCTAssertTrue(terminal.waitForExistence(timeout: 3))
+        XCTAssertTrue(terminal.label.contains("Terminal"))
+        XCTAssertTrue(terminal.label.contains("GPT-6.3 Astra"))
+        let session = list.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Session 1, Compi'")).firstMatch
+        XCTAssertTrue(session.waitForExistence(timeout: 3))
+        session.tap()
+        let pane = list.buttons["work-compi:Sample_Mac-12345:1-2"]
+        XCTAssertTrue(pane.waitForExistence(timeout: 3))
+        XCTAssertTrue(list.staticTexts["Tab 2"].exists)
+        capture("Terminals")
+        let hinge = XCUIDevice.shared.hinge
+        let original = hinge?.angle
+        defer { if let original { hinge?.angle = original } }
+        if let hinge {
+            hinge.angle = .pi
+            XCTAssertTrue(list.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertTrue(pane.isHittable)
+            capture("Unfolded terminals")
+        }
+        pane.tap()
+        XCTAssertTrue(app.staticTexts["Attached terminal in Compi."].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["followUp"].exists)
+        XCTAssertFalse(app.buttons["stopWork"].exists)
+        app.buttons["backToActivity"].tap()
+        XCTAssertTrue(pane.wait(for: \.isHittable, toEqual: true, timeout: 3))
+        XCTAssertTrue(app.buttons["machine-Terminals"].isSelected)
+        app.buttons["machine-Agents"].tap()
+        XCTAssertTrue(list.buttons["work-voice"].waitForExistence(timeout: 3))
+        XCTAssertTrue(list.buttons["work-voice"].label.contains("2 workers"))
+        capture("Agents")
+        if let hinge {
+            hinge.angle = 0
+            XCTAssertTrue(app.buttons["machine-Agents"].wait(for: \.isSelected, toEqual: true, timeout: 5))
+            capture("Closed agents")
+        }
         let idle = list.buttons["work-idle"]
         if !idle.isHittable { list.swipeUp() }
         XCTAssertTrue(idle.waitForExistence(timeout: 3))
@@ -100,6 +216,137 @@ final class ActivityTests: XCTestCase {
         activity.swipeUp()
         XCTAssertTrue(activity.buttons["work-task"].waitForExistence(timeout: 3))
         XCTAssertFalse(activity.buttons["work-idle"].exists)
+    }
+
+    func testOfflineMachinesDropsControlsUntilReconnect() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-preview-activity", "-preview-offline"]
+        app.launch()
+        navigate(app, to: "machines")
+        XCTAssertTrue(app.staticTexts["MacBook Pro is offline"].waitForExistence(timeout: 3))
+        XCTAssertEqual(app.buttons["speak"].label, "MacBook Pro · Offline")
+        XCTAssertFalse(app.buttons["speak"].isEnabled)
+        XCTAssertFalse(app.buttons["keyboard"].isEnabled)
+        XCTAssertFalse(app.buttons["machine-Apps"].exists)
+        XCTAssertFalse(app.buttons["work-restore"].exists)
+        XCTAssertFalse(app.sliders["macVolume"].exists)
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "Machine offline"
+        shot.lifetime = .keepAlways
+        add(shot)
+        app.buttons["reconnect"].tap()
+        XCTAssertTrue(app.buttons["machine-Agents"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["speak"].isEnabled)
+        XCTAssertFalse(app.staticTexts["request"].exists)
+    }
+
+    func testMachineRevisionChangeCannotRedirectFollowUp() {
+        let app = launch()
+        navigate(app, to: "machines")
+        app.buttons["machine-Agents"].tap()
+        app.buttons["work-layout"].tap()
+        XCTAssertTrue(app.buttons["followUp"].waitForExistence(timeout: 3))
+        app.buttons["previewMenu"].tap()
+        app.buttons["Session changed"].tap()
+        XCTAssertTrue(app.buttons["reviewChange"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["followUp"].exists)
+        XCTAssertFalse(app.staticTexts["workReceipt"].exists)
+        XCTAssertFalse(app.staticTexts["request"].exists)
+    }
+
+    func testRemotePlaybackAndAppShortcutsReturnToTheRightResult() {
+        let app = launch()
+        let machines = app.buttons["machines"]
+        machines.tap()
+        app.buttons["run-Pause Spotify"].tap()
+        XCTAssertTrue(app.buttons["run-Resume Spotify"].waitForExistence(timeout: 4))
+        let track = app.staticTexts["trackTitle"]
+        let original = track.label
+        XCTAssertTrue(app.staticTexts["Playback paused"].exists)
+        XCTAssertTrue(app.staticTexts["request"].waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["run-Resume Spotify"].isHittable)
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "Playback result"
+        shot.lifetime = .keepAlways
+        add(shot)
+        app.buttons["collapseResult"].tap()
+        app.buttons["run-Next track in Spotify"].tap()
+        XCTAssertTrue(app.buttons["run-Pause Spotify"].waitForExistence(timeout: 4))
+        XCTAssertNotEqual(track.label, original)
+        machines.tap()
+        app.buttons["run-Previous track in Spotify"].tap()
+        XCTAssertTrue(track.wait(for: \.label, toEqual: original, timeout: 4))
+        machines.tap()
+        app.buttons["machine-app-102"].tap()
+        let result = app.staticTexts["result"]
+        XCTAssertTrue(result.wait(for: \.label, toEqual: "Preview · Showing Compi.", timeout: 4))
+        machines.tap()
+        app.buttons["shortcut-brave"].tap()
+        XCTAssertTrue(result.wait(for: \.label, toEqual: "Preview · Opened a new Brave tab.", timeout: 4))
+    }
+
+    func testDockRemoteDismissesWithoutLosingTheTaskOrSubmittingAnAnswer() {
+        let hinge = XCUIDevice.shared.hinge
+        let initial = hinge?.angle
+        defer { if let initial { hinge?.angle = initial } }
+        let app = launch()
+        let machines = app.buttons["machines"]
+        let full = app.buttons["openMachines"]
+        let list = app.scrollViews["activityList"]
+        let review = app.scrollViews["workDetail"]
+        func capture(_ name: String) {
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = name
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        hinge?.angle = 0
+        XCTAssertTrue(app.buttons["otherActivity"].waitForNonExistence(timeout: 5))
+        machines.tap()
+        XCTAssertTrue(full.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["keyboard"].isHittable)
+        capture("Compact remote")
+        full.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0)).withOffset(CGVector(dx: 0, dy: -42)).tap()
+        XCTAssertTrue(full.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["speak"].isHittable)
+        machines.swipeUp()
+        XCTAssertTrue(app.scrollViews["machineList"].waitForExistence(timeout: 4))
+        XCTAssertFalse(full.exists)
+        XCTAssertTrue(app.sliders["macVolume"].isHittable)
+        capture("Machines")
+        if let hinge {
+            hinge.angle = .pi
+            let sessions = app.buttons["work-reconnect"]
+            XCTAssertTrue(sessions.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertGreaterThan(sessions.frame.minX, app.sliders["macVolume"].frame.maxX)
+            capture("Unfolded Machines")
+            hinge.angle = 0
+        }
+        openDecision(app)
+        let choice = app.buttons["choice-0"]
+        choice.tap()
+        XCTAssertTrue(choice.isSelected)
+        if let hinge {
+            hinge.angle = .pi
+            XCTAssertTrue(list.waitForExistence(timeout: 5))
+            capture("Activity review")
+            machines.tap()
+            XCTAssertTrue(full.waitForExistence(timeout: 3))
+            capture("Unfolded remote")
+            machines.tap()
+            XCTAssertTrue(choice.wait(for: \.isSelected, toEqual: true, timeout: 3))
+            list.swipeUp()
+            let last = list.buttons["work-task"]
+            XCTAssertTrue(last.wait(for: \.isHittable, toEqual: true, timeout: 3))
+            hinge.angle = 0
+            XCTAssertTrue(list.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(review.isHittable)
+            hinge.angle = .pi
+            XCTAssertTrue(last.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+        XCTAssertTrue(choice.isSelected)
+        XCTAssertFalse(app.staticTexts["workReceipt"].exists)
     }
 
     func testAnswerSelectionSurvivesFoldAndRequiresExplicitSend() {
@@ -127,6 +374,40 @@ final class ActivityTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["workReceipt"].wait(for: \.label, toEqual: "Preview · Reply accepted.", timeout: 4))
         XCTAssertFalse(send.exists)
         XCTAssertFalse(app.staticTexts["request"].exists)
+    }
+
+    private func openStopDialog(_ app: XCUIApplication) {
+        navigate(app, to: "activity")
+        let row = app.buttons["work-reconnect"]
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+        if !row.isHittable { app.scrollViews["activityList"].swipeUp() }
+        row.tap()
+        let stop = app.buttons["stopWork"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 3))
+        stop.tap()
+        XCTAssertTrue(app.buttons["Stop turn"].waitForExistence(timeout: 3))
+    }
+
+    func testOnlyExplicitStopRequestsCancellationOfTheSelectedTurn() {
+        let app = launch()
+        openStopDialog(app)
+        app.buttons["Stop turn"].tap()
+        XCTAssertTrue(app.staticTexts["workReceipt"].wait(for: \.label, toEqual: "Preview · Stop request accepted.", timeout: 4))
+        XCTAssertTrue(app.staticTexts["Turn cancelled"].exists)
+        XCTAssertFalse(app.buttons["stopWork"].exists)
+        XCTAssertFalse(app.staticTexts["request"].exists)
+    }
+
+    func testStopRequiresConfirmationAndCannotStopATurnThatChanged() {
+        let app = launch()
+        openStopDialog(app)
+        app.buttons["Cancel"].tap()
+        XCTAssertFalse(app.staticTexts["workReceipt"].exists)
+        app.buttons["previewMenu"].tap()
+        app.buttons["Session changed"].tap()
+        XCTAssertTrue(app.buttons["reviewChange"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["stopWork"].exists)
+        XCTAssertFalse(app.staticTexts["workReceipt"].exists)
     }
 
     func testRevisedDecisionDropsChoiceAndRequiresReview() {
@@ -161,13 +442,29 @@ final class ActivityTests: XCTestCase {
         XCTAssertFalse(app.staticTexts["workReceipt"].exists)
     }
 
+    func testFailureAlertShowsFailedTestsWithoutOfferingASuccessFollowUp() {
+        let app = launch()
+        app.buttons["previewMenu"].tap()
+        app.buttons["Work blocked"].tap()
+        let alert = app.buttons["workAlert"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 3))
+        XCTAssertTrue(alert.label.contains("Failed"))
+        alert.tap()
+        XCTAssertTrue(app.staticTexts["Two regression tests failed"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["followUp"].exists)
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "Blocked"
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
     func testForegroundAlertIdentifiesAndOpensTheChangedItem() {
         let app = launch()
         app.buttons["previewMenu"].tap()
         app.buttons["Work finished"].tap()
         let alert = app.buttons["workAlert"]
         XCTAssertTrue(alert.waitForExistence(timeout: 3))
-        for detail in ["Voice shortcuts", "OMP", "MacBook Pro", "Finished", "Open"] {
+        for detail in ["Voice shortcuts", "Claude Code", "Opus 4.6", "MacBook Pro", "Finished", "Open"] {
             XCTAssertTrue(alert.label.contains(detail), alert.label)
         }
         alert.tap()

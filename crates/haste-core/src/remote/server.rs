@@ -299,7 +299,7 @@ impl Server {
                     match result {
                         Ok(()) => Ok(()),
                         Err(message) => {
-                            self.alerts = None;
+                            self.end_alerts();
                             Err(message)
                         }
                     }
@@ -416,10 +416,12 @@ impl Server {
                         let _ = self.disable();
                         return Err(error);
                     }
-                    if !next.activity {
-                        self.alerts = None;
-                    }
                     *device = next;
+                    if !device.activity {
+                        self.end_alerts();
+                    } else if let Some(monitor) = &mut self.alerts {
+                        monitor.set_direct(device.direct);
+                    }
                     self.clear_requests();
                     self.disconnect()?;
                 }
@@ -462,7 +464,7 @@ impl Server {
     }
 
     fn disable(&mut self) -> Result<()> {
-        self.alerts = None;
+        self.end_alerts();
         self.endpoint = None;
         self.trust = None;
         self.handshakes = JoinSet::new();
@@ -475,7 +477,7 @@ impl Server {
     }
 
     async fn revoke(&mut self) -> Result<()> {
-        self.alerts = None;
+        self.end_alerts();
         self.drop_peer_state();
         self.trust = None;
         self.peer = None;
@@ -700,7 +702,14 @@ impl Server {
                 self.watch_tabs();
                 return Ok(());
             }
-            Request::Push { version, token } => Some(self.register_alerts(version, token).await),
+            Request::Push { version, token, live_ids } => {
+                Some(self.register_alerts(version, token, &live_ids).await)
+            }
+            Request::WorkLive { version, id, token, work, revision } => {
+                let result = self.work_live(version, &id, token, work, revision);
+                Some(json!({"type":"work_live", "liveVersion":alerts::LIVE_VERSION,
+                    "id":id, "enabled":result.is_ok(), "message":result.err()}))
+            }
             Request::WatchWorkers {
                 version,
                 work,
@@ -735,9 +744,13 @@ impl Server {
             }
             Request::UnwatchActivity {
                 version: activity::VERSION,
+                id,
             } => {
                 self.activity = None;
-                return Ok(());
+                // A notification tap needs a stream barrier: an old heartbeat
+                // may already have been sent when the tap reached the Mac.
+                let Some(id) = id else { return Ok(()) };
+                Some(json!({"type":"unwatch_activity","id":id}))
             }
             Request::DirectWork { id, direction } => {
                 self.answer(&id, Some(Input::DirectWork(direction)))
@@ -1052,7 +1065,7 @@ fn capabilities(kind: &str, device: &Device) -> Value {
     json!({"type":kind, "expanded":device.expanded, "intelligence":device.intelligence,
         "apps":device.apps, "dictation":device.dictation, "profileAccess":device.profile,
         "braveTabs":"checking", "activityVersion":activity::VERSION,
-        "pushVersion":alerts::VERSION,
+        "pushVersion":alerts::VERSION, "liveVersion":alerts::LIVE_VERSION,
         "activity":device.activity, "direct":device.activity && device.direct})
 }
 

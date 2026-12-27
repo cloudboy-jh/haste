@@ -8,6 +8,8 @@ pub mod push;
 mod server;
 mod snapshot;
 
+pub(crate) use snapshot::{app_icon, bundle_icon};
+
 use crate::agent::model::ModelClient;
 use crate::session::SessionCommand;
 use crate::storage::Settings;

@@ -6,7 +6,9 @@ use aws_lc_rs::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use reqwest::{Client, Request, StatusCode};
+use serde::Serialize;
 use serde_json::json;
+use std::future::Future;
 use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -142,6 +144,81 @@ pub enum SendError {
     Unavailable,
 }
 
+// Keep the provider boundary closed: no feed strings, even as a fallback.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Category {
+    Question,
+    Mac,
+    Failed,
+    Finished,
+    FollowUp,
+    Workers,
+}
+
+impl Category {
+    fn alert(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Question => ("HASTE_QUESTION", "A question needs your attention."),
+            Self::Mac => ("HASTE_MAC", "Review a task on your Mac."),
+            Self::Failed => ("HASTE_FAILED", "A task failed. Unlock to review."),
+            Self::Finished => ("HASTE_FINISHED", "A task finished. Unlock to review."),
+            Self::FollowUp => ("HASTE_FOLLOW_UP", "Ready for review."),
+            Self::Workers => ("HASTE_WORKERS", "Your tracked workers finished."),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Phase {
+    Working,
+    Waiting,
+    Finished,
+    Failed,
+    Cancelled,
+    Unavailable,
+}
+
+#[derive(Serialize, PartialEq, Eq, Debug)]
+pub(super) struct Progress {
+    pub phase: Phase,
+    pub reference: Option<String>,
+    pub steps: usize,
+    pub workers: usize,
+    pub passed: Option<u32>,
+    pub failed: Option<u32>,
+}
+
+impl Progress {
+    pub fn terminal(&self) -> bool {
+        !matches!(self.phase, Phase::Working | Phase::Waiting)
+    }
+
+    pub fn unavailable() -> Self {
+        Self {
+            phase: Phase::Unavailable,
+            reference: None,
+            steps: 0,
+            workers: 0,
+            passed: None,
+            failed: None,
+        }
+    }
+}
+
+pub(super) enum Payload<'a> {
+    Alert {
+        reference: &'a str,
+        group: &'a str,
+        category: Category,
+    },
+    Live(&'a Progress),
+}
+
+fn locator(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub struct Provider {
     client: Client,
     credentials: Credentials,
@@ -187,8 +264,7 @@ impl Provider {
     fn request(
         &mut self,
         token: &str,
-        reference: &str,
-        collapse: &str,
+        payload: Payload<'_>,
         now: u64,
     ) -> Result<Request, SendError> {
         // APNs device tokens are variable-length data, not fixed-size digests.
@@ -199,52 +275,83 @@ impl Provider {
         {
             return Err(SendError::InvalidToken);
         }
-        for id in [reference, collapse] {
-            if id.len() != 64 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-                return Err(SendError::Unavailable);
-            }
-        }
-        let authorization = self.authorization(now)?;
-        self.client
+        let request = self.client
             .post(format!("{ENDPOINT}{token}"))
             .version(reqwest::Version::HTTP_2)
-            .header(AUTHORIZATION, authorization)
-            .header("apns-topic", TOPIC)
-            .header("apns-push-type", "alert")
-            .header("apns-priority", "10")
-            .header("apns-expiration", "0")
-            .header("apns-collapse-id", collapse)
-            .json(&json!({
-                "aps": {"alert": {"title": "Haste", "body": "Unlock to review activity."}},
-                "haste": reference,
-            }))
-            .build()
-            .map_err(|_| SendError::Unavailable)
+            .header(AUTHORIZATION, self.authorization(now)?);
+        let request = match payload {
+            Payload::Alert { reference, group, category } => {
+                if !locator(reference) || !locator(group) {
+                    return Err(SendError::Unavailable);
+                }
+                let (category, body) = category.alert();
+                request
+                    .header("apns-topic", TOPIC)
+                    .header("apns-push-type", "alert")
+                    .header("apns-priority", "10")
+                    .header("apns-expiration", "0")
+                    .header("apns-collapse-id", group)
+                    .json(&json!({
+                        "aps": {"alert": {"title": "Haste", "body": body},
+                                "thread-id":group, "category":category},
+                        "haste": reference,
+                    }))
+            }
+            Payload::Live(state) => {
+                if state.reference.as_deref().is_some_and(|key| !locator(key))
+                    || state.steps > 4
+                {
+                    return Err(SendError::Unavailable);
+                }
+                let mut aps = json!({"timestamp":now, "content-state":state});
+                let urgent = state.terminal() || state.phase == Phase::Waiting;
+                if state.terminal() {
+                    aps["event"] = "end".into();
+                    aps["dismissal-date"] = if state.phase == Phase::Unavailable {
+                        now.saturating_sub(1).into()
+                    } else {
+                        (now + 90).into()
+                    };
+                } else {
+                    aps["event"] = "update".into();
+                    aps["stale-date"] = (now + 300).into();
+                }
+                request
+                    .header("apns-topic", "dev.haste.iphone.push-type.liveactivity")
+                    .header("apns-push-type", "liveactivity")
+                    .header("apns-priority", if urgent { "10" } else { "5" })
+                    .header("apns-expiration", (now + if state.terminal() { 300 } else { 60 }).to_string())
+                    .json(&json!({"aps":aps}))
+            }
+        };
+        request.build().map_err(|_| SendError::Unavailable)
     }
 
-    pub async fn send(
+    // A delivery owns only the prepared HTTP request. The owner can cancel a
+    // superseded token without dropping the cached signing credentials.
+    pub(super) fn send(
         &mut self,
         token: &str,
-        reference: &str,
-        collapse: &str,
-    ) -> Result<(), SendError> {
-        let now = SystemTime::now()
+        payload: Payload<'_>,
+    ) -> impl Future<Output = Result<(), SendError>> + Send + 'static {
+        let request = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| SendError::Unavailable)?
-            .as_secs();
-        let request = self.request(token, reference, collapse, now)?;
-        let response = self
-            .client
-            .execute(request)
-            .await
-            .map_err(|_| SendError::Unavailable)?;
-        let status = response.status();
-        let rejection = if status == StatusCode::BAD_REQUEST {
-            response.json::<Rejection>().await.ok()
-        } else {
-            None
-        };
-        delivery(status, rejection.as_ref().map(|r| r.reason.as_str()))
+            .map_err(|_| SendError::Unavailable)
+            .and_then(|now| self.request(token, payload, now.as_secs()));
+        let client = self.client.clone();
+        async move {
+            let response = client
+                .execute(request?)
+                .await
+                .map_err(|_| SendError::Unavailable)?;
+            let status = response.status();
+            let rejection = if status == StatusCode::BAD_REQUEST {
+                response.json::<Rejection>().await.ok()
+            } else {
+                None
+            };
+            delivery(status, rejection.as_ref().map(|r| r.reason.as_str()))
+        }
     }
 }
 
@@ -265,12 +372,12 @@ fn delivery(status: StatusCode, reason: Option<&str>) -> Result<(), SendError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use aws_lc_rs::signature::{KeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
     use base64::engine::general_purpose::STANDARD;
 
-    fn provider() -> Provider {
+    pub(in crate::remote) fn provider() -> Provider {
         let der =
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
                 .unwrap();
@@ -319,12 +426,15 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_request_contains_only_generic_alert_and_opaque_reference() {
+    fn sandbox_alert_groups_by_task_and_never_interpolates_feed_text() {
         let mut provider = provider();
         let reference = "a1".repeat(32);
         let collapse = "b2".repeat(32);
         let token = "cd".repeat(36);
-        let request = provider.request(&token, &reference, &collapse, 10).unwrap();
+        fn alert<'a>(reference: &'a str, group: &'a str) -> Payload<'a> {
+            Payload::Alert { reference, group, category: Category::FollowUp }
+        }
+        let request = provider.request(&token, alert(&reference, &collapse), 10).unwrap();
         assert_eq!(request.url().host_str(), Some("api.sandbox.push.apple.com"));
         assert_eq!(request.url().scheme(), "https");
         assert_eq!(request.version(), reqwest::Version::HTTP_2);
@@ -335,18 +445,52 @@ mod tests {
                 request.body().unwrap().as_bytes().unwrap()
             )
             .unwrap(),
-            json!({"aps":{"alert":{"title":"Haste","body":"Unlock to review activity."}},"haste":reference})
+            json!({"aps":{"alert":{"title":"Haste","body":"Ready for review."},
+                "thread-id":collapse,"category":"HASTE_FOLLOW_UP"},"haste":reference})
         );
         assert!(matches!(
-            provider.request("ab?c", &reference, &collapse, 10),
+            provider.request("ab?c", alert(&reference, &collapse), 10),
             Err(SendError::InvalidToken)
         ));
         assert!(provider
-            .request(&token, "task name", &collapse, 10)
+            .request(&token, alert("task name", &collapse), 10)
             .is_err());
         assert!(provider
-            .request(&token, &reference, &"A".repeat(64), 10)
+            .request(&token, alert(&reference, &"A".repeat(64)), 10)
             .is_err());
+    }
+
+    #[test]
+    fn live_updates_expire_and_end_without_alert_or_private_fields() {
+        let mut provider = provider();
+        let token = "cd".repeat(48);
+        let mut state = Progress {
+            phase: Phase::Working,
+            reference: Some("raw ID".into()),
+            steps: 2,
+            workers: 3,
+            passed: Some(7),
+            failed: Some(0),
+        };
+        assert!(provider.request(&token, Payload::Live(&state), 100).is_err());
+        state.reference = Some("ab".repeat(32));
+        let request = provider.request(&token, Payload::Live(&state), 100).unwrap();
+        assert_eq!(request.headers()["apns-topic"], "dev.haste.iphone.push-type.liveactivity");
+        assert_eq!(request.headers()["apns-push-type"], "liveactivity");
+        assert_eq!(request.headers()["apns-priority"], "5");
+        let body = |request: &Request| serde_json::from_slice::<serde_json::Value>(
+            request.body().unwrap().as_bytes().unwrap()
+        ).unwrap();
+        assert_eq!(body(&request), json!({"aps":{"event":"update","timestamp":100,
+            "stale-date":400, "content-state":{"phase":"working","reference":"ab".repeat(32),
+                "steps":2,"workers":3,"passed":7,"failed":0}}}));
+        state.phase = Phase::Finished;
+        let request = provider.request(&token, Payload::Live(&state), 101).unwrap();
+        assert_eq!(body(&request)["aps"]["event"], "end");
+        assert_eq!(body(&request)["aps"]["dismissal-date"], 191);
+        let end = provider.request(&token, Payload::Live(&Progress::unavailable()), 102).unwrap();
+        assert_eq!(body(&end)["aps"]["dismissal-date"], 101);
+        assert!(body(&end)["aps"]["content-state"]["reference"].is_null());
     }
 
     #[test]

@@ -25,7 +25,7 @@ struct AppIcon: View {
                     .font(.system(size: size * 0.42, weight: .semibold, design: .rounded))
                     .foregroundStyle(Color.porcelain)
                     .frame(width: size * 0.84, height: size * 0.84)
-                    .background(.white.opacity(0.09), in: .rect(cornerRadius: size * 0.2))
+                    .background(Color.porcelain.opacity(0.09), in: .rect(cornerRadius: size * 0.2))
             }
         }
         .frame(width: size, height: size)
@@ -40,6 +40,108 @@ extension MacSnapshot.App {
         case "Music", "Apple Music": "Apple Music"
         default: nil
         }
+    }
+}
+
+struct PlaybackCommands: View {
+    let player: String
+    let playing: Bool?
+    let runCommand: (String) -> Void
+
+    var body: some View {
+        commandButton("Previous track", symbol: "backward.fill", command: "Previous track in \(player)", run: runCommand)
+        if playing != false {
+            commandButton("Pause", symbol: "pause.fill", command: "Pause \(player)", run: runCommand)
+                .imageScale(.large)
+        }
+        if playing != true {
+            commandButton("Resume", symbol: "play.fill", command: "Resume \(player)", run: runCommand)
+                .imageScale(.large)
+        }
+        commandButton("Next track", symbol: "forward.fill", command: "Next track in \(player)", run: runCommand)
+    }
+}
+
+private struct TransportLabel: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.icon.font(.body.weight(.semibold))
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
+    }
+}
+
+private struct PlayerVisibility: ViewModifier {
+    @EnvironmentObject private var remote: Remote
+    let player: String
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { remote.showPlayer(player, visible: true) }
+            .onDisappear { remote.showPlayer(player, visible: false) }
+            .id(player)
+    }
+}
+
+struct PlaybackReceipt: View {
+    @EnvironmentObject private var remote: Remote
+    let player: String
+    let runCommand: (String) -> Void
+
+    var body: some View {
+        VStack(spacing: 2) {
+            if let track = remote.tracks[player] {
+                Text(track.title).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    .accessibilityIdentifier("trackTitle")
+                let action = track.playing ? "Pause" : "Resume"
+                commandButton(action, symbol: track.playing ? "pause.fill" : "play.fill",
+                              command: "\(action) \(player)", run: runCommand)
+                    .frame(minHeight: 44).tint(.lilac)
+                    .disabled(!remote.connected || !remote.expanded || remote.busy)
+            }
+        }
+        .modifier(PlayerVisibility(player: player))
+    }
+}
+
+// Use the Mac's app icon in the remote. Only the detail card requests cover art.
+struct MachinePlayer: View {
+    @EnvironmentObject private var remote: Remote
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let player: String
+    let runCommand: (String) -> Void
+
+    var body: some View {
+        let track = remote.tracks[player]
+        let stacked = typeSize > .xLarge || track == nil
+        let layout = stacked ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
+        layout {
+            HStack(spacing: 6) {
+                if let app = remote.snapshot?.apps.first(where: { $0.playerName == player }) {
+                    AppIcon(app: app, size: 52).padding(-4)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    if let track {
+                        Text(track.title).font(.body.weight(.semibold)).accessibilityIdentifier("trackTitle")
+                            .accessibilityValue(track.playing ? "Playing in \(player)" : "Paused in \(player)")
+                        Text(track.artist.isEmpty ? player : track.artist).font(.subheadline).foregroundStyle(.secondary)
+                    } else {
+                        Text(player).font(.headline)
+                        Text("Track details unavailable").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+                .lineLimit(stacked ? nil : 1).minimumScaleFactor(0.8)
+                .multilineTextAlignment(.leading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .privacySensitive()
+            HStack(spacing: 0) {
+                PlaybackCommands(player: player, playing: track?.playing, runCommand: runCommand)
+            }
+            .labelStyle(TransportLabel())
+            .disabled(remote.busy)
+            .padding(.trailing, stacked ? 0 : -6)
+        }
+        .modifier(PlayerVisibility(player: player))
     }
 }
 
@@ -80,21 +182,14 @@ struct MediaCard: View {
             .privacySensitive()
             GlassEffectContainer(spacing: 6) {
                 HStack(spacing: 8) {
-                    if track?.playing != false {
-                        commandButton("Pause", symbol: "pause.fill", command: "Pause \(player)", run: runCommand)
-                    }
-                    if track?.playing != true {
-                        commandButton("Resume", symbol: "play.fill", command: "Resume \(player)", run: runCommand)
-                    }
-                    commandButton("Next track", symbol: "forward.end.fill", command: "Next track in \(player)", run: runCommand)
+                    PlaybackCommands(player: player, playing: track?.playing, runCommand: runCommand)
                 }
-                .buttonStyle(.glass).controlSize(.large).labelStyle(.iconOnly)
+                .buttonStyle(.glass).controlSize(track == nil ? .regular : .large).labelStyle(.iconOnly)
+                .disabled(!remote.connected || !remote.expanded || remote.busy)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onAppear { remote.showPlayer(player, visible: true) }
-        .onDisappear { remote.showPlayer(player, visible: false) }
-        .id(player)
+        .modifier(PlayerVisibility(player: player))
         .task(id: track?.artID) {
             artwork = nil
             guard let track else { return }

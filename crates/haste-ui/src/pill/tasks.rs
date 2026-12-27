@@ -2,8 +2,6 @@
 use super::*;
 use rune::ScrollSpec;
 
-pub(super) const STOP: (Color, Color, Color) =
-    (CORAL_SOFT, CORAL, crate::palette::rgba8(248, 113, 113, 82));
 pub(super) const NECK: f32 = 14.0;
 pub(super) const RADIUS: f32 = 26.0;
 fn menu_width() -> f32 {
@@ -73,6 +71,11 @@ impl PillOverlayState {
     }
 
     pub(super) fn set_panel(&mut self, panel: Panel, open: bool) {
+        #[cfg(target_os = "macos")]
+        if self.companion.is_some() {
+            // No floating drawer, display lookup or global dismissal watcher.
+            return;
+        }
         if open {
             self.panel = panel;
         }
@@ -315,16 +318,18 @@ fn dismiss_keys() -> u8 {
 }
 
 pub(super) fn toggle(s: &PillOverlayState) -> El {
+    let c = s.colors();
     let tasks = s.capsule_tasks();
     let open = s.expanded && s.panel == Panel::Tasks;
     let tint = if tasks.iter().any(|task| task.approval.is_some()) {
-        GOLD
+        c.gold
     } else if open {
-        VIOLET
+        c.violet
     } else {
-        PEARL_TEXT
+        c.text
     };
     text_control(
+        c,
         "pill-tasks",
         if open { "Hide tasks" } else { "Show tasks" },
         move |s, _| s.set_panel(Panel::Tasks, !open),
@@ -340,6 +345,7 @@ pub(super) fn toggle(s: &PillOverlayState) -> El {
 }
 
 fn text_control(
+    c: &PillColors,
     key: &str,
     label: &str,
     handler: impl Fn(&mut PillOverlayState, &mut Tx) + 'static,
@@ -351,8 +357,8 @@ fn text_control(
         .px(10.0)
         .center()
         .radius(DECISION_HEIGHT * 0.5)
-        .hover(PEARL_TEXT.alpha(0.07))
-        .press(PEARL_TEXT.alpha(0.12))
+        .hover(c.text.alpha(0.07))
+        .press(c.text.alpha(0.12))
         .cursor(Cursor::Pointer)
         .on_press(handler)
 }
@@ -371,15 +377,15 @@ fn detail_height(message: &str, available: f32) -> f32 {
     lines as f32 * BODY.line_height
 }
 
-fn detail_text(message: &str) -> El {
+fn detail_text(message: &str, c: &PillColors) -> El {
     text(message)
         .w_full()
         .font(BODY)
-        .color(PEARL_TEXT)
+        .color(c.text)
         .wrap_anywhere()
 }
 
-fn heading(title: &str) -> El {
+fn heading(c: &PillColors, title: &str) -> El {
     row()
         .w_full()
         .h(HEADER)
@@ -388,7 +394,7 @@ fn heading(title: &str) -> El {
         .pt(6.0)
         .center_y()
         .gap(4.0)
-        .child(text(title).font(HEADING).color(TITLE_INK).truncate())
+        .child(text(title).font(HEADING).color(c.title).truncate())
         .child(spacer())
 }
 
@@ -403,6 +409,7 @@ fn problem_copy(message: &str) -> (&str, &str) {
 }
 
 fn task_contents(s: &PillOverlayState, panel: El) -> El {
+    let c = s.colors();
     let mut list = col()
         .key("task-list")
         .w_full()
@@ -415,15 +422,15 @@ fn task_contents(s: &PillOverlayState, panel: El) -> El {
     let tasks = s.panel_tasks();
     let header = if let Some(message) = s.problem() {
         let (title, detail) = problem_copy(message);
-        list = list.child(col().w_full().px(INSET).child(detail_text(detail)));
+        list = list.child(col().w_full().px(INSET).child(detail_text(detail, c)));
         if !tasks.is_empty() {
-            list = list.child(heading("Tasks"));
+            list = list.child(heading(c, "Tasks"));
         }
-        heading(title).child(icon_button(
+        heading(c, title).child(icon_button(
             "copy-details",
             "Copy details",
             Glyph::Copy,
-            PEARL_TEXT,
+            c.text,
             |s, _| {
                 if let Some(message) = s.problem() {
                     let _ = clipboard::copy_text(message);
@@ -431,36 +438,40 @@ fn task_contents(s: &PillOverlayState, panel: El) -> El {
             },
         ))
     } else {
-        heading(if tasks.iter().any(|t| t.approval.is_some()) {
-            "Waiting for your approval"
-        } else if tasks.iter().all(|t| t.paused) {
-            "Work paused"
-        } else {
-            "In progress"
-        })
+        heading(
+            c,
+            if tasks.iter().any(|t| t.approval.is_some()) {
+                "Waiting for your approval"
+            } else if tasks.iter().all(|t| t.paused) {
+                "Work paused"
+            } else {
+                "In progress"
+            },
+        )
     };
     for task in tasks {
-        list = list.child(task_row(task));
+        list = list.child(task_row(task, c));
     }
     #[cfg(target_os = "macos")]
     let header = header.child(icon_button(
         "tasks-activity",
         "Open Activity",
         Glyph::Tasks,
-        PEARL_TEXT,
+        c.text,
         open_activity,
     ));
     let header = header.child(icon_button(
         "tasks-hide",
         "Hide",
         Glyph::Collapse,
-        SLATE_MUTED,
+        c.muted,
         |s, _| s.expand(false),
     ));
     panel.key("task-panel").pb(BOTTOM).child(header).child(list)
 }
 
 fn menu_row(
+    c: &PillColors,
     key: &str,
     label: &str,
     icon: Glyph,
@@ -475,12 +486,12 @@ fn menu_row(
         .px(14.0)
         .gap(12.0)
         .radius(RADIUS - MENU_PAD)
-        .hover(PEARL_TEXT.alpha(0.09))
-        .press(PEARL_TEXT.alpha(0.15))
+        .hover(c.text.alpha(0.09))
+        .press(c.text.alpha(0.15))
         .cursor(Cursor::Pointer)
         .on_press(handler)
-        .child(glyph(icon, PEARL_TEXT))
-        .child(text(label).font(LABEL).color(TITLE_INK))
+        .child(glyph(icon, c.text))
+        .child(text(label).font(LABEL).color(c.title))
 }
 
 #[cfg(target_os = "macos")]
@@ -489,7 +500,7 @@ fn open_activity(s: &mut PillOverlayState, _: &mut Tx) {
     (s.callbacks.on_open_activity)();
 }
 
-fn menu_contents(panel: El) -> El {
+fn menu_contents(panel: El, c: &PillColors) -> El {
     let settings = if *crate::DEV {
         "Haste Dev Settings"
     } else {
@@ -498,6 +509,7 @@ fn menu_contents(panel: El) -> El {
     let panel = panel.key("pill-menu").padding(MENU_PAD);
     #[cfg(target_os = "macos")]
     let panel = panel.child(menu_row(
+        c,
         "menu-activity",
         "Activity",
         Glyph::Tasks,
@@ -505,6 +517,7 @@ fn menu_contents(panel: El) -> El {
     ));
     panel
         .child(menu_row(
+            c,
             "menu-settings",
             settings,
             Glyph::Settings,
@@ -514,6 +527,7 @@ fn menu_contents(panel: El) -> El {
             },
         ))
         .child(menu_row(
+            c,
             "menu-auto-hide",
             "Auto-hide",
             Glyph::EyeOff,
@@ -537,7 +551,7 @@ pub(super) fn panel(s: &PillOverlayState, reduced: bool) -> El {
     let mut panel = match s.panel {
         Panel::Tasks => task_contents(s, shell),
         Panel::Reading => conversation::contents(s, shell),
-        Panel::Menu => menu_contents(shell),
+        Panel::Menu => menu_contents(shell, s.colors()),
     };
     if !reduced {
         // The scroll viewport stays laid out. Reveal from the attached edge
@@ -555,18 +569,18 @@ pub(super) fn panel(s: &PillOverlayState, reduced: bool) -> El {
     }
 }
 
-fn task_row(task: &TaskView) -> El {
+fn task_row(task: &TaskView, c: &PillColors) -> El {
     // The runtime gives each approval a fresh view id. Key the entire subtree
     // by it so a press can never finish on a replacement approval or row.
     let id = task.id;
     let paused = task.paused;
     let pending = task.approval.is_some();
     let color = if pending {
-        GOLD
+        c.gold
     } else if task.selected && !paused {
-        VIOLET
+        c.violet
     } else {
-        SLATE_MUTED
+        c.muted
     };
     let mut detail = row().w_full().center_y().gap(6.0).child(
         el().key("status-dot")
@@ -575,16 +589,16 @@ fn task_row(task: &TaskView) -> El {
             .fill(color),
     );
     if task.selected && !pending {
-        detail = detail.child(text("Selected").font(SECONDARY).color(VIOLET));
+        detail = detail.child(text("Selected").font(SECONDARY).color(c.violet));
     }
     if paused {
-        detail = detail.child(text("Paused").font(SECONDARY).color(PEARL_TEXT));
+        detail = detail.child(text("Paused").font(SECONDARY).color(c.text));
     }
     if !paused || task.activity != "Paused" {
         detail = detail.child(
             text(task.activity.as_str())
                 .font(SECONDARY)
-                .color(if pending { GOLD } else { SLATE_MUTED })
+                .color(if pending { c.gold } else { c.muted })
                 .truncate(),
         );
     }
@@ -595,8 +609,8 @@ fn task_row(task: &TaskView) -> El {
         .gap(3.0)
         .padding(6.0)
         .radius(10.0)
-        .hover(PEARL_TEXT.alpha(0.07))
-        .press(PEARL_TEXT.alpha(0.12))
+        .hover(c.text.alpha(0.07))
+        .press(c.text.alpha(0.12))
         .cursor(Cursor::Pointer)
         .label(task.title.as_str())
         .on_press(move |s: &mut PillOverlayState, _: &mut Tx| {
@@ -606,7 +620,7 @@ fn task_row(task: &TaskView) -> El {
             text(task.title.as_str())
                 .w_full()
                 .font(SUBHEAD)
-                .color(PEARL_TEXT)
+                .color(c.text)
                 .truncate(),
         )
         .child(detail);
@@ -621,7 +635,7 @@ fn task_row(task: &TaskView) -> El {
             &format!("pause-{id}"),
             if paused { "Resume" } else { "Pause" },
             if paused { Glyph::Resume } else { Glyph::Pause },
-            if paused { VIOLET } else { SLATE_MUTED },
+            if paused { c.violet } else { c.muted },
             move |s, _| {
                 (s.callbacks.on_command)(SessionCommand::Pause(id, !paused));
             },
@@ -630,7 +644,7 @@ fn task_row(task: &TaskView) -> El {
             &format!("steer-{id}"),
             "Steer",
             Glyph::Steer,
-            SLATE_MUTED,
+            c.muted,
             move |s, _| {
                 (s.callbacks.on_command)(SessionCommand::SteerTask(id));
             },
@@ -639,7 +653,7 @@ fn task_row(task: &TaskView) -> El {
             &format!("stop-{id}"),
             "Stop",
             Glyph::Stop,
-            SLATE_MUTED,
+            c.muted,
             move |s, _| {
                 (s.callbacks.on_command)(SessionCommand::StopTask(id));
             },
@@ -648,23 +662,23 @@ fn task_row(task: &TaskView) -> El {
     if let Some(prompt) = &task.approval {
         // Never ellipsize a decision. The buttons follow the complete wrapped
         // prompt inside the scrollable region, even for a very long request.
-        let deny = text_control(&format!("deny-{id}"), "Deny", move |s, _| {
+        let deny = text_control(c, &format!("deny-{id}"), "Deny", move |s, _| {
             (s.callbacks.on_command)(SessionCommand::Decide(id, false));
         })
-        .child(text("Deny").font(LABEL).color(PEARL_TEXT));
-        let approve = text_control(&format!("approve-{id}"), "Approve", move |s, _| {
+        .child(text("Deny").font(LABEL).color(c.text));
+        let approve = text_control(c, &format!("approve-{id}"), "Approve", move |s, _| {
             (s.callbacks.on_command)(SessionCommand::Decide(id, true));
         })
         .gap(4.0)
-        .child(glyph(Glyph::Check, GOLD))
-        .child(text("Approve").font(LABEL).color(GOLD));
+        .child(glyph(Glyph::Check, c.gold))
+        .child(text("Approve").font(LABEL).color(c.gold));
         item = item.child(
             col()
                 .w_full()
                 .px(INSET)
                 .gap(DECISION_GAP)
                 .pb(DECISION_GAP)
-                .child(detail_text(prompt))
+                .child(detail_text(prompt, c))
                 .child(
                     row()
                         .w_full()
@@ -690,6 +704,10 @@ mod tests {
             approval: None,
             paused,
             selected: !paused,
+            #[cfg(target_os = "macos")]
+            can_follow_up: false,
+            #[cfg(target_os = "macos")]
+            stopping: false,
         }
     }
 

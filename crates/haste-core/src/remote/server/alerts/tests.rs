@@ -53,6 +53,88 @@ fn no_backlog_progress_or_duplicate_alerts_but_a_revised_question_is_new() {
     }
 }
 
+#[test]
+fn task_threads_survive_revisions_but_action_categories_respect_direct_access() {
+    let store = Store::ephemeral();
+    store.load().unwrap();
+    let mut tracker = Tracker::new([4; 32], Watches::new());
+    let mut feed = feed();
+    feed.items[0].state = "working".into();
+    tracker.observe(&store, &feed).unwrap();
+    feed.items[0].state = "waiting".into();
+    tracker.observe(&store, &feed).unwrap();
+    let question = tracker.queue.pop_front().unwrap();
+    assert!(matches!(question.payload(false), Payload::Alert { category: Category::Mac, .. }));
+    assert!(matches!(question.payload(true), Payload::Alert { category: Category::Question, .. }));
+    feed.items[0].state = "finished".into();
+    feed.items[0].revision = "new".into();
+    feed.items[0].action = Some("follow_up".into());
+    feed.items[0].choices.clear();
+    tracker.observe(&store, &feed).unwrap();
+    let finished = tracker.queue.pop_front().unwrap();
+    assert_eq!(question.group, finished.group);
+    assert_ne!(question.reference, finished.reference);
+    assert!(matches!(finished.payload(false), Payload::Alert { category: Category::Finished, .. }));
+    assert!(matches!(finished.payload(true), Payload::Alert { category: Category::FollowUp, .. }));
+    feed.items[1].state = "failed".into();
+    tracker.observe(&store, &feed).unwrap();
+    assert_ne!(tracker.queue[0].group, finished.group);
+}
+
+#[tokio::test]
+async fn live_registration_requires_a_current_view_and_rotation_never_rebinds_a_task() {
+    use crate::remote::server::Desktop;
+    let (desktop, _) = Desktop::test();
+    let mut server = Server::new(Store::ephemeral(), desktop).unwrap();
+    server.status.enabled = true;
+    server.status.device = Some(Device {
+        activity: true,
+        ..Device::default()
+    });
+    let (source, updates) = tokio::sync::watch::channel(Some(Ok(feed())));
+    server.alerts = Some(Monitor {
+        updates: updates.clone(),
+        token: "ab".repeat(32),
+        tracker: Tracker::new([9; 32], Watches::new()),
+        live: HashMap::new(),
+        direct: false,
+        provider: crate::remote::push::tests::provider(),
+        sending: None,
+    });
+    let nonce = Uuid::from_u128(5);
+    let id = nonce.to_string();
+    let start = |server: &mut Server| {
+        server.work_live(
+            LIVE_VERSION,
+            &id,
+            "cd".repeat(48),
+            Some("question".into()),
+            Some("r1".into()),
+        )
+    };
+    assert!(start(&mut server).is_err());
+    server.activity = Some(activity::Subscription::new(updates));
+    assert!(start(&mut server).is_err());
+    server.activity.as_mut().unwrap().snapshot(false).unwrap();
+    assert!(server.work_live(LIVE_VERSION, &id, "cd".repeat(48), None, None).is_err());
+    start(&mut server).unwrap();
+    assert!(start(&mut server).is_err());
+    server.drop_peer_state();
+    server.work_live(LIVE_VERSION, &id, "ef".repeat(48), None, None).unwrap();
+    let monitor = server.alerts.as_mut().unwrap();
+    assert_eq!(monitor.live[&nonce].token, "ef".repeat(48));
+    monitor.reconcile(&[]);
+    assert!(server.work_live(LIVE_VERSION, &id, "cd".repeat(48), None, None).is_err());
+    server.activity = Some(activity::Subscription::new(source.subscribe()));
+    server.activity.as_mut().unwrap().snapshot(false).unwrap();
+    let mut next = feed();
+    next.items[0].revision = "r2".into();
+    source.send_replace(Some(Ok(next)));
+    assert!(start(&mut server).is_err());
+    server.activity.as_mut().unwrap().snapshot(false).unwrap();
+    assert!(start(&mut server).is_err());
+}
+
 #[tokio::test]
 async fn exact_worker_runs_survive_reconnect_but_not_revocation() {
     let mut store = Store::ephemeral();

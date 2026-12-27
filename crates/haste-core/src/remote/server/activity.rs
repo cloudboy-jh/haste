@@ -1,7 +1,7 @@
 //! Per-connection projection of the owner's latest snapshot. A phone can only
 //! address a control exposed by its own current, negotiated subscription.
 use super::{Outcome, Peer, Result};
-use crate::daemon::feed::{Feed, Item};
+use crate::daemon::feed::{self, Feed, Item};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -36,15 +36,17 @@ pub(super) struct Direction {
 
 impl Direction {
     pub(super) async fn execute(self, respond: Respond) -> Outcome {
+        let stop = self.action == "stop";
         match respond(self.work, self.revision, self.action, self.text).await {
             // Keep only a status, not a copy of the reply or native tool output.
+            Ok(_) if stop => Outcome::Verified("OMP accepted the stop request.".into()),
             Ok(_) => Outcome::Verified("Accepted by the source.".into()),
             Err(error) if error.starts_with("unknown:") => Outcome::Unknown(
                 "The source didn’t confirm. Check the original session before sending again."
                     .into(),
             ),
             Err(_) => {
-                Outcome::Blocked("The source couldn’t accept this reply. Check your Mac.".into())
+                Outcome::Blocked("The source couldn’t accept this request. Check your Mac.".into())
             }
         }
     }
@@ -62,19 +64,8 @@ fn action(item: &Item) -> Option<&str> {
     if !valid_id(&item.id) || !valid_id(&item.revision) {
         return None;
     }
-    match item.action.as_deref() {
-        Some("follow_up") if matches!(item.state.as_str(), "idle" | "finished") => {
-            Some("follow_up")
-        }
-        Some("answer")
-            if item.state == "waiting"
-                && !item.choices.is_empty()
-                && item.choices.iter().all(|choice| valid_text(choice)) =>
-        {
-            Some("answer")
-        }
-        _ => None,
-    }
+    item.available_action()
+        .filter(|_| item.choices.iter().all(|choice| valid_text(choice)))
 }
 
 fn project(item: &Item, direct: bool) -> Value {
@@ -92,7 +83,7 @@ fn project(item: &Item, direct: bool) -> Value {
         "id":item.id, "revision":item.revision, "title":item.title, "source":item.source,
         "harness":item.harness, "model":item.model, "project":item.project, "state":item.state,
         "detail":detail, "updated_ms":item.updated_ms, "workers":item.workers,
-        "action":action, "choices":choices,
+        "evidence":item.evidence, "action":action, "choices":choices,
     })
 }
 
@@ -100,6 +91,7 @@ pub(super) struct Subscription {
     updates: Updates,
     heartbeat: Instant,
     visible: bool,
+    direct: bool,
 }
 
 impl Subscription {
@@ -112,6 +104,7 @@ impl Subscription {
             updates,
             heartbeat: Instant::now() + HEARTBEAT,
             visible: false,
+            direct: false,
         }
     }
 
@@ -144,10 +137,20 @@ impl Subscription {
         let bytes =
             Peer::encode(frame).ok_or("Activity is too large to display. Check your Mac.")?;
         self.visible = true;
+        self.direct = direct;
         Ok(bytes)
     }
 
     pub(super) fn worker_watch(&self, id: &str, revision: &str) -> Result<super::alerts::Workers> {
+        self.current(id, revision, |_, item| super::alerts::Workers::new(item))
+    }
+
+    pub(super) fn current<T>(
+        &self,
+        id: &str,
+        revision: &str,
+        f: impl FnOnce(&str, &Item) -> Result<T>,
+    ) -> Result<T> {
         if !self.visible || !matches!(self.updates.has_changed(), Ok(false)) {
             return Err(STALE);
         }
@@ -155,44 +158,32 @@ impl Subscription {
         let Some(Ok(feed)) = update.as_ref() else {
             return Err(STALE);
         };
-        let item = feed
-            .items
-            .iter()
-            .find(|item| item.id == id && item.revision == revision)
-            .filter(|_| !update.has_changed())
-            .ok_or(STALE)?;
-        super::alerts::Workers::new(item)
+        let mut candidates = feed.items.iter().filter(|item| item.id == id);
+        let item = candidates.next().ok_or(STALE)?;
+        if update.has_changed() || item.revision != revision || candidates.next().is_some() {
+            return Err(STALE);
+        }
+        f(&feed.machine, item)
     }
 
     pub(super) fn preflight(&self, direction: &Direction) -> Result<()> {
-        if direction.automatic
+        if !self.direct
+            || direction.automatic
             || direction.version.is_some_and(|v| v != VERSION)
-            || !matches!(direction.action.as_str(), "answer" | "follow_up")
+            || !matches!(direction.action.as_str(), "answer" | "follow_up" | "stop")
             || !valid_id(&direction.work)
             || !valid_id(&direction.revision)
             || !valid_text(&direction.text)
         {
-            return Err(
-                "Invalid Activity reply. Review the item and send an explicit answer or follow-up.",
-            );
+            return Err("Invalid Activity request. Review the item and choose an available action.");
         }
-        if !self.visible || !matches!(self.updates.has_changed(), Ok(false)) {
-            return Err(STALE);
-        }
-        let update = self.updates.borrow();
-        let Some(Ok(feed)) = update.as_ref() else {
-            return Err(STALE);
-        };
-        let Some(item) = feed.items.iter().find(|item| item.id == direction.work) else {
-            return Err(STALE);
-        };
-        if update.has_changed()
-            || item.revision != direction.revision
-            || action(item) != Some(direction.action.as_str())
-            || (direction.action == "answer" && !item.choices.contains(&direction.text))
-        {
-            return Err(STALE);
-        }
-        Ok(())
+        self.current(&direction.work, &direction.revision, |_, item| {
+            if action(item).is_none()
+                || !feed::matches(item, &direction.revision, &direction.action, &direction.text)
+            {
+                return Err(STALE);
+            }
+            Ok(())
+        })
     }
 }

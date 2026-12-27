@@ -48,3 +48,43 @@ pub const GOLD_BORDER: Color = rgba8(253, 230, 138, 175);
 /// Semantic states.
 pub const CORAL: Color = rgba8(248, 113, 113, 255);
 pub const CORAL_SOFT: Color = rgba8(248, 113, 113, 34);
+
+pub(crate) struct PillColors {
+    pub text: Color,
+    pub muted: Color,
+    pub title: Color,
+    pub violet: Color,
+    pub gold: Color,
+    pub coral: Color,
+    pub neutral: (Color, Color, Color),
+    pub accent: (Color, Color, Color),
+    pub stop: (Color, Color, Color),
+}
+
+pub(crate) const OBSIDIAN: PillColors = PillColors {
+    text: PEARL_TEXT,
+    muted: SLATE_MUTED,
+    title: rgba8(247, 246, 253, 255),
+    violet: VIOLET,
+    gold: GOLD,
+    coral: CORAL,
+    neutral: (OBSIDIAN_CARD, PEARL_TEXT, OBSIDIAN_BORDER),
+    accent: (VIOLET_SOFT, VIOLET, VIOLET_BORDER),
+    stop: (CORAL_SOFT, CORAL, rgba8(248, 113, 113, 82)),
+};
+
+const INK: Color = rgba8(25, 26, 40, 255);
+const AMETHYST: Color = rgba8(101, 66, 184, 255);
+const CRIMSON: Color = rgba8(162, 30, 54, 255);
+
+pub(crate) const PEARL: PillColors = PillColors {
+    text: INK,
+    muted: rgba8(80, 81, 102, 255),
+    title: INK,
+    violet: AMETHYST,
+    gold: rgba8(131, 76, 6, 255),
+    coral: CRIMSON,
+    neutral: (rgba8(239, 238, 248, 255), INK, rgba8(214, 212, 228, 255)),
+    accent: (rgba8(101, 66, 184, 22), AMETHYST, rgba8(101, 66, 184, 76)),
+    stop: (rgba8(190, 37, 58, 20), CRIMSON, rgba8(190, 37, 58, 72)),
+};

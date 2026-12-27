@@ -8,10 +8,11 @@ final class SpeakerDrawerTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-preview-paired"]
         app.launch()
+        let machines = app.buttons["machines"]
+        XCTAssertTrue(app.buttons["previewMenu"].waitForExistence(timeout: 5))
+        machines.tap()
         let shortcut = app.buttons["shortcut-speakers"]
-        XCTAssertTrue(shortcut.waitForExistence(timeout: 5))
-        // Never operate a real Mac if Preview didn't launch.
-        XCTAssertTrue(app.buttons["previewMenu"].exists)
+        XCTAssertTrue(shortcut.waitForExistence(timeout: 3))
         shortcut.tap()
         let percent = app.staticTexts["volumePercent"]
         XCTAssertTrue(percent.waitForExistence(timeout: 3))
@@ -25,13 +26,17 @@ final class SpeakerDrawerTests: XCTestCase {
         XCTAssertEqual(mute.label, "Unmute Mac")
         mute.tap()
         XCTAssertEqual(mute.label, "Mute Mac")
-        // XCTest drags to a fraction of the control bounds, not the thumb's
-        // travel. Both ends have exact values regardless of the display width.
+        // Drag past each stop. XCTest's normalized adjustment can finish
+        // a point short of the end of the track on narrower controls.
         let slider = app.sliders["macVolume"]
-        slider.adjust(toNormalizedSliderPosition: 1)
+        func drag(from start: CGFloat, to end: CGFloat) {
+            slider.coordinate(withNormalizedOffset: CGVector(dx: start, dy: 0.5))
+                .press(forDuration: 0.1, thenDragTo: slider.coordinate(withNormalizedOffset: CGVector(dx: end, dy: 0.5)))
+        }
+        drag(from: CGFloat(initial) / 100, to: 1.05)
         XCTAssertEqual(percent.label, "100%")
         XCTAssertFalse(app.buttons["Volume up"].isEnabled)
-        slider.adjust(toNormalizedSliderPosition: 0)
+        drag(from: 0.92, to: -0.05)
         XCTAssertEqual(percent.label, "0%")
         XCTAssertFalse(app.buttons["Volume down"].isEnabled)
         slider.adjust(toNormalizedSliderPosition: 0.75)
@@ -42,11 +47,10 @@ final class SpeakerDrawerTests: XCTestCase {
         shot.lifetime = .keepAlways
         add(shot)
         XCTAssertFalse(app.buttons["dismissResult"].exists)
-        // The Duo's app coordinates can describe the unrotated inner display.
-        // Tap empty space above the hare relative to the actual control.
-        app.buttons["speak"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0))
-            .withOffset(CGVector(dx: 0, dy: -40)).tap()
+        machines.tap()
         XCTAssertTrue(percent.waitForNonExistence(timeout: 3))
+        machines.tap()
+        XCTAssertTrue(shortcut.waitForExistence(timeout: 3))
         shortcut.tap()
         XCTAssertTrue(percent.wait(for: \.label, toEqual: "\(changed)%", timeout: 3))
         app.buttons["closeVolume"].tap()

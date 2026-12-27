@@ -16,7 +16,7 @@ use std::sync::{mpsc, Arc, OnceLock, RwLock};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-pub use journal::{activity, Activity, Record};
+pub use journal::{activity, desktop_history, Activity, Record};
 
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub struct Machine {

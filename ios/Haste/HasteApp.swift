@@ -13,6 +13,10 @@ struct HasteApp: App {
         WindowGroup {
             Home()
                 .environmentObject(remote)
+                #if HASTE_PUSH
+                .environmentObject(push.live)
+                .onOpenURL { push.open($0) }
+                #endif
         }
     }
 }

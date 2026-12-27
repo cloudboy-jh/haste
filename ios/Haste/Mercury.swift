@@ -29,6 +29,7 @@ struct Mercury: View, Animatable {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.isLuminanceReduced) private var dimmed
     @Environment(\.displayScale) private var scale
     @Environment(\.scenePhase) private var scene
@@ -40,11 +41,10 @@ struct Mercury: View, Animatable {
     var body: some View {
         let capturing = listening || finalizing
         let still = reduced || dimmed || scene != .active || !appeared || !inViewport
-        let interval = MercuryMotion.interval(capturing: capturing, status: status)
+        let light = scheme == .light
         let layout = SIMD4(Float(pillWidth), Float(pillHeight), Float(expansion), Float(Self.neck))
-        TimelineView(.animation(minimumInterval: interval, paused: still || sleeping)) { _ in
-            let now = CACurrentMediaTime()
-            let frame = motion.advance(time: now, listening: listening,
+        TimelineView(.animation(minimumInterval: capturing ? nil : 1.0 / 60, paused: still || sleeping)) { _ in
+            let frame = motion.advance(time: CACurrentMediaTime(), listening: listening,
                                        finalizing: finalizing, spectrum: spectrum,
                                        status: status, reduced: still, command: command,
                                        showsWords: showsWords)
@@ -52,20 +52,18 @@ struct Mercury: View, Animatable {
             let resting = motion.resting
             Group {
                 if resting {
-                    // The film has its own clock. Never sample the atlas or run
-                    // the speech/pose clock just to move a reflection.
-                    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: still)) { _ in
-                        let phase = frame.phase + Float(CACurrentMediaTime() - now) * MercuryMotion.drift
-                        Rectangle().fill(ShaderLibrary.hasteRestingFilm(
-                            .boundingRect, .float(phase), .float(scale),
-                            .float4(layout.x, layout.y, layout.z, layout.w)))
-                    }
+                    // Cache the entire glass deck and its shadow between gestures.
+                    // An occasional ear flick only changes the small overlay.
+                    Rectangle().fill(ShaderLibrary.hasteRestingFilm(
+                        .boundingRect, .float(frame.phase), .float(scale), .float(light ? 1.0 : 0.0),
+                        .float4(layout.x, layout.y, layout.z, layout.w)))
                 } else {
-                    Rectangle().fill(frame.shader(scale: scale, layout: layout))
+                    Rectangle().fill(frame.shader(scale: scale, layout: layout, light: light))
                 }
             }
-            .shadow(color: .black.opacity(0.64), radius: 12, y: 8)
-            .shadow(color: .mercury.opacity(capturing || status.running ? 0.23 : 0.10), radius: 24)
+            .shadow(color: light ? Color.indigo.opacity(0.09) : .black.opacity(0.32), radius: 3, y: 2)
+            .shadow(color: light ? Color.black.opacity(0.10) : .mercury.opacity(capturing || status.running ? 0.12 : 0.07),
+                    radius: light ? 12 : 22, y: 8)
             .overlay(alignment: .top) {
                 if resting {
                     Rectangle().fill(ShaderLibrary.hasteRestingHare(
@@ -123,18 +121,17 @@ private struct MercuryFrame {
     var phase: Float = 0
     var voice: Float = 0
     var reduced = false
-    var working: Float = 0
     var result: Float = 0
     // Previous tile, current tile, crossfade progress.
     var hare = SIMD3<Float>(0, 0, 1)
     var bands = [Float](repeating: 0, count: VoiceSpectrum.columns)
 
-    func shader(scale: CGFloat, layout: SIMD4<Float>) -> Shader {
+    func shader(scale: CGFloat, layout: SIMD4<Float>, light: Bool) -> Shader {
         ShaderLibrary.hasteMercury(
             .boundingRect, .image(Image("HareMotion").renderingMode(.original)),
             .float3(hare.x, hare.y, hare.z),
             .float4(transfer, phase, voice, reduced ? 1 : 0),
-            .float3(working, result, Float(scale)),
+            .float3(result, Float(scale), light ? 1 : 0),
             .float4(layout.x, layout.y, layout.z, layout.w),
             .float3(compact, words, command ? 1 : 0), .floatArray(bands)
         )
@@ -173,21 +170,14 @@ private final class MercuryMotion: ObservableObject {
         }
     }
 
-    // The microphone follows the display. The run and ear flick need 53 and 50 Hz.
-    static func interval(capturing: Bool, status: Mercury.Status) -> TimeInterval? {
-        if capturing { return nil }
-        return status == .attention || status == .approval || status == .blocked ? 1.0 / 30 : 1.0 / 60
-    }
-
     private var last: CFTimeInterval?
     private var twitch: CFTimeInterval?
     private var previousStatus: Mercury.Status?
-    private var leaping = false
+    private var reaction: Pose?
     private var frame = MercuryFrame()
     private var source = Clip(pose: .idle)
     private var destination = Clip(pose: .idle)
 
-    static let drift: Float = 0.38
     var resting: Bool { twitch != nil }
 
     var wake: CFTimeInterval? {
@@ -252,11 +242,6 @@ private final class MercuryMotion: ObservableObject {
                  spectrum: SIMD32<Float>, status: Mercury.Status, reduced: Bool,
                  command: Bool, showsWords: Bool) -> MercuryFrame {
         let snap = reduced || frame.reduced || last == nil
-        // Carry the visible film's phase into the first interactive frame,
-        // without advancing the hare or the microphone through that sleep.
-        if resting, !snap, let last {
-            frame.phase += Float(time - last) * Self.drift
-        }
         let step = snap || wake != nil ? 0 : min(0.050, max(0, time - (last ?? time)))
         let dt = Float(step)
         let active = listening || finalizing
@@ -278,27 +263,28 @@ private final class MercuryMotion: ObservableObject {
         // Only a live request can earn a leap, never an old receipt resurfacing
         // after recording or a work card disappearing from the feed.
         let awaitingResult = !snap && (previousStatus == .pending || previousStatus == .approval)
-        if active || snap || status != .verified {
-            leaping = false
-        } else if awaitingResult {
-            leaping = true
-        } else if destination.pose == .leap && destination.elapsed + step >= Pose.leap.duration {
-            leaping = false
+        if active || snap || previousStatus == nil {
+            reaction = nil
+        } else if previousStatus != status {
+            switch status {
+            case .verified where awaitingResult: reaction = .leap
+            case .attention, .approval, .blocked: reaction = .attention
+            default: reaction = nil
+            }
+        } else if let pose = reaction, destination.pose == pose, destination.elapsed + step >= pose.duration {
+            reaction = nil
         }
+        // The card carries ongoing progress. Only recognition itself runs;
+        // a change that needs attention gets one look, then settles.
         let next: Pose
         if listening {
             next = command ? .command : .listening
-        } else if finalizing || status.running {
+        } else if finalizing {
             next = .working
-        } else if status == .attention || status == .approval || status == .blocked {
-            next = .attention
-        } else if leaping {
-            next = .leap
         } else {
-            next = .idle
+            next = reaction ?? .idle
         }
         frame.reduced = reduced
-        frame.working = status.running && !active ? 1 : 0
         if active || snap {
             frame.result = 0
         } else if previousStatus != status {
@@ -319,7 +305,7 @@ private final class MercuryMotion: ObservableObject {
         if reduced {
             frame.phase = 0
         } else if !listening && twitch == nil {
-            frame.phase += dt * (finalizing ? 4.6 : frame.working > 0 ? 2.78 : Self.drift)
+            frame.phase += dt * (finalizing ? 4.6 : 0.38)
         }
         if frame.transfer > 0 || frame.voice > 0 {
             let attack = pow(Float(10), -dt / 0.025)
@@ -366,6 +352,5 @@ private final class MercuryMotion: ObservableObject {
     }
     .padding()
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(Color(red: 0.035, green: 0.039, blue: 0.055))
-    .preferredColorScheme(.dark)
+    .background(Color.obsidian)
 }

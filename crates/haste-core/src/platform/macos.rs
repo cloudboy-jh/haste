@@ -463,7 +463,7 @@ fn visible_bounds(screen: &Screen, frame: CGRect, visible: CGRect) -> CGRect {
     }
 }
 
-pub(crate) fn work_area(screen: &Screen) -> Option<CGRect> {
+fn with_screen<T>(screen: &Screen, read: impl FnOnce(*mut AnyObject) -> Option<T>) -> Option<T> {
     autoreleasepool(|_| unsafe {
         let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
         let count: usize = msg_send![screens, count];
@@ -473,11 +473,24 @@ pub(crate) fn work_area(screen: &Screen) -> Option<CGRect> {
             if dict_i64(description.cast(), "NSScreenNumber") != Some(i64::from(screen.id)) {
                 continue;
             }
-            let frame: CGRect = msg_send![candidate, frame];
-            let visible: CGRect = msg_send![candidate, visibleFrame];
-            return Some(visible_bounds(screen, frame, visible));
+            return read(candidate);
         }
         None
+    })
+}
+
+pub(crate) fn work_area(screen: &Screen) -> Option<CGRect> {
+    with_screen(screen, |candidate| unsafe {
+        let frame: CGRect = msg_send![candidate, frame];
+        let visible: CGRect = msg_send![candidate, visibleFrame];
+        Some(visible_bounds(screen, frame, visible))
+    })
+}
+
+pub(crate) fn screen_name(screen: &Screen) -> Option<String> {
+    with_screen(screen, |candidate| unsafe {
+        let name: *const objc2_foundation::NSString = msg_send![candidate, localizedName];
+        Some(name.as_ref()?.to_string())
     })
 }
 

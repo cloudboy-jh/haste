@@ -13,6 +13,7 @@ pub(crate) use apps::{
 };
 use serde::{Serialize, Serializer};
 use std::fmt;
+pub(crate) use tmux::{bounded_output, tmux_client};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -76,6 +77,9 @@ pub enum Terminal {
     },
     TmuxPane {
         server: ProcessId,
+        /// Desktop preview identity: a respawn can reuse the same pane ID.
+        #[serde(skip)]
+        child: ProcessId,
         session: u32,
         window: u32,
         pane: u32,
@@ -88,6 +92,10 @@ pub enum Terminal {
 pub struct Agent {
     pub process: ProcessId,
     pub name: &'static str,
+}
+
+pub(crate) fn boot() -> Result<Uuid, String> {
+    process::boot()
 }
 
 pub(crate) fn process_start_us(pid: u32) -> Option<u64> {
@@ -189,9 +197,10 @@ impl Inventory {
                 .map(|i| processes[i].id)
         };
         for pane in panes {
-            if let (Some(server), Some(_)) = (identity(pane.server), identity(pane.child)) {
+            if let (Some(server), Some(child)) = (identity(pane.server), identity(pane.child)) {
                 terminals.push(Terminal::TmuxPane {
                     server,
+                    child,
                     session: pane.session,
                     window: pane.window,
                     pane: pane.pane,

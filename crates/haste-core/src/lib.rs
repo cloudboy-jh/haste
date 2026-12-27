@@ -15,6 +15,8 @@ pub mod dictation;
 pub mod error;
 pub mod hotkey;
 pub mod integrations;
+#[cfg(target_os = "macos")]
+pub mod machines;
 pub mod overlay;
 pub mod platform;
 pub mod projects;

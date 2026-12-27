@@ -1,14 +1,14 @@
 //! Haste desktop, settings and first-run setup.
 mod connections;
 pub(crate) mod controls;
-mod data;
+pub(crate) mod data;
 #[cfg(target_os = "macos")]
 pub(crate) mod devices;
 pub(crate) mod home;
 pub(crate) mod microphone;
-mod pages;
+pub(crate) mod pages;
 mod projects;
-mod skills;
+pub(crate) mod skills;
 mod updates;
 
 use crate::icons::hare_active_pixels;
@@ -33,7 +33,7 @@ pub(crate) use projects::add_project_root;
 pub(crate) use updates::wait_for_previous_app;
 pub use updates::UpdateAction;
 
-pub const WINDOW_SIZE: (f32, f32) = (1160.0, 740.0);
+pub const WINDOW_SIZE: (f32, f32) = (1280.0, 820.0);
 pub const WINDOW_MIN_SIZE: (f32, f32) = (920.0, 560.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +110,7 @@ impl Tab {
             Self::Activity => ("Activity", &ACTIVITY),
             #[cfg(target_os = "macos")]
             Self::Machines => ("Machines", &MONITOR),
-            Self::Discover => ("Discover", &BOOK),
+            Self::Discover => ("Discover", &SPARKLES),
             Self::General => ("General", &SLIDERS),
             Self::Appearance => ("Appearance", &APPEARANCE),
             Self::Voice => ("Voice", &MIC),
@@ -127,7 +127,7 @@ impl Tab {
             Self::Projects => ("Projects", &ROUTE),
             Self::Skills => ("Skills", &BOOK),
             Self::Privacy => ("Privacy", &icons::SHIELD),
-            Self::Profile => ("Profile", &CHART),
+            Self::Profile => ("Profile", &PROFILE),
             Self::History => ("History", &HISTORY),
         }
     }
@@ -169,8 +169,9 @@ pub enum UiAction {
     #[cfg(target_os = "macos")]
     Remote(haste_core::remote::Control),
     #[cfg(target_os = "macos")]
+    Machine(crate::activity::MachineRequest),
+    #[cfg(target_os = "macos")]
     WatchActivity {
-        inventory: bool,
         epoch: u64,
         closed: tokio::sync::oneshot::Receiver<()>,
     },
@@ -193,6 +194,11 @@ pub enum UiAction {
     ClearOpenRouterKey,
     SendArtifactToCompi(String),
     RefreshHistory,
+    #[cfg(target_os = "macos")]
+    ResumePlayback {
+        id: String,
+        player: &'static str,
+    },
     RefreshSystem(u64),
     Update(UpdateAction),
     AddProjectRoot(String),
@@ -229,9 +235,11 @@ pub struct SettingsState {
     pub history: Vec<HistoryEntry>,
     pub(crate) mercury: home::Mercury,
     pub(crate) dictated: Vec<DictationEntry>,
-    /// History shows dictated text instead of tasks.
+    #[cfg(not(target_os = "macos"))]
     pub(crate) show_dictated: bool,
+    #[cfg(not(target_os = "macos"))]
     selected_dictation: Option<String>,
+    pub(crate) collapsed: bool,
     pub(crate) tasks: Vec<haste_core::overlay::TaskView>,
     pub(crate) paused: bool,
     pub(crate) activity: &'static str,
@@ -289,7 +297,9 @@ pub struct SettingsState {
     confirm: Option<data::Erase>,
     allow: TextEdit,
     exclude: TextEdit,
+    #[cfg(not(target_os = "macos"))]
     search: TextEdit,
+    #[cfg(not(target_os = "macos"))]
     clear_pending: bool,
 }
 
@@ -298,9 +308,12 @@ impl SettingsState {
         let preview = std::env::var_os("HASTE_PREVIEW").is_some();
         Self {
             tab: Tab::Home,
+            collapsed: false,
             mercury: Default::default(),
             dictated: Vec::new(),
+            #[cfg(not(target_os = "macos"))]
             show_dictated: false,
+            #[cfg(not(target_os = "macos"))]
             selected_dictation: None,
             tasks: Vec::new(),
             paused: false,
@@ -331,6 +344,7 @@ impl SettingsState {
             key: TextEdit::new("").secure(),
             allow: TextEdit::new(""),
             exclude: TextEdit::new(""),
+            #[cfg(not(target_os = "macos"))]
             search: TextEdit::new(""),
             microphones: Vec::new(),
             speech_model: ModelStatus::default(),
@@ -363,6 +377,7 @@ impl SettingsState {
             permissions: Default::default(),
             notice: None,
             menu: None,
+            #[cfg(not(target_os = "macos"))]
             clear_pending: false,
             wordmark_hovered: false,
         }
@@ -395,6 +410,10 @@ impl SettingsState {
         if self.tab != tab {
             self.stop_preview();
         }
+        #[cfg(target_os = "macos")]
+        if self.tab == Tab::History && tab != Tab::History {
+            self.close_history();
+        }
         if self.tab == Tab::Profile && tab != Tab::Profile {
             self.system.forget();
         }
@@ -402,7 +421,10 @@ impl SettingsState {
         #[cfg(target_os = "macos")]
         self.observe(self.workspace.visible);
         self.menu = None;
-        self.clear_pending = false;
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.clear_pending = false;
+        }
         self.confirm = None;
         match tab {
             Tab::Voice if !self.preview => {
@@ -427,7 +449,12 @@ impl SettingsState {
     }
 
     fn open_history(&mut self, dictated: bool) {
-        self.show_dictated = dictated;
+        #[cfg(target_os = "macos")]
+        self.history_filter(dictated);
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.show_dictated = dictated;
+        }
         self.navigate(Tab::History);
     }
 
@@ -486,7 +513,7 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         return rune_kit::root(pages::onboarding(s, p, brand), layer);
     }
     #[cfg(target_os = "macos")]
-    if matches!(s.tab, Tab::Activity | Tab::Machines) {
+    if matches!(s.tab, Tab::Activity | Tab::Machines | Tab::History) {
         let panes = crate::activity::view(s, cx);
         let window = row()
             .w_full()
@@ -511,7 +538,8 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     );
     if s.tab == Tab::Home {
         header = header.child(spacer()).child(home::status(s, p));
-    } else if s.tab == Tab::General {
+    }
+    if s.tab == Tab::General {
         header = header
             .child(spacer())
             .child(p.button("Advanced", |s| s.navigate(Tab::Advanced)));
@@ -537,10 +565,10 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         panel = panel.child(p.notice(note));
     }
     let body = match s.tab {
-        Tab::Home => home::page(s, p),
+        Tab::Home => home::page(s, p, cx.is_reduced_motion(), cx.window_size()),
         Tab::Discover => home::discover(s, p),
         #[cfg(target_os = "macos")]
-        Tab::Activity | Tab::Machines => unreachable!(),
+        Tab::Activity | Tab::Machines | Tab::History => unreachable!(),
         Tab::General => pages::general(s, p),
         Tab::Voice => pages::dictation(s, p, &mut layer),
         Tab::Sound => pages::sound(s, p, &mut layer),
@@ -561,24 +589,32 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         Tab::Appearance => pages::appearance(s, p, &mut layer),
         Tab::Intelligence => pages::models(s, p, &mut layer),
         Tab::Privacy => pages::safety(s, p, &mut layer),
+        #[cfg(not(target_os = "macos"))]
         Tab::History => pages::history(s, p),
+    };
+    let panel = panel.child(body);
+    #[cfg(target_os = "macos")]
+    let panel = if s.tab == Tab::Home {
+        panel
+    } else {
+        panel.child(mercury_slot(s, p, cx))
     };
     let window = row()
         .w_full()
         .h_full()
         .fill(k.c.bg_deep)
         .child(sidebar(s, k, cx, brand))
-        .child(panel.child(body));
+        .child(panel);
     rune_kit::root(window, layer)
 }
 
 fn wordmark(s: &SettingsState, k: &Kit, reduced: bool) -> El {
     let letters = crate::icons::wordmark_pixels();
     let (w, h) = letters.size();
-    let width = match (s.settings.first_run_complete, *crate::DEV) {
-        (false, _) => 152.0,
-        (true, true) => 90.0,
-        (true, false) => 116.0,
+    let width = if s.settings.first_run_complete {
+        100.0
+    } else {
+        152.0
     };
     let height = width * h as f32 / w as f32;
     let side = if s.settings.first_run_complete {
@@ -614,7 +650,10 @@ fn wordmark(s: &SettingsState, k: &Kit, reduced: bool) -> El {
                 ),
         );
     }
-    let brand = row()
+    if s.settings.first_run_complete && !k.dark {
+        typeface = typeface.pixels_tint(Color::srgb(0x515369));
+    }
+    let mut brand = row()
         .key("wordmark")
         .role("img")
         .label(app_label!(""))
@@ -626,13 +665,15 @@ fn wordmark(s: &SettingsState, k: &Kit, reduced: bool) -> El {
             if inside {
                 tx.animated();
             }
-        })
-        .child(
+        });
+    if !s.settings.first_run_complete {
+        brand = brand.child(
             el().size(side, side)
                 .pixels(&hare_active_pixels())
                 .a11y_hidden(),
-        )
-        .child(typeface);
+        );
+    }
+    let brand = brand.child(typeface);
     if !*crate::DEV {
         return brand;
     }
@@ -652,29 +693,82 @@ fn wordmark(s: &SettingsState, k: &Kit, reduced: bool) -> El {
     )
 }
 
+pub(crate) fn sidebar_width(s: &SettingsState) -> f32 {
+    if s.collapsed {
+        72.0
+    } else {
+        182.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mercury_height(height: f32) -> f32 {
+    // Reserve the label above the hare even when idle so recording never
+    // covers a choice or changes the scroll position.
+    if height < 650.0 {
+        118.0
+    } else {
+        134.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mercury_slot(s: &SettingsState, p: Paint, cx: &Cx<SettingsState>) -> El {
+    col()
+        .w_full()
+        .h(mercury_height(cx.window_size().1))
+        .center()
+        .child(home::mercury(s, p, cx.is_reduced_motion()))
+}
+
 fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El {
-    let compact = cx.window_size().1 < 650.0;
-    // Balance the mark between the macOS window buttons and Home.
-    let (top, below) = match (cx.titlebar_inset() > 0.0, compact) {
-        (true, false) => (34.0, 7.0),
-        (true, true) => (28.0, 4.0),
-        (false, false) => (20.0, 21.0),
-        (false, true) => (12.0, 10.0),
-    };
-    let mut side = col()
-        .key("sidebar")
-        .w(206.0)
-        .h_full()
-        .px(14.0)
-        .pt(top)
-        .pb(if compact { 12.0 } else { 16.0 })
-        .gap(if compact { 2.0 } else { 4.0 })
-        .child(row().px(4.0).pb(below).child(brand));
     let mut current = s.tab;
     while let Some(parent) = current.parent() {
         current = parent;
     }
     let settings = Tab::SETTINGS.contains(&current);
+    let compact = cx.window_size().1 < 650.0 || settings;
+    let collapsed = s.collapsed;
+    let toggle = row()
+        .key("toggle-sidebar")
+        .size(34.0, 34.0)
+        .center()
+        .role("button")
+        .label(if collapsed {
+            "Expand sidebar"
+        } else {
+            "Collapse sidebar"
+        })
+        .focusable(true)
+        .focus_ring(1.5, -1.0, k.c.border_focus)
+        .radius(8.0)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .on_press(|s: &mut SettingsState, _: &mut Tx| s.collapsed = !s.collapsed)
+        .child(icon(&SIDEBAR, 20.0).color(k.c.icon_muted).a11y_hidden());
+    let mut side = col()
+        .key("sidebar")
+        .w(sidebar_width(s))
+        .h_full()
+        .px(12.0)
+        .pb(if compact { 10.0 } else { 26.0 })
+        .gap(if compact { 2.0 } else { 7.0 })
+        .linear_gradient(
+            std::f32::consts::PI,
+            if k.dark {
+                [(0.0, Color::srgb(0x17171e)), (1.0, Color::srgb(0x101015))]
+            } else {
+                [(0.0, Color::srgb(0xefeff5)), (1.0, Color::srgb(0xebedf4))]
+            },
+        );
+    if collapsed {
+        side = side.child(row().pt(34.0).pb(10.0).center().child(toggle));
+    } else {
+        side = side.child(row().h(48.0).center_y().child(spacer()).child(toggle));
+        if !compact {
+            side = side.child(row().h(62.0).pl(10.0).child(brand));
+        }
+    }
     let preferences = if settings {
         Tab::SETTINGS
     } else {
@@ -684,108 +778,76 @@ fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El 
         if tab == Tab::Profile {
             side = side.child(spacer()).child(
                 el().h(1.0)
-                    .ml(8.0)
-                    .mr(8.0)
+                    .ml(7.0)
+                    .mr(7.0)
                     .fill(k.c.border_muted)
                     .a11y_hidden(),
             );
         }
         let (title, glyph) = if !settings && tab == Tab::General {
-            ("Settings", &SLIDERS)
+            ("Settings", &GEAR)
         } else {
             tab.presentation()
         };
         let selected = current == tab;
+        let color = if selected {
+            k.c.text_accent
+        } else {
+            k.c.text_base
+        };
         let mut item = row()
             .key(title)
             .label(title)
             .role("button")
             .focusable(true)
-            .focus_ring(1.5, 1.0, k.c.border_focus)
-            .h(if settings && compact {
-                27.0
-            } else if settings {
-                33.0
-            } else {
-                38.0
-            })
-            .px(10.0)
+            .focus_ring(1.5, -1.0, k.c.border_focus)
+            .h(if settings { 32.0 } else { 38.0 })
             .gap(10.0)
             .center_y()
-            .radius(8.0)
+            .radius(11.0)
             .hover(k.c.hover)
             .press(k.c.pressed)
             .on_press(move |s: &mut SettingsState, _: &mut Tx| s.navigate(tab))
             .child(
-                icon(glyph, 16.0)
-                    .color(if selected {
-                        k.c.icon_accent
-                    } else {
-                        k.c.icon_muted
-                    })
+                icon(glyph, if settings { 16.0 } else { 20.0 })
+                    .color(color)
                     .a11y_hidden(),
-            )
-            .child(
-                text(title)
-                    .font(TextStyle::new(13.5, if selected { 580.0 } else { 465.0 }))
-                    .color(if selected {
-                        k.c.text_accent
-                    } else {
-                        k.c.text_muted
-                    }),
             );
-        #[cfg(target_os = "macos")]
-        if tab == Tab::Activity {
-            let count = s.workspace.attention();
-            if count > 0 {
+        if collapsed {
+            item = item.center();
+        } else {
+            item = item.px(12.0).child(
+                text(title)
+                    .font(TextStyle::new(
+                        if settings { 13.5 } else { 15.0 },
+                        if selected { 550.0 } else { 410.0 },
+                    ))
+                    .color(color),
+            );
+            #[cfg(target_os = "macos")]
+            if tab == Tab::Activity && s.workspace.attention() > 0 {
                 item = item.child(spacer()).child(
-                    text(count.to_string())
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_accent)
-                        .px(7.0)
-                        .radius(9.0)
-                        .fill(k.c.bg_accent.alpha(0.18)),
+                    row()
+                        .h(21.0)
+                        .min_w(21.0)
+                        .px(5.0)
+                        .center()
+                        .radius(11.0)
+                        .fill(k.c.text_accent)
+                        .child(
+                            text(s.workspace.attention().to_string())
+                                .font(TextStyle::new(12.0, 620.0))
+                                .color(k.c.bg_base),
+                        ),
                 );
             }
         }
         if selected {
-            item = item.fill(k.c.bg_accent.alpha(0.18));
+            item = item.fill(k.c.bg_accent.alpha(if k.dark { 0.18 } else { 0.10 }));
         }
         side = side.child(item);
     }
-    side.child(
-        row()
-            .center_y()
-            .px(6.0)
-            .child(
-                text(concat!("v", env!("CARGO_PKG_VERSION")))
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_faint),
-            )
-            .child(spacer())
-            .child(
-                row()
-                    .key("quit")
-                    .role("button")
-                    .focusable(true)
-                    .label(app_label!("Quit "))
-                    .radius(k.radius.sm)
-                    .px(6.0)
-                    .h(26.0)
-                    .gap(6.0)
-                    .center_y()
-                    .hover(k.c.hover)
-                    .press(k.c.pressed)
-                    .focus_ring(1.5, 1.0, k.c.border_focus)
-                    .on_press(|_: &mut SettingsState, tx: &mut Tx| tx.quit())
-                    .child(icon(&POWER, 14.0).color(k.c.icon_muted))
-                    .child(
-                        text(app_label!("Quit "))
-                            .font(k.ty.text_xsmall)
-                            .color(k.c.text_muted),
-                    ),
-            ),
-    )
+    side
 }
 
 #[cfg(test)]
@@ -892,6 +954,8 @@ mod tests {
             haste_core::storage::ListeningStyle::Matrix
         );
         assert!(updated.pill.reduce_motion);
+        rt.update(|_, tx| tx.scroll_into_view("listening"));
+        rt.frame(0.0);
         rt.click_by_role("button", "Test microphone");
         assert!(matches!(
             received.try_recv(),
@@ -980,14 +1044,19 @@ mod tests {
             rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.frame(0.0);
+        #[cfg(not(target_os = "macos"))]
         assert!(rt.find("new").is_none());
         rt.click_by_role("radio", "Dictation");
         rt.frame(0.0);
         assert!(rt.find("new").is_some());
         rt.click_by_role("button", "Lost words");
         rt.frame(0.0);
+        #[cfg(target_os = "macos")]
+        rt.click_by_role("button", "History actions");
         rt.click_by_role("button", "Delete");
         assert!(matches!(received.try_recv(), Ok(UiAction::DeleteDictation(id)) if id == "old"));
+        #[cfg(target_os = "macos")]
+        rt.click_by_role("button", "History actions");
         rt.click_by_role("button", "Clear dictation");
         rt.frame(0.0);
         assert!(received.try_recv().is_err());

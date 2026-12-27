@@ -1,8 +1,8 @@
 import CryptoKit
 import Foundation
 
-// A snapshot is replaced as a whole. No Activity metadata goes to defaults,
-// the pairing keychain, command history, or the Lock Screen.
+// Replace the snapshot as a whole. Never persist the feed or send it to the
+// Lock Screen. Live Activities use a separate, limited status projection.
 struct WorkFeed: Codable, Equatable {
     static let version = 1
     let machine: String
@@ -14,7 +14,7 @@ struct WorkFeed: Codable, Equatable {
         return !machine.isEmpty && !machine.utf8.contains(0) && items.allSatisfy {
             (1...96).contains($0.id.utf8.count) && (1...96).contains($0.revision.utf8.count)
                 && !$0.id.utf8.contains(0) && !$0.revision.utf8.contains(0) && !$0.state.utf8.contains(0)
-                && ids.insert($0.id).inserted
+                && $0.evidence?.valid != false && ids.insert($0.id).inserted
         }
     }
 
@@ -50,6 +50,7 @@ struct WorkFeed: Codable, Equatable {
         switch action {
         case .answer: return item.choices.contains { $0.utf8.elementsEqual(text.utf8) }
         case .followUp: return true
+        case .stop: return text == "stop"
         }
     }
 
@@ -109,11 +110,36 @@ struct WorkAlert: Equatable {
     var needsAttention: Bool { state == "waiting" || state == "failed" }
 }
 
+struct WorkEvidence: Codable, Equatable {
+    let steps: [String]
+    var passed: Int?
+    var failed: Int?
+    var artifact: String?
+
+    // Never turn a session-supplied string into an arbitrary app or web link.
+    var pullRequest: URL? {
+        guard let artifact, artifact.utf8.count <= 180,
+              artifact.range(of: #"\Ahttps://github\.com/[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}/(?!\.{1,2}/)[A-Za-z0-9_.-]{1,100}/pull/[1-9][0-9]{0,9}\z"#,
+                             options: .regularExpression) != nil else { return nil }
+        return URL(string: artifact)
+    }
+
+    var valid: Bool {
+        guard steps.count <= 4, steps.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 80 && !$0.contains(where: \.isNewline) }),
+              artifact == nil || pullRequest != nil else { return false }
+        if let passed, let failed {
+            return (0...1_000_000).contains(passed) && (0...1_000_000).contains(failed)
+        }
+        return passed == nil && failed == nil
+    }
+}
+
 struct WorkItem: Codable, Equatable, Identifiable {
     struct Worker: Codable, Equatable {
         let name: String
         let model: String?
         let state: String
+        var harness: String?
     }
 
     let id: String
@@ -125,6 +151,7 @@ struct WorkItem: Codable, Equatable, Identifiable {
     let workers: [Worker]
     var action: String?
     var choices: [String]
+    var evidence: WorkEvidence?
 
     enum Group: String, CaseIterable {
         case needsYou = "Needs you"
@@ -156,6 +183,7 @@ struct WorkItem: Codable, Equatable, Identifiable {
                   Set(choices).count == choices.count else { return nil }
         case .followUp:
             guard state == "idle" || state == "finished", choices.isEmpty else { return nil }
+        case .stop: guard source == "OMP", state == "working", choices.isEmpty else { return nil }
         }
         return operation
     }
@@ -168,6 +196,7 @@ struct WorkItem: Codable, Equatable, Identifiable {
 enum WorkAction: String {
     case answer
     case followUp = "follow_up"
+    case stop
 }
 
 struct WorkRef: Equatable {
