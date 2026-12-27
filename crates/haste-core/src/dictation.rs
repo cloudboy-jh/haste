@@ -10,45 +10,135 @@ use tokio_util::sync::CancellationToken;
 
 // Keep only speech, never field contents or a stale destination. Paste Last
 // is an explicit new edit and must capture and reserve its own destination.
-static LAST: Recall = Recall(Mutex::new(None));
+static LAST: Mutex<Recall> = Mutex::new(Recall {
+    speech: None,
+    #[cfg(target_os = "macos")]
+    pending: None,
+});
 
 #[derive(Default)]
-struct Recall(Mutex<Option<Arc<str>>>);
+struct Recall {
+    speech: Option<Arc<str>>,
+    #[cfg(target_os = "macos")]
+    pending: Option<Pending>,
+}
 
-impl Recall {
-    fn remember(&self, raw: Arc<str>) -> Result<Arc<str>> {
-        if raw.trim().is_empty() {
-            return Err(Error::new("No speech to insert"));
-        }
-        if !format::valid_text(&raw) {
-            return Err(Error::new(
-                "Dictation contains an invalid control character",
-            ));
-        }
-        *self.0.lock().unwrap() = Some(Arc::clone(&raw));
-        Ok(raw)
-    }
+#[cfg(target_os = "macos")]
+struct Pending {
+    id: String,
+    text: Arc<str>,
+    started: std::time::SystemTime,
+}
 
-    fn last(&self) -> Option<Arc<str>> {
-        self.0.lock().unwrap().clone()
-    }
+#[cfg(target_os = "macos")]
+pub const INSERT_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
-    fn clear(&self) {
-        *self.0.lock().unwrap() = None;
+#[cfg(target_os = "macos")]
+impl Pending {
+    fn active(&self) -> bool {
+        self.started.elapsed().is_ok_and(|age| age < INSERT_WINDOW)
     }
 }
 
+pub(crate) enum Words {
+    Speech(Arc<str>),
+    #[cfg(target_os = "macos")]
+    Saved(Arc<str>),
+}
+
+impl Words {
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            Self::Speech(text) => text,
+            #[cfg(target_os = "macos")]
+            Self::Saved(text) => text,
+        }
+    }
+}
+
+fn validate(raw: &str) -> Result<()> {
+    if raw.trim().is_empty() {
+        return Err(Error::new("No speech to insert"));
+    }
+    if !format::valid_text(raw) {
+        return Err(Error::new(
+            "Dictation contains an invalid control character",
+        ));
+    }
+    Ok(())
+}
+
+impl Recall {
+    fn remember(&mut self, raw: Arc<str>) -> Result<Arc<str>> {
+        validate(&raw)?;
+        self.speech = Some(Arc::clone(&raw));
+        #[cfg(target_os = "macos")]
+        {
+            self.pending = None;
+        }
+        Ok(raw)
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare(&mut self, id: &str, text: &str) -> Result<()> {
+        validate(text)?;
+        self.pending = Some(Pending {
+            id: id.to_owned(),
+            text: text.into(),
+            started: std::time::SystemTime::now(),
+        });
+        Ok(())
+    }
+
+    fn take(&mut self) -> Result<Option<Words>> {
+        #[cfg(target_os = "macos")]
+        if let Some(pending) = self.pending.take() {
+            // An expired shortcut must not silently insert a different draft.
+            if !pending.active() {
+                return Err(Error::new("Insert again expired. Select it again in History."));
+            }
+            return Ok(Some(Words::Saved(pending.text)));
+        }
+        Ok(self.speech.clone().map(Words::Speech))
+    }
+}
+
+/// One explicit Paste Last press can use this selection instead of the latest
+/// speech. This neither touches the clipboard nor captures or edits a field.
+#[cfg(target_os = "macos")]
+pub fn prepare_insert(entry: &crate::storage::DictationEntry) -> Result<()> {
+    LAST.lock().unwrap().prepare(&entry.id, &entry.text)
+}
+
+#[cfg(target_os = "macos")]
+pub fn insert_pending(id: &str) -> bool {
+    LAST.lock()
+        .unwrap()
+        .pending
+        .as_ref()
+        .is_some_and(|pending| pending.id == id && pending.active())
+}
+
+#[cfg(target_os = "macos")]
+pub fn cancel_insert() {
+    LAST.lock().unwrap().pending = None;
+}
+
 pub fn clear_last() {
-    LAST.clear();
+    LAST.lock().unwrap().clear();
 }
 
 // Store only confirmed dictation for a permitted target, before polishing.
 pub(crate) fn remember(raw: Arc<str>) -> Result<Arc<str>> {
-    LAST.remember(raw)
+    LAST.lock().unwrap().remember(raw)
 }
 
-pub(crate) fn last() -> Option<Arc<str>> {
-    LAST.last()
+pub(crate) fn take_for_paste() -> Result<Option<Words>> {
+    LAST.lock().unwrap().take()
 }
 
 pub(crate) fn retry(mut error: Error, settings: &Settings) -> Error {
@@ -82,7 +172,7 @@ impl Target {
     /// Only an explicit edit reserves the app, never a speculative field read.
     pub(crate) async fn insert(
         self,
-        raw: &str,
+        words: &Words,
         settings: &Settings,
         cancel: CancellationToken,
     ) -> Result<String> {
@@ -91,14 +181,17 @@ impl Target {
         let reservation = crate::control::reserve(self.pid())?;
         let app = crate::context::process_name_for_pid(self.pid());
         let app = check_destination(app.as_deref(), settings)?;
-        let text = if native::terminal(app) {
-            terminal_text(raw)?
-        } else {
-            tokio::select! {
+        let text = match words {
+            _ if native::terminal(app) => terminal_text(words.text())?,
+            // History already contains the user's text. Do not polish it a
+            // second time or reinterpret it against a changed vocabulary.
+            #[cfg(target_os = "macos")]
+            Words::Saved(text) => text.to_string(),
+            Words::Speech(raw) => tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(Error::new("Dictation cancelled")),
                 text = format::prepare(raw, self.0.adjacent(), settings) => text,
-            }
+            },
         };
         if text.is_empty() {
             return Err(Error::new("No text left to insert after formatting"));
@@ -145,14 +238,38 @@ mod tests {
 
     #[test]
     fn retry_survives_undelivered_speech_but_not_an_explicit_clear() {
-        let recall = Recall::default();
+        let mut recall = Recall::default();
         recall.remember("previous".into()).unwrap();
         recall.remember("new draft".into()).unwrap();
         assert!(recall.remember("  ".into()).is_err());
         assert!(recall.remember("bad\0speech".into()).is_err());
-        assert_eq!(&*recall.last().unwrap(), "new draft");
+        assert_eq!(recall.take().unwrap().unwrap().text(), "new draft");
         recall.clear();
-        assert!(recall.last().is_none());
+        assert!(recall.take().unwrap().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn history_is_verbatim_once_and_never_replaces_later_speech() {
+        let mut recall = Recall::default();
+        recall.remember("latest".into()).unwrap();
+        assert!(recall.prepare("a", "bad\0speech").is_err());
+        recall.prepare("a", "literal comma").unwrap();
+        assert!(matches!(recall.take(), Ok(Some(Words::Saved(text))) if &*text == "literal comma"));
+        assert_eq!(recall.take().unwrap().unwrap().text(), "latest");
+
+        recall.prepare("a", "old").unwrap();
+        recall.remember("newer".into()).unwrap();
+        assert_eq!(recall.take().unwrap().unwrap().text(), "newer");
+
+        recall.prepare("a", "old").unwrap();
+        recall.pending.as_mut().unwrap().started -= INSERT_WINDOW;
+        assert!(recall.take().is_err());
+        assert_eq!(recall.take().unwrap().unwrap().text(), "newer");
+
+        recall.prepare("a", "old").unwrap();
+        recall.clear();
+        assert!(recall.take().unwrap().is_none());
     }
 
     #[cfg(target_os = "macos")]

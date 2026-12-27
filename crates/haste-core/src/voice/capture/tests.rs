@@ -1,9 +1,9 @@
 use super::*;
 use crate::voice::{ActiveCapture, LocalVoiceEngine, StopOutcome, VoiceEngine};
 
+mod room;
 #[cfg(windows)]
 mod synthetic;
-mod room;
 
 fn resample(rate: u32, data: &[f32], packet: usize) -> Vec<Vec<f32>> {
     let (tx, rx) = std_mpsc::sync_channel(16);
@@ -203,19 +203,17 @@ async fn consecutive_captures_drain_on_stop_and_discard_on_cancel() {
     for (value, cancel) in [(0.25, false), (0.5, true), (0.75, false)] {
         let (tx, rx) = std_mpsc::channel();
         let capture = ActiveCapture::begin(mpsc::unbounded_channel().0, move |recorder| {
-            recorder.feed(
-                move |recorder, samples| {
-                    recorder.record(samples, 16_000, 1, SampleFormat::F32, |mut input, _, _| {
-                        input.push(&[value], f32::to_bits);
-                        Ok(FinalPacket(input, value))
-                    })?;
-                    Ok(())
-                },
-                |pcm| {
-                    tx.send(pcm.to_vec()).unwrap();
-                    Ok(())
-                },
-            )?;
+            let recording = recorder.start(move |recorder, samples| {
+                recorder.record(samples, 16_000, 1, SampleFormat::F32, |mut input, _, _| {
+                    input.push(&[value], f32::to_bits);
+                    Ok(FinalPacket(input, value))
+                })?;
+                Ok(())
+            })?;
+            recording.feed(|pcm| {
+                tx.send(pcm.to_vec()).unwrap();
+                Ok(())
+            })?;
             Ok(StopOutcome::NoSpeech)
         })
         .await
@@ -232,26 +230,74 @@ async fn consecutive_captures_drain_on_stop_and_discard_on_cancel() {
 }
 
 #[tokio::test]
+async fn release_and_decoder_failure_both_close_the_mic_during_decoder_setup() {
+    for failed in [false, true] {
+        let (ready, started) = oneshot::channel();
+        let (stop, stop_rx) = std_mpsc::channel();
+        let (closed, done) = oneshot::channel();
+        let recorder = Recorder {
+            isolate: false,
+            ready,
+            stop: stop_rx,
+            cancel: CancelToken::new(),
+            updates: mpsc::unbounded_channel().0,
+        };
+        let recording = recorder
+            .start(move |recorder, samples| {
+                recorder.record(samples, 16_000, 1, SampleFormat::F32, |mut input, _, _| {
+                    input.push(&[0.25; 17], f32::to_bits);
+                    Ok(FinalPacket(input, 0.5))
+                })?;
+                closed.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        // Don't attach a consumer until the mic has already stopped.
+        tokio::time::timeout(START_TIMEOUT, started)
+            .await
+            .unwrap()
+            .unwrap();
+        if failed {
+            drop(recording);
+            assert!(done.await.is_ok());
+        } else {
+            stop.send(()).unwrap();
+            tokio::time::timeout(START_TIMEOUT, done)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut pcm = Vec::new();
+            recording
+                .feed(|chunk| {
+                    pcm.extend_from_slice(chunk);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(pcm[..17], [0.25; 17]);
+            assert_eq!(pcm[17..], [0.5; 31]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn terminal_stream_error_survives_shutdown_instead_of_becoming_no_speech() {
     let (tx, rx) = oneshot::channel();
     let mut capture = ActiveCapture::begin(mpsc::unbounded_channel().0, move |recorder| {
-        recorder.feed(
-            move |recorder, samples| {
-                recorder.record(
-                    samples,
-                    16_000,
-                    1,
-                    SampleFormat::F32,
-                    |mut input, errors, _| {
-                        input.push(&[0.0], f32::to_bits);
-                        assert!(tx.send(errors).is_ok());
-                        Ok(())
-                    },
-                )?;
-                Ok(())
-            },
-            |_| panic!("a failed stream must not deliver samples"),
-        )?;
+        let recording = recorder.start(move |recorder, samples| {
+            recorder.record(
+                samples,
+                16_000,
+                1,
+                SampleFormat::F32,
+                |mut input, errors, _| {
+                    input.push(&[0.0], f32::to_bits);
+                    assert!(tx.send(errors).is_ok());
+                    Ok(())
+                },
+            )?;
+            Ok(())
+        })?;
+        recording.feed(|_| panic!("a failed stream must not deliver samples"))?;
         Ok(StopOutcome::NoSpeech)
     })
     .await
@@ -277,11 +323,9 @@ async fn repeated_pcm_transcription() {
     let path = std::env::var_os("HASTE_TEST_PCM").expect("set HASTE_TEST_PCM");
     let expected = std::env::var("HASTE_TEST_EXPECT").expect("set HASTE_TEST_EXPECT");
     let bytes = std::fs::read(path).unwrap();
-    assert_eq!(bytes.len() % 2, 0, "incomplete s16le sample");
-    let pcm: Arc<[i16]> = bytes
-        .chunks_exact(2)
-        .map(|s| i16::from_le_bytes([s[0], s[1]]))
-        .collect();
+    let (samples, remainder) = bytes.as_chunks::<2>();
+    assert!(remainder.is_empty(), "incomplete s16le sample");
+    let pcm: Arc<[i16]> = samples.iter().copied().map(i16::from_le_bytes).collect();
     assert!(
         !pcm.is_empty() && pcm.len() <= PACKETS * PACKET_SAMPLES,
         "use a short (up to 16s) spoken fixture"
@@ -295,8 +339,9 @@ async fn repeated_pcm_transcription() {
     assert!(!normalize(&expected).is_empty());
     let engine = LocalVoiceEngine::new(None);
     let mut cached = None;
-    for _ in 0..2 {
+    for pass in 1..=2 {
         let pcm = pcm.clone();
+        let start = Instant::now();
         engine
             .start_with(mpsc::unbounded_channel().0, move |recorder, samples, _| {
                 recorder.record(samples, 16_000, 1, SampleFormat::I16, |mut input, _, _| {
@@ -307,9 +352,14 @@ async fn repeated_pcm_transcription() {
             })
             .await
             .unwrap();
+        let ready = start.elapsed();
         let StopOutcome::Transcript(actual) = engine.stop().await.unwrap() else {
             panic!("no speech detected");
         };
+        eprintln!(
+            "PCM pass {pass}: ready {ready:?}, total {:?}",
+            start.elapsed()
+        );
         assert_eq!(
             normalize(&actual),
             normalize(&expected),
@@ -338,30 +388,26 @@ async fn microphone_stability() {
         let (updates, mut events) = mpsc::unbounded_channel();
         let (counts, received) = oneshot::channel();
         let (report, flags) = oneshot::channel();
+        let pressed = Instant::now();
         let mut capture = ActiveCapture::begin(updates, move |recorder| {
             let mut frames = 0;
-            recorder.feed(
-                move |recorder, samples| {
-                    report
-                        .send(recorder.microphone(
-                            preferred.as_deref(),
-                            avoid_bluetooth,
-                            samples,
-                        )?)
-                        .unwrap();
-                    Ok(())
-                },
-                // Discard each in-memory chunk immediately. No model, file or transcript.
-                |chunk| {
-                    frames += chunk.len();
-                    Ok(())
-                },
-            )?;
+            let recording = recorder.start(move |recorder, samples| {
+                report
+                    .send(recorder.microphone(preferred.as_deref(), avoid_bluetooth, samples)?)
+                    .unwrap();
+                Ok(())
+            })?;
+            // Discard each in-memory chunk immediately. No model, file or transcript.
+            recording.feed(|chunk| {
+                frames += chunk.len();
+                Ok(())
+            })?;
             counts.send(frames).unwrap();
             Ok(StopOutcome::NoSpeech)
         })
         .await
         .unwrap();
+        let ready = pressed.elapsed();
         let start = Instant::now();
         tokio::time::sleep(Duration::from_secs(1)).await;
         let elapsed = start.elapsed();
@@ -372,7 +418,7 @@ async fn microphone_stability() {
             .count();
         let frames = received.await.unwrap();
         let xruns = flags.await.unwrap();
-        eprintln!("capture {pass}: {levels} level updates, {xruns} device flags, {frames} PCM frames in {elapsed:?}");
+        eprintln!("capture {pass}: mic ready in {ready:?}, {levels} level updates, {xruns} device flags, {frames} PCM frames in {elapsed:?}");
         assert!(levels > 0, "no microphone buffers arrived");
         // Bluetooth WASAPI can flag the second packet of a burst even when
         // both arrive intact. Check delivered PCM against the hold duration,

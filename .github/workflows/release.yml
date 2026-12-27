@@ -120,7 +120,7 @@ jobs:
 
           ## New in 0.2
 
-          - Use one shortcut for everything. Speak to type in a text field, or give commands and ask questions elsewhere. Start with “Haste” to give a command anywhere.
+          - Speak to type in a text field, or give commands and ask questions elsewhere. Hold Option+Command on Mac or Ctrl+Shift+Space on Windows for commands anywhere. The desktop wake word is optional.
           - Find your dictated words in History, separate from tasks. They stay on your computer.
           - Use the new desktop Home and tray controls, adjust the Mercury pill and check for updates in Settings.
           - Reduce background noise with local voice isolation. Ask a question, follow up or say “What can you do?” for examples.

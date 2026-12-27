@@ -79,6 +79,8 @@ pub(super) struct Launch {
 
 struct Task {
     run: u64,
+    #[cfg(target_os = "macos")]
+    receipt: crate::daemon::Request,
     // Opaque UI capability. Rotate whenever a different question is asked,
     // even if its text is identical, so a queued click cannot authorize it.
     id: u64,
@@ -89,6 +91,8 @@ struct Task {
     voice_warm: Option<bool>,
     artifacts: Arc<Mutex<DevArtifacts>>,
     steer: mpsc::UnboundedSender<SteerMsg>,
+    #[cfg(target_os = "macos")]
+    accepts_drafts: bool,
     pause: watch::Sender<bool>,
     cancel: CancellationToken,
     events: mpsc::UnboundedReceiver<RunEvent>,
@@ -149,12 +153,25 @@ impl Task {
         )
         .with_artifacts(self.artifacts.clone())
         .with_pause(launch.paused);
+        #[cfg(target_os = "macos")]
+        {
+            self.accepts_drafts = self.phone.is_none() && run.supports_follow_up();
+        }
         self.model = run.model_id().to_owned();
-        tokio::spawn(run.run());
+        let work = run.run();
+        #[cfg(target_os = "macos")]
+        let work = crate::daemon::scope(Some(&self.receipt), work);
+        tokio::spawn(work);
     }
 
     fn take_approval(&mut self) -> Option<Approval> {
         let approval = self.approval.take()?;
+        #[cfg(target_os = "macos")]
+        self.receipt.progress(if *self.pause.borrow() {
+            "paused"
+        } else {
+            "running"
+        });
         #[cfg(target_os = "macos")]
         if let Some(phone) = &self.phone {
             phone.approval.send_replace(false);
@@ -200,6 +217,18 @@ impl Task {
             self.stop();
             return true;
         }
+        self.steer(text)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn can_follow_up(&self) -> bool {
+        self.accepts_drafts
+            && self.pending().is_none()
+            && !self.cancel.is_cancelled()
+            && !self.steer.is_closed()
+    }
+
+    fn steer(&mut self, text: String) -> bool {
         // Queue the instruction before withdrawing approval. Dispatch gives
         // steering priority when both channels become ready together.
         if self.steer.send(SteerMsg::Steer(text)).is_err() {
@@ -239,6 +268,9 @@ impl Task {
         steps: Vec<String>,
         first: Option<Instant>,
     ) -> HistoryEntry {
+        let id = format!("{}-{}", HistoryEntry::new_id(), self.run);
+        #[cfg(target_os = "macos")]
+        self.receipt.finish_task(&outcome, Some(&id));
         #[cfg(target_os = "macos")]
         if let Some(phone) = self.phone {
             phone.finish(&outcome, first.is_some());
@@ -265,7 +297,7 @@ impl Task {
             crate::timing::record_voice(crate::timing::Metric::FirstAction, elapsed, warm);
         }
         let mut entry = HistoryEntry {
-            id: format!("{}-{}", HistoryEntry::new_id(), self.run),
+            id,
             timestamp_unix_ms: now_unix_ms(),
             transcript: self.transcript.unwrap_or_default(),
             target_window: self.target_window,
@@ -341,6 +373,11 @@ impl Tasks {
             CancellationToken::new(),
         )?;
         #[cfg(target_os = "macos")]
+        {
+            task.receipt = crate::daemon::Request::desktop();
+            task.receipt.executing();
+        }
+        #[cfg(target_os = "macos")]
         if let Some(command) = chat::parse(&launch.transcript) {
             task.launch_chat(deps, launch, command);
             return Ok(());
@@ -372,6 +409,8 @@ impl Tasks {
         let (tx, events) = mpsc::unbounded_channel();
         self.live.push(Task {
             run: id,
+            #[cfg(target_os = "macos")]
+            receipt: crate::daemon::Request::borrowed(None),
             id,
             transcript: (!mentions_clipboard(&transcript)).then(|| transcript.clone()),
             target_window: String::new(),
@@ -380,6 +419,8 @@ impl Tasks {
             voice_warm,
             artifacts: Arc::new(Mutex::new(DevArtifacts::default())),
             steer,
+            #[cfg(target_os = "macos")]
+            accepts_drafts: false,
             pause,
             cancel: cancel.clone(),
             events,
@@ -414,6 +455,7 @@ impl Tasks {
         capture: fn(&[String]) -> Result<WindowContext>,
     ) -> bool {
         let RemoteTask {
+            activity,
             text,
             cancel,
             approval,
@@ -433,6 +475,7 @@ impl Tasks {
                     return false;
                 }
             };
+        task.receipt = crate::daemon::Request::borrowed(activity);
         if let Some(command) = chat::parse(&launch.transcript) {
             task.phone = Some(remote_task::Phone {
                 approval,
@@ -479,7 +522,7 @@ impl Tasks {
                 )
                 .await?;
                 if launch.channels.cancel.is_cancelled() {
-                    return Err(RunOutcome::Cancelled);
+                    return Err(remote_task::ApprovalError::Cancelled);
                 }
                 launch.config.max_wall = deadline.saturating_duration_since(Instant::now());
                 Ok((launch, context))
@@ -506,11 +549,11 @@ impl Tasks {
                         phone.pending = None;
                         match ready {
                             Ok((launch, context)) => task.launch(_deps, launch, context, None),
-                            Err(outcome) => {
+                            Err(error) => {
                                 return Poll::Ready((
                                     task.run,
                                     RunEvent::Finished {
-                                        outcome,
+                                        outcome: error.into(),
                                         steps: Vec::new(),
                                         first_action: None,
                                     },
@@ -573,6 +616,7 @@ impl Tasks {
                 let task = self.remove(run)?;
                 #[cfg(target_os = "macos")]
                 if task.chat {
+                    task.receipt.finish_task(&outcome, None);
                     // Only this fixed, approved command can share a site response.
                     // Never put prompts, drafts or replies into task history.
                     if let Some(phone) = task.phone {
@@ -641,6 +685,8 @@ impl Tasks {
         task.id = self.serial;
         task.approval = Some(Approval { action, respond });
         #[cfg(target_os = "macos")]
+        task.receipt.progress("approval");
+        #[cfg(target_os = "macos")]
         if let Some(phone) = &task.phone {
             phone.approval.send_replace(true);
         }
@@ -699,6 +745,10 @@ impl Tasks {
                 approval: task.pending().map(|a| a.action.clone()),
                 paused: *task.pause.borrow(),
                 selected: self.selected == Some(task.run),
+                #[cfg(target_os = "macos")]
+                can_follow_up: task.can_follow_up(),
+                #[cfg(target_os = "macos")]
+                stopping: task.cancel.is_cancelled(),
             })
             .collect()
     }
@@ -750,6 +800,22 @@ impl Tasks {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn follow_up(&mut self, id: u64, text: String) -> Result<(), Failure> {
+        // The UI capability changes with each approval. Never re-resolve a
+        // stale address through the current selection or arm a voice reply.
+        let task = self.live.iter_mut()
+            .find(|t| t.id == id && t.can_follow_up())
+            .ok_or(Failure::ReplyChanged)?;
+        if text.trim().is_empty() || text.len() > 4096 || is_cancel_phrase(&text) || !task.steer(text) {
+            return Err(Failure::ReplyChanged);
+        }
+        if self.armed.is_some_and(|reply| reply.id == id) {
+            self.armed = None;
+        }
+        Ok(())
+    }
+
     pub(super) fn command(&mut self, command: SessionCommand) {
         use SessionCommand::*;
         let id = match command {
@@ -774,6 +840,11 @@ impl Tasks {
             }
             Pause(_, paused) => {
                 task.pause.send_replace(paused);
+                #[cfg(target_os = "macos")]
+                if task.pending().is_none() {
+                    task.receipt
+                        .progress(if paused { "paused" } else { "running" });
+                }
             }
             StopTask(_) => task.stop(),
             Decide(_, yes) => {

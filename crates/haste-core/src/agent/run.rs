@@ -268,6 +268,13 @@ impl AgentRun {
         self
     }
 
+    // Only the planner loop consumes new instructions. A direct action can
+    // be interrupted, but cannot continue with a revised request.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn supports_follow_up(&self) -> bool {
+        self.direct.is_none() && self.plan_error.is_none() && self.model.is_some()
+    }
+
     pub(crate) fn model_id(&self) -> &str {
         if self.direct.is_some() || self.plan_error.is_some() {
             "Haste Direct"
@@ -605,7 +612,8 @@ impl AgentRun {
                         }
                         result
                     }
-                    Err(Failure::Stop(outcome)) => return outcome,
+                    Err(Failure::Cancelled) => return RunOutcome::Cancelled,
+                    Err(Failure::Stuck(note)) => return RunOutcome::Stuck { note },
                     Err(Failure::Steer(text)) => {
                         for skipped in std::iter::once(tool_call).chain(calls) {
                             messages.push(ChatMessage::tool(

@@ -26,48 +26,81 @@ pub(in crate::remote) fn icons(apps: &[App], known: &[u32]) -> Vec<(u32, String)
     };
     missing
         .filter_map(|app| {
-            let pid = libc::pid_t::try_from(app.pid).ok()?;
-            if pid <= 0 || app.pid == std::process::id() {
-                return None;
-            }
-            // Keep AppKit objects on this thread and drain temporary image
-            // representations after each icon, not at the end of the batch.
-            autoreleasepool(|_| unsafe {
-                let process: *mut AnyObject = msg_send![
-                    class!(NSRunningApplication),
-                    runningApplicationWithProcessIdentifier: pid
-                ];
-                if process.is_null() {
-                    return None;
-                }
-                let policy: isize = msg_send![process, activationPolicy];
-                if policy != 0 {
-                    return None;
-                }
-                let live = Running::from_application(process, &settings.excluded_apps)?;
-                if !matches_app(app, &live) {
-                    return None;
-                }
-                let icon: *mut AnyObject = msg_send![process, icon];
-                if icon.is_null() {
-                    return None;
-                }
-                // NSImage can cache while drawing; never draw the shared instance.
-                let image: Retained<AnyObject> = msg_send![icon, copy];
-                render(&image).map(|png| (app.pid, png))
+            app_icon(app.pid, &app.name, &settings.excluded_apps, |png| {
+                (app.pid, STANDARD.encode(png))
             })
         })
         .take(MAX_ICONS)
         .collect()
 }
 
-fn matches_app(app: &App, live: &Running) -> bool {
-    live.allowed && live.pid == app.pid && live.name == app.name
+fn matches_app(pid: u32, name: &str, live: &Running) -> bool {
+    live.allowed && live.pid == pid && live.name == name
+}
+
+// Consume the PNG inside the autorelease pool: the phone encodes directly
+// from NSData, while the desktop keeps a single owned copy of the bytes.
+pub(crate) fn app_icon<T>(
+    pid: u32,
+    name: &str,
+    excluded: &[String],
+    encode: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    let native_pid = libc::pid_t::try_from(pid).ok()?;
+    if native_pid <= 0 || pid == std::process::id() {
+        return None;
+    }
+    autoreleasepool(|_| unsafe {
+        let process: *mut AnyObject = msg_send![
+            class!(NSRunningApplication),
+            runningApplicationWithProcessIdentifier: native_pid
+        ];
+        if process.is_null() {
+            return None;
+        }
+        let policy: isize = msg_send![process, activationPolicy];
+        if policy != 0 {
+            return None;
+        }
+        let live = Running::from_application(process, excluded)?;
+        if !matches_app(pid, name, &live) {
+            return None;
+        }
+        let icon: *mut AnyObject = msg_send![process, icon];
+        if icon.is_null() {
+            return None;
+        }
+        // NSImage can cache while drawing; never draw the shared instance.
+        let image: Retained<AnyObject> = msg_send![icon, copy];
+        render(&image, encode)
+    })
+}
+
+// Fixed bundle icons without enumerating running applications.
+pub(crate) fn bundle_icon(bundle: &str) -> Option<Vec<u8>> {
+    autoreleasepool(|_| unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let id = objc2_foundation::NSString::from_str(bundle);
+        let url: *mut AnyObject = msg_send![workspace, URLForApplicationWithBundleIdentifier:&*id];
+        if url.is_null() {
+            return None;
+        }
+        let path: *mut AnyObject = msg_send![url, path];
+        if path.is_null() {
+            return None;
+        }
+        let icon: *mut AnyObject = msg_send![workspace,iconForFile:path];
+        if icon.is_null() {
+            return None;
+        }
+        let image: Retained<AnyObject> = msg_send![icon, copy];
+        render(&image, <[u8]>::to_vec)
+    })
 }
 
 // The caller owns a private NSImage and an autorelease pool. Use a fixed
 // RGBA bitmap rather than lockFocus, whose scale depends on the display.
-unsafe fn render(image: &AnyObject) -> Option<String> {
+unsafe fn render<T>(image: &AnyObject, encode: impl FnOnce(&[u8]) -> T) -> Option<T> {
     let alloc: Allocated<AnyObject> = msg_send![class!(NSBitmapImageRep), alloc];
     let bitmap: Option<Retained<AnyObject>> = msg_send![
         alloc,
@@ -123,7 +156,7 @@ unsafe fn render(image: &AnyObject) -> Option<String> {
     }
     // The immutable NSData remains alive in the pool through the encode.
     let bytes: *const libc::c_void = msg_send![data, bytes];
-    Some(STANDARD.encode(std::slice::from_raw_parts(bytes.cast::<u8>(), len)))
+    Some(encode(std::slice::from_raw_parts(bytes.cast::<u8>(), len)))
 }
 
 #[cfg(test)]
@@ -132,19 +165,15 @@ mod tests {
 
     #[test]
     fn rejects_replaced_or_newly_excluded_app() {
-        let app = App {
-            pid: 73,
-            name: "Editor".into(),
-            frontmost: false,
-        };
         let live = |pid, name: &str, excluded: &[String]| {
             Running::new(pid, name.into(), Some("com.example.editor"), excluded)
         };
-        assert!(matches_app(&app, &live(73, "Editor", &[])));
-        assert!(!matches_app(&app, &live(74, "Editor", &[])));
-        assert!(!matches_app(&app, &live(73, "editor", &[])));
+        assert!(matches_app(73, "Editor", &live(73, "Editor", &[])));
+        assert!(!matches_app(73, "Editor", &live(74, "Editor", &[])));
+        assert!(!matches_app(73, "Editor", &live(73, "editor", &[])));
         assert!(!matches_app(
-            &app,
+            73,
+            "Editor",
             &live(73, "Editor", &["com.example.editor".into()])
         ));
     }

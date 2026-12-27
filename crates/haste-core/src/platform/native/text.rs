@@ -12,6 +12,7 @@ pub(super) fn invalid_selection() -> Error {
 /// Chromium and other providers can expose LF in ValuePattern and CRLF in
 /// TextPattern (or vice versa). Map boundaries into the original value,
 /// without normalizing or rewriting any part outside the selection.
+#[cfg(any(windows, test))]
 pub(super) fn strip_range<'a>(value: &'a str, range: &str) -> Result<&'a str> {
     if let Some(rest) = value.strip_prefix(range) {
         if range.ends_with('\r') && rest.starts_with('\n') {
@@ -83,6 +84,7 @@ impl Snapshot {
 
     /// TextPattern positions are opaque. Accept them only if the ranges form
     /// an exact partition of ValuePattern's independently obtained plain text.
+    #[cfg(any(windows, test))]
     pub fn uia(value: String, before: &str, selected: &str, after: &str) -> Result<Self> {
         if value.contains(['\0', '\u{fffc}']) {
             return Err(invalid_selection());

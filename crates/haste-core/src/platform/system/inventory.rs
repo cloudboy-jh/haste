@@ -92,7 +92,7 @@ fn registry(key: PCWSTR, name: PCWSTR) -> Option<String> {
     label(&buf)
 }
 
-fn windows_version() -> String {
+pub(crate) fn windows_version() -> String {
     let key = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
     let mut name = registry(key, w!("ProductName")).unwrap_or_else(|| "Windows".into());
     let build = registry(key, w!("CurrentBuildNumber"));

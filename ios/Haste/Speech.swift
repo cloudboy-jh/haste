@@ -27,6 +27,7 @@ final class Speech: ObservableObject {
     private var microphone: Microphone?
     #if targetEnvironment(simulator) && canImport(HasteVoice)
     private var localVoice: SimulatorVoice?
+    private var localRecognition: Task<String?, Never>?
     #endif
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var recognition: SFSpeechRecognitionTask?
@@ -43,18 +44,30 @@ final class Speech: ObservableObject {
 
     #if DEBUG
     private(set) var demonstrating = false
-    func demonstrate(listening: Bool, send: Bool) {
+    private static let sample = """
+    I looked over the designs this morning and left a few notes in the document. The new layout is much easier to read on a small screen, especially when the keyboard is open. I’ll send you the updated screenshots after lunch so we can go through them together before tomorrow’s meeting.
+    """
+
+    func demonstrate(listening: Bool, send: Bool, sample: String? = nil) {
         demonstrating = true
         sendOnStop = send
         tapped = true
         meteringOnly = false
         error = nil
+        let sample = sample ?? Self.sample
+        let words = sample.split(separator: " ")
+        let opening = words.prefix(4)
+        transcript = listening ? opening.joined(separator: " ") : sample
         self.listening = listening
         finalizing = !listening
         timeout = Task { [weak self] in
+            var remaining = words.dropFirst(opening.count)
             for frame in 0..<300 {
                 guard let self, !Task.isCancelled else { return }
                 if listening {
+                    if frame > 0, frame.isMultiple(of: 3), let word = remaining.popFirst() {
+                        transcript += " \(word)"
+                    }
                     for i in 0..<VoiceSpectrum.columns {
                         let wave = sin(Float(frame) * 0.28 + Float(i) * 0.4)
                         let envelope = cos(Float(frame) * 0.08 + Float(i) * 0.14)
@@ -171,28 +184,46 @@ final class Speech: ObservableObject {
         consume = { voice?.append($0) }
         limit(id: id, seconds: SimulatorVoice.seconds)
         #else
-        if !meteringOnly, let recognizer {
+        if !meteringOnly {
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.requiresOnDeviceRecognition = true
             request.shouldReportPartialResults = true
+            request.taskHint = .dictation
             request.contextualStrings = ["Haste", "Dictate", "Brave", "Spotify", "Apple Music"]
             self.request = request
-            recognize(request, using: recognizer, id: id)
             limit(id: id, seconds: 60)
         } else {
             limit(id: id)
         }
         consume = { [weak request] in request?.append($0) }
         #endif
+        // Overlap session activation with the on-device recognizer’s startup.
+        // Feed every packet to the request, including the first soft consonant.
         microphone.start(consume: consume, meter: { [weak self] reading in
-            guard let self, id == self.generation, self.listening else { return }
+            guard let self, id == self.generation else { return }
+            if reading.heardInput && !self.heardInput {
+                self.heardInput = true
+                #if targetEnvironment(simulator) && canImport(HasteVoice)
+                if let voice = self.localVoice {
+                    self.localRecognition = Task.detached(priority: .userInitiated) { [weak self] in
+                        try? await voice.transcribe { [weak self] words in
+                            guard let self, id == self.generation, self.listening else { return }
+                            self.transcript = words
+                        }
+                    }
+                }
+                #endif
+            }
+            guard self.listening else { return }
             self.bands = reading.bands
             self.level = Double(reading.amplitude)
-            if reading.amplitude > 0.01 { self.heardInput = true }
         }, failed: { [weak self] message in
             guard let self, id == self.generation else { return }
             self.finish(message)
         })
+        if let request, let recognizer {
+            recognize(request, using: recognizer, id: id)
+        }
     }
 
     // A capture can lose permission to send, but never regain it on reconnect.
@@ -264,7 +295,7 @@ final class Speech: ObservableObject {
         guard listening else { return }
         #if DEBUG
         if demonstrating {
-            finish(result: Transcription(text: "Haste, what’s running?", send: sendOnStop))
+            finish(result: Transcription(text: transcript, send: sendOnStop))
             return
         }
         #endif
@@ -283,12 +314,17 @@ final class Speech: ObservableObject {
         listening = false
         let id = generation
         #if targetEnvironment(simulator) && canImport(HasteVoice)
-        guard let voice = localVoice, heardInput else { return finish("No sound detected. Check Simulator’s Sound Input.") }
+        guard let voice = localVoice else { return finish() }
         limit(id: id)
         endAudio { [weak self] in
-            Task.detached(priority: .userInitiated) { [weak self] in
-                let text = try? voice.transcribe()
-                await self?.completeLocal(text, id: id)
+            voice.endAudio()
+            Task { @MainActor in
+                // Include readings queued by the last packet before release.
+                guard let self, id == self.generation else { return }
+                guard let recognition = self.localRecognition else {
+                    return self.finish("No sound detected. Check Simulator’s Sound Input.")
+                }
+                self.completeLocal(await recognition.value, id: id)
             }
         }
         #else
@@ -326,9 +362,6 @@ final class Speech: ObservableObject {
         }
         microphone = nil
         request = nil
-        #if targetEnvironment(simulator) && canImport(HasteVoice)
-        localVoice = nil
-        #endif
         bands = .zero
         level = 0
     }
@@ -345,6 +378,11 @@ final class Speech: ObservableObject {
         interruption = nil
         requireReview()
         endAudio()
+        #if targetEnvironment(simulator) && canImport(HasteVoice)
+        localRecognition?.cancel()
+        localRecognition = nil
+        localVoice = nil
+        #endif
         recognition?.cancel()
         recognition = nil
         error = message

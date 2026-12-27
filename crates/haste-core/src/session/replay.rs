@@ -9,6 +9,9 @@ pub fn replay(text: &str) -> Value {
         return json!({"route":"dictation"});
     }
     let (intent, text) = classify(text, false);
+    if crate::brain::local_question(text) {
+        return json!({"route":"conversation"});
+    }
     match intent {
         Intent::Local(_) | Intent::Status => return json!({"route":"conversation"}),
         Intent::Question => return json!({"route":"question"}),

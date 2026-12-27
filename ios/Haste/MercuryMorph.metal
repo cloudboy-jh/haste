@@ -106,7 +106,7 @@ float3 chrome(float2 p, float3 n, float a) {
 }
 } // namespace running
 
-[[ stitchable ]] half4 hasteRunning(float2 position, float4 bounds, float seconds, float scale) {
+[[ stitchable ]] half4 hasteRunning(float2 position, float4 bounds, float seconds, float scale, float light) {
     float2 p = ((position - bounds.xy) / bounds.zw - 0.5) * 2.18;
     float phase = seconds * (running::tau / 9.0);
     float a = phase * 3.0 + 0.28 * sin(phase) - 0.14 * sin(2.0 * phase);
@@ -115,5 +115,10 @@ float3 chrome(float2 p, float3 n, float a) {
     if (height.x <= -aa) return half4(0.0);
     float alpha = smoothstep(-aa, aa, height.x);
     float3 normal = normalize(float3(height.yz, sqrt(max(height.x, 0.000001))));
-    return half4(float4(running::chrome(p, normal, a) * alpha, alpha));
+    float3 ink = running::chrome(p, normal, a);
+    // Silvery highlights need a fine graphite keyline against Pearl.
+    if (light > 0.0) {
+        ink = mix(float3(0.29, 0.26, 0.45), ink, smoothstep(0.0, 2.6 * aa, height.x));
+    }
+    return half4(float4(ink * alpha, alpha));
 }

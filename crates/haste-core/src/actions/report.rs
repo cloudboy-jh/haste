@@ -43,7 +43,7 @@ pub(crate) fn read(about: Report, settings: &Settings) -> Result<String> {
 
 #[cfg(target_os = "macos")]
 fn apps(_: &Settings) -> Result<Vec<String>> {
-    crate::remote::app_names().map_err(Error::new)
+    crate::daemon::inventory::app_names().map_err(Error::new)
 }
 
 #[cfg(not(target_os = "macos"))]

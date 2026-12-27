@@ -70,7 +70,6 @@ struct ProfileView: View {
             }
             .ignoresSafeArea()
         }
-        .preferredColorScheme(.dark)
         .foregroundStyle(Color.porcelain)
         .navigationTitle("Profile")
         .navigationBarTitleDisplayMode(.inline)
@@ -294,7 +293,7 @@ struct ProfileView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
-        .background(.white.opacity(0.055), in: .rect(cornerRadius: 20))
-        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.08)) }
+        .background(Color.porcelain.opacity(0.055), in: .rect(cornerRadius: 20))
+        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(Color.porcelain.opacity(0.08)) }
     }
 }

@@ -1,4 +1,4 @@
-use super::{Action, SettingsState, Status, Tab};
+use super::{Action, Permission, SettingsState, Status, Tab};
 use crate::settings::controls::{Paint, HAND, HISTORY, MIC, NEXT, PIN, POWER, SLIDERS, SPEECH};
 use rune::{
     col, el, icon, row, spacer, text, Cx, El, Icon, Key, KeyEvent, Pixels, ScrollSpec, TextStyle,
@@ -7,7 +7,14 @@ use rune::{
 use rune_kit::Switch;
 use std::sync::Arc;
 
-pub(crate) const SIZE: (f32, f32) = (318.0, 356.0);
+pub(crate) const SIZE: (f32, f32) = (
+    318.0,
+    if cfg!(target_os = "macos") {
+        392.0
+    } else {
+        356.0
+    },
+);
 
 #[derive(Default)]
 pub(super) struct Data {
@@ -220,14 +227,14 @@ pub(crate) fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
     let repair = data.status.repair;
     let color = if data.paused {
         k.c.text_muted
-    } else if repair {
+    } else if repair == Some(Permission::Microphone) {
         k.c.danger.fg
     } else if data.status.voice == "Ready" {
         p.success()
     } else {
         k.c.text_accent
     };
-    let header = button(p, "Open Haste")
+    let header = button(p, app_label!("Open "))
         .h(56.0)
         .grow(1.0)
         .min_w(0.0)
@@ -237,7 +244,7 @@ pub(crate) fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(
-                    text("Haste")
+                    text(app_label!(""))
                         .font(TextStyle::new(16.0, 650.0))
                         .color(k.c.text_base),
                 )
@@ -256,16 +263,18 @@ pub(crate) fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
         )
         .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Open(Tab::Home)));
     let mut top = row().center_y().child(header);
-    if repair {
+    if let Some(permission) = repair {
+        let label = match permission {
+            Permission::Microphone => "Mic access",
+            Permission::Accessibility => "Enable shortcuts",
+        };
         top = top.child(
-            button(p, "Fix access")
+            button(p, label)
                 .fill(k.c.layer_02)
-                .child(
-                    text("Fix access")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_accent),
-                )
-                .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Repair)),
+                .child(text(label).font(k.ty.ui_medium).color(k.c.text_accent))
+                .on_press(move |s: &mut Panel, _: &mut Tx| {
+                    (s.dispatch)(Action::Repair(permission))
+                }),
         );
     }
     let mic = button(p, "Microphone")
@@ -294,7 +303,7 @@ pub(crate) fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
         .font(k.ty.text_xsmall)
         .color(k.c.text_faint)
     };
-    shell
+    let shell = shell
         .child(top)
         .child(divider(p))
         .child(mic)
@@ -317,17 +326,31 @@ pub(crate) fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
                 p,
                 &HAND,
                 if data.paused {
-                    "Resume Haste"
+                    app_label!("Resume ")
                 } else {
-                    "Pause Haste"
+                    app_label!("Pause ")
                 },
             )
             .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Pause)),
         )
-        .child(divider(p))
+        .child(divider(p));
+    #[cfg(target_os = "macos")]
+    let shell = shell.child(
+        item(p, &crate::settings::controls::ACTIVITY, "Activity")
+            .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Open(Tab::Activity))),
+    );
+    shell
         .child(
-            item(p, &HISTORY, "Recent activity")
-                .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Open(Tab::History))),
+            item(
+                p,
+                &HISTORY,
+                if cfg!(target_os = "macos") {
+                    "History"
+                } else {
+                    "Recent activity"
+                },
+            )
+            .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Open(Tab::History))),
         )
         .child(
             item(p, &SLIDERS, "Settings")
@@ -335,7 +358,7 @@ pub(crate) fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
                 .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Open(Tab::General))),
         )
         .child(
-            item(p, &POWER, "Quit Haste")
+            item(p, &POWER, app_label!("Quit "))
                 .child(shortcut("⌘Q", "Ctrl+Q"))
                 .on_press(|s: &mut Panel, _: &mut Tx| (s.dispatch)(Action::Quit)),
         )

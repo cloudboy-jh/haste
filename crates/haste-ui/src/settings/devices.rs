@@ -80,6 +80,34 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
 fn permissions(p: Paint, device: &Device) -> El {
     p.group("device-access", [
         p.action_switch(
+            &ACTIVITY,
+            "View Activity",
+            "Share titles, project labels, models, workers, task status, reported milestones and test counts. GitHub pull request links require separate opt-in. Task text, logs and your app list stay private. Turning this off also turns off Direct work.",
+            device.activity,
+            |s| {
+                if let Some(phone) = &s.remote.device {
+                    s.emit(UiAction::Remote(Control::SetActivity(!phone.activity)));
+                }
+            },
+        ),
+        if device.activity {
+            p.action_switch(
+                &CURSOR,
+                "Direct work",
+                "Send follow-ups and answers that can start work. A supported OMP turn can also be stopped if that session enables HASTE_ALLOW_STOP=1. Permissions and approvals stay on this Mac.",
+                device.direct,
+                |s| {
+                    if let Some(phone) = &s.remote.device {
+                        if phone.activity {
+                            s.emit(UiAction::Remote(Control::SetDirect(!phone.direct)));
+                        }
+                    }
+                },
+            )
+        } else {
+            p.item(&CURSOR, "Direct work", "Turn on View Activity first to allow follow-ups, answers and supported stop requests. Approvals stay on this Mac.", p.value("Off"))
+        },
+        p.action_switch(
             &MONITOR,
             "App control",
             "Open, show or minimize apps. Opening or showing an app brings it forward.",
@@ -93,7 +121,7 @@ fn permissions(p: Paint, device: &Device) -> El {
         p.action_switch(
             &MIC,
             "Dictation",
-            "Speak to type in a Mac field. Say “Haste” first for commands. Typed requests are commands unless you start with “Dictate”.",
+            "Tap or hold to type in a Mac field. Slide right on the pill for Command. Typed requests are commands unless you start with “Dictate”.",
             device.dictation,
             |s| {
                 if let Some(phone) = &s.remote.device {
@@ -193,13 +221,14 @@ fn paired(p: Paint, device: &Device) -> El {
         .role("status")
         .child(el().size(8.0, 8.0).radius(4.0).fill(color).a11y_hidden())
         .child(p.value(state));
-    let controls = row()
-        .center_y()
-        .gap(12.0)
-        .child(connection)
-        .child(p.button("Forget iPhone", |s| {
-            s.emit(UiAction::Remote(Control::Revoke))
-        }));
+    let controls =
+        row()
+            .center_y()
+            .gap(12.0)
+            .child(connection)
+            .child(p.button("Forget iPhone", |s| {
+                s.emit(UiAction::Remote(Control::Revoke))
+            }));
     p.surface("paired").child(p.item(
         &PHONE,
         &device.name,
@@ -212,7 +241,7 @@ fn paired(p: Paint, device: &Device) -> El {
     ))
 }
 
-fn local_time(seconds: u64) -> String {
+pub(crate) fn local_time(seconds: u64) -> String {
     let mut time = std::mem::MaybeUninit::uninit();
     // SAFETY: localtime_r writes one tm to our buffer on success; it owns no resources.
     let time = unsafe {
@@ -291,6 +320,22 @@ mod tests {
             });
         });
         rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_into_view("View Activity"));
+        rt.frame(0.0);
+        rt.click_by_role("switch", "View Activity");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(Control::SetActivity(true)))
+        ));
+        rt.update(|s, _| s.remote.device.as_mut().unwrap().activity = true);
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_into_view("Direct work"));
+        rt.frame(0.0);
+        rt.click_by_role("switch", "Direct work");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(Control::SetDirect(true)))
+        ));
         rt.update(|_, tx| tx.scroll_into_view("App control"));
         rt.frame(0.0);
         rt.click("App control");

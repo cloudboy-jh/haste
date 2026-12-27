@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1000" height="354" viewBox="0 0 1000 354" role="img" aria-labelledby="title desc">
-  <title id="title">One shortcut for speech</title>
-  <desc id="desc">In a text field, say the sentence to type it. Start with “Haste” to open a background tab with the Haste Tabs extension instead.</desc>
+  <title id="title">Dictation and commands</title>
+  <desc id="desc">In a text field, say the sentence to type it. Use the Command shortcut to open a background tab with the Haste Tabs extension instead.</desc>
   <defs>
     <style>
       text { font-family: 'Helvetica Neue', Arial, sans-serif; fill: #f7f7ff; font-size: 20px; text-anchor: middle }
@@ -29,7 +29,7 @@
   <text x="260" y="148" class="heading" style="fill:#9cece3">Dictation</text>
   <text x="740" y="148" class="heading" style="fill:#d1bdff">Command</text>
   <text x="260" y="175" class="label">Speak in a text field</text>
-  <text x="740" y="175" class="label">Start with “Haste” anywhere</text>
+  <text x="740" y="175" class="label">Use the Command shortcut</text>
   <g transform="translate(45 196)">
     <use xlink:href="#outline"/>
     <text x="215" y="26" class="label">Notes.txt</text>

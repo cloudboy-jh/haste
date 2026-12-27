@@ -7,6 +7,7 @@ use crate::storage::Settings;
 mod index;
 #[cfg(target_os = "macos")]
 mod mac;
+pub(crate) mod named;
 #[cfg(target_os = "macos")]
 use mac as platform;
 #[cfg(windows)]
@@ -119,60 +120,6 @@ pub(crate) fn window_target(name: &str) -> Result<String> {
     resolve_target(name)
 }
 
-// Kept out of ToolRegistry. Only an explicit local instruction (or a paired
-// device with its separate app grant) may ask the OS to switch applications.
-pub(crate) struct Show {
-    pub(crate) exe: String,
-    #[cfg(any(windows, target_os = "macos"))]
-    app: index::App,
-}
-
-impl Show {
-    pub(crate) fn prepare(name: &str, settings: &Settings) -> Result<Self> {
-        let exe = resolve_target(name)?;
-        crate::safety::check_app(&exe, &settings.excluded_apps).map_err(Error::new)?;
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            let app = platform::catalog(|index| index.target(&exe).cloned())?;
-            crate::safety::check_app(&app.display, &settings.excluded_apps).map_err(Error::new)?;
-            platform::preflight_show(&exe, &app)?;
-            Ok(Self { exe, app })
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        Err(Error::new(
-            "Application switching is unavailable on this platform.",
-        ))
-    }
-
-    pub(crate) fn execute(&self, before_write: &mut dyn FnMut() -> Result<()>) -> Result<String> {
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            let app = &self.app;
-            let exe = &self.exe;
-            platform::show(exe, app, &mut || {
-                let excluded = Settings::load().excluded_apps;
-                crate::safety::check_app(exe, &excluded).map_err(Error::new)?;
-                crate::safety::check_app(&app.display, &excluded).map_err(Error::new)?;
-                if !crate::platform::workspace::interactive()
-                    || !platform::catalog(|index| {
-                        index.target(exe).is_ok_and(|a| a.path == app.path)
-                    })
-                {
-                    return Err(Error::new("stale: The application or desktop changed."));
-                }
-                before_write()
-            })
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            let _ = before_write;
-            Err(Error::new(
-                "Application switching is unavailable on this platform.",
-            ))
-        }
-    }
-}
-
 /// A quit request targets the app, not an arbitrary one of its windows.
 pub(crate) fn running_pid(name: &str, settings: &Settings) -> Result<u32> {
     #[cfg(any(windows, target_os = "macos"))]
@@ -206,61 +153,6 @@ pub(crate) fn quit(pid: u32, before_write: &mut dyn FnMut() -> Result<()>) -> Re
         let _ = (pid, before_write);
         Err(Error::new("App controls are unavailable on this platform."))
     }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn phone(
-    verb: &str,
-    name: &str,
-    settings: &Settings,
-    mut before_write: impl FnMut() -> Result<()>,
-) -> Result<String> {
-    use crate::platform::workspace;
-    use crate::safety::{Decision, DefaultGate, SafetyGate};
-    use futures_util::FutureExt;
-    use serde_json::json;
-
-    if !matches!(verb, "open" | "show" | "minimize") || !crate::brain::application_name(name) {
-        return Err(Error::new("Choose one app to open, show or minimize."));
-    }
-    let gate = DefaultGate::from_settings(settings);
-    let authorize = |tool, args: &serde_json::Value| match gate.decide(tool, args) {
-        Decision::Allow => Ok(()),
-        Decision::Deny(reason) => Err(Error::new(reason)),
-        Decision::Ask(_) => Err(Error::new("Run this command on the Mac to approve it.")),
-    };
-    let busy = || Error::new("The Mac is already working on this target.");
-    let name = spoken_name(name, &settings.vocabulary)?;
-    if verb == "minimize" {
-        let pid = running_pid(name, settings)?;
-        let _reservation = crate::control::reserve(pid).map_err(|_| busy())?;
-        workspace::check_window_access(crate::platform::macos::accessibility_trusted())?;
-        let windows = workspace::windows_for_pid(pid);
-        let [window] = windows.as_slice() else {
-            return Err(Error::new("Choose an app with one window to minimize."));
-        };
-        let id = window.window_id;
-        let args = json!({"op":"minimize","pid":pid,"window_id":id});
-        authorize("window_control", &args)?;
-        return workspace::control_window(pid, id, workspace::WindowCommand::Minimize, &mut || {
-            if running_pid(name, settings)? != pid {
-                return Err(Error::new("stale: The target application changed."));
-            }
-            authorize("window_control", &args)?;
-            before_write()
-        });
-    }
-    let target = Show::prepare(name, settings)?;
-    let args = json!({"name":target.exe});
-    authorize("show_app", &args)?;
-    let _reservation = crate::control::acquire("launch_app", &args)
-        .now_or_never()
-        .flatten()
-        .ok_or_else(busy)?;
-    let _starting = crate::control::starting(&target.exe)
-        .now_or_never()
-        .ok_or_else(busy)?;
-    target.execute(&mut before_write)
 }
 
 #[cfg(any(windows, target_os = "macos"))]

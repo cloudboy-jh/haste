@@ -260,23 +260,31 @@ fn arrange(text: &str) -> Option<Command> {
             .any(|s| text.ends_with(s))
         || text.contains(" on display ")
         || text.contains(" on monitor ")
+        || text.contains(" on screen ")
     {
         monitor_suffix(text)
     } else {
         (text, None)
     };
     let (verb, rest) = body.split_once(' ').unwrap_or((body, ""));
+    // Fill the work area without activating the app or switching macOS Spaces.
     let (layout, target) = match verb {
-        "maximize" | "maximise" => (Maximize, rest),
+        "maximize" | "maximise" | "fullscreen" | "full-screen" => (Maximize, rest),
+        "full" if rest == "screen" => (Maximize, ""),
+        "full" => (Maximize, rest.strip_prefix("screen ")?),
+        "go" if matches!(rest, "full screen" | "full-screen" | "fullscreen") => (Maximize, ""),
         "restore" => (Restore, rest),
         "center" | "centre" => (Center, rest),
-        "move" | "put" | "snap" | "tile" | "split" | "dock" | "place" => {
-            let rest = rest.strip_suffix(" of the screen").unwrap_or(rest);
-            let rest = [" half", " quarter", " corner", " side"]
+        "move" | "put" | "make" | "snap" | "tile" | "split" | "dock" | "place" => {
+            let position = rest.strip_suffix(" of the screen").unwrap_or(rest);
+            let position = [" half", " quarter", " corner", " side"]
                 .iter()
-                .find_map(|suffix| rest.strip_suffix(suffix))
-                .unwrap_or(rest);
+                .find_map(|suffix| position.strip_suffix(suffix))
+                .unwrap_or(position);
             let (layout, target) = [
+                ("full screen", Maximize),
+                ("full-screen", Maximize),
+                ("fullscreen", Maximize),
                 ("top left", TopLeft),
                 ("top right", TopRight),
                 ("bottom left", BottomLeft),
@@ -290,9 +298,16 @@ fn arrange(text: &str) -> Option<Command> {
             ]
             .into_iter()
             .find_map(|(suffix, layout)| {
-                let prefix = rest.strip_suffix(suffix)?;
+                let prefix = position.strip_suffix(suffix)?;
                 (prefix.is_empty() || prefix.ends_with(' ')).then_some((layout, prefix.trim_end()))
             })?;
+            if layout == Maximize {
+                if position != rest || verb == "split" {
+                    return None;
+                }
+            } else if verb == "make" {
+                return None;
+            }
             let target = [
                 "to the", "on the", "in the", "to", "on", "in", "split", "the",
             ]

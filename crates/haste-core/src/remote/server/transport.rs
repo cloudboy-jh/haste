@@ -57,6 +57,46 @@ pub(super) enum Request {
         id: String,
     },
     WatchTabs,
+    Push {
+        #[serde(rename = "pushVersion")]
+        version: u32,
+        token: String,
+        #[serde(default, rename = "liveIDs")]
+        live_ids: Vec<String>,
+    },
+    #[serde(rename = "work_live")]
+    WorkLive {
+        #[serde(rename = "liveVersion")]
+        version: u32,
+        id: String,
+        token: String,
+        work: Option<String>,
+        revision: Option<String>,
+    },
+    #[serde(rename = "watch_workers")]
+    WatchWorkers {
+        #[serde(rename = "pushVersion")]
+        version: u32,
+        work: String,
+        revision: String,
+    },
+    #[serde(rename = "watch_activity")]
+    WatchActivity {
+        #[serde(rename = "activityVersion")]
+        version: u32,
+    },
+    #[serde(rename = "unwatch_activity")]
+    UnwatchActivity {
+        #[serde(rename = "activityVersion")]
+        version: u32,
+        id: Option<String>,
+    },
+    #[serde(rename = "direct_work")]
+    DirectWork {
+        id: String,
+        #[serde(flatten)]
+        direction: super::activity::Direction,
+    },
     Profile {
         id: String,
     },
@@ -76,7 +116,7 @@ pub(super) enum Request {
 }
 
 pub(super) struct Endpoint {
-    pub listener: AsyncFd<Socket>,
+    listener: AsyncFd<Socket>,
     pub tls: TlsAcceptor,
     cert: Sha256,
     _network: Option<Registration>,
@@ -85,10 +125,13 @@ pub(super) struct Endpoint {
 
 impl Endpoint {
     pub fn new(identity: Identity, socket: Socket) -> Result<Self> {
-        let listener = AsyncFd::new(socket).map_err(|_| LISTEN_ERROR)?;
+        // SAFETY: AsyncFd owns the socket and we never replace it or close its
+        // descriptor while registered. Accept only borrows the listener.
+        let listener = unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) }
+            .map_err(|_| LISTEN_ERROR)?;
         let cert = Sha256::new().chain_update(&identity.cert);
         let config = rustls::ServerConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
+            rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| TLS_ERROR)?
@@ -113,18 +156,21 @@ impl Endpoint {
             socket.set_only_v6(false)?;
             socket.set_nonblocking(true)?;
             socket.set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(30)))?;
-            socket.bind(&std::net::SocketAddr::from(([0u16; 8], 0)).into())?;
+            // Bonjour advertises the actual port. Prefer a stable one for a
+            // paired phone on a private network, without a second listener.
+            let port = if simulator.is_some() { 48979 } else { 48978 };
+            let bind = |port| socket.bind(&std::net::SocketAddr::from(([0u16; 8], port)).into());
+            if let Err(error) = bind(port) {
+                if error.kind() != std::io::ErrorKind::AddrInUse {
+                    return Err(error);
+                }
+                bind(0)?;
+            }
             socket.listen(32)?;
             Ok(socket)
         };
-        let listener = listen().map_err(|_| LISTEN_ERROR)?;
-        let port = listener
-            .local_addr()
-            .map_err(|_| LISTEN_ERROR)?
-            .as_socket()
-            .ok_or(LISTEN_ERROR)?
-            .port();
-        let mut endpoint = Self::new(identity, listener)?;
+        let mut endpoint = Self::new(identity, listen().map_err(|_| LISTEN_ERROR)?)?;
+        let port = endpoint.local_addr()?.port();
         endpoint._network = Some(Registration::new(port, None)?);
         // Simulator shares the Mac's loopback interface. Give it a local-only
         // Bonjour entry even when the firewall blocks incoming LAN connections.
@@ -132,6 +178,15 @@ impl Endpoint {
             endpoint._simulator = Some(Registration::new(port, Some(name))?);
         }
         Ok(endpoint)
+    }
+
+    pub fn local_addr(&self) -> Result<std::net::SocketAddr> {
+        self.listener
+            .get_ref()
+            .local_addr()
+            .map_err(|_| LISTEN_ERROR)?
+            .as_socket()
+            .ok_or(LISTEN_ERROR)
     }
 
     // macOS can supply a non-IP peer address for local Network.framework
@@ -204,23 +259,32 @@ impl Peer {
         }
     }
 
-    pub async fn reply(&mut self, mut frame: Value) -> bool {
+    pub(super) fn encode(mut frame: Value) -> Option<Vec<u8>> {
         frame["version"] = VERSION.into();
-        let Ok(mut bytes) = serde_json::to_vec(&frame) else {
-            return false;
-        };
+        let mut bytes = serde_json::to_vec(&frame).ok()?;
         // Incoming commands stay limited to 8 KiB. A desktop inventory can
         // include many visible windows and needs a larger reply budget.
         if bytes.len() > REPLY_LIMIT {
             // Escaping control characters can expand even a bounded answer.
             // Don't force a reconnect loop looking up the same oversized result.
             if frame["type"] != "result" {
-                return false;
+                return None;
             }
             bytes = json!({"version":VERSION, "type":"result", "id":frame["id"],
                 "status":"unknown", "message":"The response is too long to display. Check your Mac."})
                 .to_string().into_bytes();
         }
+        Some(bytes)
+    }
+
+    pub async fn reply(&mut self, frame: Value) -> bool {
+        let Some(bytes) = Self::encode(frame) else {
+            return false;
+        };
+        self.send(bytes).await
+    }
+
+    pub(super) async fn send(&mut self, mut bytes: Vec<u8>) -> bool {
         bytes.push(b'\n');
         let stream = self.stream.get_mut();
         let write = async {

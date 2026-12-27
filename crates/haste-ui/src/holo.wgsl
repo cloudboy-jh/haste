@@ -5,10 +5,12 @@ struct HoloUniforms {
     anim: vec4<f32>,       // phase, voice, finish, emphasis
     weights: vec4<f32>,    // working, approval, pearl, error
     matrix: vec4<f32>,     // center, pitch, reveal
-    bands: array<vec4<f32>, 7>,
+    bands: array<vec4<f32>, 7>, // 27 columns, then command tint
     panel: vec4<f32>,      // center relative to pill, size
     join: vec4<f32>,       // progress, direction, radius, throat width
-    mercury: vec4<f32>,    // idle weight (-1 off), hover, pointer x, direction
+    mercury: vec4<f32>,    // idle weight (-1 off), hover, pointer x, direction (0 in window)
+    hare: vec4<f32>,       // first tile, second tile, blend
+    slot: vec4<f32>,       // hare center, width, Pearl theme flag
 };
 
 @group(0) @binding(0) var<uniform> u: HoloUniforms;
@@ -68,6 +70,20 @@ fn band(i: u32) -> f32 {
     return u.bands[i / 4u][i % 4u];
 }
 
+const AMETHYST = vec3<f32>(0.58, 0.32, 0.98);
+const SILVER = vec3<f32>(0.98, 0.98, 1.0);
+
+fn light_shell() -> bool {
+    return u.slot.w > 0.0;
+}
+
+// Keep Mercury's highlights and shadows, not its shifting hues.
+fn pill_foil(turn: f32, depth: f32, phase: f32, energy: f32) -> vec3<f32> {
+    let film = foil(turn, depth, phase, energy);
+    if (u.bands[6].w == 0.0) { return film; }
+    return mix(AMETHYST, SILVER, smoothstep(0.42, 0.85, film.g));
+}
+
 fn dots(p: vec2<f32>, base: vec3<f32>, aa: f32) -> vec3<f32> {
     let pitch = u.matrix.z;
     if (pitch <= 0.0) { return base; }
@@ -93,9 +109,13 @@ fn dots(p: vec2<f32>, base: vec3<f32>, aa: f32) -> vec3<f32> {
     if (coverage == 0.0) { return base; }
 
     // A single foil reflection spans the grid. Only speech drives its height.
-    let film = foil(0.31 * cell.x / 26.0 + 0.1, 0.5 + cell.y * 0.06, u.anim.x, u.anim.y);
+    let film = pill_foil(0.31 * cell.x / 26.0 + 0.1, 0.5 + cell.y * 0.06, u.anim.x, u.anim.y);
     let crest = smoothstep(0.66, 1.0, energy) * smoothstep(1.0, 3.0, row);
     let pigment = mix(film, PEARL, 0.16 + 0.8 * crest);
+    if (light_shell()) {
+        let contrast = mix(vec3<f32>(0.16, 0.11, 0.32), pigment, 0.46);
+        return mix(base, mix(vec3<f32>(0.82, 0.82, 0.88), contrast, light), coverage * u.matrix.w);
+    }
     let graphite = vec3<f32>(0.16, 0.17, 0.21);
     return mix(base, mix(graphite, pigment, light), coverage * u.matrix.w);
 }
@@ -104,6 +124,7 @@ fn dots(p: vec2<f32>, base: vec3<f32>, aa: f32) -> vec3<f32> {
 fn mercury_width(x: f32, radius: f32, spread: f32) -> f32 {
     let straight = u.size.z * 0.5 - radius;
     let caps = smoothstep(straight - radius * 0.55, straight + radius, abs(x));
+    if (u.mercury.w == 0.0) { return 1.55 + caps * 0.38 + spread * 0.3; }
     return clamp(radius * 0.09, 3.0, 4.5) + caps * 0.65 + spread * 0.45;
 }
 
@@ -136,6 +157,11 @@ fn mercury_shell(p: vec2<f32>, d: f32, base: vec3<f32>, width: f32, aa: f32) -> 
     let ink = vec3<f32>(0.031, 0.034, 0.049) + vec3<f32>(0.045, 0.048, 0.066) * sky * sky;
     let sheen = (0.035 + 0.08 * sky + 0.09 * catchlight) * exp2(0.43 * min(0.0, d + width));
     var body = ink + PEARL * sheen;
+    if (light_shell()) {
+        let shade = exp2(0.44 * min(0.0, d + width));
+        body = mix(vec3<f32>(0.941, 0.945, 0.985), vec3<f32>(1.0), sky);
+        body += (0.085 * catchlight - 0.12) * PEARL * shade;
+    }
     if (d > -width - aa) {
         let depth = clamp(-d / width, 0.0, 1.0);
         let crown = 0.35 + 0.15 * slope + 0.08 * pointer;
@@ -145,11 +171,20 @@ fn mercury_shell(p: vec2<f32>, d: f32, base: vec3<f32>, width: f32, aa: f32) -> 
         var metal = PEARL;
         if (u.anim.z > 0.0 && pool > 0.0) {
             let turn = 0.008 * p.x + 0.19 * y - 0.07 * pointer;
-            metal = mix(foil(turn, depth, 1.8 * gather, hover), PEARL, 0.39 + 0.48 * glint);
+            metal = mix(pill_foil(turn, depth, 1.8 * gather, hover), PEARL, 0.39 + 0.48 * glint);
         }
         let light = 0.58 + flare * (0.30 * softbox + 0.22 * glint + 0.20 * echo);
         let lip = PEARL * (0.38 + 0.16 * sky + 0.32 * catchlight);
-        let chrome = mix(lip, metal * light, pool);
+        var chrome = mix(lip, metal * light, pool);
+        if (u.mercury.w == 0.0 || light_shell()) {
+            let arc_turn = perimeter(p, vec2<f32>(half_size.x - half_size.y, 0.0), half_size.y);
+            let film = pill_foil(arc_turn - 0.04 * pointer, depth, u.anim.x + gather, hover);
+            let tint = select(PEARL, film, u.anim.z > 0.0);
+            chrome = mix(tint, PEARL, 0.28 + 0.36 * glint) * (0.9 + 0.1 * flare);
+            if (light_shell()) {
+                chrome *= 0.71 + 0.26 * softbox;
+            }
+        }
         let highlight = 0.38 * (1.0 - smoothstep(0.0, 0.34, depth));
         body = mix(body, mix(chrome, PEARL, highlight), mercury_edge(d, width, aa));
     }
@@ -165,11 +200,44 @@ fn chevron(p: vec2<f32>, hover: f32, aa: f32) -> f32 {
     return hover * (1.0 - smoothstep(0.73 - aa, 0.73 + aa, length(edge)));
 }
 
+// One uniform scale and optical offset per clip. Fit before blending so
+// the atlas proportions and the full leap survive. Match Mercury.metal.
+fn hare_fit(index: f32) -> vec3<f32> {
+    if (index < 24.0) { return vec3<f32>(1.04, 0.030, 0.010); }
+    if (index < 48.0) { return vec3<f32>(1.05, 0.048, 0.014); }
+    if (index < 72.0) { return vec3<f32>(1.07, 0.022, 0.0); }
+    // The trailing foot needs more room at the round end of the matrix.
+    if (index < 96.0) { return vec3<f32>(1.06, 0.055, 0.0); }
+    if (index < 120.0) { return vec3<f32>(1.04, 0.020, 0.010); }
+    return vec3<f32>(1.11, 0.0, 0.010);
+}
+
+fn tile(index: f32, point: vec2<f32>) -> vec4<f32> {
+    let fit = hare_fit(index);
+    let uv = (point - fit.yz) / fit.x + 0.5;
+    if (any(abs(uv - 0.5) > vec2<f32>(0.5))) { return vec4<f32>(0.0); }
+    let row = floor(index / 12.0);
+    let origin = vec2<f32>(index - row * 12.0, row);
+    let inset = vec2<f32>(0.5 / 128.0);
+    return textureSampleLevel(hare_art, hare_sampler, (origin + clamp(uv, inset, 1.0 - inset)) / 12.0, 0.0);
+}
+
+fn mascot(local: vec2<f32>, size: f32, base: vec3<f32>) -> vec3<f32> {
+    if (size <= 0.0 || any(abs(local) > vec2<f32>(0.63 * size))) { return base; }
+    let point = local / size;
+    var art = tile(u.hare.x, point);
+    if (u.hare.z > 0.0) {
+        art = mix(art, tile(u.hare.y, point), u.hare.z);
+    }
+    return art.rgb + base * (1.0 - art.a);
+}
+
 fn face(p: vec2<f32>, base: vec3<f32>, aa: f32) -> vec3<f32> {
     let matrix = u.anim.z >= 2.0;
     if (u.mercury.x < 0.0) {
-        if (matrix) { return dots(p, base, aa); }
-        return base;
+        var body = base;
+        if (matrix) { body = dots(p, base, aa); }
+        return mascot(p - u.slot.xy, u.slot.z * 1.25, body);
     }
 
     let t = 1.0 - u.mercury.x;
@@ -177,9 +245,10 @@ fn face(p: vec2<f32>, base: vec3<f32>, aa: f32) -> vec3<f32> {
     let hover = u.mercury.y * (1.0 - smoothstep(0.0, 0.21, t)) * (1.0 - smoothstep(0.0, 0.25, u.join.x));
     let radius = 0.5 * u.size.w;
     let x = -(0.5 * u.size.z - radius) * glide;
-    let local = p - vec2<f32>(x, -1.6 * hover * u.mercury.w);
+    let local = p - vec2<f32>(x, -1.1 * hover * u.mercury.w);
     let gather = smoothstep(0.0, 0.21, t) * (1.0 - smoothstep(0.21, 0.53, t));
-    let size = radius * (1.94 - 0.08 * gather - 0.66 * glide);
+    // Leave clearance opposite the chevron even at the peak of a twitch.
+    let size = radius * (1.88 - 0.08 * (gather + hover) - 0.28 * glide);
     var body = base;
 
     // A single filament unspools behind the hare and resolves into columns.
@@ -193,7 +262,7 @@ fn face(p: vec2<f32>, base: vec3<f32>, aa: f32) -> vec3<f32> {
         let power = 4.0 * flow * (1.0 - flow) * wake;
         if (power > 0.0 && abs(p.y) < 5.0) {
             let thread = 1.0 - smoothstep(0.58 - aa, 0.58 + aa, abs(p.y));
-            let pigment = foil(0.003 * p.x + 0.058, 0.5, u.anim.x, u.anim.y);
+            let pigment = pill_foil(0.003 * p.x + 0.058, 0.5, u.anim.x, u.anim.y);
             body = mix(body, pigment, power * (0.72 * thread + 0.23 * exp2(-abs(p.y))));
         }
     }
@@ -202,24 +271,14 @@ fn face(p: vec2<f32>, base: vec3<f32>, aa: f32) -> vec3<f32> {
     } else if (matrix && u.matrix.w > 0.0 && local.x > 8.0) {
         let along = (p.x - u.matrix.x) / (27.0 * u.matrix.z) + 0.5;
         let reveal = smoothstep(0.0, 0.42, u.matrix.w - 0.58 * clamp(along, 0.0, 1.0));
-        body = mix(body, dots(p, body, aa), reveal * smoothstep(8.0, 16.0, local.x));
+        body = mix(body, dots(p, body, aa), reveal * smoothstep(0.86 * radius, radius, local.x));
     }
-    if (hover > 0.0) {
-        body = mix(body, PEARL, 0.88 * chevron(p, hover, aa));
+    if (hover > 0.0 && u.mercury.w != 0.0) {
+        let mark = select(PEARL, vec3<f32>(0.22, 0.16, 0.36), light_shell());
+        body = mix(body, mark, 0.88 * chevron(p, hover, aa));
     }
 
-    let uv = local / size + vec2<f32>(0.5);
-    if (any(abs(local) > vec2<f32>(0.5 * size))) { return body; }
-    let art = textureSampleLevel(hare_art, hare_sampler, uv, 0.0);
-    let pearl = mix(art.rgb, vec3<f32>(0.933, 0.949, 0.973), 0.5);
-    var hare = pearl;
-    if (u.anim.z > 0.0 && t < 1.0 && art.a > 0.0) {
-        let turn = 0.37 * (uv.x - 0.5) + 0.16 * (uv.y - 0.5);
-        let glint = 1.0 - smoothstep(0.0, 0.05, abs(turn - 0.23 * hover * u.mercury.z - 0.35 * glide));
-        let metal = mix(art.rgb, PEARL, 0.16 * glint * smoothstep(0.12, 0.65, art.b));
-        hare = mix(metal, pearl, smoothstep(0.64, 1.0, t));
-    }
-    return mix(body, hare, art.a);
+    return mascot(local, size, body);
 }
 
 fn rounded(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
@@ -245,12 +304,32 @@ fn liquid(p: vec2<f32>, capsule: f32) -> vec4<f32> {
     let bridge = rounded(point, vec2<f32>(throat, reach), min(7.0, reach));
     let body = rounded(p - u.panel.xy, half_body, min(u.join.z, min(half_body.x, half_body.y)));
     let tension = smoothstep(0.0, 0.22, t);
-    let neck = fuse(capsule, bridge, 0.1 + 17.0 * tension);
-    let d = fuse(neck, body, 0.1 + 19.0 * tension);
+    let home = u.mercury.w == 0.0 && u.mercury.x >= 0.0;
+    let neck = fuse(capsule, bridge, select(0.1 + 17.0 * tension, 6.0, home));
+    let d = fuse(neck, body, select(0.1 + 19.0 * tension, 8.0, home));
     if (d > 16.0) { return vec4<f32>(0.0); }
 
     let tone = clamp(0.5 - p.y / max(2.0 * u.panel.w, 1.0), 0.0, 1.0);
-    let ink = vec3<f32>(0.031, 0.033, 0.049) + tone * vec3<f32>(0.027, 0.027, 0.033);
+    let dark = vec3<f32>(0.031, 0.033, 0.049) + tone * vec3<f32>(0.027, 0.027, 0.033);
+    let ink = select(dark, mix(vec3<f32>(0.94, 0.94, 0.98), SILVER, tone), light_shell());
+    if (home) {
+        // A fine continuous edge around the joined Home card, in window points.
+        let aa = 0.6 / u.geom.w;
+        let alpha = smoothstep(-aa, aa, -d);
+        let shadow = select(0.27, 0.13, light_shell()) * (1.0 - smoothstep(0.0, 15.0, d));
+        if (d > aa) { return vec4<f32>(0.0, 0.0, 0.0, shadow); }
+        let pearl = mix(vec3<f32>(0.951, 0.951, 0.978), vec3<f32>(1.0, 1.0, 1.0), tone);
+        let glass = select(ink + vec3<f32>(0.016, 0.016, 0.03), pearl, light_shell());
+        if (d < -7.0) { return vec4<f32>(glass, 1.0); }
+        var rim = select(vec3<f32>(0.42, 0.42, 0.50), vec3<f32>(0.66, 0.65, 0.74), light_shell());
+        if (u.anim.z > 0.0) {
+            let film = pill_foil(0.004 * p.x + 0.002 * p.y, 0.5, 1.6, 0.0);
+            rim = mix(rim, film, 0.48);
+        }
+        let lip = smoothstep(-0.53 - aa, -0.53 + aa, d);
+        let color = mix(glass, rim, lip + 0.06 * (1.0 - lip) * smoothstep(-7.0, 0.0, d));
+        return mix(vec4<f32>(0.0, 0.0, 0.0, shadow), vec4<f32>(color, 1.0), alpha);
+    }
     let mercury = u.mercury.x > 0.0 && capsule < 8.0;
     if (d < -12.0 && !mercury) { return vec4<f32>(ink, 1.0); }
 
@@ -260,14 +339,14 @@ fn liquid(p: vec2<f32>, capsule: f32) -> vec4<f32> {
     let pulse = 4.0 * t * (1.0 - t);
     let travel = abs(p.x - (1.9 * t - 0.95) * u.panel.z);
     let sweep = pulse * (1.0 - smoothstep(0.0, 98.0, travel));
-    var rim = vec3<f32>(0.215, 0.22, 0.262) + tone * 0.084;
+    var rim = select(vec3<f32>(0.215, 0.22, 0.262), vec3<f32>(0.62, 0.61, 0.73), light_shell()) + tone * 0.084;
     var bevel = 1.0;
     var light = 0.0;
     if (u.anim.z > 0.0 && (lens + sweep > 0.0)) {
         light = min(1.0, (0.66 + 0.33 * pulse) * lens + 0.66 * sweep);
         bevel += light * (1.7 + 2.0 * pulse);
         let arc = 0.005 * p.x + 0.013 * p.y + 0.16 * t;
-        let metal = foil(arc, clamp(-d / bevel, 0.0, 1.0), 5.0 * t, pulse);
+        let metal = pill_foil(arc, clamp(-d / bevel, 0.0, 1.0), 5.0 * t, pulse);
         let chrome = mix(metal, PEARL, 0.23 + 0.27 * cos(0.28 * shoulder.y));
         rim = mix(rim, chrome, light);
     }
@@ -280,7 +359,7 @@ fn liquid(p: vec2<f32>, capsule: f32) -> vec4<f32> {
         let shell = mercury_shell(p, d, pigment, width, aa);
         pigment = mix(shell, pigment, smoothstep(0.0, 8.0, capsule));
     }
-    let shadow = 0.36 * (1.0 - smoothstep(0.0, 16.0, d));
+    let shadow = select(0.36, 0.16, light_shell()) * (1.0 - smoothstep(0.0, 16.0, d));
     return mix(vec4<f32>(0.0, 0.0, 0.0, shadow), vec4<f32>(pigment, 1.0), smoothstep(-aa, aa, -d));
 }
 
@@ -294,7 +373,7 @@ fn holo_fragment(in: VsOut) -> @location(0) vec4<f32> {
     let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
     if (u.join.x > 0.0 && u.anim.w > 0.0 && r > 0.0) {
         var surface = liquid(p, d);
-        if ((u.anim.z >= 2.0 || u.mercury.x >= 0.0) && d < 0.0) {
+        if (d < 0.0) {
             surface = vec4<f32>(face(p, surface.rgb, 0.60 / u.geom.w), surface.a);
         }
         return surface;
@@ -305,26 +384,46 @@ fn holo_fragment(in: VsOut) -> @location(0) vec4<f32> {
 
     if (u.anim.z >= 2.0 || u.mercury.x >= 0.0) {
         let aa = 0.60 / u.geom.w;
-        let shadow = 0.32 * max(u.mercury.x, 0.0) * (1.0 - smoothstep(0.0, 15.0, d));
+        var shadow = 0.32 * max(u.mercury.x, 0.0) * (1.0 - smoothstep(0.0, 15.0, d));
+        var air = vec3<f32>(0.0);
+        if ((u.mercury.w == 0.0 || light_shell()) && d > -aa) {
+            if (light_shell()) {
+                let lift = rounded(p - vec2<f32>(0.0, 4.0), half_size, r);
+                shadow = 0.14 * max(u.mercury.x, 0.0) * (1.0 - smoothstep(-3.0, 12.0, lift));
+                air = vec3<f32>(0.20, 0.17, 0.31) * shadow;
+            } else {
+                shadow *= 0.37;
+                air = VIOLET * shadow;
+            }
+        }
         if (d >= aa) {
-            return vec4<f32>(0.0, 0.0, 0.0, shadow);
+            return vec4<f32>(air, shadow);
         }
         let alpha = smoothstep(-aa, aa, -d);
         let graphite = vec3<f32>(0.18, 0.19, 0.225);
         let obsidian = vec3<f32>(0.035, 0.039, 0.055);
         let width = mercury_width(p.x, r, smoothstep(0.21, 0.57, 1.0 - u.mercury.x));
         var shell = mix(obsidian, graphite, mercury_edge(d, width, aa));
+        if (light_shell()) {
+            shell = mix(SILVER, vec3<f32>(0.61, 0.60, 0.73), mercury_edge(d, width, aa));
+        }
         if (u.mercury.x > 0.0) {
             shell = mercury_shell(p, d, shell, width, aa);
         }
-        return vec4<f32>(face(p, shell, aa) * alpha, alpha + shadow * (1.0 - alpha));
+        let color = mix(vec4<f32>(air, shadow), vec4<f32>(face(p, shell, aa), 1.0), alpha);
+        if (u.mercury.w == 0.0 && u.anim.w < 1.0) {
+            let gray = dot(color.rgb, vec3<f32>(0.213, 0.715, 0.072));
+            return vec4<f32>(vec3<f32>(gray), color.a) * u.anim.w;
+        }
+        return color;
     }
 
     let aa = 0.58 / u.geom.w;
     let y = clamp(0.5 - p.y / u.size.w, 0.0, 1.0);
-    let ink = vec3<f32>(0.035, 0.037, 0.056) + vec3<f32>(0.043, 0.040, 0.053) * y * y;
+    let dark = vec3<f32>(0.035, 0.037, 0.056) + vec3<f32>(0.043, 0.040, 0.053) * y * y;
+    let ink = select(dark, mix(vec3<f32>(0.94, 0.945, 0.985), vec3<f32>(1.0), y), light_shell());
     if (d < -16.0) {
-        return vec4<f32>(ink, 1.0);
+        return vec4<f32>(face(p, ink, aa), 1.0);
     }
 
     let work = u.weights.x;
@@ -366,7 +465,7 @@ fn holo_fragment(in: VsOut) -> @location(0) vec4<f32> {
         // comes from its crown, not from the darker reflection at the lip.
         let depth = clamp(-d / width, 0.0, 1.0);
         let reflected = mix(depth, 0.4, smoothstep(0.0, 1.5, max(d, -d - width)));
-        let film = foil(s + pull, reflected, phase, min(voice + wake, 1.0));
+        let film = pill_foil(s + pull, reflected, phase, min(voice + wake, 1.0));
         let shine = smoothstep(0.48, 0.98, film.g);
         let flowing = mix(film * (1.0 - 0.16 * work), VIOLET, 0.38 * wake);
         let leading = mix(flowing, PEARL, min(0.39 * wake + 0.9 * head, 1.0));
@@ -385,11 +484,11 @@ fn holo_fragment(in: VsOut) -> @location(0) vec4<f32> {
     let coverage = 1.0 - smoothstep(-aa, aa, d);
     let edge = mix(smoothstep(-width - aa, -width + aa, d), mercury_edge(d, width, aa), iridescent);
     let outside = max(d, 0.0);
-    let shadow = 0.30 * (1.0 - smoothstep(1.0, 14.0, outside));
+    let shadow = select(0.30, 0.15, light_shell()) * (1.0 - smoothstep(1.0, 14.0, outside));
     let halo = bloom * exp(-outside * 0.285) * (1.0 - smoothstep(10.0, 16.0, outside));
     let air = vec4<f32>(rim * halo, halo + shadow * (1.0 - halo));
     let inward = max(-d - width, 0.0);
     let sheen = (0.043 + 0.043 * y + 0.45 * bloom) * exp(-inward * 0.36);
     let body = ink + rim * sheen * smoothstep(-16.0, -10.0, d);
-    return mix(air, vec4<f32>(mix(body, rim, edge), 1.0), coverage);
+    return mix(air, vec4<f32>(face(p, mix(body, rim, edge), aa), 1.0), coverage);
 }

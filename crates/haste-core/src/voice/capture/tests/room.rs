@@ -6,19 +6,19 @@ use std::path::Path;
 
 fn read(dir: &Path, name: &str) -> Vec<f32> {
     let bytes = std::fs::read(dir.join(format!("{name}.f32"))).unwrap();
-    assert!(bytes.len().is_multiple_of(4));
-    bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        .collect()
+    let (samples, remainder) = bytes.as_chunks::<4>();
+    assert!(remainder.is_empty(), "incomplete f32le sample");
+    samples.iter().copied().map(f32::from_le_bytes).collect()
 }
 
 async fn transcribe(engine: &LocalVoiceEngine, pcm: Arc<[f32]>, isolate: bool) -> StopOutcome {
     let (updates, mut events) = mpsc::unbounded_channel();
     let start = Instant::now();
-    engine
-        .start_with(updates, move |mut recorder, samples, _| {
-            recorder.isolate = isolate;
+    // Set both the mic filter and the matching decoder gate for this pass.
+    let mut plan = crate::voice::compute::Plan::resolve(None).unwrap();
+    plan.isolate = isolate;
+    let capture = engine
+        .capture(plan, updates, move |recorder, samples, _| {
             recorder.record(
                 samples,
                 TARGET_SAMPLE_RATE,
@@ -34,6 +34,7 @@ async fn transcribe(engine: &LocalVoiceEngine, pcm: Arc<[f32]>, isolate: bool) -
         .await
         .unwrap();
     let ready = start.elapsed();
+    *engine.active.lock().await = Some(capture);
     let outcome = engine.stop().await.unwrap();
     let mut peak = 0.0_f32;
     while let Ok(event) = events.try_recv() {

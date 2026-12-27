@@ -130,14 +130,10 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
-    pub(super) fn feed(
+    pub(super) fn start(
         self,
         source: impl FnOnce(Self, &Samples) -> Result<()> + Send + 'static,
-        mut feed: impl FnMut(&[f32]) -> Result<()>,
-    ) -> Result<()> {
-        if self.cancel.is_cancelled() {
-            return Ok(());
-        }
+    ) -> Result<Recording> {
         // Bound decoder lag without ever blocking the mic behind inference.
         let (tx, rx) = std_mpsc::sync_channel(256);
         let cancel = self.cancel.clone();
@@ -145,6 +141,9 @@ impl Recorder {
         let mic = thread::Builder::new()
             .name("haste-mic".into())
             .spawn(move || {
+                if mic_cancel.is_cancelled() {
+                    return Ok(());
+                }
                 let result = source(self, &tx);
                 if result.is_err() {
                     mic_cancel.cancel();
@@ -153,25 +152,11 @@ impl Recorder {
             })
             .map_err(|e| Error::new(format!("could not spawn mic thread: {e}")))?;
 
-        let mut result = Ok(());
-        for chunk in &rx {
-            if cancel.is_cancelled() {
-                break;
-            }
-            if let Err(e) = feed(&chunk) {
-                // Native cancellation can interrupt a feed already in progress.
-                if !cancel.is_cancelled() {
-                    result = Err(e);
-                    cancel.cancel();
-                }
-                break;
-            }
-        }
-        // EOF follows stream shutdown and the last partial chunk. Never finalize
-        // a truncated command when the mic failed or its thread panicked.
-        mic.join()
-            .map_err(|_| Error::new("microphone thread exited unexpectedly"))??;
-        result
+        Ok(Recording {
+            mic: Some(mic),
+            cancel,
+            rx,
+        })
     }
 
     pub(super) fn microphone(
@@ -219,7 +204,7 @@ impl Recorder {
             thread::sleep(Duration::from_millis(2));
         }
         audio.check_errors()?;
-        if self.ready.send(()).is_err() {
+        if self.cancel.is_cancelled() || self.ready.send(()).is_err() {
             return Ok(0);
         }
         if self.isolate {
@@ -230,11 +215,13 @@ impl Recorder {
             }));
         }
         while !self.cancel.is_cancelled() {
-            match self.stop.recv_timeout(POLL) {
-                Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                    audio.drain(Some(&mut resampler), level)?;
-                }
-                _ => break,
+            // The first packet is already queued; don't defer it a poll period.
+            audio.drain(Some(&mut resampler), level)?;
+            if !matches!(
+                self.stop.recv_timeout(POLL),
+                Err(std_mpsc::RecvTimeoutError::Timeout)
+            ) {
+                break;
             }
         }
         // Drop joins the WASAPI callback. Only then is the packet queue closed.
@@ -252,6 +239,53 @@ impl Recorder {
             );
         }
         Ok(audio.queue.xruns.load(Ordering::Relaxed))
+    }
+}
+
+pub(super) struct Recording {
+    mic: Option<thread::JoinHandle<Result<()>>>,
+    cancel: CancelToken,
+    rx: std_mpsc::Receiver<Vec<f32>>,
+}
+
+impl Recording {
+    pub(super) fn feed(self, mut feed: impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
+        let mut result = Ok(());
+        for chunk in &self.rx {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            if let Err(e) = feed(&chunk) {
+                // Native cancellation can interrupt a feed already in progress.
+                if !self.cancel.is_cancelled() {
+                    result = Err(e);
+                    self.cancel.cancel();
+                }
+                break;
+            }
+        }
+        // EOF follows stream shutdown and the last partial chunk. Never finalize
+        // a truncated command when the mic failed or its thread panicked.
+        self.join()?;
+        result
+    }
+
+    pub(super) fn join(mut self) -> Result<()> {
+        self.mic
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| Error::new("microphone thread exited unexpectedly"))?
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        // Decoder initialization may fail while the microphone is starting.
+        if let Some(mic) = self.mic.take() {
+            self.cancel.cancel();
+            let _ = mic.join();
+        }
     }
 }
 

@@ -52,6 +52,10 @@ struct Args {
     /// Show manual UI demos without accounts, shortcuts, recording or tools
     #[arg(long, conflicts_with = "extra")]
     preview: bool,
+    /// The signed launcher is already running after macOS Quit & Reopen.
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true, conflicts_with_all = ["preview", "stop", "build_only", "extra"])]
+    reopen: bool,
     /// Stop any running Haste dev instance for this checkout and exit
     #[arg(long)]
     stop: bool,
@@ -131,7 +135,7 @@ impl Layout {
 
     // Never kill a PID from disk: after a crash the OS may have reassigned it.
     // The lock's owner can stop exactly its own child, including during a rebuild.
-    fn claim(&self, stop: bool) -> io::Result<(fs::File, bool)> {
+    fn claim(&self, stop: bool, reopening: bool) -> io::Result<(fs::File, bool)> {
         let owner = fs::File::options()
             .create(true)
             .truncate(false)
@@ -144,6 +148,11 @@ impl Layout {
             match owner.try_lock() {
                 Ok(()) => break,
                 Err(fs::TryLockError::Error(e)) => return Err(e),
+                // LaunchServices can start the new launcher before the old
+                // watcher has reaped its child. Never evict a live instance.
+                Err(fs::TryLockError::WouldBlock) if reopening && Instant::now() < deadline => {
+                    std::thread::sleep(POLL);
+                }
                 Err(fs::TryLockError::WouldBlock) if !stop => {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
@@ -275,9 +284,23 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> io::Result<ExitCode> {
+    #[cfg(target_os = "macos")]
+    let reopening = args.reopen;
+    #[cfg(target_os = "macos")]
+    if reopening {
+        // The launcher starts us in <target>/haste-dev. Restore the build
+        // environment before any threads start, including for custom targets.
+        use std::os::unix::ffi::OsStringExt;
+        let target = fs::canonicalize("..")?;
+        let path = fs::read("bin/dev-path")?;
+        std::env::set_var("CARGO_TARGET_DIR", target);
+        std::env::set_var("PATH", OsString::from_vec(path));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let reopening = false;
     let layout = Layout::discover(&args)?;
     layout.ensure_dirs()?;
-    let (_owner, stopped) = layout.claim(args.stop)?;
+    let (_owner, stopped) = layout.claim(args.stop, reopening)?;
     if args.stop {
         let message = if stopped { "stopped" } else { "not running" };
         eprintln!("haste-dev [{}]: {message}", layout.instance);
@@ -302,14 +325,20 @@ fn run(args: Args) -> io::Result<ExitCode> {
     // Snapshot before spawning Cargo, so edits made during *any* build count.
     let mut snapshot = interactive.then(|| scan_tree(&layout.workspace));
     let mut dirty_since = None;
-    let mut staged = false;
+    let mut staged = reopening;
     let mut replacing = false;
     let mut runner = Runner {
         layout: &layout,
         args: &args,
-        build: Some(build_preview(&layout)?),
+        build: None,
         app: None,
     };
+    if reopening {
+        // Use the last successful build even if a source edit no longer builds.
+        runner.launch()?;
+    } else {
+        runner.build = Some(build_preview(&layout)?);
+    }
 
     loop {
         if layout.stop_file.try_exists()? {
@@ -396,6 +425,10 @@ fn run(args: Args) -> io::Result<ExitCode> {
                     Ok(()) => {
                         runner.stop_app();
                         runner.install()?;
+                        #[cfg(target_os = "macos")]
+                        if args.extra.is_empty() && !staged {
+                            macos_dev_app::prepare_reopen(&layout, args.preview)?;
+                        }
                         if args.build_only {
                             #[cfg(target_os = "macos")]
                             macos_dev_app::ensure_bundle(&layout)?;
@@ -466,6 +499,9 @@ fn build_preview(layout: &Layout) -> io::Result<Child> {
         .arg("--target-dir")
         .arg(&layout.target)
         .stdin(Stdio::null());
+    // Explorer uses the executable's embedded icon, not the running window's.
+    #[cfg(windows)]
+    cmd.env("HASTE_DEV_RUNNER", "1");
     prepend_vs_tools(&mut cmd);
     cmd.spawn()
 }
@@ -589,7 +625,7 @@ impl Runner<'_> {
 
     fn launch_with(&mut self, background: bool) -> io::Result<()> {
         #[cfg(target_os = "macos")]
-        if self.args.extra.is_empty() {
+        if self.args.extra.is_empty() && !self.args.reopen {
             let app = macos_dev_app::launch(self.layout, self.args, background)?;
             let pid = app.pid();
             self.app = Some(AppProcess::Bundle(app));
@@ -602,6 +638,15 @@ impl Runner<'_> {
             return Ok(());
         }
         let mut cmd = Command::new(self.layout.staged_exe());
+        #[cfg(target_os = "macos")]
+        if self.args.reopen {
+            // Already inside the responsible app. Use the watcher's direct
+            // stdin pipe instead of opening a second copy of Haste Dev.app.
+            let run = self.layout.root.join("run");
+            fs::create_dir_all(&run)?;
+            cmd.stdout(fs::File::create(run.join("stdout.log"))?)
+                .stderr(fs::File::create(run.join("stderr.log"))?);
+        }
         cmd.current_dir(&self.layout.workspace)
             .env("HASTE_DATA_DIR", &self.layout.data_dir)
             .env("HASTE_INSTANCE", &self.layout.instance)

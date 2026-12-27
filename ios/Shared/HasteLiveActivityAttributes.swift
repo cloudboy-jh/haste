@@ -8,9 +8,14 @@ struct HasteActivityAttributes: ActivityAttributes {
             case listening, finishing, running, approval, done, error
         }
 
+        enum Recording: String, Codable, Hashable {
+            case pearl, command
+        }
+
         let phase: Phase
         var bands: [Double] = []
         var runningStep: Int?
+        var recording: Recording?
 
         // Only status and visual state cross into WidgetKit, never user or Mac text.
         var label: String {

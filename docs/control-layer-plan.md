@@ -48,7 +48,7 @@ Keep phrasing in the shared parser, not in the OS implementations. Add a transcr
 
 ## Routing and verification
 
-- Speech types in the focused editor and requests commands or answers elsewhere. **Haste, open Spotify** requests a command anywhere. **Dictate** forces insertion, including **Dictate Haste, open Spotify**. Explicit steering and approval replies take priority over automatic dictation. Pointer position chooses the pill’s monitor, not the speech target.
+- Talk types in the focused editor and requests commands or answers elsewhere. Command works anywhere. On Mac, add Command to a held Option without restarting the recording. The desktop “Haste” wake word is opt-in. **Dictate** forces insertion, including **Dictate Haste, open Spotify**. Explicit steering and approval replies take priority over automatic dictation. Pointer position chooses the pill’s monitor, not the speech target.
 - **Dictation** captures the focused control at press. Recheck identity before insertion; on mismatch retain the transcript for explicit recovery. Never reinterpret dictation as instructions or approval. See [Freefall's identity check](https://github.com/walidboulanouar/freefall/blob/9f629e4941/clients/core/src/session.rs#L575-L607) and [OpenSkydive's focus checks](https://github.com/nafisfaysal/OpenSkydive/blob/3fdacc372d/Sources/OpenSkydive/MacDesktop.swift).
 - **Conversation** handles greetings, microphone checks, capabilities and status locally. General questions use recent conversation only, without desktop context or tools. A reply or menu click never authorizes a task. Use Steer to address a specific task.
 - Parse the whole request before doing anything. Reject invalid counts, unsafe combinations and ambiguous targets. A supported compound observation such as “Open GitHub in Chrome and check the console for errors” goes to the planner as one request, not after running the first command. Saved workflows and planner calls still pass through dispatch and permission checks.
@@ -57,13 +57,14 @@ Keep phrasing in the shared parser, not in the OS implementations. Add a transcr
 
 ## Local commands
 
-Say these outside a text field, or start with “Haste” while editing.
+Say these outside a text field or use the Command shortcut while editing.
 
 | Say | Expected behavior |
 | --- | --- |
 | “Move compy split left” or “Move copy split left” | Resolve the app in the window command and place one matching Compi window on the left half. “Copy” is not a general alias for launching Compi. |
 | “Move Compi to the left monitor” | Move between displays rather than split the current one. |
 | “Put this window in the top right corner on display two” | Use the captured window and the second display's usable area. Halves, quarters, maximize and center also use the work area. |
+| “Move Compi full screen” or “Maximize Compi” | Fill the usable desktop. On Mac this keeps the same Space rather than entering native full screen. |
 | “Restore Compi” | Return to the frame saved before the first consecutive layout. A manual move or resize invalidates it. Windows can also restore a native minimized or maximized window. |
 | “Open Haste Settings”, “Open Haste's history”, “Show Haste microphone settings” | Ask the running desktop UI to show General, History or the microphone controls in Voice. Do not search for another application. |
 | “Pause Spotify”, “Resume Apple Music”, “Skip track on Spotify” | Address an existing player. An unnamed request needs exactly one eligible playing session. |

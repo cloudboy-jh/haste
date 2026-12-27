@@ -1,156 +1,33 @@
 import SwiftUI
 
 enum RemoteSection: String, CaseIterable, Identifiable {
-    case remote, apps, displays, tasks
+    case apps, displays, tasks
 
     var id: Self { self }
     var title: String { rawValue.capitalized }
 
     var symbol: String {
         switch self {
-        case .remote: "waveform"
         case .apps: "square.grid.2x2"
         case .displays: "display"
         case .tasks: "checklist"
         }
     }
-
-    fileprivate func count(in snapshot: MacSnapshot) -> Int? {
-        switch self {
-        case .remote: nil
-        case .apps: snapshot.appCount
-        case .displays: snapshot.displays.count
-        case .tasks: snapshot.tasks.count
-        }
-    }
 }
 
-struct ComputerSidebar: View {
-    @EnvironmentObject var remote: Remote
-    @Environment(\.dynamicTypeSize) private var typeSize
-    @Binding var section: RemoteSection
-    let openProfile: () -> Void
+enum Destination: String, CaseIterable, Identifiable {
+    case home, activity, machines, history, discover
 
-    private var snapshot: MacSnapshot? {
-        guard remote.connected, remote.expanded, remote.snapshotError == nil else { return nil }
-        return remote.snapshot
-    }
-
-    var body: some View {
-        GeometryReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 7) {
-                        Image("Hare").resizable().scaledToFit().frame(width: 50, height: 50)
-                            .accessibilityHidden(true)
-                        Wordmark(connected: remote.connected).frame(maxWidth: 116)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    ForEach(RemoteSection.allCases) { item in
-                        let selected = item == section
-                        Button {
-                            section = item
-                        } label: {
-                            HStack(spacing: 12) {
-                                if !typeSize.isAccessibilitySize {
-                                    Image(systemName: item.symbol)
-                                        .frame(width: 22).foregroundStyle(selected ? Color.mercury : .secondary)
-                                        .accessibilityHidden(true)
-                                }
-                                Text(item.title)
-                                Spacer(minLength: 0)
-                                if !typeSize.isAccessibilitySize, let snapshot, !snapshot.truncated,
-                                   let count = item.count(in: snapshot) {
-                                    Text(count, format: .number)
-                                        .font(.footnote.monospacedDigit().weight(.medium))
-                                        .foregroundStyle(selected ? Color.porcelain : .secondary)
-                                        .frame(minWidth: 24, minHeight: 24)
-                                        .background(.white.opacity(0.065), in: .capsule)
-                                }
-                            }
-                            .font(.body.weight(selected ? .semibold : .regular))
-                            .padding(.horizontal, 14).padding(.vertical, 12)
-                            .frame(minHeight: 48)
-                            .background {
-                                if selected {
-                                    RoundedRectangle(cornerRadius: 17)
-                                        .fill(.linearGradient(colors: [.mercury.opacity(0.29), .indigo.opacity(0.12)],
-                                                              startPoint: .topLeading, endPoint: .bottomTrailing))
-                                        .overlay(RoundedRectangle(cornerRadius: 17).strokeBorder(.white.opacity(0.09)))
-                                }
-                            }
-                            .contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                        .accessibilityIdentifier("section-\(item.rawValue)")
-                    }
-                    if let snapshot {
-                        Divider().padding(.horizontal, 12).padding(.vertical, 6)
-                        if snapshot.tasks.contains(where: { $0.state == "approval" }) {
-                            Button { section = .tasks } label: {
-                                Label("Needs approval on Mac", systemImage: "hand.raised.fill")
-                                    .font(.subheadline.weight(.medium)).foregroundStyle(.orange)
-                                    .multilineTextAlignment(.leading)
-                                    .padding(.horizontal, 12).frame(minHeight: 44).contentShape(.rect)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityHint("Show task status")
-                            .accessibilityIdentifier("approvalOnMac")
-                        }
-                        if let front = snapshot.apps.first(where: \.frontmost) {
-                            Button { section = .apps } label: {
-                                HStack(spacing: 9) {
-                                    AppIcon(app: front, size: 35)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text("In front").font(.caption).foregroundStyle(.secondary)
-                                        Text(front.name).font(.subheadline.weight(.medium)).lineLimit(2)
-                                    }
-                                }
-                                .multilineTextAlignment(.leading)
-                                .padding(.horizontal, 12).frame(minHeight: 52).contentShape(.rect)
-                            }
-                            .buttonStyle(.plain)
-                            .privacySensitive()
-                        }
-                    }
-                    if let snapshot, let display = snapshot.displays.first(where: { $0.active == true })
-                        ?? snapshot.displays.first(where: \.primary) {
-                        Button { section = .displays } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Label(display.active == true ? "Active display" : "Main display", systemImage: "display")
-                                    .font(.footnote).foregroundStyle(.secondary)
-                                Text("\(String(display.width)) × \(String(display.height))")
-                                    .font(.subheadline.monospacedDigit().weight(.medium))
-                            }
-                            .padding(.horizontal, 12).frame(minHeight: 52).contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                        .privacySensitive()
-                    }
-                    Spacer(minLength: 12)
-                    Button(action: openProfile) {
-                        HStack(spacing: 10) {
-                            Image(systemName: "person.crop.circle.fill")
-                                .font(.title2).foregroundStyle(Color.mercury)
-                            Text("Profile").font(.body.weight(.medium))
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 14).frame(minHeight: 50)
-                        .background(.white.opacity(0.065), in: .rect(cornerRadius: 17))
-                        .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("sidebarProfile")
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .topLeading)
-            }
-            .scrollBounceBehavior(.basedOnSize)
+    var id: Self { self }
+    var title: String { rawValue.capitalized }
+    var symbol: String {
+        switch self {
+        case .home: "house"
+        case .activity: "waveform.path.ecg"
+        case .machines: "laptopcomputer"
+        case .history: "clock.arrow.circlepath"
+        case .discover: "sparkles"
         }
-        .glassEffect(.regular, in: .rect(cornerRadius: 30))
     }
 }
 
@@ -244,7 +121,7 @@ private struct NamedAppControls: View {
                             dismiss()
                             runCommand("\(action) \(name)")
                         }
-                        .disabled(name.isEmpty || !remote.apps || remote.busy)
+                        .disabled(name.isEmpty || !remote.connected || !remote.apps || remote.busy)
                     }
                 } footer: {
                     Text("Open and Show bring the app to the front on your Mac.")
@@ -275,6 +152,7 @@ struct InventoryCard: View {
     @State private var columns = 1
     @State private var expandedApp: String?
     @State private var topApp: String?
+    @State private var search = ""
     @State private var displayPosition: String?
     @State private var taskPosition: UInt64?
 
@@ -307,8 +185,6 @@ struct InventoryCard: View {
                         .scrollTargetLayout()
                     }
                 }
-            case .remote:
-                EmptyView()
             }
         }
         .foregroundStyle(Color.porcelain)
@@ -340,7 +216,8 @@ struct InventoryCard: View {
     }
 
     private var apps: some View {
-        let groups = snapshot.appGroups
+        let all = snapshot.appGroups
+        let groups = search.isEmpty ? all : all.filter { $0.app.name.localizedCaseInsensitiveContains(search) }
         let rowWidth = columns
         let minimum = tileWidth * (inline ? 1 : 1.55)
         let maximum = typeSize.isAccessibilitySize ? 1 : (wide ? 4 : 3)
@@ -351,6 +228,10 @@ struct InventoryCard: View {
             return groups[index - index % rowWidth].id
         } set: { topApp = $0 }
         return page(position: position) {
+            if !inline {
+                TextField("Search running apps", text: $search)
+                    .textFieldStyle(.roundedBorder).autocorrectionDisabled().submitLabel(.search)
+            }
             if !inline && !remote.apps {
                 Label("Turn on App control in Mac Settings → iPhone.",
                       systemImage: "lock")
@@ -358,7 +239,7 @@ struct InventoryCard: View {
                     .accessibilityIdentifier("appControlHint")
             }
             if groups.isEmpty {
-                InventoryEmpty(title: "No apps shared", section: section)
+                InventoryEmpty(title: search.isEmpty ? "No apps shared" : "No matching apps", section: section)
             } else {
                 let rows = stride(from: 0, to: groups.count, by: rowWidth).map { start in
                     (id: groups[start].id, apps: groups[start..<min(start + rowWidth, groups.count)])

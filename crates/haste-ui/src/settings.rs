@@ -1,14 +1,14 @@
 //! Haste desktop, settings and first-run setup.
 mod connections;
 pub(crate) mod controls;
-mod data;
+pub(crate) mod data;
 #[cfg(target_os = "macos")]
-mod devices;
-mod home;
+pub(crate) mod devices;
+pub(crate) mod home;
 pub(crate) mod microphone;
-mod pages;
+pub(crate) mod pages;
 mod projects;
-mod skills;
+pub(crate) mod skills;
 mod updates;
 
 use crate::icons::hare_active_pixels;
@@ -33,13 +33,18 @@ pub(crate) use projects::add_project_root;
 pub(crate) use updates::wait_for_previous_app;
 pub use updates::UpdateAction;
 
-pub const WINDOW_SIZE: (f32, f32) = (980.0, 760.0);
-pub const WINDOW_MIN_SIZE: (f32, f32) = (860.0, 560.0);
+pub const WINDOW_SIZE: (f32, f32) = (1280.0, 820.0);
+pub const WINDOW_MIN_SIZE: (f32, f32) = (920.0, 560.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Home,
+    #[cfg(target_os = "macos")]
+    Activity,
+    #[cfg(target_os = "macos")]
+    Machines,
     History,
+    Discover,
     General,
     Voice,
     Sound,
@@ -62,7 +67,16 @@ pub enum Tab {
 impl Tab {
     const SIDEBAR: &'static [Tab] = &[
         Self::Home,
+        #[cfg(target_os = "macos")]
+        Self::Activity,
+        #[cfg(target_os = "macos")]
+        Self::Machines,
         Self::History,
+        Self::Discover,
+        Self::Profile,
+    ];
+
+    const SETTINGS: &'static [Tab] = &[
         Self::General,
         Self::Voice,
         Self::Intelligence,
@@ -76,7 +90,6 @@ impl Tab {
         Self::Media,
         Self::Appearance,
         Self::Privacy,
-        Self::Profile,
     ];
 
     fn parent(self) -> Option<Self> {
@@ -93,6 +106,11 @@ impl Tab {
     fn presentation(self) -> (&'static str, &'static Icon) {
         match self {
             Self::Home => ("Home", &HOME),
+            #[cfg(target_os = "macos")]
+            Self::Activity => ("Activity", &ACTIVITY),
+            #[cfg(target_os = "macos")]
+            Self::Machines => ("Machines", &MONITOR),
+            Self::Discover => ("Discover", &SPARKLES),
             Self::General => ("General", &SLIDERS),
             Self::Appearance => ("Appearance", &APPEARANCE),
             Self::Voice => ("Voice", &MIC),
@@ -109,7 +127,7 @@ impl Tab {
             Self::Projects => ("Projects", &ROUTE),
             Self::Skills => ("Skills", &BOOK),
             Self::Privacy => ("Privacy", &icons::SHIELD),
-            Self::Profile => ("Profile", &CHART),
+            Self::Profile => ("Profile", &PROFILE),
             Self::History => ("History", &HISTORY),
         }
     }
@@ -130,7 +148,7 @@ pub enum BrowserAction {
 }
 
 pub enum UiAction {
-    SaveSettings(Settings),
+    SaveSettings(Box<Settings>),
     PauseVoice(bool),
     TogglePin(bool),
     Position(f32, f32, Option<(i32, i32)>),
@@ -140,13 +158,35 @@ pub enum UiAction {
     RefreshMicrophones,
     Browser(String, BrowserAction),
     #[cfg(target_os = "macos")]
-    BrowserAutomation { browser: String, prompt: bool },
+    BrowserAutomation {
+        browser: String,
+        prompt: bool,
+    },
     #[cfg(target_os = "macos")]
-    PasteboardAccess { prompt: bool },
+    PasteboardAccess {
+        prompt: bool,
+    },
     #[cfg(target_os = "macos")]
     Remote(haste_core::remote::Control),
     #[cfg(target_os = "macos")]
-    MediaAccess { player: Player, prompt: bool },
+    Machine(crate::activity::MachineRequest),
+    #[cfg(target_os = "macos")]
+    WatchActivity {
+        epoch: u64,
+        closed: tokio::sync::oneshot::Receiver<()>,
+    },
+    #[cfg(target_os = "macos")]
+    Respond {
+        id: String,
+        revision: String,
+        action: String,
+        text: String,
+    },
+    #[cfg(target_os = "macos")]
+    MediaAccess {
+        player: Player,
+        prompt: bool,
+    },
     SignInChatGpt,
     SignOutChatGpt,
     SignInOpenRouterPkce,
@@ -154,6 +194,11 @@ pub enum UiAction {
     ClearOpenRouterKey,
     SendArtifactToCompi(String),
     RefreshHistory,
+    #[cfg(target_os = "macos")]
+    ResumePlayback {
+        id: String,
+        player: &'static str,
+    },
     RefreshSystem(u64),
     Update(UpdateAction),
     AddProjectRoot(String),
@@ -188,15 +233,18 @@ pub struct SettingsState {
     pub chatgpt_models: Vec<(String, String)>,
     pub openrouter_configured: bool,
     pub history: Vec<HistoryEntry>,
-    /// Newest first, like history. Statistics contain only time and word count.
-    pub(crate) dictations: Vec<(u64, u64)>,
+    pub(crate) mercury: home::Mercury,
     pub(crate) dictated: Vec<DictationEntry>,
-    /// History shows dictated text instead of tasks.
+    #[cfg(not(target_os = "macos"))]
     pub(crate) show_dictated: bool,
+    #[cfg(not(target_os = "macos"))]
     selected_dictation: Option<String>,
+    pub(crate) collapsed: bool,
     pub(crate) tasks: Vec<haste_core::overlay::TaskView>,
     pub(crate) paused: bool,
     pub(crate) activity: &'static str,
+    #[cfg(target_os = "macos")]
+    pub(crate) workspace: crate::activity::Workspace,
     pub(crate) desktop: Option<crate::tray::DesktopLink>,
     pub selected_history_id: Option<String>,
     pub microphones: Vec<String>,
@@ -205,7 +253,8 @@ pub struct SettingsState {
     pub speech_error: Option<String>,
     pub locating: bool,
     pub(crate) mic: microphone::Preview,
-    pub(crate) browser_status: Option<haste_core::error::Result<haste_core::integrations::browser::Status>>,
+    pub(crate) browser_status:
+        Option<haste_core::error::Result<haste_core::integrations::browser::Status>>,
     pub(crate) browser_busy: bool,
     browser_setup: connections::Setup,
     #[cfg(target_os = "macos")]
@@ -217,7 +266,7 @@ pub struct SettingsState {
     #[cfg(target_os = "macos")]
     media: [connections::Access; 2],
     #[cfg(target_os = "macos")]
-    remote: haste_core::remote::Status,
+    pub(crate) remote: haste_core::remote::Status,
     #[cfg(target_os = "macos")]
     code_confirmed: bool,
     speech_path: TextEdit,
@@ -232,7 +281,7 @@ pub struct SettingsState {
     wordmark_hovered: bool,
     actions: UiActions,
     shortcuts: [ShortcutRecorderState; Binding::ALL.len()],
-    solo_pending: Option<&'static str>,
+    pending_modifier: Option<&'static str>,
     menu: Option<&'static str>,
     key: TextEdit,
     model: TextEdit,
@@ -248,7 +297,9 @@ pub struct SettingsState {
     confirm: Option<data::Erase>,
     allow: TextEdit,
     exclude: TextEdit,
+    #[cfg(not(target_os = "macos"))]
     search: TextEdit,
+    #[cfg(not(target_os = "macos"))]
     clear_pending: bool,
 }
 
@@ -257,20 +308,25 @@ impl SettingsState {
         let preview = std::env::var_os("HASTE_PREVIEW").is_some();
         Self {
             tab: Tab::Home,
-            dictations: Vec::new(),
+            collapsed: false,
+            mercury: Default::default(),
             dictated: Vec::new(),
+            #[cfg(not(target_os = "macos"))]
             show_dictated: false,
+            #[cfg(not(target_os = "macos"))]
             selected_dictation: None,
             tasks: Vec::new(),
             paused: false,
             activity: "",
+            #[cfg(target_os = "macos")]
+            workspace: Default::default(),
             desktop: None,
             shortcuts: Binding::recorders(&settings),
-            solo_pending: None,
+            pending_modifier: None,
             local_model: TextEdit::new(&settings.local_model),
-            input_price: TextEdit::new(&settings.input_price.to_string()),
-            output_price: TextEdit::new(&settings.output_price.to_string()),
-            retention: TextEdit::new(&settings.retention_days.to_string()),
+            input_price: TextEdit::new(settings.input_price.to_string()),
+            output_price: TextEdit::new(settings.output_price.to_string()),
+            retention: TextEdit::new(settings.retention_days.to_string()),
             vocabulary: TextEdit::new(""),
             library: skills::Library::new(),
             system: data::System::default(),
@@ -288,6 +344,7 @@ impl SettingsState {
             key: TextEdit::new("").secure(),
             allow: TextEdit::new(""),
             exclude: TextEdit::new(""),
+            #[cfg(not(target_os = "macos"))]
             search: TextEdit::new(""),
             microphones: Vec::new(),
             speech_model: ModelStatus::default(),
@@ -320,6 +377,7 @@ impl SettingsState {
             permissions: Default::default(),
             notice: None,
             menu: None,
+            #[cfg(not(target_os = "macos"))]
             clear_pending: false,
             wordmark_hovered: false,
         }
@@ -352,12 +410,21 @@ impl SettingsState {
         if self.tab != tab {
             self.stop_preview();
         }
+        #[cfg(target_os = "macos")]
+        if self.tab == Tab::History && tab != Tab::History {
+            self.close_history();
+        }
         if self.tab == Tab::Profile && tab != Tab::Profile {
             self.system.forget();
         }
         self.tab = tab;
+        #[cfg(target_os = "macos")]
+        self.observe(self.workspace.visible);
         self.menu = None;
-        self.clear_pending = false;
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.clear_pending = false;
+        }
         self.confirm = None;
         match tab {
             Tab::Voice if !self.preview => {
@@ -374,7 +441,7 @@ impl SettingsState {
             Tab::Connections => self.check_extension(),
             #[cfg(not(target_os = "macos"))]
             Tab::Browser if self.browser_status.is_none() => self.check_extension(),
-            Tab::Home | Tab::History => self.emit(UiAction::RefreshHistory),
+            Tab::History => self.emit(UiAction::RefreshHistory),
             Tab::Profile => self.request_system(),
             Tab::Skills => self.library.refresh(),
             _ => {}
@@ -382,7 +449,12 @@ impl SettingsState {
     }
 
     fn open_history(&mut self, dictated: bool) {
-        self.show_dictated = dictated;
+        #[cfg(target_os = "macos")]
+        self.history_filter(dictated);
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.show_dictated = dictated;
+        }
         self.navigate(Tab::History);
     }
 
@@ -397,7 +469,7 @@ impl SettingsState {
     }
     pub(crate) fn save(&mut self) {
         self.stop_preview();
-        self.emit(UiAction::SaveSettings(self.settings.clone()));
+        self.emit(UiAction::SaveSettings(Box::new(self.settings.clone())));
     }
     fn signed_in(&self) -> bool {
         self.chatgpt
@@ -440,6 +512,17 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     if !s.settings.first_run_complete {
         return rune_kit::root(pages::onboarding(s, p, brand), layer);
     }
+    #[cfg(target_os = "macos")]
+    if matches!(s.tab, Tab::Activity | Tab::Machines | Tab::History) {
+        let panes = crate::activity::view(s, cx);
+        let window = row()
+            .w_full()
+            .h_full()
+            .fill(k.c.bg_deep)
+            .child(sidebar(s, k, cx, brand))
+            .child(col().grow(1.0).min_w(0.0).h_full().child(panes));
+        return rune_kit::root(window, layer);
+    }
     let title = s.tab.presentation().0;
     let mut header = row().key("header").h(76.0).px(32.0).gap(10.0).center_y();
     if let Some(parent) = s.tab.parent() {
@@ -454,10 +537,9 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
             .color(k.c.text_base),
     );
     if s.tab == Tab::Home {
-        header = header
-            .child(spacer())
-            .child(p.button("Settings", |s| s.navigate(Tab::General)));
-    } else if s.tab == Tab::General {
+        header = header.child(spacer()).child(home::status(s, p));
+    }
+    if s.tab == Tab::General {
         header = header
             .child(spacer())
             .child(p.button("Advanced", |s| s.navigate(Tab::Advanced)));
@@ -483,7 +565,10 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         panel = panel.child(p.notice(note));
     }
     let body = match s.tab {
-        Tab::Home => home::page(s, p),
+        Tab::Home => home::page(s, p, cx.is_reduced_motion(), cx.window_size()),
+        Tab::Discover => home::discover(s, p),
+        #[cfg(target_os = "macos")]
+        Tab::Activity | Tab::Machines | Tab::History => unreachable!(),
         Tab::General => pages::general(s, p),
         Tab::Voice => pages::dictation(s, p, &mut layer),
         Tab::Sound => pages::sound(s, p, &mut layer),
@@ -493,7 +578,8 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         #[cfg(target_os = "macos")]
         Tab::Media => connections::media(s, p),
         Tab::Advanced => pages::advanced(s, p, &mut layer),
-        Tab::Projects => p.page("projects")
+        Tab::Projects => p
+            .page("projects")
             .child(projects::roots(s, p))
             .child(projects::aliases(s, p)),
         #[cfg(target_os = "macos")]
@@ -503,23 +589,39 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         Tab::Appearance => pages::appearance(s, p, &mut layer),
         Tab::Intelligence => pages::models(s, p, &mut layer),
         Tab::Privacy => pages::safety(s, p, &mut layer),
+        #[cfg(not(target_os = "macos"))]
         Tab::History => pages::history(s, p),
+    };
+    let panel = panel.child(body);
+    #[cfg(target_os = "macos")]
+    let panel = if s.tab == Tab::Home {
+        panel
+    } else {
+        panel.child(mercury_slot(s, p, cx))
     };
     let window = row()
         .w_full()
         .h_full()
         .fill(k.c.bg_deep)
         .child(sidebar(s, k, cx, brand))
-        .child(panel.child(body));
+        .child(panel);
     rune_kit::root(window, layer)
 }
 
 fn wordmark(s: &SettingsState, k: &Kit, reduced: bool) -> El {
     let letters = crate::icons::wordmark_pixels();
     let (w, h) = letters.size();
-    let width = if s.settings.first_run_complete { 116.0 } else { 152.0 };
+    let width = if s.settings.first_run_complete {
+        100.0
+    } else {
+        152.0
+    };
     let height = width * h as f32 / w as f32;
-    let side = if s.settings.first_run_complete { 35.2 } else { 51.2 };
+    let side = if s.settings.first_run_complete {
+        35.2
+    } else {
+        51.2
+    };
     let mut typeface = el().size(width, height).pixels(letters).a11y_hidden();
     if !reduced {
         // Equal and opposite offsets keep the letters still as the soft clip passes.
@@ -548,9 +650,13 @@ fn wordmark(s: &SettingsState, k: &Kit, reduced: bool) -> El {
                 ),
         );
     }
-    row().key("wordmark")
+    if s.settings.first_run_complete && !k.dark {
+        typeface = typeface.pixels_tint(Color::srgb(0x515369));
+    }
+    let mut brand = row()
+        .key("wordmark")
         .role("img")
-        .label("Haste")
+        .label(app_label!(""))
         .w_fit()
         .center_y()
         .gap(height * 0.25)
@@ -559,124 +665,189 @@ fn wordmark(s: &SettingsState, k: &Kit, reduced: bool) -> El {
             if inside {
                 tx.animated();
             }
-        })
-        .child(el().size(side, side).pixels(&hare_active_pixels()).a11y_hidden())
-        .child(typeface)
+        });
+    if !s.settings.first_run_complete {
+        brand = brand.child(
+            el().size(side, side)
+                .pixels(&hare_active_pixels())
+                .a11y_hidden(),
+        );
+    }
+    let brand = brand.child(typeface);
+    if !*crate::DEV {
+        return brand;
+    }
+    brand.child(
+        row()
+            .h(20.0)
+            .px(5.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .fill(k.c.bg_accent.alpha(0.16))
+            .child(
+                text("Dev")
+                    .font(TextStyle::new(11.0, 650.0))
+                    .color(k.c.text_accent),
+            )
+            .a11y_hidden(),
+    )
+}
+
+pub(crate) fn sidebar_width(s: &SettingsState) -> f32 {
+    if s.collapsed {
+        72.0
+    } else {
+        182.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mercury_height(height: f32) -> f32 {
+    // Reserve the label above the hare even when idle so recording never
+    // covers a choice or changes the scroll position.
+    if height < 650.0 {
+        118.0
+    } else {
+        134.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mercury_slot(s: &SettingsState, p: Paint, cx: &Cx<SettingsState>) -> El {
+    col()
+        .w_full()
+        .h(mercury_height(cx.window_size().1))
+        .center()
+        .child(home::mercury(s, p, cx.is_reduced_motion()))
 }
 
 fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El {
-    let compact = cx.window_size().1 < 650.0;
-    // Balance the mark between the macOS window buttons and Home.
-    let (top, below) = match (cx.titlebar_inset() > 0.0, compact) {
-        (true, false) => (34.0, 7.0),
-        (true, true) => (28.0, 4.0),
-        (false, false) => (20.0, 21.0),
-        (false, true) => (12.0, 10.0),
-    };
-    let mut side = col()
-        .key("sidebar")
-        .w(206.0)
-        .h_full()
-        .px(14.0)
-        .pt(top)
-        .pb(if compact { 12.0 } else { 16.0 })
-        .gap(if compact { 2.0 } else { 4.0 })
-        .child(row().px(4.0).pb(below).child(brand));
     let mut current = s.tab;
     while let Some(parent) = current.parent() {
         current = parent;
     }
-    for &tab in Tab::SIDEBAR {
-        if tab == Tab::General {
-            side = side.child(
-                text("Settings")
-                    .role("heading")
-                    .font(TextStyle::new(12.0, 560.0).lh(16.0))
-                    .color(k.c.text_faint)
-                    .px(10.0)
-                    .pt(if compact { 8.0 } else { 14.0 }),
-            );
-        } else if tab == Tab::Profile {
+    let settings = Tab::SETTINGS.contains(&current);
+    let compact = cx.window_size().1 < 650.0 || settings;
+    let collapsed = s.collapsed;
+    let toggle = row()
+        .key("toggle-sidebar")
+        .size(34.0, 34.0)
+        .center()
+        .role("button")
+        .label(if collapsed {
+            "Expand sidebar"
+        } else {
+            "Collapse sidebar"
+        })
+        .focusable(true)
+        .focus_ring(1.5, -1.0, k.c.border_focus)
+        .radius(8.0)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .on_press(|s: &mut SettingsState, _: &mut Tx| s.collapsed = !s.collapsed)
+        .child(icon(&SIDEBAR, 20.0).color(k.c.icon_muted).a11y_hidden());
+    let mut side = col()
+        .key("sidebar")
+        .w(sidebar_width(s))
+        .h_full()
+        .px(12.0)
+        .pb(if compact { 10.0 } else { 26.0 })
+        .gap(if compact { 2.0 } else { 7.0 })
+        .linear_gradient(
+            std::f32::consts::PI,
+            if k.dark {
+                [(0.0, Color::srgb(0x17171e)), (1.0, Color::srgb(0x101015))]
+            } else {
+                [(0.0, Color::srgb(0xefeff5)), (1.0, Color::srgb(0xebedf4))]
+            },
+        );
+    if collapsed {
+        side = side.child(row().pt(34.0).pb(10.0).center().child(toggle));
+    } else {
+        side = side.child(row().h(48.0).center_y().child(spacer()).child(toggle));
+        if !compact {
+            side = side.child(row().h(62.0).pl(10.0).child(brand));
+        }
+    }
+    let preferences = if settings {
+        Tab::SETTINGS
+    } else {
+        &[Tab::General]
+    };
+    for &tab in Tab::SIDEBAR.iter().chain(preferences) {
+        if tab == Tab::Profile {
             side = side.child(spacer()).child(
                 el().h(1.0)
-                    .ml(8.0)
-                    .mr(8.0)
+                    .ml(7.0)
+                    .mr(7.0)
                     .fill(k.c.border_muted)
                     .a11y_hidden(),
             );
         }
-        let (title, glyph) = tab.presentation();
+        let (title, glyph) = if !settings && tab == Tab::General {
+            ("Settings", &GEAR)
+        } else {
+            tab.presentation()
+        };
         let selected = current == tab;
+        let color = if selected {
+            k.c.text_accent
+        } else {
+            k.c.text_base
+        };
         let mut item = row()
             .key(title)
             .label(title)
             .role("button")
             .focusable(true)
-            .focus_ring(1.5, 1.0, k.c.border_focus)
-            .h(if compact { 32.0 } else { 36.0 })
-            .px(10.0)
+            .focus_ring(1.5, -1.0, k.c.border_focus)
+            .h(if settings { 32.0 } else { 38.0 })
             .gap(10.0)
             .center_y()
-            .radius(8.0)
+            .radius(11.0)
             .hover(k.c.hover)
             .press(k.c.pressed)
             .on_press(move |s: &mut SettingsState, _: &mut Tx| s.navigate(tab))
             .child(
-                icon(glyph, 16.0)
-                    .color(if selected {
-                        k.c.icon_accent
-                    } else {
-                        k.c.icon_muted
-                    })
+                icon(glyph, if settings { 16.0 } else { 20.0 })
+                    .color(color)
                     .a11y_hidden(),
-            )
-            .child(
-                text(title)
-                    .font(TextStyle::new(13.5, if selected { 580.0 } else { 465.0 }))
-                    .color(if selected {
-                        k.c.text_accent
-                    } else {
-                        k.c.text_muted
-                    }),
             );
+        if collapsed {
+            item = item.center();
+        } else {
+            item = item.px(12.0).child(
+                text(title)
+                    .font(TextStyle::new(
+                        if settings { 13.5 } else { 15.0 },
+                        if selected { 550.0 } else { 410.0 },
+                    ))
+                    .color(color),
+            );
+            #[cfg(target_os = "macos")]
+            if tab == Tab::Activity && s.workspace.attention() > 0 {
+                item = item.child(spacer()).child(
+                    row()
+                        .h(21.0)
+                        .min_w(21.0)
+                        .px(5.0)
+                        .center()
+                        .radius(11.0)
+                        .fill(k.c.text_accent)
+                        .child(
+                            text(s.workspace.attention().to_string())
+                                .font(TextStyle::new(12.0, 620.0))
+                                .color(k.c.bg_base),
+                        ),
+                );
+            }
+        }
         if selected {
-            item = item.fill(k.c.bg_accent.alpha(0.18));
+            item = item.fill(k.c.bg_accent.alpha(if k.dark { 0.18 } else { 0.10 }));
         }
         side = side.child(item);
     }
-    side.child(
-        row()
-            .center_y()
-            .px(6.0)
-            .child(
-                text(concat!("v", env!("CARGO_PKG_VERSION")))
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_faint),
-            )
-            .child(spacer())
-            .child(
-                row()
-                    .key("quit")
-                    .role("button")
-                    .focusable(true)
-                    .label("Quit Haste")
-                    .radius(k.radius.sm)
-                    .px(6.0)
-                    .h(26.0)
-                    .gap(6.0)
-                    .center_y()
-                    .hover(k.c.hover)
-                    .press(k.c.pressed)
-                    .focus_ring(1.5, 1.0, k.c.border_focus)
-                    .on_press(|_: &mut SettingsState, tx: &mut Tx| tx.quit())
-                    .child(icon(&POWER, 14.0).color(k.c.icon_muted))
-                    .child(
-                        text("Quit Haste")
-                            .font(k.ty.text_xsmall)
-                            .color(k.c.text_muted),
-                    ),
-            ),
-    )
+    side
 }
 
 #[cfg(test)]
@@ -770,7 +941,7 @@ mod tests {
         );
         rt.frame(0.0);
         rt.click("listening-style-trigger");
-        rt.click_by_role("option", "Matrix + live transcript");
+        rt.click_by_role("option", "Voice matrix");
         rt.click("Reduce motion");
         let UiAction::SaveSettings(_) = received.try_recv().unwrap() else {
             panic!()
@@ -780,9 +951,11 @@ mod tests {
         };
         assert_eq!(
             updated.pill.listening,
-            haste_core::storage::ListeningStyle::Both
+            haste_core::storage::ListeningStyle::Matrix
         );
         assert!(updated.pill.reduce_motion);
+        rt.update(|_, tx| tx.scroll_into_view("listening"));
+        rt.frame(0.0);
         rt.click_by_role("button", "Test microphone");
         assert!(matches!(
             received.try_recv(),
@@ -838,61 +1011,6 @@ mod tests {
     }
 
     #[test]
-    fn home_opens_the_chosen_run_even_after_a_search_and_newer_dictation() {
-        let (send, received) = std::sync::mpsc::channel();
-        let run = |id: &str, timestamp_unix_ms| HistoryEntry {
-            id: id.into(),
-            timestamp_unix_ms,
-            transcript: format!("Open {id}"),
-            target_window: String::new(),
-            model: String::new(),
-            status: "done".into(),
-            summary: "Opened".into(),
-            duration_ms: 100,
-            first_action_ms: None,
-            steps: vec![],
-            artifacts: Default::default(),
-        };
-        let mut state = SettingsState::new(
-            Settings {
-                first_run_complete: true,
-                ..Default::default()
-            },
-            vec![run("editor", 300), run("browser", 100)],
-            UiActions {
-                dispatch: Arc::new(move |action| send.send(action).unwrap()),
-            },
-        );
-        state.dictations = vec![(200, 8)];
-        state.search = TextEdit::new("editor");
-        state.paused = true;
-        state.preview = true;
-        let mut rt = Runtime::with_text(
-            state,
-            view,
-            WINDOW_SIZE,
-            Env::default(),
-            rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
-        );
-        rt.frame(0.0);
-        rt.click_by_role("button", "Resume Haste");
-        assert!(matches!(
-            received.try_recv(),
-            Ok(UiAction::PauseVoice(false))
-        ));
-        let dictation = rt.find("dictation-200").unwrap().1;
-        assert!(rt.find("editor").unwrap().1 < dictation);
-        assert!(dictation < rt.find("browser").unwrap().1);
-        rt.update(|s, _| s.show_dictated = true);
-        rt.frame(0.0);
-        rt.click_by_role("button", "Open browser");
-        assert_eq!(rt.state.selected_history_id.as_deref(), Some("browser"));
-        assert!(rt.state.search.text.is_empty());
-        assert!(rt.find("Search history").is_some());
-        assert!(matches!(received.try_recv(), Ok(UiAction::RefreshHistory)));
-    }
-
-    #[test]
     fn dictation_history_is_separate_from_tasks() {
         let (send, received) = std::sync::mpsc::channel();
         let dictated = |id: &str, text: &str, inserted| DictationEntry {
@@ -926,14 +1044,19 @@ mod tests {
             rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.frame(0.0);
+        #[cfg(not(target_os = "macos"))]
         assert!(rt.find("new").is_none());
         rt.click_by_role("radio", "Dictation");
         rt.frame(0.0);
         assert!(rt.find("new").is_some());
         rt.click_by_role("button", "Lost words");
         rt.frame(0.0);
+        #[cfg(target_os = "macos")]
+        rt.click_by_role("button", "History actions");
         rt.click_by_role("button", "Delete");
         assert!(matches!(received.try_recv(), Ok(UiAction::DeleteDictation(id)) if id == "old"));
+        #[cfg(target_os = "macos")]
+        rt.click_by_role("button", "History actions");
         rt.click_by_role("button", "Clear dictation");
         rt.frame(0.0);
         assert!(received.try_recv().is_err());
@@ -970,6 +1093,100 @@ mod tests {
     }
 
     #[test]
+    fn command_recorder_rejects_conflicts_and_saves_independently_of_wake_word() {
+        let (send, actions) = std::sync::mpsc::channel();
+        let mut state = SettingsState::new(
+            Settings {
+                first_run_complete: true,
+                talk_hotkey: "leftalt".into(),
+                command_hotkey: "f8".into(),
+                ..Default::default()
+            },
+            vec![],
+            UiActions {
+                dispatch: Arc::new(move |action| send.send(action).unwrap()),
+            },
+        );
+        state.preview = true;
+        state.tab = Tab::General;
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            WINDOW_SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        let key = |key, mods, pressed| PhysicalInput::Key {
+            key,
+            mods,
+            pressed,
+            repeat: false,
+            text: None,
+            consumed_mods: Default::default(),
+        };
+        let saved = || match actions.try_recv().unwrap() {
+            UiAction::SaveSettings(s) => s,
+            _ => panic!("expected a settings change"),
+        };
+        rt.frame(0.0);
+        rt.click("Command shortcut");
+        rt.physical_input(key(PhysicalKeyCode::AltLeft, Mods::ALT, true));
+        rt.physical_input(key(PhysicalKeyCode::AltLeft, Mods::NONE, false));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.shortcuts[Binding::Command as usize].error(),
+            Some(&rune::ShortcutError::Conflict)
+        );
+        assert!(actions.try_recv().is_err());
+        rt.physical_input(key(PhysicalKeyCode::KeyJ, Mods::CTRL | Mods::SHIFT, true));
+        rt.frame(0.0);
+        let cfg = saved();
+        assert_eq!(cfg.command_hotkey, "ctrl+shift+j");
+        assert_eq!(cfg.talk_hotkey, "leftalt");
+        assert!(!cfg.wake_word);
+        rt.click("Wake word");
+        let cfg = saved();
+        assert!(cfg.wake_word);
+        assert_eq!(cfg.command_hotkey, "ctrl+shift+j");
+
+        #[cfg(target_os = "macos")]
+        {
+            use PhysicalKeyCode::{AltLeft, AltRight, KeyK, SuperLeft, SuperRight};
+            let cmd = Mods::CMD | Mods::LOGO;
+            let both = Mods::ALT | cmd;
+            // Physical edges can precede the corresponding macOS flags update.
+            rt.click("Command shortcut");
+            rt.physical_input(key(AltLeft, Mods::NONE, true));
+            rt.physical_input(key(SuperRight, Mods::ALT, true));
+            rt.frame(0.0);
+            assert!(actions.try_recv().is_err());
+            rt.physical_input(key(KeyK, both, true));
+            rt.physical_input(key(KeyK, both, false));
+            rt.physical_input(key(AltLeft, both, false));
+            rt.physical_input(key(SuperRight, cmd, false));
+            rt.frame(0.0);
+            assert_eq!(saved().command_hotkey, "alt+cmd+k");
+            assert!(actions.try_recv().is_err());
+
+            rt.click("Command shortcut");
+            rt.physical_input(key(SuperLeft, cmd, true));
+            rt.physical_input(key(AltRight, both, true));
+            rt.physical_input(key(SuperLeft, Mods::ALT, false));
+            rt.physical_input(key(AltRight, Mods::NONE, false));
+            rt.frame(0.0);
+            assert_eq!(saved().command_hotkey, "alt+cmd");
+            rt.click("Command shortcut");
+            rt.physical_input(key(AltLeft, Mods::NONE, true));
+            rt.physical_input(key(SuperLeft, Mods::ALT, true));
+            rt.physical_input(PhysicalInput::FocusLost);
+            rt.physical_input(key(SuperLeft, both, false));
+            rt.frame(0.0);
+            assert!(!rt.state.recording_shortcut());
+            assert!(actions.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn scaled_settings_keep_shortcuts_distinct_and_switches_interactive() {
         let (tx, rx) = std::sync::mpsc::channel();
         let actions = UiActions {
@@ -997,7 +1214,7 @@ mod tests {
             rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.frame(0.0);
-        rt.click("General");
+        rt.click("Settings");
         rt.click("Talk shortcut");
         let chord = |key| PhysicalInput::Key {
             key,

@@ -248,15 +248,14 @@ fn safe_directory(path: &Path) -> bool {
         prefix.push(component);
         match component {
             Component::ParentDir => return false,
-            Component::Normal(name) => {
+            Component::Normal(name)
                 if name
                     .as_encoded_bytes()
                     .iter()
                     .any(|&c| matches!(c, b':' | b'*' | b'?'))
-                    || !directory(&prefix)
-                {
-                    return false;
-                }
+                    || !directory(&prefix) =>
+            {
+                return false;
             }
             _ => {}
         }

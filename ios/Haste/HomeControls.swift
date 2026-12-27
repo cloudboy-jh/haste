@@ -2,46 +2,36 @@ import SwiftUI
 
 struct DeviceHeader<Actions: View>: View {
     @EnvironmentObject private var remote: Remote
-    @Binding var reviewBeforeSending: Bool
+    let title: String
     @ViewBuilder let actions: () -> Actions
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "laptopcomputer")
-                .font(.title3.weight(.medium))
-                .foregroundStyle(remote.connected ? Color.mercury : .secondary)
-                .frame(width: 44, height: 44)
-                .background(Color.mercury.opacity(0.1), in: .rect(cornerRadius: 15))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.largeTitle.bold())
+                .lineLimit(1).minimumScaleFactor(0.64)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            VStack(alignment: .trailing, spacing: 3) {
                 Text(remote.computer ?? "Mac")
-                    .font(.headline).lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
+                    .font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8).truncationMode(.middle)
                     .accessibilityIdentifier("computer")
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Circle().fill(remote.connected ? Color.mint : .orange).frame(width: 6, height: 6)
                     Text(remote.connected ? "Connected" : "Disconnected")
                         .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                        .lineLimit(1).minimumScaleFactor(0.65)
+                        .lineLimit(1).minimumScaleFactor(0.7)
                         .accessibilityIdentifier("connection")
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-
-            HStack(spacing: 4) {
-                if !remote.connected {
-                    Button("Reconnect", systemImage: "arrow.clockwise") { remote.reconnect() }
-                        .accessibilityIdentifier("reconnect")
-                }
-                actions()
-                Divider().frame(height: 22).padding(.horizontal, 3)
-                SettingsButton(reviewBeforeSending: $reviewBeforeSending)
+            if !remote.connected {
+                Button("Reconnect", systemImage: "arrow.clockwise") { remote.reconnect() }
+                    .buttonStyle(HeaderButtonStyle())
+                    .accessibilityIdentifier("reconnect")
             }
-            .buttonStyle(HeaderButtonStyle())
+            actions()
         }
-        .padding(6)
-        .background(.white.opacity(0.045), in: .rect(cornerRadius: 21))
-        .overlay { RoundedRectangle(cornerRadius: 21).strokeBorder(.white.opacity(0.075)) }
     }
 }
 
@@ -52,7 +42,7 @@ struct ShortcutStyle: ButtonStyle {
         configuration.label
             .padding(.horizontal, 10)
             .frame(minWidth: 44, minHeight: 44)
-            .background(.white.opacity(configuration.isPressed ? 0.14 : 0), in: .capsule)
+            .background(Color.porcelain.opacity(configuration.isPressed ? 0.14 : 0), in: .capsule)
             .contentShape(.rect)
             .opacity(enabled ? 1 : 0.4)
     }
@@ -70,8 +60,8 @@ struct HeaderButtonStyle: ButtonStyle {
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             .foregroundStyle(Color.porcelain.opacity(configuration.isPressed ? 1 : 0.8))
             .frame(width: 44, height: 44)
-            .background(.white.opacity(configuration.isPressed ? 0.16 : 0.07), in: shape)
-            .overlay { shape.strokeBorder(.white.opacity(0.08)) }
+            .background(Color.porcelain.opacity(configuration.isPressed ? 0.16 : 0.07), in: shape)
+            .overlay { shape.strokeBorder(Color.porcelain.opacity(0.08)) }
             .contentShape(shape)
             .hoverEffect(.highlight)
             .opacity(enabled ? 1 : 0.4)
@@ -101,15 +91,21 @@ struct SettingsButton: View {
     }
 }
 
-private struct VoiceSettings: View {
+struct VoiceSettings: View {
     @EnvironmentObject private var remote: Remote
     @Environment(\.dismiss) private var dismiss
     @Binding var reviewBeforeSending: Bool
     @AppStorage("hapticsEnabled") private var hapticsEnabled = true
+    @AppStorage("showLiveWords") private var showLiveWords = true
+    @AppStorage("activityAlerts") private var activityAlerts = true
+    @AppStorage("dockPlacement") private var placement = DockPlacement.automatic
+    #if HASTE_PUSH
+    @EnvironmentObject private var push: ActivityPush
+    #endif
     @State private var confirmingForget = false
 
     private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.1"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
     }
 
     private var macHint: String? {
@@ -145,14 +141,16 @@ private struct VoiceSettings: View {
                             }
                             .font(.body.weight(.medium))
                             .padding(16)
-                            .background(.white.opacity(0.055), in: .rect(cornerRadius: 20))
+                            .background(Color.porcelain.opacity(0.055), in: .rect(cornerRadius: 20))
                             .contentShape(.rect)
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("settingsProfile")
+                        PrivateRouteSettings()
                     }
                     preferencesCard
                     if remote.paired {
+                        activityCard
                         forgetButton
                     }
                     Text("Haste \(appVersion)")
@@ -172,16 +170,19 @@ private struct VoiceSettings: View {
                 }
                 .ignoresSafeArea()
             }
-            .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .toolbar {
-                Button("Done") { dismiss() }
-                    .fontWeight(.semibold)
-                    .accessibilityIdentifier("doneVoiceSettings")
+            .toolbar(.hidden, for: .navigationBar)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                HStack {
+                    Text("Settings").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold).frame(minHeight: 44)
+                        .accessibilityIdentifier("doneVoiceSettings")
+                }
+                .padding(.horizontal, 22).padding(.vertical, 8)
+                .background(.regularMaterial)
             }
         }
-        .preferredColorScheme(.dark)
         .foregroundStyle(Color.porcelain)
     }
 
@@ -241,16 +242,16 @@ private struct VoiceSettings: View {
             }
         }
         .padding(16)
-        .background(.white.opacity(0.055), in: .rect(cornerRadius: 20))
+        .background(Color.porcelain.opacity(0.055), in: .rect(cornerRadius: 20))
         .overlay {
-            RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.08))
+            RoundedRectangle(cornerRadius: 20).strokeBorder(Color.porcelain.opacity(0.08))
         }
     }
 
     private func accessBadge(_ title: String, on: Bool, id: String) -> some View {
         HStack(spacing: 6) {
             Circle()
-                .fill(on ? Color.mint : .white.opacity(0.24))
+                .fill(on ? Color.mint : Color.porcelain.opacity(0.24))
                 .frame(width: 6, height: 6)
             Text(title)
                 .font(.caption.weight(.medium))
@@ -260,9 +261,9 @@ private struct VoiceSettings: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(.white.opacity(on ? 0.06 : 0.025), in: .rect(cornerRadius: 11))
+        .background(Color.porcelain.opacity(on ? 0.06 : 0.025), in: .rect(cornerRadius: 11))
         .overlay {
-            RoundedRectangle(cornerRadius: 11).strokeBorder(.white.opacity(on ? 0.08 : 0.04))
+            RoundedRectangle(cornerRadius: 11).strokeBorder(Color.porcelain.opacity(on ? 0.08 : 0.04))
         }
         .accessibilityLabel(title)
         .accessibilityValue(on ? "On" : "Off")
@@ -283,22 +284,96 @@ private struct VoiceSettings: View {
             }
             .padding(16)
 
-            Divider().overlay(.white.opacity(0.08)).padding(.horizontal, 16)
+            Divider().overlay(Color.porcelain.opacity(0.08)).padding(.horizontal, 16)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("Show live words", isOn: $showLiveWords)
+                    .tint(Color.mercury)
+                    .accessibilityIdentifier("showLiveWords")
+                Text("Preview dictation in the pill when your Mac confirms a text field. Never on the Lock Screen or Dynamic Island.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(16)
+
+            Divider().overlay(Color.porcelain.opacity(0.08)).padding(.horizontal, 16)
 
             VStack(alignment: .leading, spacing: 6) {
                 Toggle("Haptics", isOn: $hapticsEnabled)
                     .tint(Color.mercury)
                     .accessibilityIdentifier("hapticsEnabled")
-                Text("Subtle feedback when talking, switching tabs, and finishing tasks.")
+                Text("Subtle feedback when talking, navigating, and finishing tasks.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             .padding(16)
+
+            Divider().padding(.horizontal, 16)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Navigation").font(.headline)
+                Picker("Navigation", selection: $placement) {
+                    ForEach(DockPlacement.allCases, id: \.self) { Text($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("dockPlacement")
+                Text("Automatic puts navigation on the side when Duo is closed and at the bottom otherwise. Tap Machines for the remote or swipe up for all controls.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(16)
         }
-        .background(.white.opacity(0.055), in: .rect(cornerRadius: 20))
+        .background(Color.porcelain.opacity(0.055), in: .rect(cornerRadius: 20))
         .overlay {
-            RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.08))
+            RoundedRectangle(cornerRadius: 20).strokeBorder(Color.porcelain.opacity(0.08))
         }
+    }
+
+    private var activityCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Activity").font(.headline)
+            if remote.connected, let allowed = remote.activityAccess {
+                HStack {
+                    accessBadge("View Activity", on: allowed, id: "activityAccess")
+                    accessBadge("Direct work", on: remote.direct, id: "directAccess")
+                }
+            }
+            Text("View Activity shares session titles, projects, models, workers, progress, reported test counts and any shared pull requests. No transcripts or logs.")
+            Text("Direct work lets you answer questions, send follow-ups and stop a turn if the session allows it. Approvals stay on your Mac.")
+            Text(remote.connected && remote.activityAccess == nil
+                 ? "Update Haste on your Mac to use Activity."
+                 : "Change access in Haste → Settings → iPhone on your Mac.")
+            Divider()
+            Toggle("Activity alerts", isOn: $activityAlerts)
+                .font(.body).foregroundStyle(Color.porcelain).tint(Color.mercury)
+                .accessibilityIdentifier("activityAlerts")
+            Text("Show cards for questions, failures and finished work while Haste is open.")
+            #if HASTE_PUSH
+            Divider()
+            Toggle("Lock Screen notifications", isOn: Binding(get: { push.optedIn }, set: push.setOptIn))
+                .font(.body).foregroundStyle(Color.porcelain).tint(Color.mercury)
+                .disabled(!push.optedIn && !remote.supportsPush)
+                .accessibilityIdentifier("activityPush")
+            Text("Your Mac sends status updates through Apple’s sandbox. Titles, questions and answers stay private. Unlock to review. Track individual tasks from Activity.")
+            if push.denied {
+                Button("Allow notifications in iPhone Settings") {
+                    if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }.foregroundStyle(Color.lilac)
+            }
+            if !remote.connected {
+                Text("Reconnect to your Mac to sync notifications.")
+            } else if remote.activityAccess == false {
+                Text("Allow View Activity on your Mac to use notifications.")
+            } else if !remote.supportsPush {
+                Text("Use a notification-enabled build of Haste on your Mac.")
+            } else if let status = push.status {
+                Text(status).accessibilityIdentifier("activityPushStatus")
+            }
+            #endif
+        }
+        .font(.subheadline).foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(16).background(Color.porcelain.opacity(0.055), in: .rect(cornerRadius: 20))
     }
 
     private var forgetButton: some View {
@@ -331,136 +406,50 @@ private struct VoiceSettings: View {
 }
 
 struct ComputerOverview: View {
-    @EnvironmentObject private var remote: Remote
-    let wide: Bool
-    @Binding var section: RemoteSection
+    let snapshot: MacSnapshot
+    let open: (RemoteSection) -> Void
 
     var body: some View {
-        if remote.connected && remote.expanded {
-            if let error = remote.snapshotError {
-                Button { remote.refresh() } label: { Label(error, systemImage: "arrow.clockwise") }
-                    .font(.footnote).foregroundStyle(.secondary)
-                    .accessibilityHint("Refresh Mac activity")
-            } else if let snapshot = remote.snapshot {
-                let prefix = snapshot.truncated ? "≥" : ""
-                let front = snapshot.apps.first(where: \.frontmost)
-                let approval = snapshot.tasks.contains { $0.state == "approval" }
-                HStack(spacing: wide ? 10 : 4) {
-                    item(.apps, "macwindow", front?.name ?? "\(prefix)\(snapshot.appCount) apps",
-                         title: front == nil ? "Running" : "In front", id: "activeApp", app: front)
-                    if wide {
-                        item(.apps, "rectangle.on.rectangle", "\(prefix)\(snapshot.windows.count)",
-                             title: "Windows", id: "activeWindows")
-                    }
-                    item(.displays, "display", "\(prefix)\(snapshot.displays.count)",
-                         title: "Displays", id: "activeDisplays")
-                    item(.tasks, approval ? "hand.raised.fill" : "checklist", "\(prefix)\(snapshot.tasks.count)",
-                         title: approval ? "Needs approval" : "Tasks", id: "activeTasks")
-                        .foregroundStyle(approval ? Color.orange : .porcelain)
-                }
-                .buttonStyle(.plain).privacySensitive()
-                .padding(.horizontal, wide ? 6 : 0)
-            } else {
-                ProgressView().controlSize(.small).accessibilityLabel("Reading Mac activity")
-            }
-        }
-    }
-
-    private func item(_ destination: RemoteSection, _ symbol: String, _ value: String,
-                      title: String, id: String, app: MacSnapshot.App? = nil) -> some View {
-        Button { section = destination } label: {
-            VStack(alignment: .leading, spacing: 7) {
-                if wide {
-                    Label(title, systemImage: symbol)
-                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                }
-                HStack(spacing: 6) {
-                    if let app { AppIcon(app: app, size: wide ? 24 : 28) }
-                    else if !wide { Image(systemName: symbol).foregroundStyle(.secondary) }
-                    Text(value).truncationMode(.middle)
-                }
-                .font(wide ? .headline : .subheadline.weight(.medium))
-                .monospacedDigit()
-            }
-            .lineLimit(1).minimumScaleFactor(0.78)
-            .padding(.horizontal, wide ? 10 : 6)
-            .frame(minWidth: wide && app != nil ? 164 : 44, maxWidth: wide ? .infinity : nil,
-                   minHeight: wide ? 76 : 44, alignment: .leading)
-            .background(.white.opacity(wide ? 0.05 : 0), in: .rect(cornerRadius: 20))
-            .contentShape(.rect)
-        }
-        .accessibilityLabel("\(title): \(value)")
-        .accessibilityIdentifier(id)
-    }
-}
-
-struct Shortcuts: View {
-    @EnvironmentObject private var remote: Remote
-    @Environment(\.dynamicTypeSize) private var typeSize
-    let wide: Bool
-    let runCommand: (String) -> Void
-
-    var body: some View {
-        Group {
-            if remote.canOpenBraveTab {
-                Button { runCommand(braveCommand) } label: {
-                    if typeSize > .large {
-                        Image(systemName: "plus.rectangle.on.rectangle")
-                    } else {
-                        Label("Brave tab", systemImage: "plus.rectangle.on.rectangle")
-                            .lineLimit(1).minimumScaleFactor(0.75)
+        VStack(alignment: .leading, spacing: 6) {
+            Divider()
+            Button { open(.displays) } label: {
+                VStack(alignment: .leading, spacing: 10) {
+                    heading("Displays", count: snapshot.displays.count)
+                    ForEach(snapshot.displays) { display in
+                        HStack(spacing: 12) {
+                            Image(systemName: display.primary ? "laptopcomputer" : "display")
+                                .font(.title2).frame(width: 34)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Display \(display.id)").font(.subheadline.weight(.medium))
+                                Text(display.role.isEmpty ? display.resolution : "\(display.resolution) · \(display.role)")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                 }
-                .accessibilityLabel("New Brave tab")
-                .accessibilityIdentifier("shortcut-brave")
+                .frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
             }
-            if remote.expanded {
-                if wide && typeSize <= .large { listApps }
-                Button("Mac volume", systemImage: "speaker.wave.2.fill", action: remote.openSpeakers)
-                    .labelStyle(.iconOnly)
-                    .accessibilityIdentifier("shortcut-speakers")
-                moreCommands
-            }
-        }
-        .disabled(!remote.connected || remote.busy)
-    }
-
-    private var listApps: some View {
-        Button("List apps", systemImage: "square.grid.2x2") { runCommand("List apps") }
-            .lineLimit(1).minimumScaleFactor(0.7)
-            .accessibilityIdentifier("shortcut-apps")
-    }
-
-    private var moreCommands: some View {
-        Menu {
-            if !wide || typeSize > .large { listApps }
-            Button("How many displays?", systemImage: "display") { runCommand("How many displays?") }
-            Button("What’s playing?", systemImage: "music.note") { runCommand("What’s playing?") }
-            if let snapshot = remote.snapshot, remote.snapshotError == nil {
-                if !snapshot.truncated, let front = snapshot.appGroups.first(where: { $0.app.frontmost }),
-                   front.instances == 1, front.windows.count == 1 {
-                    Menu("Arrange \(front.app.name)", systemImage: "macwindow") {
-                        LayoutCommands(app: front.app.name, runCommand: runCommand)
-                    }
-                }
-                if snapshot.apps.contains(where: { $0.name == "Spotify" }) { playback("Spotify") }
-                if snapshot.apps.contains(where: { $0.name == "Music" || $0.name == "Apple Music" }) {
-                    playback("Apple Music")
+            .accessibilityIdentifier("activeDisplays")
+            Divider().padding(.top, 8)
+            Button { open(.tasks) } label: {
+                heading("Mac tasks", count: snapshot.tasks.count)
+                if snapshot.tasks.contains(where: { $0.state == "approval" }) {
+                    Label("Needs approval", systemImage: "hand.raised.fill").foregroundStyle(.orange).font(.footnote)
                 }
             }
-        } label: {
-            Label("More commands", systemImage: "ellipsis")
+            .accessibilityIdentifier("activeTasks")
         }
-        .labelStyle(.iconOnly)
-        .accessibilityIdentifier("moreCommands")
+        .buttonStyle(.plain)
     }
 
-    private func playback(_ player: String) -> some View {
-        Section(player) {
-            Button("Pause", systemImage: "pause.fill") { runCommand("Pause \(player)") }
-            Button("Resume", systemImage: "play.fill") { runCommand("Resume \(player)") }
-            Button("Next track", systemImage: "forward.end.fill") { runCommand("Next track in \(player)") }
+    private func heading(_ title: String, count: Int) -> some View {
+        HStack {
+            Text(title).font(.headline)
+            Spacer()
+            Text("\(snapshot.truncated ? "≥" : "")\(count)").font(.subheadline).foregroundStyle(.secondary)
+            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
         }
+        .frame(minHeight: 44).contentShape(.rect)
     }
 }
 

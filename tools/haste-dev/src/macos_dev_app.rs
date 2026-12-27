@@ -24,6 +24,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const LAUNCHER_C: &str = r#"#include <errno.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,7 +46,18 @@ static void write_text(const char *path, const char *text) {
 int main(int argc, char **argv) {
   const char *bin = getenv("HASTE_DEV_BIN");
   const char *workspace = getenv("HASTE_DEV_WORKSPACE");
-  if (!bin || !*bin) return 127;
+  // Quit & Reopen starts this bundle without open's --env or stdin.
+  // Keep the signed launcher responsible for the replacement watcher and app.
+  int reopen = !bin || !*bin;
+  if (reopen) {
+    char path[PATH_MAX];
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size) != 0) return 127;
+    char *slash = strrchr(path, '/');
+    if (!slash) return 127;
+    *slash = 0;
+    if (chdir(path) || chdir("../../..")) return 127;
+  }
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = forward_signal;
@@ -55,10 +68,14 @@ int main(int argc, char **argv) {
   char pidbuf[32];
   snprintf(pidbuf, sizeof pidbuf, "%d\n", (int)getpid());
   write_text(getenv("HASTE_DEV_LAUNCHER_PID_FILE"), pidbuf);
-  if (workspace && *workspace) { if (chdir(workspace) != 0) { } }
+  if (!reopen && workspace && *workspace) { if (chdir(workspace) != 0) { } }
   pid_t pid = fork();
   if (pid < 0) return 126;
   if (pid == 0) {
+    if (reopen) {
+      execl("bin/reopen", "haste-dev", "--reopen", "--settings", (char *)NULL);
+      _exit(127);
+    }
     char **args = calloc((size_t)argc + 1, sizeof(char *));
     if (!args) _exit(126);
     args[0] = (char *)bin;
@@ -148,6 +165,31 @@ fn bundle_path(layout: &Layout) -> PathBuf {
     layout.root.join("Haste Dev.app")
 }
 
+// Keep the watcher outside the signed bundle. Cargo replaces it in place.
+// Save only the tool search path: GUI launches don't inherit the shell's PATH.
+pub(super) fn prepare_reopen(layout: &Layout, preview: bool) -> io::Result<()> {
+    let link = layout.bin_dir.join("reopen");
+    if preview {
+        // A UI-only preview must never come back as a live microphone session.
+        if let Err(err) = fs::remove_file(link) {
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(err);
+            }
+        }
+        return Ok(());
+    }
+    let path = std::env::var_os("PATH").ok_or_else(|| io::Error::other("missing PATH"))?;
+    fs::write(layout.bin_dir.join("dev-path"), path.as_bytes())?;
+    let runner = std::env::current_exe()?;
+    if fs::read_link(&link).ok().as_ref() != Some(&runner) {
+        let incoming = layout.bin_dir.join("reopen.next");
+        let _ = fs::remove_file(&incoming);
+        std::os::unix::fs::symlink(runner, &incoming)?;
+        fs::rename(incoming, link)?;
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_bundle(layout: &Layout) -> io::Result<PathBuf> {
     let bundle = bundle_path(layout);
     // The watcher outlives builds of the companion. Read its responsible
@@ -193,7 +235,7 @@ pub(super) fn ensure_bundle(layout: &Layout) -> io::Result<PathBuf> {
         return Err(io::Error::other("could not compile Haste Dev.app launcher"));
     }
     fs::write(&plist, manifest)?;
-    fs::copy(layout.workspace.join("assets/app-icon/icon.icns"), icon_dst)?;
+    fs::copy(layout.workspace.join("assets/app-icon/dev.icns"), icon_dst)?;
     let status = Command::new("/usr/bin/codesign")
         .args(["--force", "--deep", "--sign", "-"])
         .arg(&bundle)

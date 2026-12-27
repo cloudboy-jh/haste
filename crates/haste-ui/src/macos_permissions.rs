@@ -26,10 +26,10 @@ impl Permissions {
     }
 
     fn repair(self) -> Option<Permission> {
-        if !self.accessibility {
-            Some(Permission::Accessibility)
-        } else if self.microphone.denied() {
+        if self.microphone.denied() {
             Some(Permission::Microphone)
+        } else if !self.accessibility {
+            Some(Permission::Accessibility)
         } else {
             None
         }
@@ -138,12 +138,14 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     #[test]
-    fn repair_prioritizes_shortcuts_and_never_requires_screen_or_unrequested_audio() {
+    fn repair_prioritizes_audio_and_never_requires_screen_or_unrequested_audio() {
         let mut permissions = Permissions {
             accessibility: false,
             microphone: MicrophoneStatus::Denied,
             screen: false,
         };
+        assert_eq!(permissions.repair(), Some(Permission::Microphone));
+        permissions.microphone = MicrophoneStatus::Authorized;
         assert_eq!(permissions.repair(), Some(Permission::Accessibility));
         permissions.accessibility = true;
         for status in [MicrophoneStatus::Denied, MicrophoneStatus::Restricted] {

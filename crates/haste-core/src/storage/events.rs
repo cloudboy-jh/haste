@@ -124,7 +124,7 @@ fn write_code<S: Serializer>(value: &str, s: S) -> Result<S::Ok, S::Error> {
 }
 
 /// Only an executable basename, never a path or the foreground window title.
-fn application(app: &str, settings: &Settings) -> Option<String> {
+pub(crate) fn application(app: &str, settings: &Settings) -> Option<String> {
     let app = app.trim();
     let stem = safety::executable(app);
     if stem.is_empty()
@@ -213,24 +213,6 @@ pub(crate) fn dictation(words: usize, ms: u64) -> bool {
         .is_ok()
         && settings.statistics
         && settings.retention_days != 0
-}
-
-/// Newest first. Home never reads dictated text, only retained word counts.
-pub fn recent_dictations(settings: &Settings) -> Vec<(u64, u64)> {
-    if !settings.statistics {
-        return Vec::new();
-    }
-    Store::new(data_dir())
-        .load(settings)
-        .unwrap_or_default()
-        .into_iter()
-        .rev()
-        .filter_map(|entry| match entry.event {
-            Event::Dictation { words, .. } => Some((entry.at_ms, words)),
-            Event::Task { .. } => None,
-        })
-        .take(5)
-        .collect()
 }
 
 pub fn record(app: &str, ok: bool, report: &Report, settings: &Settings) -> Result<()> {

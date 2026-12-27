@@ -6,6 +6,12 @@ private let mercury = Color(red: 0.61, green: 0.55, blue: 1.0)
 private let lavender = Color(red: 0.78, green: 0.74, blue: 1.0)
 private let obsidian = Color(red: 0.043, green: 0.043, blue: 0.055)
 private let porcelain = Color(red: 0.98, green: 0.973, blue: 0.957)
+private let pearl = Color(red: 0.933, green: 0.949, blue: 0.973)
+private let amethyst = Color(red: 0.58, green: 0.32, blue: 0.98)
+private let silver = Color(red: 0.98, green: 0.98, blue: 1)
+private let commandFoil = LinearGradient(colors: [amethyst, silver, amethyst, silver],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing)
+private typealias Recording = HasteActivityAttributes.ContentState.Recording
 
 struct HasteLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
@@ -13,7 +19,7 @@ struct HasteLiveActivityWidget: Widget {
             let status = ActivityStatus(context)
             VStack(spacing: 12) {
                 HStack(spacing: 10) {
-                    HareMark(size: 38)
+                    HareMark(size: 38, recording: status.recording)
                     VStack(alignment: .leading, spacing: 2) {
                         Title()
                         Computer(name: context.attributes.computer)
@@ -33,7 +39,7 @@ struct HasteLiveActivityWidget: Widget {
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 6) {
-                        HareMark(size: 30)
+                        HareMark(size: 30, recording: status.recording)
                         Title()
                     }
                 }
@@ -55,11 +61,11 @@ struct HasteLiveActivityWidget: Widget {
                     .padding(.top, 4)
                 }
             } compactLeading: {
-                IslandMark()
+                IslandMark(status: status)
             } compactTrailing: {
                 CompactStatus(status: status)
             } minimal: {
-                IslandMark(badge: status)
+                IslandMark(status: status, badged: true)
             }
             .keylineTint(status.tint)
         }
@@ -72,8 +78,10 @@ private struct ActivityStatus {
     let label: String
     let bands: [Double]
     let runningStep: Int?
+    let recording: Recording?
 
     init(_ context: ActivityViewContext<HasteActivityAttributes>) {
+        recording = context.isStale ? nil : context.state.recording
         runningStep = context.state.runningStep
         phase = context.isStale ? nil : context.state.phase
         label = context.isStale ? "Out of date" : context.state.label
@@ -93,7 +101,8 @@ private struct ActivityStatus {
     }
 
     var tint: Color {
-        switch phase {
+        if recording == .command { return amethyst }
+        return switch phase {
         case .listening: lavender
         case .finishing, .running: mercury
         case .approval: .orange
@@ -158,6 +167,7 @@ private struct RunningMark: View {
 
 private struct HareMark: View {
     let size: CGFloat
+    let recording: Recording?
 
     var body: some View {
         Image("Hare")
@@ -165,23 +175,34 @@ private struct HareMark: View {
             .resizable()
             .scaledToFit()
             .frame(width: size, height: size)
+            .saturation(recording == .command ? 0 : 1)
+            .contrast(recording == .command ? 1.4 : 1)
+            .overlay {
+                switch recording {
+                case .pearl: pearl.opacity(0.5).blendMode(.sourceAtop)
+                case .command: commandFoil.opacity(0.62).blendMode(.sourceAtop)
+                case nil: EmptyView()
+                }
+            }
+            .compositingGroup()
             .accessibilityHidden(true)
     }
 }
 
 private struct IslandMark: View {
     @Environment(\.isDynamicIslandLimitedInWidth) private var limited
-    var badge: ActivityStatus?
+    let status: ActivityStatus
+    var badged = false
 
     var body: some View {
         ZStack {
-            HareMark(size: limited ? 19 : 28)
-            if let badge {
-                badge.icon(size: limited ? 9 : 12)
+            HareMark(size: limited ? 19 : 28, recording: status.recording)
+            if badged {
+                status.icon(size: limited ? 9 : 12)
                     .font(.system(size: limited ? 7 : 9, weight: .bold))
                     .foregroundStyle(obsidian)
                     .frame(width: limited ? 11 : 14, height: limited ? 11 : 14)
-                    .background(badge.phase == .running ? obsidian : badge.tint, in: Circle())
+                    .background(status.phase == .running ? obsidian : status.tint, in: Circle())
                     .overlay(Circle().stroke(.black, lineWidth: 1))
                     .offset(x: limited ? 4 : 6, y: limited ? 6 : 8)
             }
@@ -189,7 +210,7 @@ private struct IslandMark: View {
         .frame(width: limited ? 28 : 36, height: limited ? 28 : 36)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Haste")
-        .accessibilityValue(Text(verbatim: badge?.label ?? ""))
+        .accessibilityValue(Text(verbatim: badged ? status.label : ""))
     }
 }
 
@@ -201,7 +222,8 @@ private struct CompactStatus: View {
         Group {
             if status.phase == .listening {
                 // 18.5 pt square, including the corner dots, inside a 28 pt circle.
-                SteppedMatrix(bands: status.bands, columns: limited ? 5 : 8, radius: 2,
+                SteppedMatrix(bands: status.bands, command: status.recording == .command,
+                              columns: limited ? 5 : 8, radius: 2,
                               dot: limited ? 2.5 : 3, gap: limited ? 1.5 : 2)
             } else {
                 status.icon(size: limited ? 21 : 24)
@@ -269,7 +291,8 @@ private struct RecordingRow: View {
         if status.phase == .listening {
             HStack(spacing: 12) {
                 control(cancel: true)
-                SteppedMatrix(bands: status.bands, columns: 12, radius: 3, dot: 4, gap: 2.5)
+                SteppedMatrix(bands: status.bands, command: status.recording == .command,
+                              columns: 12, radius: 3, dot: 4, gap: 2.5)
                     .accessibilityHidden(true)
                 control(cancel: false)
             }
@@ -290,7 +313,8 @@ private struct RecordingRow: View {
             .dynamicTypeSize(...DynamicTypeSize.xLarge)
             .foregroundStyle(cancel ? porcelain : obsidian)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(cancel ? porcelain.opacity(0.14) : lavender, in: Capsule())
+            .background(cancel ? porcelain.opacity(0.14) : status.recording == .command ? silver : lavender,
+                        in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -302,6 +326,7 @@ private struct RecordingRow: View {
 /// Peak-pool the whole spectrum so compact views retain narrow peaks. Silence stays flat.
 private struct SteppedMatrix: View {
     let bands: [Double]
+    let command: Bool
     let columns: Int
     let radius: Int
     let dot: CGFloat
@@ -325,6 +350,11 @@ private struct SteppedMatrix: View {
                 }
             }
         }
+        // One stationary Mercury reflection spans the dots, even in silence.
+        .overlay {
+            if command { commandFoil.blendMode(.sourceAtop) }
+        }
+        .compositingGroup()
         .animation(.easeOut(duration: 0.14), value: bands)
     }
 }

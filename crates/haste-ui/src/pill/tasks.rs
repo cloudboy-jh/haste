@@ -2,11 +2,15 @@
 use super::*;
 use rune::ScrollSpec;
 
-pub(super) const STOP: (Color, Color, Color) =
-    (CORAL_SOFT, CORAL, crate::palette::rgba8(248, 113, 113, 82));
 pub(super) const NECK: f32 = 14.0;
 pub(super) const RADIUS: f32 = 26.0;
-const MENU_WIDTH: f32 = 172.0;
+fn menu_width() -> f32 {
+    if *crate::DEV {
+        222.0
+    } else {
+        172.0
+    }
+}
 const MENU_PAD: f32 = 8.0;
 const MENU_ROW: f32 = 40.0;
 const INSET: f32 = 22.0;
@@ -26,7 +30,9 @@ impl PillOverlayState {
         self.tasks = tasks;
         if self.expanded {
             match self.panel {
-                Panel::Tasks if self.tasks.is_empty() && self.problem().is_none() => self.expand(false),
+                Panel::Tasks if self.tasks.is_empty() && self.problem().is_none() => {
+                    self.expand(false)
+                }
                 Panel::Menu if !self.idle_capsule() => self.expand(false),
                 _ => self.place(),
             }
@@ -65,6 +71,11 @@ impl PillOverlayState {
     }
 
     pub(super) fn set_panel(&mut self, panel: Panel, open: bool) {
+        #[cfg(target_os = "macos")]
+        if self.companion.is_some() {
+            // No floating drawer, display lookup or global dismissal watcher.
+            return;
+        }
         if open {
             self.panel = panel;
         }
@@ -104,11 +115,16 @@ impl PillOverlayState {
     // native window. Keep this choice steady throughout a drag.
     pub(super) fn above(&self) -> bool {
         let offset = self.dragging.as_ref().map_or(self.drag_offset, |d| d.start);
-        self.work_area.is_none_or(|area| offset.1 >= (PILL_SURFACE.1 - area.height) * 0.5)
+        self.work_area
+            .is_none_or(|area| offset.1 >= (PILL_SURFACE.1 - area.height) * 0.5)
     }
 
     pub(super) fn direction(&self) -> f32 {
-        if self.above() { -1.0 } else { 1.0 }
+        if self.above() {
+            -1.0
+        } else {
+            1.0
+        }
     }
 
     fn anchor_span(&self) -> f32 {
@@ -116,15 +132,27 @@ impl PillOverlayState {
     }
 
     fn panel_top(&self) -> f32 {
-        if self.above() { RADIUS } else { self.anchor_span() }
+        if self.above() {
+            RADIUS
+        } else {
+            self.anchor_span()
+        }
     }
 
     pub(super) fn rise(&self, height: f32) -> f32 {
-        if self.above() { (height - PILL_SURFACE.1).max(0.0) } else { 0.0 }
+        if self.above() {
+            (height - PILL_SURFACE.1).max(0.0)
+        } else {
+            0.0
+        }
     }
 
     pub(super) fn panel_width(&self) -> f32 {
-        if self.panel == Panel::Menu { MENU_WIDTH } else { MAX_WIDTH }
+        if self.panel == Panel::Menu {
+            menu_width()
+        } else {
+            MAX_WIDTH
+        }
     }
 
     pub(super) fn panel_height(&self) -> f32 {
@@ -138,7 +166,8 @@ impl PillOverlayState {
             available.clamp(0.0, 380.0)
         });
         if self.panel == Panel::Menu {
-            return (2.0 * (MENU_PAD + MENU_ROW)).min(available);
+            let rows = if cfg!(target_os = "macos") { 3.0 } else { 2.0 };
+            return (2.0 * MENU_PAD + rows * MENU_ROW).min(available);
         }
         if self.panel == Panel::Reading {
             return self.reading_height.min(available);
@@ -289,16 +318,18 @@ fn dismiss_keys() -> u8 {
 }
 
 pub(super) fn toggle(s: &PillOverlayState) -> El {
+    let c = s.colors();
     let tasks = s.capsule_tasks();
     let open = s.expanded && s.panel == Panel::Tasks;
     let tint = if tasks.iter().any(|task| task.approval.is_some()) {
-        GOLD
+        c.gold
     } else if open {
-        VIOLET
+        c.violet
     } else {
-        PEARL_TEXT
+        c.text
     };
     text_control(
+        c,
         "pill-tasks",
         if open { "Hide tasks" } else { "Show tasks" },
         move |s, _| s.set_panel(Panel::Tasks, !open),
@@ -306,10 +337,15 @@ pub(super) fn toggle(s: &PillOverlayState) -> El {
     .px(6.0)
     .gap(4.0)
     .child(glyph(Glyph::Tasks, tint))
-    .child(text(tasks.len().to_string().as_str()).font(LABEL).color(tint))
+    .child(
+        text(tasks.len().to_string().as_str())
+            .font(LABEL)
+            .color(tint),
+    )
 }
 
 fn text_control(
+    c: &PillColors,
     key: &str,
     label: &str,
     handler: impl Fn(&mut PillOverlayState, &mut Tx) + 'static,
@@ -321,8 +357,8 @@ fn text_control(
         .px(10.0)
         .center()
         .radius(DECISION_HEIGHT * 0.5)
-        .hover(PEARL_TEXT.alpha(0.07))
-        .press(PEARL_TEXT.alpha(0.12))
+        .hover(c.text.alpha(0.07))
+        .press(c.text.alpha(0.12))
         .cursor(Cursor::Pointer)
         .on_press(handler)
 }
@@ -341,15 +377,15 @@ fn detail_height(message: &str, available: f32) -> f32 {
     lines as f32 * BODY.line_height
 }
 
-fn detail_text(message: &str) -> El {
+fn detail_text(message: &str, c: &PillColors) -> El {
     text(message)
         .w_full()
         .font(BODY)
-        .color(PEARL_TEXT)
+        .color(c.text)
         .wrap_anywhere()
 }
 
-fn heading(title: &str) -> El {
+fn heading(c: &PillColors, title: &str) -> El {
     row()
         .w_full()
         .h(HEADER)
@@ -358,7 +394,7 @@ fn heading(title: &str) -> El {
         .pt(6.0)
         .center_y()
         .gap(4.0)
-        .child(text(title).font(HEADING).color(TITLE_INK).truncate())
+        .child(text(title).font(HEADING).color(c.title).truncate())
         .child(spacer())
 }
 
@@ -373,6 +409,7 @@ fn problem_copy(message: &str) -> (&str, &str) {
 }
 
 fn task_contents(s: &PillOverlayState, panel: El) -> El {
+    let c = s.colors();
     let mut list = col()
         .key("task-list")
         .w_full()
@@ -385,15 +422,15 @@ fn task_contents(s: &PillOverlayState, panel: El) -> El {
     let tasks = s.panel_tasks();
     let header = if let Some(message) = s.problem() {
         let (title, detail) = problem_copy(message);
-        list = list.child(col().w_full().px(INSET).child(detail_text(detail)));
+        list = list.child(col().w_full().px(INSET).child(detail_text(detail, c)));
         if !tasks.is_empty() {
-            list = list.child(heading("Tasks"));
+            list = list.child(heading(c, "Tasks"));
         }
-        heading(title).child(icon_button(
+        heading(c, title).child(icon_button(
             "copy-details",
             "Copy details",
             Glyph::Copy,
-            PEARL_TEXT,
+            c.text,
             |s, _| {
                 if let Some(message) = s.problem() {
                     let _ = clipboard::copy_text(message);
@@ -401,28 +438,40 @@ fn task_contents(s: &PillOverlayState, panel: El) -> El {
             },
         ))
     } else {
-        heading(if tasks.iter().any(|t| t.approval.is_some()) {
-            "Waiting for your approval"
-        } else if tasks.iter().all(|t| t.paused) {
-            "Work paused"
-        } else {
-            "In progress"
-        })
+        heading(
+            c,
+            if tasks.iter().any(|t| t.approval.is_some()) {
+                "Waiting for your approval"
+            } else if tasks.iter().all(|t| t.paused) {
+                "Work paused"
+            } else {
+                "In progress"
+            },
+        )
     };
     for task in tasks {
-        list = list.child(task_row(task));
+        list = list.child(task_row(task, c));
     }
+    #[cfg(target_os = "macos")]
+    let header = header.child(icon_button(
+        "tasks-activity",
+        "Open Activity",
+        Glyph::Tasks,
+        c.text,
+        open_activity,
+    ));
     let header = header.child(icon_button(
         "tasks-hide",
         "Hide",
         Glyph::Collapse,
-        SLATE_MUTED,
+        c.muted,
         |s, _| s.expand(false),
     ));
     panel.key("task-panel").pb(BOTTOM).child(header).child(list)
 }
 
 fn menu_row(
+    c: &PillColors,
     key: &str,
     label: &str,
     icon: Glyph,
@@ -437,27 +486,57 @@ fn menu_row(
         .px(14.0)
         .gap(12.0)
         .radius(RADIUS - MENU_PAD)
-        .hover(PEARL_TEXT.alpha(0.09))
-        .press(PEARL_TEXT.alpha(0.15))
+        .hover(c.text.alpha(0.09))
+        .press(c.text.alpha(0.15))
         .cursor(Cursor::Pointer)
         .on_press(handler)
-        .child(glyph(icon, PEARL_TEXT))
-        .child(text(label).font(LABEL).color(TITLE_INK))
+        .child(glyph(icon, c.text))
+        .child(text(label).font(LABEL).color(c.title))
 }
 
-fn menu_contents(panel: El) -> El {
+#[cfg(target_os = "macos")]
+fn open_activity(s: &mut PillOverlayState, _: &mut Tx) {
+    s.expand(false);
+    (s.callbacks.on_open_activity)();
+}
+
+fn menu_contents(panel: El, c: &PillColors) -> El {
+    let settings = if *crate::DEV {
+        "Haste Dev Settings"
+    } else {
+        "Settings"
+    };
+    let panel = panel.key("pill-menu").padding(MENU_PAD);
+    #[cfg(target_os = "macos")]
+    let panel = panel.child(menu_row(
+        c,
+        "menu-activity",
+        "Activity",
+        Glyph::Tasks,
+        open_activity,
+    ));
     panel
-        .key("pill-menu")
-        .padding(MENU_PAD)
-        .child(menu_row("menu-settings", "Settings", Glyph::Settings, |s, _| {
-            s.expand(false);
-            (s.callbacks.on_open_settings)();
-        }))
-        .child(menu_row("menu-auto-hide", "Auto-hide", Glyph::EyeOff, |s, _| {
-            s.expand(false);
-            s.set_pinned(false);
-            (s.callbacks.on_pin_changed)(false);
-        }))
+        .child(menu_row(
+            c,
+            "menu-settings",
+            settings,
+            Glyph::Settings,
+            |s, _| {
+                s.expand(false);
+                (s.callbacks.on_open_settings)();
+            },
+        ))
+        .child(menu_row(
+            c,
+            "menu-auto-hide",
+            "Auto-hide",
+            Glyph::EyeOff,
+            |s, _| {
+                s.expand(false);
+                s.set_pinned(false);
+                (s.callbacks.on_pin_changed)(false);
+            },
+        ))
 }
 
 pub(super) fn panel(s: &PillOverlayState, reduced: bool) -> El {
@@ -472,7 +551,7 @@ pub(super) fn panel(s: &PillOverlayState, reduced: bool) -> El {
     let mut panel = match s.panel {
         Panel::Tasks => task_contents(s, shell),
         Panel::Reading => conversation::contents(s, shell),
-        Panel::Menu => menu_contents(shell),
+        Panel::Menu => menu_contents(shell, s.colors()),
     };
     if !reduced {
         // The scroll viewport stays laid out. Reveal from the attached edge
@@ -490,18 +569,18 @@ pub(super) fn panel(s: &PillOverlayState, reduced: bool) -> El {
     }
 }
 
-fn task_row(task: &TaskView) -> El {
+fn task_row(task: &TaskView, c: &PillColors) -> El {
     // The runtime gives each approval a fresh view id. Key the entire subtree
     // by it so a press can never finish on a replacement approval or row.
     let id = task.id;
     let paused = task.paused;
     let pending = task.approval.is_some();
     let color = if pending {
-        GOLD
+        c.gold
     } else if task.selected && !paused {
-        VIOLET
+        c.violet
     } else {
-        SLATE_MUTED
+        c.muted
     };
     let mut detail = row().w_full().center_y().gap(6.0).child(
         el().key("status-dot")
@@ -510,16 +589,16 @@ fn task_row(task: &TaskView) -> El {
             .fill(color),
     );
     if task.selected && !pending {
-        detail = detail.child(text("Selected").font(SECONDARY).color(VIOLET));
+        detail = detail.child(text("Selected").font(SECONDARY).color(c.violet));
     }
     if paused {
-        detail = detail.child(text("Paused").font(SECONDARY).color(PEARL_TEXT));
+        detail = detail.child(text("Paused").font(SECONDARY).color(c.text));
     }
     if !paused || task.activity != "Paused" {
         detail = detail.child(
             text(task.activity.as_str())
                 .font(SECONDARY)
-                .color(if pending { GOLD } else { SLATE_MUTED })
+                .color(if pending { c.gold } else { c.muted })
                 .truncate(),
         );
     }
@@ -530,8 +609,8 @@ fn task_row(task: &TaskView) -> El {
         .gap(3.0)
         .padding(6.0)
         .radius(10.0)
-        .hover(PEARL_TEXT.alpha(0.07))
-        .press(PEARL_TEXT.alpha(0.12))
+        .hover(c.text.alpha(0.07))
+        .press(c.text.alpha(0.12))
         .cursor(Cursor::Pointer)
         .label(task.title.as_str())
         .on_press(move |s: &mut PillOverlayState, _: &mut Tx| {
@@ -541,7 +620,7 @@ fn task_row(task: &TaskView) -> El {
             text(task.title.as_str())
                 .w_full()
                 .font(SUBHEAD)
-                .color(PEARL_TEXT)
+                .color(c.text)
                 .truncate(),
         )
         .child(detail);
@@ -556,7 +635,7 @@ fn task_row(task: &TaskView) -> El {
             &format!("pause-{id}"),
             if paused { "Resume" } else { "Pause" },
             if paused { Glyph::Resume } else { Glyph::Pause },
-            if paused { VIOLET } else { SLATE_MUTED },
+            if paused { c.violet } else { c.muted },
             move |s, _| {
                 (s.callbacks.on_command)(SessionCommand::Pause(id, !paused));
             },
@@ -565,7 +644,7 @@ fn task_row(task: &TaskView) -> El {
             &format!("steer-{id}"),
             "Steer",
             Glyph::Steer,
-            SLATE_MUTED,
+            c.muted,
             move |s, _| {
                 (s.callbacks.on_command)(SessionCommand::SteerTask(id));
             },
@@ -574,7 +653,7 @@ fn task_row(task: &TaskView) -> El {
             &format!("stop-{id}"),
             "Stop",
             Glyph::Stop,
-            SLATE_MUTED,
+            c.muted,
             move |s, _| {
                 (s.callbacks.on_command)(SessionCommand::StopTask(id));
             },
@@ -583,23 +662,23 @@ fn task_row(task: &TaskView) -> El {
     if let Some(prompt) = &task.approval {
         // Never ellipsize a decision. The buttons follow the complete wrapped
         // prompt inside the scrollable region, even for a very long request.
-        let deny = text_control(&format!("deny-{id}"), "Deny", move |s, _| {
+        let deny = text_control(c, &format!("deny-{id}"), "Deny", move |s, _| {
             (s.callbacks.on_command)(SessionCommand::Decide(id, false));
         })
-        .child(text("Deny").font(LABEL).color(PEARL_TEXT));
-        let approve = text_control(&format!("approve-{id}"), "Approve", move |s, _| {
+        .child(text("Deny").font(LABEL).color(c.text));
+        let approve = text_control(c, &format!("approve-{id}"), "Approve", move |s, _| {
             (s.callbacks.on_command)(SessionCommand::Decide(id, true));
         })
         .gap(4.0)
-        .child(glyph(Glyph::Check, GOLD))
-        .child(text("Approve").font(LABEL).color(GOLD));
+        .child(glyph(Glyph::Check, c.gold))
+        .child(text("Approve").font(LABEL).color(c.gold));
         item = item.child(
             col()
                 .w_full()
                 .px(INSET)
                 .gap(DECISION_GAP)
                 .pb(DECISION_GAP)
-                .child(detail_text(prompt))
+                .child(detail_text(prompt, c))
                 .child(
                     row()
                         .w_full()
@@ -625,6 +704,10 @@ mod tests {
             approval: None,
             paused,
             selected: !paused,
+            #[cfg(target_os = "macos")]
+            can_follow_up: false,
+            #[cfg(target_os = "macos")]
+            stopping: false,
         }
     }
 
@@ -651,7 +734,9 @@ mod tests {
         ] {
             let (send, requests) = std::sync::mpsc::channel();
             let callbacks = PillCallbacks {
-                on_request_permission: Some(Arc::new(move |key| send.send(key.to_owned()).unwrap())),
+                on_request_permission: Some(Arc::new(move |key| {
+                    send.send(key.to_owned()).unwrap()
+                })),
                 ..Default::default()
             };
             let mut s = PillOverlayState::new(false, callbacks);
@@ -666,6 +751,36 @@ mod tests {
             assert!(!rt.state.is_visible());
             assert!(requests.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn command_button_works_without_shortcuts_or_a_pinned_pill() {
+        let (send, commands) = std::sync::mpsc::channel();
+        let mut state = PillOverlayState::new(
+            false,
+            PillCallbacks {
+                on_command: Arc::new(move |cmd| send.send(cmd).unwrap()),
+                ..Default::default()
+            },
+        );
+        state.set_permission(Some(Permission::Accessibility));
+        let mut rt = runtime(state);
+        rt.click("pill-command");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::StartListening { command: true })
+        ));
+        rt.state.set_pill_state(PillState::Listening {
+            locked: true,
+            command: true,
+            partial: String::new(),
+        });
+        rt.frame(0.02);
+        rt.click("pill-drag-box");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::StopListening)
+        ));
     }
 
     #[test]
@@ -698,23 +813,30 @@ mod tests {
 
     #[test]
     fn permission_repair_is_inert_in_preview_and_during_new_speech() {
-        let mut preview = PillOverlayState::new(false, PillCallbacks {
-            preview: true,
-            ..Default::default()
-        });
+        let mut preview = PillOverlayState::new(
+            false,
+            PillCallbacks {
+                preview: true,
+                ..Default::default()
+            },
+        );
         preview.set_permission(Some(Permission::Accessibility));
         assert!(!preview.is_visible());
 
-        let mut s = PillOverlayState::new(true, PillCallbacks {
-            on_request_permission: Some(Arc::new(|_| panic!("stale press requested access"))),
-            ..Default::default()
-        });
+        let mut s = PillOverlayState::new(
+            true,
+            PillCallbacks {
+                on_request_permission: Some(Arc::new(|_| panic!("stale press requested access"))),
+                ..Default::default()
+            },
+        );
         s.set_permission(Some(Permission::Accessibility));
         let mut rt = runtime(s);
         let (x, y) = rt.find("pill-permission").unwrap();
         rt.pointer_down(x, y);
         rt.state.set_pill_state(PillState::Listening {
             locked: false,
+            command: false,
             partial: String::new(),
         });
         rt.pointer_up(x, y);
@@ -727,6 +849,7 @@ mod tests {
         let mut s = PillOverlayState::new(false, PillCallbacks::default());
         s.set_pill_state(PillState::Listening {
             locked: false,
+            command: false,
             partial: String::new(),
         });
         s.sync_visibility();
@@ -760,6 +883,59 @@ mod tests {
     }
 
     #[test]
+    fn first_words_expand_the_same_pill_and_command_removes_them() {
+        for pinned in [false, true] {
+            let mut s = PillOverlayState::new(pinned, PillCallbacks::default());
+            let listen = |command, words: &str| PillState::Listening {
+                locked: false,
+                command,
+                partial: words.into(),
+            };
+            s.set_pill_state(listen(false, ""));
+            s.sync_visibility();
+            let mut rt = runtime(s);
+            rt.poll = Some(PillOverlayState::poll);
+            rt.frame(0.0);
+            assert_eq!(rt.state.drawn.get()[2], MATRIX_SIZE.0);
+            assert!(rt.find("live-words-clip").is_none());
+            rt.update(|s, _| s.set_pill_state(listen(false, "Review these changes")));
+            rt.frame(0.0);
+            rt.frame(0.06);
+            let growing = rt.state.drawn.get()[2];
+            rt.frame(0.4);
+            let width = rt.state.drawn.get()[2];
+            assert!(
+                MATRIX_SIZE.0 < growing && growing < width,
+                "{pinned}: {growing} → {width}"
+            );
+            assert!(rt.find("live-words-clip").is_some());
+            assert!(rt.find("voice-matrix").is_some());
+            assert_eq!(rt.state.uniforms(PILL_SURFACE, 1.0).bands[VOICE_BANDS], 0.0);
+            rt.update(|s, _| s.set_pill_state(listen(true, "Review these changes")));
+            rt.frame(0.0);
+            assert!(rt.find("live-words-clip").is_none());
+            rt.frame(0.4);
+            assert_eq!(rt.state.drawn.get()[2], MATRIX_SIZE.0);
+            assert_eq!(rt.state.uniforms(PILL_SURFACE, 1.0).bands[VOICE_BANDS], 1.0);
+        }
+    }
+
+    #[test]
+    fn transcript_only_does_not_replace_the_command_matrix() {
+        let mut s = PillOverlayState::new(false, PillCallbacks::default());
+        s.listening = ListeningStyle::Transcript;
+        s.set_pill_state(PillState::Listening {
+            locked: true,
+            command: true,
+            partial: "Open Spotify".into(),
+        });
+        let rt = runtime(s);
+        assert!(rt.find("voice-matrix").is_some());
+        assert!(rt.find("live-words-clip").is_none());
+        assert_eq!(rt.state.drawn.get()[2], MATRIX_SIZE.0);
+    }
+
+    #[test]
     fn long_partials_never_crowd_out_the_hare_or_lock_or_resize_matrix_only() {
         use ListeningStyle::{Both, Matrix, Transcript};
         for (style, holographic, words) in [
@@ -773,6 +949,7 @@ mod tests {
             s.holographic = holographic;
             s.set_pill_state(PillState::Listening {
                 locked: true,
+                command: false,
                 partial: "Still speaking ".repeat(30),
             });
             let rt = runtime(s);
@@ -795,12 +972,15 @@ mod tests {
         let mut s = PillOverlayState::new(false, PillCallbacks::default());
         let start = Instant::now();
         let mut artifacts = haste_core::storage::DevArtifacts::default();
-        artifacts.report.attempts.push(haste_core::storage::events::Attempt {
-            action: "launch_app".into(),
-            completed: 1,
-            requested: 1,
-            ..Default::default()
-        });
+        artifacts
+            .report
+            .attempts
+            .push(haste_core::storage::events::Attempt {
+                action: "launch_app".into(),
+                completed: 1,
+                requested: 1,
+                ..Default::default()
+            });
         s.set_pill_state(PillState::Done {
             summary: "Opened Spotify".into(),
             artifacts,
@@ -816,6 +996,7 @@ mod tests {
         s.sync_visibility();
         s.set_pill_state(PillState::Listening {
             locked: false,
+            command: false,
             partial: "hello".into(),
         });
         s.set_pill_state(PillState::Idle);
@@ -844,6 +1025,7 @@ mod tests {
         s.set_pill_state(crate::preview::example_reply());
         s.set_pill_state(PillState::Listening {
             locked: false,
+            command: false,
             partial: String::new(),
         });
         assert!(!s.expire(Instant::now() + Duration::from_secs(60)));
@@ -961,10 +1143,17 @@ mod tests {
         for (offset, above) in [(0.0, true), (-610.0, false)] {
             let mut s = PillOverlayState::new(true, PillCallbacks::default());
             s.work_area = Some(WorkArea {
-                left: 0.0, top: 0.0, width: 1080.0, height: 720.0, inset: 6.0, dock: None,
+                left: 0.0,
+                top: 0.0,
+                width: 1080.0,
+                height: 720.0,
+                inset: 6.0,
+                dock: None,
                 #[cfg(target_os = "macos")]
                 screen_height: 720.0,
-                contain_host: false, origin: (0, 0), scale: 1.0,
+                contain_host: false,
+                origin: (0, 0),
+                scale: 1.0,
             });
             s.drag_offset.1 = offset;
             let mut rt = runtime(s);
@@ -982,12 +1171,16 @@ mod tests {
             s.settle_geometry();
             let [_, y, _, h] = s.drawn.get();
             let top = s.panel_top();
-            assert!(if above { top + s.panel_height() < y } else { top > y + h });
+            assert!(if above {
+                top + s.panel_height() < y
+            } else {
+                top > y + h
+            });
             let mid = PILL_SURFACE.0 * 0.5;
             for row in [0.5, 1.5] {
                 let y = top + MENU_PAD + MENU_ROW * row;
                 assert!(s.contains_pointer((mid, y)));
-                assert!(!s.contains_pointer((mid + MENU_WIDTH * 0.5 + 1.0, y)));
+                assert!(!s.contains_pointer((mid + menu_width() * 0.5 + 1.0, y)));
             }
             assert!(!s.dismiss_from(Some((mid, y + h * 0.5))));
             assert!(s.dismiss_from(Some((0.0, 0.0))) && !s.expanded);
@@ -1025,6 +1218,7 @@ mod tests {
         rt.state.expand(true);
         rt.state.set_pill_state(PillState::Listening {
             locked: false,
+            command: false,
             partial: String::new(),
         });
         assert!(!rt.state.expanded && rt.state.problem().is_none());
@@ -1043,6 +1237,7 @@ mod tests {
         );
         state.set_pill_state(PillState::Listening {
             locked: true,
+            command: false,
             partial: "Still speaking ".repeat(30),
         });
         let mut pending = task(13, false);
@@ -1118,10 +1313,17 @@ mod tests {
         for (y, direction) in [(0.0, -1.0), (-610.0, 1.0)] {
             let mut s = PillOverlayState::new(true, PillCallbacks::default());
             s.work_area = Some(WorkArea {
-                left: 0.0, top: 0.0, width: 1080.0, height: 720.0, inset: 6.0, dock: None,
+                left: 0.0,
+                top: 0.0,
+                width: 1080.0,
+                height: 720.0,
+                inset: 6.0,
+                dock: None,
                 #[cfg(target_os = "macos")]
                 screen_height: 720.0,
-                contain_host: false, origin: (0, 0), scale: 1.25,
+                contain_host: false,
+                origin: (0, 0),
+                scale: 1.25,
             });
             s.drag_offset.1 = y;
             s.sync_visibility();

@@ -224,6 +224,10 @@ impl Session {
     // Only reached after dictation, armed steering and approvals have branched off.
     pub(super) fn route_speech(&mut self, mut text: String) -> Option<String> {
         let (intent, spoken) = self.answers.memory.classify(&text, &self.deps.model);
+        if let Some(text) = crate::brain::local_answer(spoken) {
+            self.respond(PillState::Reply { text });
+            return None;
+        }
         if spoken.len() != text.len() {
             text = spoken.to_owned();
         }

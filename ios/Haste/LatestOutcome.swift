@@ -4,7 +4,10 @@ struct LatestOutcome: View {
     @EnvironmentObject private var remote: Remote
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.dynamicTypeSize) private var typeSize
+    @AppStorage("showLiveWords") private var showLiveWords = true
+    @Environment(\.scenePhase) private var scenePhase
     @State private var collapsed = false
+    @State private var mediaDetail = false
     @State private var copied = false
     @State private var contentHeight: CGFloat?
     let request: String
@@ -35,7 +38,6 @@ struct LatestOutcome: View {
             case .apps: return "Running apps · \(prefix)\(snapshot.appCount)"
             case .displays: return "Displays · \(prefix)\(snapshot.displays.count)"
             case .tasks: return "Tasks · \(prefix)\(snapshot.tasks.count)"
-            case .remote: break
             }
         }
         switch remote.status {
@@ -59,10 +61,18 @@ struct LatestOutcome: View {
         return expandable || !title.isEmpty || remote.card != nil
     }
 
+    private var targetedPlayback: Bool {
+        remote.card?.type == "media" && targetApp?.playerName != nil
+    }
+
+    private var showsContents: Bool { targetedPlayback ? mediaDetail : hasDetails && !collapsed }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            Divider().padding(.horizontal, 6).padding(.bottom, 6)
             header
-            if hasDetails && !collapsed {
+                .animation(nil, value: remote.status)
+            if showsContents {
                 ScrollView {
                     contents
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -73,7 +83,7 @@ struct LatestOutcome: View {
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .frame(height: min(contentHeight ?? 44, readingHeight))
-                .transition(reduced ? .identity : .opacity)
+                .transition(.asymmetric(insertion: reduced ? .identity : .opacity, removal: .identity))
             }
         }
         .multilineTextAlignment(.leading)
@@ -82,6 +92,7 @@ struct LatestOutcome: View {
         .onChange(of: remote.busy) { _, busy in
             if busy {
                 collapsed = false
+                mediaDetail = false
                 copied = false
                 contentHeight = nil
             }
@@ -89,7 +100,22 @@ struct LatestOutcome: View {
         .privacySensitive()
     }
 
-    private var header: some View {
+    @ViewBuilder private var header: some View {
+        if title.isEmpty, !remote.busy, remote.card?.type != "media" || remote.card?.target != nil {
+            receipt
+                .overlay(alignment: .topTrailing) {
+                    HStack(spacing: 0) {
+                        if targetedPlayback { expandButton }
+                        dismissButton
+                    }
+                    .font(.subheadline.weight(.medium)).buttonStyle(.plain).foregroundStyle(.secondary)
+                }
+        } else {
+            detailHeader
+        }
+    }
+
+    private var detailHeader: some View {
         HStack(spacing: 0) {
             if !title.isEmpty {
                 if remote.status == "pending" {
@@ -104,10 +130,8 @@ struct LatestOutcome: View {
                 }
                 Text(title).font(.subheadline.weight(.semibold)).lineLimit(collapsed ? 1 : 2)
                     .accessibilityIdentifier(remote.status == "answer" ? "request" : "status")
-            } else if remote.card?.type == "media", remote.card?.target == nil {
+            } else if remote.card?.type == "media" {
                 Label("Now playing", systemImage: "music.note").font(.headline)
-            } else {
-                receipt
             }
             Spacer(minLength: 0)
             if !remote.busy {
@@ -124,22 +148,30 @@ struct LatestOutcome: View {
                     }
                     .accessibilityLabel(copied ? "Copied" : "Copy answer").accessibilityIdentifier("copyAnswer")
                 }
-                if expandable {
-                    Button {
-                        withAnimation(reduced ? nil : .smooth(duration: 0.24)) { collapsed.toggle() }
-                    } label: {
-                        Image(systemName: collapsed ? "chevron.down" : "chevron.up").frame(width: 44, height: 44).contentShape(.circle)
-                    }
-                    .accessibilityLabel(collapsed ? "Expand" : "Collapse").accessibilityIdentifier("collapseResult")
-                }
-                Button(action: dismiss) {
-                    Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(.circle)
-                }
-                .accessibilityLabel("Dismiss result").accessibilityIdentifier("dismissResult")
+                if expandable { expandButton }
+                dismissButton
             }
         }
         .padding(.leading, 6).font(.subheadline.weight(.medium)).buttonStyle(.plain)
         .foregroundStyle(.secondary).frame(minHeight: 44)
+    }
+
+    private var expandButton: some View {
+        Button {
+            withAnimation(reduced ? nil : .smooth(duration: 0.24)) {
+                if targetedPlayback { mediaDetail.toggle() } else { collapsed.toggle() }
+            }
+        } label: {
+            Image(systemName: showsContents ? "chevron.up" : "chevron.down").frame(width: 44, height: 44).contentShape(.circle)
+        }
+        .accessibilityLabel(showsContents ? "Collapse" : "Expand").accessibilityIdentifier("collapseResult")
+    }
+
+    private var dismissButton: some View {
+        Button(action: dismiss) {
+            Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(.circle)
+        }
+        .accessibilityLabel("Dismiss result").accessibilityIdentifier("dismissResult")
     }
 
     private var targetApp: MacSnapshot.App? {
@@ -153,16 +185,33 @@ struct LatestOutcome: View {
     }
 
     private var receipt: some View {
-        HStack(spacing: 10) {
+        VStack(spacing: 8) {
             if let app = targetApp {
-                AppIcon(app: app, size: 38)
-            } else if remote.status == "verified" {
+                AppIcon(app: app, size: 52)
+            } else {
                 Image(systemName: isDictation ? "text.badge.plus" : remote.card?.type == "browser" ? "plus.rectangle" : "checkmark.circle.fill")
-                    .foregroundStyle(.mint).accessibilityHidden(true)
+                    .font(.title).foregroundStyle(Color.workFinished).frame(height: 48).accessibilityHidden(true)
             }
-            Text(remote.result ?? "").font(.headline).foregroundStyle(Color.porcelain)
-                .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("result")
+            if let result = remote.result {
+                Text(result).font(isDictation ? .subheadline : .title3.weight(.semibold))
+                    .foregroundStyle(isDictation ? Color.secondary : Color.porcelain)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("result")
+            }
+            if isDictation, remote.status == "verified", showLiveWords, scenePhase == .active {
+                Text(verbatim: request).font(.headline).lineLimit(3).multilineTextAlignment(.center)
+                    .accessibilityIdentifier("insertedText")
+                Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
+                    UIPasteboard.general.setItems([["public.utf8-plain-text": request]], options: [.localOnly: true])
+                    copied = true
+                }
+                .frame(minHeight: 44).tint(.lilac).accessibilityIdentifier("copyDictation")
+            } else if targetedPlayback, !mediaDetail, let player = targetApp?.playerName {
+                PlaybackReceipt(player: player, runCommand: runCommand)
+            }
         }
+        .padding(.horizontal, 10).padding(.bottom, 8)
+        .frame(maxWidth: .infinity)
     }
 
     @ViewBuilder private var contents: some View {

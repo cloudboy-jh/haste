@@ -119,7 +119,7 @@ struct InventoryDisplays: View {
     }
 }
 
-private extension MacSnapshot.Display {
+extension MacSnapshot.Display {
     var resolution: String { "\(width) × \(height)" }
 
     var role: String {
@@ -128,7 +128,7 @@ private extension MacSnapshot.Display {
     }
 }
 
-private struct DisplayMap: View {
+struct DisplayMap: View {
     private struct Screen: Identifiable {
         let display: MacSnapshot.Display
         let frame: CGRect
