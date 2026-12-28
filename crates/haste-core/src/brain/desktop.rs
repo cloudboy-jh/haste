@@ -122,6 +122,7 @@ pub(super) fn window_label(raw: &str) -> Option<Option<&str>> {
         {
             None
         }
+        _ if name.ends_with(" one") => None,
         _ if name == "copy" || application_name(name) => Some(Some(name)),
         _ => None,
     }
@@ -161,6 +162,29 @@ pub(crate) fn application_name(name: &str) -> bool {
                 "tab"
                     | "tabs"
                     | "then"
+                    | "no"
+                    | "actually"
+                    | "sorry"
+                    | "wait"
+                    | "cancel"
+                    | "instead"
+                    | "unless"
+                    | "never"
+                    | "dont"
+                    | "them"
+                    | "ones"
+                    | "others"
+                    | "everything"
+                    | "both"
+                    | "all"
+                    | "those"
+                    | "these"
+                    | "apps"
+                    | "applications"
+                    | "running"
+                    | "what"
+                    | "which"
+                    | "whats"
                     | "and"
                     | "or"
                     | "except"
@@ -225,6 +249,23 @@ pub(crate) fn application_name(name: &str) -> bool {
                     | "forward"
                     | "undo"
                     | "redo"
+                    | "resume"
+                    | "mute"
+                    | "unmute"
+                    | "lower"
+                    | "raise"
+                    | "turn"
+                    | "set"
+                    | "volume"
+                    | "skip"
+                    | "next"
+                    | "previous"
+                    | "list"
+                    | "tell"
+                    | "split"
+                    | "maximize"
+                    | "center"
+                    | "move"
                     | "copy"
                     | "paste"
             )
@@ -293,13 +334,64 @@ fn repositories(body: &str, monitor: Option<&str>) -> Result<Option<Plan>> {
     }))
 }
 
+pub(super) fn local_start(lower: &str) -> bool {
+    let first = lower.split_whitespace().next().unwrap_or_default();
+    super::grammar::is_shortcut(lower)
+        || launch_target(lower).is_some() && !matches!(first, "show" | "shows")
+        || matches!(
+            first,
+            "move"
+                | "bring"
+                | "pull"
+                | "minimize"
+                | "minimise"
+                | "close"
+                | "quit"
+                | "focus"
+                | "copy"
+                | "reopen"
+                | "re-open"
+                | "pause"
+                | "resume"
+                | "mute"
+                | "unmute"
+                | "volume"
+        )
+        || (matches!(
+            first,
+            "add"
+                | "create"
+                | "make"
+                | "find"
+                | "locate"
+                | "look"
+                | "switch"
+                | "restore"
+                | "select"
+                | "list"
+                | "reload"
+                | "refresh"
+        ) && lower
+            .split_whitespace()
+            .any(|s| matches!(s, "tab" | "tabs")))
+        || (matches!(
+            first,
+            "what" | "what's" | "what’s" | "whats" | "which" | "show" | "list" | "tell"
+        ) && lower
+            .split_whitespace()
+            .any(|s| matches!(s, "apps" | "applications" | "running")))
+}
+
 impl Plan {
     pub(crate) fn parse(text: &str) -> Result<Option<Self>> {
+        let text = super::corrected(text)?;
+        let text = text.as_ref();
         let lower = spoken(request(text)).to_ascii_lowercase();
         let (body, monitor) = monitor_suffix(&lower);
         if let Some(projects) = repositories(body, monitor)? {
             return Ok(Some(projects));
         }
+        let parts = super::command_parts(text)?;
         // Coordinate lists may omit the repeated launch verb.
         if launch_target(&lower).is_some()
             && (lower.contains(" and ") || lower.contains(", "))
@@ -307,9 +399,11 @@ impl Plan {
             && !lower.contains(';')
         {
             let mut names = Vec::new();
-            for part in split_commands(&lower) {
+            for part in &parts {
+                let part = spoken(request(part)).to_ascii_lowercase();
                 let name = launch_target(&part).unwrap_or(&part);
                 if !application_name(name)
+                    || super::commands::parse(&part).is_some()
                     || super::commands::settings_page(name).is_some()
                     || matches!(name, "github" | "git hub" | "localhost" | "local host")
                 {
@@ -325,7 +419,7 @@ impl Plan {
                 return Ok(Some(Self::Apps(names)));
             }
         }
-        if let Some(actions) = Direct::plan(text) {
+        if let Some(actions) = super::grammar::plan_parts(&parts) {
             return Ok(Some(Self::Steps(actions)));
         }
         if let Some(actions) = super::intent::infer(&lower) {
@@ -351,43 +445,14 @@ impl Plan {
         }
         // Don't escalate malformed local commands to a planner that might
         // reinterpret a count or execute only the recognized prefix.
-        let first = lower.split_whitespace().next().unwrap_or_default();
-        let local = super::grammar::is_shortcut(&lower)
-            || launch_target(&lower).is_some() && !matches!(first, "show" | "shows")
-            || matches!(
-                first,
-                "move"
-                    | "bring"
-                    | "pull"
-                    | "minimize"
-                    | "minimise"
-                    | "close"
-                    | "quit"
-                    | "focus"
-                    | "copy"
-                    | "reopen"
-                    | "re-open"
-            )
-            || (matches!(
-                first,
-                "add"
-                    | "create"
-                    | "make"
-                    | "find"
-                    | "locate"
-                    | "look"
-                    | "switch"
-                    | "restore"
-                    | "select"
-                    | "list"
-                    | "reload"
-                    | "refresh"
-            ) && lower
-                .split_whitespace()
-                .any(|s| matches!(s, "tab" | "tabs")))
-            || split_commands(text)
-                .first()
-                .is_some_and(|part| part.len() < text.trim().len() && Direct::plan(part).is_some());
+        let local = local_start(&lower)
+            || parts.len() > 1
+                && parts.iter().any(|part| {
+                    let phrase = spoken(request(part)).to_ascii_lowercase();
+                    local_start(&phrase)
+                        || super::commands::clarification(&phrase).is_some()
+                        || super::grammar::plan_parts(std::slice::from_ref(part)).is_some()
+                });
         if let Some(reason) = super::commands::clarification(&lower) {
             return Err(Error::new(reason));
         }
@@ -516,7 +581,9 @@ mod tests {
             let Some(Plan::Steps(steps)) = Plan::parse(phrase).unwrap() else {
                 panic!("{phrase}")
             };
-            let [step] = &steps[..] else { panic!("{phrase}") };
+            let [step] = &steps[..] else {
+                panic!("{phrase}")
+            };
             let (tool, args) = step.call();
             assert_eq!(tool, "native_action", "{phrase}");
             assert_eq!(args["op"], op, "{phrase}");

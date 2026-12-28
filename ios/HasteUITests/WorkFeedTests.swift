@@ -60,10 +60,143 @@ final class WorkFeedTests: XCTestCase {
         XCTAssertNil(feed.items[0].operation)
     }
 
+    func testHastePlanIsAnExactDecisionAndStopOnlyAppliesToTheNewRunningRevision() {
+        let plan = WorkItem(id: "haste:request", revision: "plan", title: "Restore layout", source: "Haste", harness: "Haste",
+                            model: nil, project: nil, state: "waiting", detail: "Plan: Update the pane layout and test it.",
+                            updated_ms: 0, workers: [], action: "answer", choices: ["No, cancel", "Yes, run plan"])
+        var feed = WorkFeed(machine: "mac", items: [plan], sources: ["Haste"], unavailable: [], cleanup: true)
+        let ref = plan.ref(on: feed.machine)
+        XCTAssertTrue(feed.permits(ref, action: .answer, text: "Yes, run plan", direct: true))
+        XCTAssertTrue(feed.permits(ref, action: .answer, text: "No, cancel", direct: true))
+        XCTAssertFalse(feed.permits(ref, action: .answer, text: "Approve", direct: true))
+        XCTAssertFalse(feed.permits(ref, action: .answer, text: "Yes, run plan", direct: false))
+        feed.items[0].choices = []
+        feed.items[0].action = nil
+        XCTAssertNil(feed.items[0].operation)
+        XCTAssertTrue(feed.permits(ref, action: .dismiss, text: "dismiss", direct: true))
+        feed.items[0].revision = "run"
+        feed.items[0].state = "working"
+        feed.items[0].action = "stop"
+        XCTAssertFalse(feed.permits(ref, action: .stop, text: "stop", direct: true))
+        XCTAssertTrue(feed.permits(feed.items[0].ref(on: feed.machine), action: .stop, text: "stop", direct: true))
+    }
+
+    func testFolderChoiceCannotBecomeAPlanOrAnswerANewerPrompt() {
+        let prompt = WorkItem(id: "haste:request", revision: "2-choice", title: "Software setup",
+                              source: "Haste", harness: "Haste", model: nil, project: nil,
+                              state: "waiting", detail: "Download to", updated_ms: 0, workers: [],
+                              action: "answer", choices: ["Downloads", "Applications", "Cancel"])
+        var feed = WorkFeed(machine: "mac", items: [prompt], sources: ["Haste"], unavailable: [])
+        let ref = prompt.ref(on: feed.machine)
+        XCTAssertTrue(feed.permits(ref, action: .answer, text: "Downloads", direct: true))
+        XCTAssertFalse(feed.permits(ref, action: .answer, text: "Yes, run plan", direct: true))
+        feed.items[0].revision = "3-choice"
+        XCTAssertFalse(feed.permits(ref, action: .answer, text: "Downloads", direct: true))
+        feed.items[0].detail = "Plan: Download"
+        feed.items[0].choices = ["No, cancel", "Yes, run plan"]
+        XCTAssertFalse(feed.items[0].isPlan)
+        XCTAssertNil(feed.items[0].operation)
+    }
+
+    func testHistorySurvivesActivityCleanupButNotMacDeletionOrAChangeOfTurn() throws {
+        var feed = try snapshot()
+        feed.cleanup = true
+        feed.items[1].state = "finished"
+        let result = try XCTUnwrap(feed.recentResults.first)
+        let ref = result.ref(on: feed.machine)
+        XCTAssertNil(result.operation)
+        feed.history = [result]
+        XCTAssertTrue(feed.valid)
+        XCTAssertEqual(feed.reviewTarget(for: result), ref)
+        feed.items[1].revision = "next"
+        XCTAssertNil(feed.reviewTarget(for: result))
+        feed.items.removeAll()
+        let restored = try JSONDecoder().decode(WorkFeed.self, from: JSONEncoder().encode(feed))
+        XCTAssertEqual(restored.recentResults, [result])
+        XCTAssertNil(restored.item(ref))
+        XCTAssertFalse(restored.permits(ref, action: .followUp, text: "More", direct: true))
+        XCTAssertFalse(restored.permits(ref, action: .dismiss, text: "dismiss", direct: true))
+        var newlyReported = restored
+        newlyReported.history?[0].state = "failed"
+        XCTAssertNil(newlyReported.alert(comparedTo: restored, viewing: nil))
+        feed.items = [result]
+        feed.history = []
+        XCTAssertTrue(feed.recentResults.isEmpty)
+        feed.history = nil
+        XCTAssertEqual(feed.recentResults, [result])
+    }
+
+    func testHistoryRejectsActionableActiveAndAmbiguousReceipts() throws {
+        var feed = try snapshot()
+        feed.history = [feed.items[0]]
+        XCTAssertFalse(feed.valid)
+        var result = feed.items[1]
+        result.state = "finished"
+        feed.history = [result]
+        XCTAssertFalse(feed.valid)
+        result.action = nil
+        result.state = "working"
+        feed.history = [result]
+        XCTAssertFalse(feed.valid)
+        result.state = "failed"
+        feed.history = [result, result]
+        XCTAssertFalse(feed.valid)
+    }
+
+    func testClearBindsOnlyDisplayedTerminalResultsAndSplitsOnEncodedBytes() throws {
+        let states = ["waiting", "working", "finished", "cancelled", "failed", "unknown", "idle"]
+        let items = (0..<140).map { number in
+            WorkItem(id: "task-\(number)", revision: String(repeating: "é\"/", count: 18), title: "Build", source: "OMP",
+                     harness: "OMP", model: nil, project: nil, state: states[number % states.count], detail: "",
+                     updated_ms: 0, workers: [], action: nil, choices: [])
+        }
+        var feed = WorkFeed(machine: "mac", items: items, sources: ["OMP"], unavailable: [], cleanup: true)
+        let displayed = Array(items.dropLast(7))
+        let batches = WorkFeed.resultBatches(displayed, on: feed.machine)
+        XCTAssertGreaterThan(batches.count, 1)
+        var seen: [String] = []
+        for (ref, text) in batches {
+            XCTAssertLessThanOrEqual(text.utf8.count, 4096)
+            let pairs = try JSONDecoder().decode([[String]].self, from: Data(text.utf8))
+            XCTAssertEqual(pairs.first, [ref.id, ref.revision])
+            XCTAssertTrue(feed.permits(ref, action: .clear, text: text, direct: true))
+            XCTAssertFalse(feed.permits(ref, action: .clear, text: text, direct: false))
+            seen.append(contentsOf: pairs.map { $0[0] })
+        }
+        let terminal = Set(["finished", "failed", "cancelled", "unknown"])
+        XCTAssertEqual(seen, displayed.filter { terminal.contains($0.state) }.map(\.id))
+        let first = try XCTUnwrap(batches.first)
+        feed.items[3].revision = "changed"
+        XCTAssertFalse(feed.permits(first.ref, action: .clear, text: first.text, direct: true))
+        feed.cleanup = nil
+        XCTAssertFalse(feed.permits(first.ref, action: .dismiss, text: "dismiss", direct: true))
+    }
+
+    func testCommandActivityRoutesOnlyTaskPhasesAndRejectsMalformedLinks() throws {
+        let key = String(repeating: "ba", count: 32)
+        var state = HasteActivityAttributes.ContentState(phase: .approval, reference: key, plan: true)
+        let url = try XCTUnwrap(state.reviewURL)
+        XCTAssertEqual(ReviewLink.command.key(in: url), key)
+        XCTAssertNil(ReviewLink.command.key(in: url.appending(queryItems: [URLQueryItem(name: "action", value: "approve")])))
+        XCTAssertNil(ReviewLink.work.key(in: url))
+        state.reference = "task title"
+        XCTAssertNil(state.reviewURL)
+        for phase in [HasteActivityAttributes.ContentState.Phase.running, .done, .error] {
+            state = .init(phase: phase, reference: key, plan: true)
+            XCTAssertEqual(state.reviewURL, url)
+            XCTAssertNil(state.planReference)
+        }
+        XCTAssertNil(HasteActivityAttributes.ContentState(phase: .listening, reference: key).reviewURL)
+        XCTAssertNil(HasteActivityAttributes.ContentState(phase: .finishing, reference: key).reviewURL)
+    }
+
     func testReportedEvidenceRejectsPartialCountsAndUntrustedLinks() throws {
         var feed = try snapshot()
         let path = "https://github.com/org-name/my.repo/pull/42"
-        feed.items[0].evidence = .init(steps: ["Test"], passed: 4, failed: 1, artifact: path)
+        let evidence = #"{"steps":["Test"],"passed":4,"failed":1,"changes":{"files":2,"added":26,"removed":12}}"#
+        feed.items[0].evidence = try JSONDecoder().decode(WorkEvidence.self, from: Data(evidence.utf8))
+        XCTAssertEqual(feed.items[0].evidence?.changes, .init(files: 2, added: 26, removed: 12))
+        feed.items[0].evidence?.artifact = path
         XCTAssertTrue(feed.valid)
         XCTAssertEqual(feed.items[0].evidence?.pullRequest?.absoluteString, path)
         for invalid in [path + "?url=evil", path + "/files", "https://github.com@elsewhere.com/a/b/pull/1",
@@ -75,6 +208,69 @@ final class WorkFeedTests: XCTestCase {
         XCTAssertFalse(feed.valid)
         feed.items[0].evidence = .init(steps: [], passed: -1, failed: 0)
         XCTAssertFalse(feed.valid)
+    }
+
+    func testFileActivityDecodesOldReportsAndPreservesDistinctBasenames() throws {
+        let decoder = JSONDecoder()
+        var feed = try snapshot()
+        let old = #"{"steps":["Edit"],"changes":{"files":2,"added":26,"removed":12}}"#
+        feed.items[0].evidence = try decoder.decode(WorkEvidence.self, from: Data(old.utf8))
+        XCTAssertTrue(feed.valid)
+        XCTAssertEqual(feed.items[0].evidence?.hasFiles, false)
+
+        let report = #"""
+        {"steps":["Read","Edit"],"more_files":true,"files":[
+            {"name":"main.rs","edited":true,"added":0,"removed":1000000},
+            {"name":"main.rs","edited":true},
+            {"name":"Build Settings-2.xcconfig","edited":false}
+        ]}
+        """#
+        let evidence = try decoder.decode(WorkEvidence.self, from: Data(report.utf8))
+        feed.items[0].evidence = evidence
+        XCTAssertTrue(feed.valid)
+        XCTAssertEqual(evidence.more_files, true)
+        XCTAssertEqual(evidence.files, [.init(name: "main.rs", edited: true, added: 0, removed: 1_000_000),
+                                        .init(name: "main.rs", edited: true),
+                                        .init(name: "Build Settings-2.xcconfig", edited: false)])
+    }
+
+    func testFileActivityRejectsPathsSensitiveNamesAndOversizedHistory() throws {
+        var feed = try snapshot()
+        for name in ["", ".gitconfig", " file", "file ", "a..b", "src/main.rs", "src\\main.rs", "A.swift\n",
+                     "résumé.txt", "a\u{202E}txt", "MyCredential.swift", "SECRET.txt", "passwords.csv",
+                     "AccessToken.json", "private.pem", "id_ed25519.pub", "sk-example", "github_pat_test",
+                     "local.env.dev", "release.P12", "signing.key", "env", "key", "passwd", "SHADOW", String(repeating: "a", count: 97)] {
+            feed.items[0].evidence = .init(steps: [], files: [.init(name: name, edited: false)])
+            XCTAssertFalse(feed.valid, name)
+        }
+        feed.items[0].evidence = .init(steps: [], more_files: true)
+        XCTAssertFalse(feed.valid)
+        feed.items[0].evidence = nil
+        var result = feed.items[1]
+        result.state = "finished"
+        result.action = nil
+        let files = (10...33).map { WorkEvidence.FileActivity(name: String(repeating: "a", count: 94) + String($0), edited: false) }
+        result.evidence = .init(steps: [], files: files, more_files: true)
+        feed.history = [result]
+        XCTAssertTrue(feed.valid)
+        feed.history?[0].evidence?.files?.append(.init(name: "extra.swift", edited: false))
+        XCTAssertFalse(feed.valid)
+    }
+
+    func testFileActivityRejectsPartialCountsReadDeltasAndMissingOperation() throws {
+        var feed = try snapshot()
+        for file in [WorkEvidence.FileActivity(name: "a.rs", edited: true, added: 1),
+                     .init(name: "a.rs", edited: true, removed: 1),
+                     .init(name: "a.rs", edited: true, added: 1_000_001, removed: 0),
+                     .init(name: "a.rs", edited: true, added: 0, removed: 1_000_001),
+                     .init(name: "a.rs", edited: false, added: 0, removed: 0)] {
+            feed.items[0].evidence = .init(steps: [], files: [file])
+            XCTAssertFalse(feed.valid)
+        }
+        for json in [#"{"steps":[],"files":[{"name":"a.rs"}]}"#,
+                     #"{"steps":[],"files":[{"name":"a.rs","edited":true,"added":-1,"removed":2}]}"#] {
+            XCTAssertThrowsError(try JSONDecoder().decode(WorkEvidence.self, from: Data(json.utf8)))
+        }
     }
 
     func testPushRotationAndOptOutIgnoreSupersededConfirmations() {
@@ -132,6 +328,20 @@ final class WorkFeedTests: XCTestCase {
         XCTAssertNil(link("work"))
         XCTAssertNil(link(String(key.dropLast()) + "?"))
         XCTAssertNil(link(key.uppercased()))
+    }
+
+    func testIdenticalMacTaskAndRevisionCannotReceiveAnotherPairingsAnswer() throws {
+        var first = try snapshot()
+        first.pairingID = UUID()
+        var second = first
+        second.pairingID = UUID()
+        let target = first.ref(first.items[0])
+        let answer = try XCTUnwrap(first.items[0].choices.first)
+        XCTAssertTrue(first.permits(target, action: .answer, text: answer, direct: true))
+        XCTAssertFalse(second.permits(target, action: .answer, text: answer, direct: true))
+        XCTAssertNil(second.item(target))
+        let wire = try JSONEncoder().encode(first)
+        XCTAssertNil(try JSONDecoder().decode(WorkFeed.self, from: wire).pairingID)
     }
 
     func testWorkerRequestRequiresActiveSessionAndActiveWorkers() {

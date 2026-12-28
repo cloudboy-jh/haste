@@ -83,12 +83,7 @@ impl Tab {
         #[cfg(not(target_os = "macos"))]
         Self::Connections,
         #[cfg(target_os = "macos")]
-        Self::Browser,
-        #[cfg(target_os = "macos")]
         Self::Devices,
-        #[cfg(target_os = "macos")]
-        Self::Media,
-        Self::Appearance,
         Self::Privacy,
     ];
 
@@ -97,10 +92,20 @@ impl Tab {
             Self::Sound => Some(Self::Voice),
             #[cfg(not(target_os = "macos"))]
             Self::Browser => Some(Self::Connections),
-            Self::Advanced => Some(Self::General),
+            #[cfg(target_os = "macos")]
+            Self::Browser | Self::Media => Some(Self::Devices),
+            Self::Appearance | Self::Advanced => Some(Self::General),
             Self::Skills | Self::Projects => Some(Self::Advanced),
             _ => None,
         }
+    }
+
+    fn category(self) -> Option<Self> {
+        let mut tab = self;
+        while let Some(parent) = tab.parent() {
+            tab = parent;
+        }
+        Self::SETTINGS.contains(&tab).then_some(tab)
     }
 
     fn presentation(self) -> (&'static str, &'static Icon) {
@@ -120,13 +125,13 @@ impl Tab {
             Self::Connections => ("Connections", &ROUTE),
             Self::Browser => ("Browser", &icons::GLOBE),
             #[cfg(target_os = "macos")]
-            Self::Devices => ("iPhone", &PHONE),
+            Self::Devices => ("Devices", &PHONE),
             #[cfg(target_os = "macos")]
             Self::Media => ("Media", &MUSIC),
             Self::Advanced => ("Advanced", &SLIDERS),
             Self::Projects => ("Projects", &ROUTE),
             Self::Skills => ("Skills", &BOOK),
-            Self::Privacy => ("Privacy", &icons::SHIELD),
+            Self::Privacy => ("Privacy & permissions", &icons::SHIELD),
             Self::Profile => ("Profile", &PROFILE),
             Self::History => ("History", &HISTORY),
         }
@@ -174,6 +179,13 @@ pub enum UiAction {
     WatchActivity {
         epoch: u64,
         closed: tokio::sync::oneshot::Receiver<()>,
+    },
+    #[cfg(target_os = "macos")]
+    DismissActivity(Vec<[u8; 32]>),
+    #[cfg(target_os = "macos")]
+    HomeSpeech {
+        ticket: Arc<()>,
+        words: tokio::sync::oneshot::Receiver<Result<String, String>>,
     },
     #[cfg(target_os = "macos")]
     Respond {
@@ -269,6 +281,9 @@ pub struct SettingsState {
     pub(crate) remote: haste_core::remote::Status,
     #[cfg(target_os = "macos")]
     code_confirmed: bool,
+    #[cfg(target_os = "macos")]
+    device_options: devices::Options,
+    model_options: bool,
     speech_path: TextEdit,
     extension_id: TextEdit,
     pub download_progress: Option<f32>,
@@ -367,6 +382,9 @@ impl SettingsState {
             remote: Default::default(),
             #[cfg(target_os = "macos")]
             code_confirmed: false,
+            #[cfg(target_os = "macos")]
+            device_options: Default::default(),
+            model_options: false,
             speech_path: TextEdit::new(""),
             extension_id: TextEdit::new(""),
             download_progress: None,
@@ -409,6 +427,15 @@ impl SettingsState {
         self.cancel_recording();
         if self.tab != tab {
             self.stop_preview();
+            self.model_options = false;
+            #[cfg(target_os = "macos")]
+            {
+                self.device_options = Default::default();
+            }
+            #[cfg(target_os = "macos")]
+            if self.tab == Tab::Home {
+                self.mercury.leave_home();
+            }
         }
         #[cfg(target_os = "macos")]
         if self.tab == Tab::History && tab != Tab::History {
@@ -482,12 +509,20 @@ pub(crate) fn show_page(
     app: &rune::AppHandle<SettingsState>,
     page: SettingsPage,
 ) -> haste_core::error::Result<()> {
-    app.update(move |s, tx| match page {
-        SettingsPage::General => s.navigate(Tab::General),
-        SettingsPage::History => s.navigate(Tab::History),
-        SettingsPage::Microphone => {
-            s.navigate(Tab::Voice);
-            tx.scroll_into_view("mic-trigger");
+    app.update(move |s, tx| {
+        // An explicit deep link should never land behind optional setup.
+        if !s.settings.first_run_complete {
+            s.settings.first_run_complete = true;
+            s.save();
+        }
+        match page {
+            SettingsPage::General => s.navigate(Tab::General),
+            SettingsPage::Intelligence => s.navigate(Tab::Intelligence),
+            SettingsPage::History => s.navigate(Tab::History),
+            SettingsPage::Microphone => {
+                s.navigate(Tab::Voice);
+                tx.scroll_into_view("mic-trigger");
+            }
         }
     });
     // Rune's open() would restore a minimized window but also activate Haste.
@@ -524,24 +559,52 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         return rune_kit::root(window, layer);
     }
     let title = s.tab.presentation().0;
-    let mut header = row().key("header").h(76.0).px(32.0).gap(10.0).center_y();
+    let category = s.tab.category();
+    let compact = cx.window_size().0 - sidebar_width(s) < 930.0;
+    let mut header = row()
+        .key("header")
+        .h(if category.is_some() && compact {
+            56.0
+        } else {
+            76.0
+        })
+        .px(32.0)
+        .gap(10.0)
+        .center_y();
     if let Some(parent) = s.tab.parent() {
         header = header
-            .child(p.button(parent.presentation().0, move |s| s.navigate(parent)))
+            .child(
+                p.button(parent.presentation().0, move |s| s.navigate(parent))
+                    .key("settings-parent")
+                    .label(format!("Back to {}", parent.presentation().0)),
+            )
             .child(icon(&NEXT, 14.0).color(k.c.icon_muted).a11y_hidden());
+    }
+    let home = cfg!(target_os = "macos") && s.tab == Tab::Home;
+    if home {
+        header = header.pl(38.0);
     }
     header = header.child(
         text(title)
             .role("heading")
-            .font(TextStyle::new(20.0, 640.0).lh(28.0))
+            .font(if home {
+                TextStyle::new(27.0, 660.0).tracking(-0.85).lh(34.0)
+            } else {
+                TextStyle::new(20.0, 640.0).lh(28.0)
+            })
             .color(k.c.text_base),
     );
     if s.tab == Tab::Home {
-        header = header.child(spacer()).child(home::status(s, p));
+        #[cfg(target_os = "macos")]
+        let status = home::target(s, p, &mut layer);
+        #[cfg(not(target_os = "macos"))]
+        let status = home::status(s, p);
+        header = header.child(spacer()).child(status);
     }
     if s.tab == Tab::General {
         header = header
             .child(spacer())
+            .child(p.button("Appearance", |s| s.navigate(Tab::Appearance)))
             .child(p.button("Advanced", |s| s.navigate(Tab::Advanced)));
     } else if s.tab == Tab::Voice {
         header = header
@@ -554,11 +617,19 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
             .child(text("Theme").font(k.ty.ui_medium).color(k.c.text_base))
             .child(pages::theme_picker(s, p));
     }
+    #[cfg(target_os = "macos")]
+    if s.tab == Tab::Devices {
+        header = header
+            .child(spacer())
+            .child(p.button("Browser", |s| s.navigate(Tab::Browser)))
+            .child(p.button("Media", |s| s.navigate(Tab::Media)));
+    }
     let mut panel = col()
         .key("panel")
         .role("main")
         .grow(1.0)
         .min_w(0.0)
+        .min_h(0.0)
         .fill(k.c.bg_base)
         .child(header);
     if let Some(note) = &s.notice {
@@ -592,7 +663,20 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         #[cfg(not(target_os = "macos"))]
         Tab::History => pages::history(s, p),
     };
-    let panel = panel.child(body);
+    let mut panel = panel.child(body);
+    if let Some(category) = category {
+        let categories = settings_navigation(category, k, compact);
+        let layout = if compact {
+            col().child(categories).child(panel)
+        } else {
+            row().child(categories).child(panel.pt(56.0))
+        };
+        panel = layout.grow(1.0).min_h(0.0).min_w(0.0).fill(k.c.bg_base);
+        #[cfg(target_os = "macos")]
+        {
+            panel = col().grow(1.0).min_w(0.0).fill(k.c.bg_base).child(panel);
+        }
+    }
     #[cfg(target_os = "macos")]
     let panel = if s.tab == Tab::Home {
         panel
@@ -721,13 +805,63 @@ pub(crate) fn mercury_slot(s: &SettingsState, p: Paint, cx: &Cx<SettingsState>) 
         .child(home::mercury(s, p, cx.is_reduced_motion()))
 }
 
-fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El {
-    let mut current = s.tab;
-    while let Some(parent) = current.parent() {
-        current = parent;
+fn settings_navigation(current: Tab, k: &Kit, compact: bool) -> El {
+    let mut nav = if compact {
+        row().pt(12.0).px(24.0).gap(4.0)
+    } else {
+        col().w(248.0).pl(24.0).gap(6.0).child(
+            row().h(82.0).pl(10.0).center_y().child(
+                text("Settings")
+                    .role("heading")
+                    .font(TextStyle::new(24.0, 650.0).tracking(-0.7))
+                    .color(k.c.text_base),
+            ),
+        )
+    };
+    for &tab in Tab::SETTINGS {
+        let (title, glyph) = tab.presentation();
+        let selected = tab == current;
+        let color = if selected {
+            k.c.text_accent
+        } else {
+            k.c.text_base
+        };
+        let mut item = row()
+            .key(title)
+            .label(title)
+            .role("button")
+            .focusable(true)
+            .focus_ring(1.5, -1.0, k.c.border_focus)
+            .h(if compact { 34.0 } else { 40.0 })
+            .px(12.0)
+            .gap(10.0)
+            .center_y()
+            .radius(9.0)
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .on_press(move |s: &mut SettingsState, _: &mut Tx| s.navigate(tab));
+        if !compact {
+            item = item.child(icon(glyph, 17.0).color(color).a11y_hidden());
+        }
+        if selected {
+            item = item.fill(k.c.bg_accent.alpha(if k.dark { 0.18 } else { 0.10 }));
+        }
+        nav = nav.child(
+            item.child(
+                text(title)
+                    .font(TextStyle::new(14.0, if selected { 580.0 } else { 450.0 }))
+                    .color(color),
+            ),
+        );
     }
-    let settings = Tab::SETTINGS.contains(&current);
-    let compact = cx.window_size().1 < 650.0 || settings;
+    nav.key("settings-navigation")
+        .role("navigation")
+        .label("Settings categories")
+}
+
+fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El {
+    let settings = s.tab.category().is_some();
+    let compact = cx.window_size().1 < 650.0;
     let collapsed = s.collapsed;
     let toggle = row()
         .key("toggle-sidebar")
@@ -769,12 +903,7 @@ fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El 
             side = side.child(row().h(62.0).pl(10.0).child(brand));
         }
     }
-    let preferences = if settings {
-        Tab::SETTINGS
-    } else {
-        &[Tab::General]
-    };
-    for &tab in Tab::SIDEBAR.iter().chain(preferences) {
+    for &tab in Tab::SIDEBAR.iter().chain(&[Tab::General]) {
         if tab == Tab::Profile {
             side = side.child(spacer()).child(
                 el().h(1.0)
@@ -784,12 +913,12 @@ fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El 
                     .a11y_hidden(),
             );
         }
-        let (title, glyph) = if !settings && tab == Tab::General {
+        let (title, glyph) = if tab == Tab::General {
             ("Settings", &GEAR)
         } else {
             tab.presentation()
         };
-        let selected = current == tab;
+        let selected = s.tab == tab || (settings && tab == Tab::General);
         let color = if selected {
             k.c.text_accent
         } else {
@@ -801,27 +930,20 @@ fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El 
             .role("button")
             .focusable(true)
             .focus_ring(1.5, -1.0, k.c.border_focus)
-            .h(if settings { 32.0 } else { 38.0 })
+            .h(38.0)
             .gap(10.0)
             .center_y()
             .radius(11.0)
             .hover(k.c.hover)
             .press(k.c.pressed)
             .on_press(move |s: &mut SettingsState, _: &mut Tx| s.navigate(tab))
-            .child(
-                icon(glyph, if settings { 16.0 } else { 20.0 })
-                    .color(color)
-                    .a11y_hidden(),
-            );
+            .child(icon(glyph, 20.0).color(color).a11y_hidden());
         if collapsed {
             item = item.center();
         } else {
             item = item.px(12.0).child(
                 text(title)
-                    .font(TextStyle::new(
-                        if settings { 13.5 } else { 15.0 },
-                        if selected { 550.0 } else { 410.0 },
-                    ))
+                    .font(TextStyle::new(15.0, if selected { 550.0 } else { 410.0 }))
                     .color(color),
             );
             #[cfg(target_os = "macos")]
@@ -915,6 +1037,13 @@ mod tests {
         show_page(&handle, SettingsPage::General).unwrap();
         rt.frame(0.0);
         assert!(rt.find("Talk shortcut").is_some());
+
+        show_page(&handle, SettingsPage::Intelligence).unwrap();
+        rt.frame(0.0);
+        assert!(rt.find("OpenRouter API key").is_none());
+        rt.click_by_role("button", "Show advanced models");
+        assert!(rt.find("OpenRouter API key").is_some());
+        assert!(received.try_recv().is_err());
     }
 
     #[test]
@@ -940,6 +1069,8 @@ mod tests {
             rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_into_view("listening"));
+        rt.frame(0.0);
         rt.click("listening-style-trigger");
         rt.click_by_role("option", "Voice matrix");
         rt.click("Reduce motion");
@@ -954,14 +1085,12 @@ mod tests {
             haste_core::storage::ListeningStyle::Matrix
         );
         assert!(updated.pill.reduce_motion);
-        rt.update(|_, tx| tx.scroll_into_view("listening"));
-        rt.frame(0.0);
         rt.click_by_role("button", "Test microphone");
         assert!(matches!(
             received.try_recv(),
             Ok(UiAction::TestMicrophone(MicrophoneMode::Level, _))
         ));
-        rt.click("General");
+        rt.click("settings-parent");
         assert!(matches!(
             received.try_recv(),
             Ok(UiAction::StopMicrophoneTest)
@@ -1279,7 +1408,7 @@ mod tests {
             panic!()
         };
         assert_eq!(cfg.talk_hotkey, "leftalt");
-        rt.click("Appearance");
+        rt.click_by_role("button", "Appearance");
         rt.click("Always show pill");
         let UiAction::SaveSettings(saved) = rx.try_recv().unwrap() else {
             panic!()
@@ -1293,10 +1422,12 @@ mod tests {
         assert!(reset.pill.pinned);
         assert_eq!(reset.pill.custom_display, None);
         assert_eq!((reset.pill.custom_x, reset.pill.custom_y), (None, None));
+        rt.update(|_, tx| tx.scroll_into_view("cursor"));
+        rt.frame(0.0);
         rt.click("Show agent cursor");
         assert!(rt.state.settings.pill.pinned);
         assert!(!rt.state.settings.pill.show_cursor);
-        rt.click("Privacy");
+        rt.click("Privacy & permissions");
         rt.click("approval-trigger");
         rt.click_by_role("option", "Balanced");
         assert_eq!(

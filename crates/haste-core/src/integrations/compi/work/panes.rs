@@ -59,8 +59,8 @@ pub(super) fn append(list: &Listing, endpoint: &str, policy: &Settings, items: &
                 let id = format!("{prefix}{key}");
                 let primary = records.iter().min_by_key(|r| match r.state.as_str() {
                     "blocked" => 0,
-                    "error" => 1,
-                    "working" => 2,
+                    "working" => 1,
+                    "error" => 2,
                     "done" => 3,
                     _ => 4,
                 });
@@ -93,38 +93,45 @@ pub(super) fn append(list: &Listing, endpoint: &str, policy: &Settings, items: &
                 let revision = digest((
                     &id,
                     &ws.server_generation,
-                    ws.revision,
-                    info.attached,
+                    agent,
                     state,
+                    primary.and_then(|r| r.kind.as_deref()),
                     workers
                         .iter()
                         .map(|w| (&w.run, &w.state))
                         .collect::<Vec<_>>(),
                 ));
                 let detail = match state {
-                    "waiting" => "Waiting for input. Respond in Compi.",
+                    "waiting" => match primary.and_then(|r| r.kind.as_deref()) {
+                        Some("permission") => "Permission requested. Review in Compi.",
+                        Some("question") => "Question waiting. Answer in Compi.",
+                        Some("auth") => "Sign in through Compi.",
+                        _ => "Waiting for input. Respond in Compi.",
+                    },
                     "failed" => "A program reported an error in Compi.",
                     "working" => "A program reports work in progress.",
                     "finished" => "A program reported completion.",
                     _ if info.attached => "Attached terminal in Compi.",
                     _ => "Detached terminal in Compi.",
                 };
+                let project = page
+                    .project
+                    .as_ref()
+                    .and_then(|p| basename(&p.root));
+                let name = agent.unwrap_or("Terminal");
                 items.push(Item {
                     id,
                     revision,
                     title: format!(
-                        "Terminal · Session {} · Tab {} · Pane {pane}",
+                        "{} · Session {} · Tab {} · Pane {pane}",
+                        project.unwrap_or(name),
                         session + 1,
                         tab + 1
                     ),
                     source: "Compi".into(),
-                    harness: agent.unwrap_or("Terminal").into(),
+                    harness: name.into(),
                     model: None,
-                    project: page
-                        .project
-                        .as_ref()
-                        .and_then(|p| basename(&p.root))
-                        .map(str::to_owned),
+                    project: project.map(str::to_owned),
                     state: state.into(),
                     detail: detail.into(),
                     // v50 has no observation timestamp for OSC 7501. A

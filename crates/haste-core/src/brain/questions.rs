@@ -16,6 +16,17 @@ pub(crate) fn local_question(text: &str) -> bool {
     parse(text).is_some()
 }
 
+pub(crate) fn battery_level() -> Option<u8> {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        native::battery()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
 pub(crate) fn local_answer(text: &str) -> Option<String> {
     use Question::*;
     let question = parse(text)?;
@@ -29,7 +40,7 @@ pub(crate) fn local_answer(text: &str) -> Option<String> {
     }
     #[cfg(any(windows, target_os = "macos"))]
     Some(match question {
-        Battery => native::battery()
+        Battery => battery_level()
             .map(|percent| format!("Battery: {percent}%."))
             .unwrap_or_else(|| "No battery level is available on this computer.".into()),
         System => native::system(),

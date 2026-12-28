@@ -28,7 +28,8 @@ pub fn preview_microphone(
         return interrupted();
     }
     let rate = mic.config.sample_rate;
-    let (input, errors, mut audio) = Audio::new(mic.config.channels as usize, mic.format, rate);
+    let (input, errors, mut audio) =
+        Audio::new(mic.config.channels as usize, mic.format, Some(rate));
     let stream = mic.open(input, errors, &mut audio)?;
     audio.last_packet = Instant::now();
     if mode == MicrophoneMode::Level {
@@ -268,7 +269,7 @@ mod tests {
 
     #[test]
     fn clip_keeps_the_partial_chunk_but_not_the_next_utterance() {
-        let (mut input, _errors, mut audio) = Audio::new(2, SampleFormat::I16, 8_000);
+        let (mut input, _errors, mut audio) = Audio::new(2, SampleFormat::I16, Some(8_000));
         input.push(&[8192i16, 0].repeat(8_000), |word| word as u32);
         input.push(&[-8192i16, 0].repeat(100), |word| word as u32);
         let (_tx, stop) = std_mpsc::channel();
@@ -289,7 +290,8 @@ mod tests {
 
     #[test]
     fn stopping_mid_clip_discards_the_recorded_prefix() {
-        let (mut input, _errors, mut audio) = Audio::new(1, SampleFormat::F32, TARGET_SAMPLE_RATE);
+        let (mut input, _errors, mut audio) =
+            Audio::new(1, SampleFormat::F32, Some(TARGET_SAMPLE_RATE));
         input.push(&[0.5; CHUNK], f32::to_bits);
         let (tx, stop) = std_mpsc::channel();
         let error = capture_clip(

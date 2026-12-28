@@ -1,11 +1,11 @@
 //! One playback clock per visible surface. Speech levels and partial transcripts
-//! never restart a clip or require another texture upload.
+//! never restart a pose or require another texture upload.
 use haste_core::overlay::{PillState, TaskView};
 use rune::{Tx, WakeKey};
 use std::time::Duration;
 
 pub(crate) const LEAP: Duration = Duration::from_millis(1250);
-const FADE: f64 = 0.100;
+const FADE: f64 = 0.180;
 const TWITCH: f64 = 0.240;
 const EAR: WakeKey = WakeKey::new(2);
 // Vary the rests without a timer thread or an RNG on the paint path.
@@ -66,59 +66,63 @@ impl Pose {
         }
     }
 
-    // First tile, second tile, interpolation weight. Never filter across clips.
-    pub(crate) fn sample(self, elapsed: f32, reduced: bool) -> [f32; 4] {
-        let (base, period) = match self {
-            // Idle elapsed is time *inside* a flick. Between flicks it stays zero.
+    // Match Mercury.swift. Offsets are fractions of the visible height, angles
+    // clockwise degrees. Head: x, y, stretch, tilt. Details: ears, eye, glow.
+    pub(crate) fn sample(self, elapsed: f32, reduced: bool) -> [f32; 8] {
+        use std::f32::consts::{PI, TAU};
+        let t = if reduced { 0.0 } else { elapsed };
+        match self {
             Self::Idle => {
-                if reduced || elapsed <= 0.0 || elapsed >= TWITCH as f32 {
-                    return [0.0; 4];
+                if t <= 0.0 || t >= TWITCH as f32 {
+                    return [0.0; 8];
                 }
-                let tile = elapsed.min(TWITCH as f32 - elapsed) * 50.0;
-                return [tile.floor(), tile.ceil(), tile.fract(), 0.0];
+                let flick = (PI * t / TWITCH as f32).sin();
+                [0.0, 0.0, 0.0, 0.0, 0.0, 8.0 * flick * flick, 0.0, 0.0]
             }
-            Self::Listening => (24.0, 1.2),
-            Self::Command => (48.0, 0.9),
-            Self::Working => (72.0, 0.456),
-            Self::Attention => (96.0, 2.4),
-            Self::Success if reduced || elapsed >= LEAP.as_secs_f32() => {
-                return [0.0; 4];
+            Self::Listening => {
+                let bob = (TAU * t / 1.2).sin();
+                [0.0, -0.03 * bob, 0.02 * bob, 0.0, 6.0, 6.0, 0.08, 0.0]
             }
-            // The final held drawing is smaller than the resting hare. Settle
-            // into the seated stance before the completion deadline expires.
-            Self::Success if elapsed > LEAP.as_secs_f32() - FADE as f32 => {
-                let remaining = (LEAP.as_secs_f32() - elapsed) / FADE as f32;
-                return [0.0, 143.0, remaining, 0.0];
+            Self::Command => {
+                let snap = (0.5 + 0.5 * (TAU * t / 0.9).cos()).powi(3);
+                let ear = 6.0 + 4.0 * snap;
+                [
+                    0.04 * snap,
+                    0.04,
+                    0.0,
+                    2.0 + 2.0 * snap,
+                    ear,
+                    ear,
+                    -0.25,
+                    0.0,
+                ]
             }
-            Self::Success => (120.0, LEAP.as_secs_f32()),
-        };
-        if reduced {
-            return [base, base, 0.0, 0.0];
-        }
-        let frame = (elapsed / period).fract() * 24.0;
-        let first = frame.floor();
-        let next = (first + 1.0) % 24.0;
-        [base + first, base + next, frame.fract(), 0.0]
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct Clip {
-    pose: Pose,
-    elapsed: f64,
-}
-
-impl Clip {
-    fn sample(self) -> [f32; 4] {
-        self.pose.sample(self.elapsed as f32, false)
-    }
-
-    fn tile(self) -> f32 {
-        let [a, b, mix, _] = self.sample();
-        if mix < 0.5 {
-            a
-        } else {
-            b
+            Self::Working => {
+                let bounce = (TAU * t / 0.456).sin();
+                let ear = -4.0 + 4.0 * (TAU * (t - 0.080) / 0.456).sin();
+                [0.0, -0.04 * bounce, 0.03 * bounce, -2.0, ear, ear, 0.0, 0.0]
+            }
+            Self::Attention => {
+                let pulse = 0.34 + 0.30 * (TAU * t / 2.4).cos();
+                [0.0, 0.0, 0.0, -8.0, 0.0, 0.0, 0.18, pulse]
+            }
+            Self::Success if reduced => [0.0, 0.0, 0.0, -4.0, 5.0, 5.0, -0.4, 0.3],
+            Self::Success if t < LEAP.as_secs_f32() => {
+                let hop = (PI * (t / 0.86).min(1.0)).sin().max(0.0);
+                let land = (PI * ((t - 0.76) / 0.49).clamp(0.0, 1.0)).sin().max(0.0);
+                let stretch = 0.03 * hop - 0.04 * land;
+                [
+                    0.0,
+                    -0.10 * hop + 0.02 * land,
+                    stretch,
+                    -5.0 * hop,
+                    -6.0 * hop,
+                    -6.0 * hop,
+                    -0.5 * land,
+                    0.3 * hop,
+                ]
+            }
+            Self::Success => [0.0; 8],
         }
     }
 }
@@ -127,8 +131,9 @@ impl Clip {
 // a leap, and the runtime's unscaled clock drives both sampling and timer wakes.
 #[derive(Default)]
 pub(crate) struct Playback {
-    from: Clip,
-    to: Clip,
+    from: [f32; 8],
+    pose: Pose,
+    elapsed: f64,
     mix: f64,
     last: Option<f64>,
     landed: bool,
@@ -137,14 +142,14 @@ pub(crate) struct Playback {
 }
 
 impl Playback {
-    pub(crate) fn frame(&self) -> [f32; 4] {
-        if self.last.is_none() {
-            self.to.pose.sample(0.0, true)
-        } else if self.mix < 1.0 {
-            [self.from.tile(), self.to.tile(), self.mix as f32, 0.0]
-        } else {
-            self.to.sample()
+    pub(crate) fn frame(&self) -> [f32; 8] {
+        let to = self.pose.sample(self.elapsed as f32, self.last.is_none());
+        if self.mix >= 1.0 {
+            return to;
         }
+        let t = self.mix as f32;
+        let weight = t * t * (3.0 - 2.0 * t);
+        std::array::from_fn(|i| self.from[i] + weight * (to[i] - self.from[i]))
     }
 
     pub(crate) fn animating(&self) -> bool {
@@ -178,63 +183,48 @@ impl Playback {
         if pose != Pose::Success {
             self.landed = false;
         } else {
-            self.landed |= !enabled
-                || (self.to.pose == Pose::Success && self.to.elapsed + dt >= LEAP.as_secs_f64());
+            self.landed |=
+                !enabled || (self.pose == Pose::Success && self.elapsed + dt >= LEAP.as_secs_f64());
             if self.landed {
                 pose = Pose::Idle;
             }
         }
 
         // Don't blend an airborne success into a cancellation or a new request.
-        let interrupted = self.to.pose == Pose::Success && pose != self.to.pose;
+        let interrupted = self.pose == Pose::Success && pose != self.pose;
         if !enabled || self.last.is_none() || interrupted {
-            // Hold the phase of an ongoing recording/task across a suspension.
-            // A new request, unlike the suspended one, starts at its first tile.
-            if self.to.pose != pose || pose == Pose::Idle {
-                self.to = Clip { pose, elapsed: 0.0 };
+            if self.pose != pose || pose == Pose::Idle {
+                self.elapsed = 0.0;
             }
             self.mix = 1.0;
-        } else if pose != self.to.pose {
-            // Reverse the two actual layers, not a rounded copy of the last
-            // mix. A third pose first resolves to the closer endpoint (≤50 ms).
-            if self.mix < 1.0 && (pose == self.from.pose || self.mix < 0.5) {
-                std::mem::swap(&mut self.from, &mut self.to);
-                self.mix = 1.0 - self.mix;
-            }
-            if pose != self.to.pose {
-                if self.mix < 1.0 {
-                    self.mix = (self.mix + dt / FADE).min(1.0);
-                } else {
-                    self.from = self.to;
-                    self.to = Clip { pose, elapsed: 0.0 };
-                    self.mix = 0.0;
-                }
-            }
+        } else if pose != self.pose {
+            // Start from what was actually drawn, even on a third rapid change.
+            self.from = self.frame();
+            self.elapsed = 0.0;
+            self.mix = 0.0;
         } else {
             self.mix = (self.mix + dt / FADE).min(1.0);
             if pose != Pose::Idle {
-                self.to.elapsed += dt;
+                self.elapsed += dt;
             }
         }
 
         let sleeping = self.wake().is_some();
+        self.pose = pose;
         self.last = enabled.then_some(now);
-        if enabled && pose == Pose::Idle && self.to.pose == pose && self.mix == 1.0 {
+        if enabled && pose == Pose::Idle && self.mix == 1.0 {
             if let Some(at) = self.twitch.filter(|&at| now < at + TWITCH) {
                 // Coalesced timer: start at rest rather than halfway through.
                 let start = if sleeping { now.max(at) } else { at };
                 self.twitch = Some(start);
-                self.to.elapsed = (now - start).max(0.0);
+                self.elapsed = (now - start).max(0.0);
             } else {
-                self.to.elapsed = 0.0;
+                self.elapsed = 0.0;
                 self.twitch = Some(now + RESTS[self.rest]);
                 self.rest = (self.rest + 1) % RESTS.len();
             }
         } else {
             self.twitch = None;
-            if self.to.pose == Pose::Idle {
-                self.to.elapsed = (self.to.elapsed - dt).max(0.0);
-            }
         }
     }
 }
@@ -275,12 +265,11 @@ mod tests {
         receipt.code = "denied".into();
         receipt.completed = 0;
         assert_eq!(done(vec![verified, receipt]), Pose::Idle);
-        let [rest, landing, weight, _] = pose.sample(1.20, false);
-        assert_eq!([rest, landing], [0.0, 143.0]);
-        assert!((weight - 0.5).abs() < 0.001);
-        assert_eq!(pose.sample(1.25, false)[0], 0.0);
-        assert!(pose.sample(2.6, false)[0] < 24.0);
-        assert_eq!(pose.sample(0.6, true), [0.0; 4]);
+        assert!(pose.sample(0.43, false)[1] < -0.09);
+        assert!(pose.sample(1.0, false)[2] < -0.03);
+        assert_eq!(pose.sample(1.25, false), [0.0; 8]);
+        assert_eq!(pose.sample(2.6, false), [0.0; 8]);
+        assert_eq!(pose.sample(0.6, true)[1], 0.0);
     }
 
     #[test]
@@ -288,25 +277,46 @@ mod tests {
         let mut playback = Playback::default();
         playback.advance(Pose::Success, 0.0, true);
         playback.advance(Pose::Success, 0.4, true);
-        assert!(playback.frame()[0] >= 120.0);
+        assert!(playback.frame()[1] < -0.09);
         let error = Pose::for_state(&PillState::Error {
             message: "Could not save".into(),
         });
         playback.advance(error, 0.4, true);
-        let [a, b, ..] = playback.frame();
-        assert!((96.0..120.0).contains(&a) && (96.0..120.0).contains(&b));
+        assert_eq!(playback.frame(), Pose::Attention.sample(0.0, false));
     }
 
     #[test]
     fn speech_updates_keep_time_and_reduced_motion_skips_the_blend() {
         let mut playback = Playback::default();
         playback.advance(Pose::Listening, 0.0, true);
-        playback.advance(Pose::Listening, 0.6, true);
-        assert_eq!(playback.frame()[0], 36.0);
-        playback.advance(Pose::Command, 0.6, false);
+        playback.advance(Pose::Listening, 0.3, true);
+        assert!(playback.frame()[1] < -0.029);
+        playback.advance(Pose::Command, 0.3, false);
         assert!(!playback.animating());
-        assert_eq!(playback.frame(), [48.0, 48.0, 0.0, 0.0]);
-        assert_eq!(Pose::Working.sample(0.455, false)[1], 72.0);
+        assert_eq!(playback.frame(), Pose::Command.sample(0.0, true));
+    }
+
+    #[test]
+    fn loops_return_to_their_start_and_reduced_poses_stay_distinct() {
+        let poses = [
+            (Pose::Idle, 0.24),
+            (Pose::Listening, 1.2),
+            (Pose::Command, 0.9),
+            (Pose::Working, 0.456),
+            (Pose::Attention, 2.4),
+            (Pose::Success, 1.25),
+        ];
+        for (i, (pose, period)) in poses.into_iter().enumerate() {
+            let still = pose.sample(0.0, true);
+            assert_eq!(pose.sample(0.31, true), still);
+            for (other, _) in &poses[..i] {
+                assert_ne!(still, other.sample(0.0, true));
+            }
+            let start = pose.sample(0.0, false);
+            let end = pose.sample(period, false);
+            assert!(start.iter().zip(end).all(|(a, b)| (a - b).abs() < 0.0001));
+            assert_ne!(start, pose.sample(period * 0.25, false));
+        }
     }
 
     #[test]
@@ -318,62 +328,56 @@ mod tests {
             let now = player.last.unwrap();
             assert!((now + 8.0..=now + 15.0).contains(&at));
             player.advance(Pose::Idle, at - 0.01, true);
-            assert_eq!(player.frame(), [0.0; 4]);
+            assert_eq!(player.frame(), [0.0; 8]);
             assert!(!player.animating());
-            for (time, tile) in [(0.0, 0.0), (0.06, 3.0), (0.12, 6.0), (0.18, 3.0)] {
+            for (time, angle) in [(0.0, 0.0), (0.06, 4.0), (0.12, 8.0), (0.18, 4.0)] {
                 player.advance(Pose::Idle, at + time, true);
                 assert!(player.animating());
-                assert_eq!(player.to.tile(), tile);
-                assert!(player.frame()[1] <= 6.0);
+                assert!((player.frame()[5] - angle).abs() < 0.001);
             }
             player.advance(Pose::Idle, at + TWITCH, true);
-            assert_eq!(player.frame(), [0.0; 4]);
+            assert_eq!(player.frame(), [0.0; 8]);
             assert!(!player.animating());
         }
         let late = player.wake().unwrap() + 0.16;
         player.advance(Pose::Idle, late, true);
-        assert_eq!(player.frame(), [0.0; 4]);
+        assert_eq!(player.frame(), [0.0; 8]);
         player.advance(Pose::Idle, late + 0.12, true);
-        assert_eq!(player.to.tile(), 6.0);
+        assert!(player.frame()[5] > 7.9);
         player.advance(Pose::Idle, 1000.0, true);
-        assert_eq!(player.frame(), [0.0; 4]);
+        assert_eq!(player.frame(), [0.0; 8]);
         assert!(player.wake().unwrap() >= 1008.0);
     }
 
     #[test]
-    fn reversal_keeps_both_tiles_and_a_third_pose_does_not_pop() {
+    fn reversal_and_a_third_pose_start_from_the_visible_transform() {
         let mut player = Playback::default();
         player.advance(Pose::Idle, 0.0, true);
         player.advance(Pose::Listening, 7.0, true);
-        player.advance(Pose::Listening, 7.04, true);
-        let [a, b, mix, _] = player.frame();
-        assert!(mix > 0.0 && mix < 0.5);
-        player.advance(Pose::Idle, 7.04, true);
-        let [c, d, reversed, _] = player.frame();
-        assert_eq!([c, d], [b, a]);
-        assert!((mix + reversed - 1.0).abs() < 0.001);
-        player.advance(Pose::Command, 7.04, true);
-        assert_eq!(player.frame(), [c, d, reversed, 0.0]);
-        for i in 1..=12 {
-            player.advance(Pose::Command, 7.04 + i as f64 / 60.0, true);
-        }
-        assert!((48.0..72.0).contains(&player.frame()[0]));
+        player.advance(Pose::Listening, 7.09, true);
+        let visible = player.frame();
+        assert!((visible[5] - 3.0).abs() < 0.001);
+        player.advance(Pose::Idle, 7.09, true);
+        assert_eq!(player.frame(), visible);
+        player.advance(Pose::Command, 7.09, true);
+        assert_eq!(player.frame(), visible);
+        player.advance(Pose::Command, 7.29, true);
+        assert_eq!(player.frame(), Pose::Command.sample(0.2, false));
     }
 
     #[test]
-    fn cancellation_removes_both_leap_layers_even_during_takeoff() {
+    fn cancellation_stops_the_leap_even_during_takeoff() {
         let mut player = Playback::default();
         player.advance(Pose::Working, 0.0, true);
         player.advance(Pose::Success, 0.3, true);
         player.advance(Pose::Success, 0.36, true);
-        assert!(player.frame()[1] >= 120.0);
+        assert!(player.frame()[1] < 0.0);
         let cancelled = Pose::for_state(&PillState::Cancelled);
         player.advance(cancelled, 0.36, true);
-        assert_eq!(player.frame(), [0.0; 4]);
+        assert_eq!(player.frame(), [0.0; 8]);
         assert!(!player.animating());
         player.advance(Pose::Listening, 0.4, true);
-        let [a, b, ..] = player.frame();
-        assert!(a < 120.0 && b < 120.0);
+        assert_eq!(player.frame(), [0.0; 8]);
     }
 
     #[test]
@@ -385,13 +389,13 @@ mod tests {
                 player.advance(Pose::Success, at, false);
                 assert!(!player.animating() && player.wake().is_none());
                 player.advance(Pose::Success, at + 0.1, true);
-                assert_eq!(player.frame(), [0.0; 4]);
+                assert_eq!(player.frame(), [0.0; 8]);
             }
             player.advance(Pose::Success, 1.25, true);
-            assert_eq!(player.frame(), [0.0; 4]);
+            assert_eq!(player.frame(), [0.0; 8]);
             assert!(!player.animating());
             player.advance(Pose::Success, 3.0, true);
-            assert_eq!(player.frame(), [0.0; 4]);
+            assert_eq!(player.frame(), [0.0; 8]);
         }
     }
 }

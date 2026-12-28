@@ -134,7 +134,7 @@ impl SettingsState {
     #[cfg(not(target_os = "macos"))]
     fn browser_summary(&self) -> (&'static str, &'static str) {
         if self.settings.is_excluded(&self.settings.browser) {
-            return ("Excluded in Privacy", "Review");
+            return ("Excluded in Privacy & permissions", "Review");
         }
         if !self.settings.browser_access {
             return ("Not connected", "Connect");
@@ -235,7 +235,8 @@ pub(super) fn browser(s: &SettingsState, p: Paint) -> El {
     }
     #[cfg(not(target_os = "macos"))]
     if excluded {
-        return page.child(p.caption("Access is blocked by your excluded apps in Privacy."));
+        return page
+            .child(p.caption("Access is blocked by your excluded apps in Privacy & permissions."));
     }
     #[cfg(target_os = "macos")]
     let page = {
@@ -342,7 +343,7 @@ fn automation(s: &SettingsState, p: Paint, excluded: bool) -> El {
     let (title, detail, action) = match &s.automation {
         _ if excluded => (
             "Browser excluded",
-            "Review your excluded apps in Privacy.",
+            "Review your excluded apps in Privacy & permissions.",
             p.button("Review privacy", |s| s.navigate(Tab::Privacy)),
         ),
         Access::Unchecked => (
@@ -547,6 +548,7 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         {
+            rt.click_by_role("button", "Devices");
             rt.click_by_role("button", "Browser");
             assert!(rx.try_recv().is_err());
             rt.click_by_role("button", "Connect");
@@ -602,6 +604,7 @@ mod tests {
         let (mut rt, rx) = window(Tab::Privacy);
         rt.update(|s, _| s.settings.browser_access = true);
         rt.frame(0.0);
+        rt.click_by_role("button", "Devices");
         rt.click_by_role("button", "Browser");
         let target = rt.state.settings.browser.clone();
         assert!(matches!(
@@ -655,7 +658,8 @@ mod tests {
     #[test]
     fn only_the_selected_player_can_request_permission() {
         let (mut rt, rx) = window(Tab::Privacy);
-        rt.click("Media");
+        rt.click_by_role("button", "Devices");
+        rt.click_by_role("button", "Media");
         for expected in Player::ALL {
             assert!(matches!(
                 rx.try_recv(),

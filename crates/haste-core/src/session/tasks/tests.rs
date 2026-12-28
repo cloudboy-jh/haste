@@ -52,7 +52,7 @@ fn attach(tasks: &mut Tasks, transcript: &str) -> Worker {
 
 fn prompt(tasks: &mut Tasks, run: u64, action: &str) -> (u64, oneshot::Receiver<bool>) {
     let (respond, decision) = oneshot::channel();
-    tasks.ask(run, action.into(), respond);
+    tasks.ask(run, action.into(), respond, false);
     let id = tasks.live.iter().find(|t| t.run == run).unwrap().id;
     (id, decision)
 }
@@ -75,6 +75,7 @@ mod iphone {
             RemoteTask {
                 text: text.into(),
                 activity: None,
+                review_plans: false,
                 cancel: cancel.clone(),
                 approval,
                 result,
@@ -184,7 +185,7 @@ mod iphone {
             assert!(!s.answers.busy());
             assert!(
                 matches!(next(&mut s).await, Some(PillState::Error { message })
-                    if message.contains("Settings → Browser") && !message.contains(phrase)),
+                    if message.contains("Settings → Devices → Browser") && !message.contains(phrase)),
                 "{phrase}"
             );
         }
@@ -202,7 +203,7 @@ mod iphone {
         assert!(!s.tasks.views()[0].title.contains("private code"));
         assert!(matches!(next(&mut s).await, Some(PillState::Error { .. })));
         let error = client.result.await.unwrap().unwrap_err();
-        assert!(error.contains("Settings → Browser"));
+        assert!(error.contains("Settings → Devices → Browser"));
         assert!(!error.contains("private code"));
         assert!(s.deps.history.list().is_empty());
     }
@@ -272,7 +273,7 @@ mod iphone {
                 messages: Vec<ChatMessage>,
                 tools: Vec<ToolSpec>,
             ) -> BoxFuture<'_, Result<ChatStream>> {
-                assert!(!tools.is_empty());
+                assert!(tools.is_empty());
                 assert!(messages[1]
                     .content
                     .as_deref()
@@ -391,6 +392,65 @@ mod iphone {
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn activity_decisions_are_single_use_and_stopping_targets_only_the_reviewed_task() {
+    let mut tasks = Tasks::default();
+    let first = attach(&mut tasks, "first");
+    let second = attach(&mut tasks, "second");
+    let (id, mut decision) = prompt(&mut tasks, 1, "Plan: Check the layout.");
+    let act = |tasks: &mut Tasks, id, decision: Option<bool>| {
+        let (reply, mut rx) = oneshot::channel();
+        tasks.act(live::Control {
+            id,
+            decision: decision.map(usize::from),
+            reply,
+        });
+        rx.try_recv().unwrap()
+    };
+    assert!(!act(&mut tasks, id, None));
+    assert!(act(&mut tasks, id, Some(true)));
+    assert_eq!(decision.try_recv(), Ok(true));
+    assert!(!act(&mut tasks, id, Some(true)));
+    let (next, mut repeated) = prompt(&mut tasks, 1, "Plan: Check the layout.");
+    assert!(!act(&mut tasks, id, Some(true)));
+    assert!(act(&mut tasks, next, Some(false)));
+    assert_eq!(repeated.try_recv(), Ok(false));
+    assert!(act(&mut tasks, next, None));
+    assert!(first.cancel.is_cancelled());
+    assert!(!second.cancel.is_cancelled());
+}
+
+#[test]
+fn folder_selection_rejects_binary_approval_and_stale_buttons() {
+    let mut tasks = Tasks::default();
+    let _worker = attach(&mut tasks, "Install Blender");
+    let ask = |tasks: &mut Tasks| {
+        let (tx, rx) = oneshot::channel();
+        tasks.request(
+            1,
+            "Download to".into(),
+            Response::Choice(
+                vec!["Cancel".into(), "Downloads".into(), "Applications".into()],
+                tx,
+            ),
+            true,
+        );
+        (tasks.views()[0].id, rx)
+    };
+    let (id, mut first) = ask(&mut tasks);
+    tasks.command(Decide(id, true));
+    tasks.command(Choose(id, 3));
+    assert_eq!(first.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    tasks.command(Choose(id, 2));
+    assert_eq!(first.try_recv(), Ok(2));
+    let (next, mut second) = ask(&mut tasks);
+    tasks.command(Choose(id, 1));
+    assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    tasks.command(StopTask(next));
+    assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Closed));
 }
 
 #[test]

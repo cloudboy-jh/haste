@@ -68,7 +68,8 @@ enum PreviewStep: String, CaseIterable {
             item.state = "finished"
             item.detail = "Split panes restored"
             item.action = "follow_up"
-            item.evidence = .init(steps: ["Plan", "Build", "Test", "Done"], passed: 42, failed: 0)
+            item.evidence = .init(steps: ["Plan", "Build", "Test", "Done"], passed: 42, failed: 0,
+                                  changes: .init(files: 3, added: 84, removed: 19))
         }
         return item
     }
@@ -77,7 +78,7 @@ enum PreviewStep: String, CaseIterable {
 extension WorkFeed {
     static var sample: WorkFeed {
         let now = UInt64(Date.now.timeIntervalSince1970 * 1000)
-        let restore = PreviewStep.review.task(at: now - 90_000)
+        let restore = PreviewStep.review.task(at: now - 120_000)
         func pane(_ tab: Int, _ number: Int) -> WorkItem {
             WorkItem(id: "compi:Sample_Mac-12345:\(tab)-\(number)", revision: "pane-1",
                      title: "Terminal · Session 1 · Tab \(tab) · Pane \(number)", source: "Compi", harness: "Terminal",
@@ -86,31 +87,46 @@ extension WorkFeed {
         }
         return WorkFeed(machine: "sample-mac", items: [
             restore,
+            WorkItem(id: "tabs", revision: "tabs-1", title: "Close duplicate tabs", source: "Haste", harness: "Haste",
+                     model: nil, project: "Brave", state: "waiting",
+                     detail: "Close four duplicate tabs in Brave? The active tab stays open.",
+                     updated_ms: now - 300_000, workers: [], action: "answer", choices: ["Deny", "Approve"]),
             WorkItem(id: "voice", revision: "voice-1", title: "Voice shortcuts", source: "Compi", harness: "Claude Code",
-                     model: "Opus 4.6", project: "Haste", state: "working", detail: "Running tests",
-                     updated_ms: now - 360_000,
+                     model: "Opus 4.6", project: "Haste", state: "working", detail: "Running regression tests\nBranch: fix/voice-shortcuts",
+                     updated_ms: now - 272_000,
                      workers: [.init(name: "Shortcut bindings", model: "GPT-6.3 Astra", state: "finished", harness: "OMP"),
+                               .init(name: "Menu commands", model: "Opus 4.6", state: "finished", harness: "Claude Code"),
                                .init(name: "Regression tests", model: "Kimi K2.5", state: "working", harness: "OpenCode")],
                      action: nil, choices: [],
-                     evidence: .init(steps: ["Plan", "Edit", "Test"], passed: 18, failed: 0)),
+                     evidence: .init(steps: ["Plan", "Edit", "Test"], passed: 18, failed: 0,
+                                     changes: .init(files: 2, added: 36, removed: 11),
+                                     files: [.init(name: "Speech.swift", edited: true, added: 24, removed: 8),
+                                             .init(name: "hotkey.rs", edited: true, added: 12, removed: 3),
+                                             .init(name: "Cargo.toml", edited: false),
+                                             .init(name: "README.md", edited: false)])),
             WorkItem(id: "reconnect", revision: "connection-1", title: "Fix reconnects", source: "OMP", harness: "OMP",
                      model: "GPT-6.3 Astra", project: "Compi", state: "working", detail: "Editing retry logic",
-                     updated_ms: now - 720_000,
+                     updated_ms: now - 428_000,
                      workers: [.init(name: "Trace dropped connections", model: "GPT-6.3 Astra", state: "finished", harness: "OMP"),
                                .init(name: "Update retry logic", model: "Kimi K2.5", state: "working", harness: "OpenCode")],
                      action: "stop", choices: [], evidence: .init(steps: ["Read", "Edit"])),
-            WorkItem(id: "layout", revision: "layout-3", title: "Check the pane layout", source: "Compi", harness: "OMP",
-                     model: "GPT-6.3 Astra", project: "Compi", state: "finished", detail: "Turn finished",
-                     updated_ms: now - 900_000, workers: restore.workers, action: "follow_up", choices: [],
-                     evidence: .init(steps: ["Plan", "Build", "Test", "Done"], passed: 42, failed: 0)),
-            WorkItem(id: "task", revision: "task-4", title: "Haste task", source: "Haste", harness: "Haste",
-                     model: nil, project: nil, state: "cancelled", detail: "Stopped on Mac",
-                     updated_ms: now - 1_800_000, workers: [], action: nil, choices: []),
+            WorkItem(id: "layout", revision: "layout-3", title: "Review sign-in flow", source: "Compi", harness: "OMP",
+                     model: "GPT-6.3 Astra", project: "Compi", state: "finished", detail: "Sign-in now restores your last workspace.",
+                     updated_ms: now - 840_000, workers: restore.workers, action: "follow_up", choices: [],
+                     evidence: .init(steps: ["Plan", "Build", "Test", "Done"], passed: 42, failed: 0,
+                                     changes: .init(files: 2, added: 26, removed: 12))),
+            WorkItem(id: "music", revision: "music-1", title: "Playback paused", source: "Haste", harness: "Haste",
+                     model: nil, project: "Spotify", state: "finished", detail: "Paused on Mac",
+                     updated_ms: now - 1_080_000, workers: [], action: nil, choices: [],
+                     evidence: .init(steps: ["Requested", "Started", "Completed"])),
+            WorkItem(id: "task", revision: "task-4", title: "Last changes", source: "Haste", harness: "Haste",
+                     model: nil, project: nil, state: "unknown", detail: "Request expired",
+                     updated_ms: now - 3_600_000, workers: [], action: nil, choices: []),
             WorkItem(id: "idle", revision: "idle-1", title: "Search index", source: "Compi", harness: "OMP",
                      model: nil, project: "Mimir", state: "idle", detail: "Idle",
                      updated_ms: now - 2_400_000, workers: [], action: "follow_up", choices: []),
             pane(1, 1), pane(1, 2), pane(2, 1)
-        ], sources: ["Compi", "OMP", "Haste"], unavailable: [])
+        ], sources: ["Compi", "OMP", "Haste"], unavailable: [], cleanup: true)
     }
 }
 
@@ -142,7 +158,7 @@ struct PreviewMenu: View {
         let state = WorkLiveAttributes.ContentState(
             phase: .init(rawValue: item.state) ?? .unavailable, reference: nil,
             steps: item.evidence?.steps.count ?? 0, workers: item.workers.count { $0.state == "working" },
-            passed: item.evidence?.passed, failed: item.evidence?.failed)
+            passed: item.evidence?.passed, failed: item.evidence?.failed, plan: item.isPlan)
         return ActivityContent(state: state, staleDate: Date().addingTimeInterval(300))
     }
 

@@ -9,7 +9,7 @@ impl PillOverlayState {
         matches!(self.state, PillState::Answer { .. } | PillState::Discover)
     }
 
-    fn measure_reading(&mut self, [_, _, _, height]: [f32; 4], tx: &mut Tx) {
+    pub(super) fn measure_reading(&mut self, [_, _, _, height]: [f32; 4], tx: &mut Tx) {
         // Fit short answers to Rune's wrapped lines, not a character count.
         let height = height.ceil().min(MAX_HEIGHT);
         if self.reading_height == height {

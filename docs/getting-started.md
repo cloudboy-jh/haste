@@ -34,11 +34,13 @@ If Brave or Chrome on Mac doesn't report a text box, Haste runs a command it kno
 
 Ask “What's running?”, “How many displays?” or, on Mac, “What's playing?” for an answer without an AI provider.
 
+In Haste Dev, ask “How long has this computer been running?”, “What’s my CPU usage?”, “How much RAM am I using?”, “How much disk space is free?”, “What’s my battery level?” or “Am I connected?” These checks stay on your computer. A network connection doesn’t guarantee internet access. If Haste can’t verify a reading, it says so rather than asking an AI to guess.
+
 Haste Dev also answers “What time is it?” and “What’s today’s date?” locally. Say “Move Compi full screen” or “Maximize Compi” to fill the available desktop without changing Spaces. Say “Restore Compi” to return to its previous size and position.
 
 ### Media and volume
 
-“Haste, pause Spotify” controls playback without switching apps. On Mac, start Spotify and choose **Settings → Media → Spotify → Request access** the first time. While the Mac microphone is listening, Haste lowers the volume on supported outputs instead of muting them. It restores the level afterward unless you changed the volume or switched outputs.
+“Haste, pause Spotify” controls playback without switching apps. On Mac, start Spotify and choose **Settings → Devices → Media → Spotify → Request access** the first time. While the Mac microphone is listening, Haste lowers the volume on supported outputs instead of muting them. It restores the level afterward unless you changed the volume or switched outputs.
 
 ## Privacy
 

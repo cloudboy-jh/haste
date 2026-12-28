@@ -4,6 +4,29 @@ final class PhoneRequestTests: XCTestCase {
     private let field = UUID()
     private let voice = PhoneRequest.Source.voice(.dictation)
 
+    func testSuggestionsUseOnlyKnownCommandsOnTheRightMacAtTheRightTime() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = TaskUsage(pairing: UUID(), defaults: defaults)
+        let second = TaskUsage(pairing: UUID(), defaults: defaults)
+        XCTAssertNil(TaskSuggestion.matching(PhoneRequest("Dictate What’s running?")))
+        XCTAssertNil(TaskSuggestion.matching(PhoneRequest("Read my private notes")))
+        XCTAssertEqual(TaskSuggestion.matching(PhoneRequest("What's running on my Mac?")), .apps)
+        first.record(.displays, hour: 8)
+        first.record(.microphone, hour: 19)
+        first.record(.microphone, hour: 20)
+        XCTAssertEqual(first.ranked(expanded: true, brave: false, hour: 9).first, .displays)
+        XCTAssertEqual(first.ranked(expanded: true, brave: false, hour: 21).first, .microphone)
+        XCTAssertFalse(first.ranked(expanded: false, brave: false, hour: 9).contains(.displays))
+        XCTAssertFalse(first.ranked(expanded: true, brave: false, hour: 9).contains(.brave))
+        second.record(.tasks, hour: 8)
+        XCTAssertEqual(second.ranked(expanded: true, brave: false, hour: 9).first, .tasks)
+        first.clear()
+        XCTAssertNotEqual(first.ranked(expanded: true, brave: false, hour: 9).first, .displays)
+        XCTAssertEqual(second.ranked(expanded: true, brave: false, hour: 9).first, .tasks)
+    }
+
     func testDictationKeepsEveryWordLiteralEvenWithoutAnEditor() {
         let recording = VoiceRecording(intent: .dictation, field: field)
         for words in ["Open Spotify", "Haste, open Spotify", "Dictate", "Dictate hello"] {

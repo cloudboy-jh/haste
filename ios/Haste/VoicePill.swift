@@ -17,12 +17,11 @@ struct VoicePill: View {
     var commandOnly = false
     var addressed = false
     var micDisabled = false
-    var outcome: LatestOutcome?
     var speakerDrawer: SpeakerDrawer?
-    var workDrawer: HomeWorkCards?
+    var detailMic = false
 
     @Environment(\.accessibilityReduceMotion) private var reduced
-    private var expanded: Bool { outcome != nil || speakerDrawer != nil || workDrawer != nil }
+    private var expanded: Bool { speakerDrawer != nil }
 
     private var test: Bool { prepare == nil }
 
@@ -67,11 +66,12 @@ struct VoicePill: View {
         if addressed { return "Tap or hold to follow up" }
         if let unavailable { return unavailable }
         if let machineTarget { return "Talk to \(machineTarget)" }
-        return commandOnly ? "Tap or hold for Command" : "Tap or hold to dictate"
+        return "Tap to start a task"
     }
 
     private var hint: String {
         if test { return "Test audio input without sending anything." }
+        if micDisabled { return "" }
         if unavailable != nil { return "" }
         if canSwitch {
             return speech.listening ? "Slide right for Command · Up to cancel" : "Slide right for Command"
@@ -91,16 +91,11 @@ struct VoicePill: View {
         default: return .attention
         }
         if speech.error != nil { return .attention }
-        // Remote orders the deck by urgency: needs you, working, then recent.
-        switch workDrawer?.items.first?.group {
-        case .needsYou: return .attention
-        case .working: return .working
-        default: return .idle
-        }
+        return .idle
     }
 
     var body: some View {
-        let height = min(width * 0.265, compact ? 66 : expanded ? 78 : 98)
+        let height = min(width * 0.4, compact ? 54 : 77)
         VStack(spacing: 0) {
             microphone(height: height)
                 .disabled(micDisabled)
@@ -108,17 +103,6 @@ struct VoicePill: View {
                 speakerDrawer
                     .frame(maxWidth: 430)
                     .transition(reduced ? .opacity : .modifier(
-                        active: MercuryReveal(progress: 0), identity: MercuryReveal(progress: 1)))
-            } else if let outcome {
-                outcome
-                    .frame(maxWidth: outcome.wide ? 576 : 430)
-                    .id("request")
-                    .transition(reduced ? .identity : .modifier(
-                        active: MercuryReveal(progress: 0), identity: MercuryReveal(progress: 1)))
-            } else if let workDrawer {
-                workDrawer
-                    .frame(maxWidth: 492)
-                    .transition(reduced ? .identity : .modifier(
                         active: MercuryReveal(progress: 0), identity: MercuryReveal(progress: 1)))
             }
         }
@@ -133,7 +117,11 @@ struct VoicePill: View {
     }
 
     @ViewBuilder private var instructions: some View {
-        if speech.listening, !speech.finalizing, !discard, !compact, !expanded, let mode {
+        if !speech.listening, !speech.finalizing, !expanded, !test, !addressed {
+            if !detailMic {
+                Text(label).font(.title3.weight(.semibold)).padding(.top, 22)
+            }
+        } else if speech.listening, !speech.finalizing, !discard, !compact, !expanded, let mode {
             VStack(spacing: 8) {
                 Text(mode == .dictation ? "Dictation" : mode.rawValue)
                     .font(.title3.weight(.semibold))
@@ -143,14 +131,14 @@ struct VoicePill: View {
                 Text(canSwitch ? "\(stopAction) · Slide up to cancel" : "Slide up to cancel")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
-            .padding(.top, 32)
+            .padding(.top, 20)
         } else {
             VStack(spacing: 3) {
                 Text(label)
                     .font((compact ? Font.subheadline : .callout).weight(.semibold))
                     .foregroundStyle(discard ? Color.orange : mode == .command ? .lilac : .porcelain)
                     .contentTransition(.opacity)
-                if (!expanded || workDrawer != nil || status == "verified") && !test && !speech.finalizing && !discard && unavailable == nil && machineTarget == nil {
+                if (!expanded || status == "verified") && !test && !speech.finalizing && !discard && unavailable == nil && machineTarget == nil {
                     Text(hint).font(compact ? .caption : .subheadline).foregroundStyle(.secondary)
                 }
             }

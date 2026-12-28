@@ -63,35 +63,39 @@ float4 dots(float4 base, float2 point, float aa, float reveal, float4 motion,
     return over(base, mix(quiet, pigment, strength), coverage * reveal * wake);
 }
 
-// Same uniform scale and optical offset per clip as holo.wgsl.
-float3 hareFit(int index) {
-    if (index < 24) return float3(1.04, 0.030, 0.010);
-    if (index < 48) return float3(1.05, 0.048, 0.014);
-    if (index < 72) return float3(1.07, 0.022, 0.0);
-    if (index < 96) return float3(1.06, 0.055, 0.0);
-    if (index < 120) return float3(1.04, 0.020, 0.010);
-    return float3(1.11, 0.0, 0.010);
+// Inverse transforms in canvas heights, with normalized pivots from the art.
+constant float2 canvas = float2(2093.0 / 1486.0, 1.0);
+
+float2 unturn(float2 p, float2 pivot, float angle) {
+    float2 center = pivot * canvas;
+    float2 v = p - center;
+    float a = angle * (M_PI_F / 180.0);
+    return center + cos(a) * v + sin(a) * float2(v.y, -v.x);
 }
 
-float4 tile(texture2d<half> atlas, float2 point, int index) {
+float4 layer(texture2d<half> layers, float row, float2 p, float4 base, float opacity = 1.0) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float3 fit = hareFit(index);
-    float2 uv = (point - fit.yz) / fit.x + 0.5;
-    if (any(abs(uv - 0.5) > 0.5)) return 0.0;
-    // Clamp to texel centers so linear filtering cannot pick up the next clip.
-    constexpr float inset = 0.5 / 128.0;
-    float2 origin = float2(index % 12, index / 12);
-    return float4(atlas.sample(s, (origin + clamp(uv, inset, 1.0 - inset)) / 12.0, level(0)));
+    float2 uv = p / canvas;
+    if (any(abs(uv - 0.5) > 0.5)) return base;
+    float y = clamp(uv.y, 0.5 / 182.0, 1.0 - 0.5 / 182.0);
+    float4 art = opacity * float4(layers.sample(s, float2(uv.x, (row + y) / 5.0), level(0)));
+    return art + base * (1.0 - art.a);
 }
 
-float4 hare(float4 base, texture2d<half> atlas, float2 point, float3 frames) {
-    if (any(abs(point) > 0.63)) return base;
-    float4 pixel = tile(atlas, point, int(frames.y));
-    if (frames.z < 1.0) {
-        pixel = mix(tile(atlas, point, int(frames.x)), pixel, smoothstep(0.0, 1.0, frames.z));
-    }
-    // SwiftUI supplies premultiplied samples. Preserve the artist's finish.
-    return pixel + base * (1.0 - pixel.a);
+float4 hare(float4 base, texture2d<half> layers, float2 point, float4 body, float4 details) {
+    if (any(abs(point) > float2(0.85, 0.70))) return base;
+    float2 center = float2(0.7166, 0.6905);
+    point += 0.5 * canvas - 0.80 * body.xy;
+    float2 pivot = center * canvas;
+    float2 head = pivot + (unturn(point, center, body.w) - pivot) / float2(1.0 - body.z, 1.0 + body.z);
+    float2 lower = unturn(head, float2(0.5690, 0.5316), details.x);
+    float2 upper = unturn(head, float2(0.6312, 0.4240), details.y);
+    float2 eye = float2(head.x, 0.662 + (head.y - 0.662) / (1.0 + details.z));
+    float4 color = layer(layers, 0.0, head, base, 0.36 + details.w);
+    color = layer(layers, 1.0, head, color);
+    color = layer(layers, 2.0, lower, color);
+    color = layer(layers, 3.0, upper, color);
+    return layer(layers, 4.0, eye, color);
 }
 
 // Distances are positive inside. Fuse the three distances *before* shading
@@ -204,19 +208,18 @@ float4 liquid(float2 p, float radius, float straight, float aa,
     return half4(float4(body.rgb * body.a, body.a));
 }
 
-[[stitchable]] half4 hasteRestingHare(float2 position, float4 bounds, texture2d<half> atlas,
-                                     float tile, float scale, float width) {
+[[stitchable]] half4 hasteRestingHare(float2 position, float4 bounds, texture2d<half> layers,
+                                     float upper, float scale, float width) {
     float radius = min(bounds.w * 0.5, min(width, bounds.z) * 0.22) - 0.60 / scale;
     if (radius <= 0.0) return half4(0.0);
-    float2 point = (position - bounds.xy - 0.5 * bounds.zw) / (1.78 * radius);
-    if (any(abs(point) > 0.63)) return half4(0.0);
-    return half4(haste::tile(atlas, point, int(tile)));
+    float2 point = (position - bounds.xy - 0.5 * bounds.zw) / (1.80 * radius);
+    return half4(haste::hare(0.0, layers, point, 0.0, float4(0.0, upper, 0.0, 0.0)));
 }
 
 // The Metal frame stays mounted at full width so the shell, mark and dots
 // share a reversible clock, independent of SwiftUI layout and the mic tap.
-[[stitchable]] half4 hasteMercury(float2 position, float4 bounds, texture2d<half> atlas,
-                                  float3 frames, float4 motion, float3 surface, float4 layout, float3 mode,
+[[stitchable]] half4 hasteMercury(float2 position, float4 bounds, texture2d<half> layers,
+                                  float4 pose, float4 details, float4 motion, float3 surface, float4 layout, float3 mode,
                                   device const float *bands, int count) {
     float width = min(bounds.z, layout.x);
     if (width < 8.0 || layout.y < 4.0) return half4(0.0);
@@ -239,15 +242,15 @@ float4 liquid(float2 p, float radius, float straight, float aa,
     if (body.a == 0.0 || p.y > radius) return half4(float4(body.rgb * body.a, body.a));
     float4 result = float4(body.rgb, 1.0);
     // Live words get the trailing 55–95% of the pill. Lay out all 27
-    // columns in the remaining space without cropping ears or the front paw.
-    float left = -full + radius;
+    // columns in the remaining space without cropping the ears.
+    float left = -full + 1.10 * radius;
     float right = mix(full - radius * 0.76, width * 0.03, words);
-    float span = right - left - radius * mix(0.98, 0.82, words);
+    float span = right - left - radius * 0.98;
     float pitch = min(span / 27.0, radius / 4.5);
     float inset = 0.5 * (span - 27.0 * pitch);
-    float size = radius * mix(1.78 - 0.08 * gather, 1.43 + 0.09 * compact, glide);
+    float size = radius * (1.80 - 0.10 * gather - 0.57 * glide);
     float x = (left + inset + full - halfWidth) * glide;
-    float2 local = p - float2(x, 0.0);
+    float2 local = p - float2(x, 0.04 * radius * glide);
     if (reveal > 0.0) {
         float2 matrix = p - float2(right - inset - 13.5 * pitch, 0.0);
         float head = mix(-13.0, 13.0, reveal) * pitch;
@@ -258,12 +261,12 @@ float4 liquid(float2 p, float radius, float straight, float aa,
             float3 pigment = haste::signal(matrix / pitch, motion.y, command, surface.z > 0.0);
             result = haste::over(result, pigment, power * exp2(-abs(p.y) / 1.2));
         }
-        float clear = smoothstep(0.53, 0.58, local.x / size);
+        float clear = smoothstep(0.66, 0.71, local.x / size);
         if (clear > 0.0) {
             result = mix(result, haste::dots(result, matrix / pitch, aa / pitch, reveal, motion,
                                               bands, command, surface.z > 0.0), clear);
         }
     }
-    result = haste::hare(result, atlas, local / size, frames);
+    result = haste::hare(result, layers, local / size, pose, details);
     return half4(result * body.a);
 }

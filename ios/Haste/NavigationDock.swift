@@ -7,6 +7,7 @@ enum DockPlacement: String, CaseIterable {
 }
 
 struct NavigationDock: View {
+    @EnvironmentObject private var fleet: MachineFleet
     @EnvironmentObject private var remote: Remote
     @Environment(\.accessibilityReduceMotion) private var reduced
     let side: Bool
@@ -14,8 +15,10 @@ struct NavigationDock: View {
     let destination: Destination
     @Binding var expanded: Bool
     let navigate: (Destination) -> Void
+    let newTask: () -> Void
     let profile: () -> Void
     let settings: () -> Void
+    let dictate: () -> Void
 
     var body: some View {
         let stack = side ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 2))
@@ -41,6 +44,15 @@ struct NavigationDock: View {
                 .accessibilityHint("Tap for the remote or swipe up for all machine controls")
                 .accessibilityAction(named: "Open Machines") { navigate(.machines) }
             Menu {
+                if destination != .home {
+                    Button("New task", systemImage: "plus", action: newTask)
+                        .accessibilityIdentifier("newTask")
+                }
+                if remote.connected && remote.dictation {
+                    Button("Dictate on Mac", systemImage: "text.cursor", action: dictate)
+                        .disabled(remote.busy)
+                        .accessibilityIdentifier("dictate")
+                }
                 Button("History", systemImage: Destination.history.symbol) { navigate(.history) }
                     .accessibilityIdentifier("history")
                 Button("Discover", systemImage: Destination.discover.symbol) { navigate(.discover) }
@@ -59,14 +71,16 @@ struct NavigationDock: View {
             .disabled(expanded)
         }
         .buttonStyle(.plain)
-        .padding(side ? 0 : 5)
-        .frame(maxWidth: side ? 46 : wide ? 514 : 358)
-        .glassEffect(side ? .identity : .regular, in: .capsule)
+        .padding(.horizontal, side ? 4 : 5)
+        .padding(.vertical, side ? 11 : 5)
+        .frame(maxWidth: side ? 54 : 510)
+        .background(Color.workSurface, in: .capsule)
+        .shadow(color: .black.opacity(0.07), radius: 9, y: 4)
         .animation(reduced ? nil : .snappy(duration: 0.22), value: destination)
     }
 
     private func tab(_ page: Destination) -> some View {
-        let count = page == .activity ? remote.workGroups[.needsYou]?.count ?? 0 : 0
+        let count = page == .activity ? fleet.machines.reduce(0) { $0 + ($1.workGroups[.needsYou]?.count ?? 0) } : 0
         let active = !expanded && page == destination
         return Button {
             navigate(page)
@@ -97,7 +111,7 @@ struct NavigationDock: View {
         }
         .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .foregroundStyle(active ? Color.lilac : .porcelain.opacity(0.82))
-        .frame(maxWidth: side ? 46 : .infinity, minHeight: side ? 46 : wide ? 48 : 52)
+        .frame(maxWidth: side ? 46 : .infinity, minHeight: side ? 46 : wide ? 44 : 54)
         .background(Color.mercury.opacity(active ? 0.14 : 0), in: .capsule)
         .contentShape(.rect)
     }
@@ -129,7 +143,7 @@ struct DockRemote: View {
             .overlay { RoundedRectangle(cornerRadius: 30).strokeBorder(Color.porcelain.opacity(0.12)) }
             .shadow(color: .black.opacity(0.15), radius: 18, y: 8)
             .padding(.horizontal, 12).padding(.top, 8)
-            .padding(.trailing, side ? 62 : 0).padding(.bottom, side ? 10 : 74)
+            .padding(.bottom, 10)
             .accessibilityAction(.escape, dismiss)
         }
     }

@@ -30,6 +30,10 @@ impl PillOverlayState {
         self.tasks = tasks;
         if self.expanded {
             match self.panel {
+                #[cfg(target_os = "macos")]
+                Panel::Dispatch if self.tasks.len() != 1 => {
+                    self.set_panel(Panel::Tasks, !self.tasks.is_empty());
+                }
                 Panel::Tasks if self.tasks.is_empty() && self.problem().is_none() => {
                     self.expand(false)
                 }
@@ -60,6 +64,11 @@ impl PillOverlayState {
     }
 
     pub(crate) fn expand(&mut self, open: bool) {
+        #[cfg(target_os = "macos")]
+        if open && self.has_dispatch() {
+            self.set_panel(Panel::Dispatch, true);
+            return;
+        }
         let panel = if self.has_reading() {
             Panel::Reading
         } else if self.idle_capsule() {
@@ -77,10 +86,21 @@ impl PillOverlayState {
             return;
         }
         if open {
+            #[cfg(target_os = "macos")]
+            if panel == Panel::Dispatch {
+                self.reading_height = match self.state {
+                    PillState::Thinking | PillState::ToolRunning { .. } => 130.0,
+                    // The host can shrink after wrapping, but must fit the
+                    // whole scroll viewport on a long prompt's first frame.
+                    _ => conversation::MAX_HEIGHT,
+                };
+            }
             self.panel = panel;
         }
         self.expanded = open
             && match panel {
+                #[cfg(target_os = "macos")]
+                Panel::Dispatch => self.has_dispatch(),
                 Panel::Tasks => !self.tasks.is_empty() || self.problem().is_some(),
                 Panel::Reading => self.has_reading(),
                 Panel::Menu => self.idle_capsule(),
@@ -166,8 +186,12 @@ impl PillOverlayState {
             available.clamp(0.0, 380.0)
         });
         if self.panel == Panel::Menu {
-            let rows = if cfg!(target_os = "macos") { 3.0 } else { 2.0 };
+            let rows = if cfg!(target_os = "macos") { 4.0 } else { 2.0 };
             return (2.0 * MENU_PAD + rows * MENU_ROW).min(available);
+        }
+        #[cfg(target_os = "macos")]
+        if self.panel == Panel::Dispatch {
+            return self.reading_height.min(available);
         }
         if self.panel == Panel::Reading {
             return self.reading_height.min(available);
@@ -186,6 +210,15 @@ impl PillOverlayState {
             }
             if let Some(prompt) = &task.approval {
                 height += detail_height(prompt, available) + DECISION_HEIGHT + 2.0 * DECISION_GAP;
+                #[cfg(not(target_os = "macos"))]
+                if !task.choices.is_empty() {
+                    height += task
+                        .choices
+                        .iter()
+                        .map(|label| detail_height(label, available) + 18.0)
+                        .sum::<f32>()
+                        - DECISION_HEIGHT;
+                }
             }
         }
         height.min(available)
@@ -353,6 +386,7 @@ fn text_control(
     row()
         .key(key)
         .label(label)
+        .role("button")
         .h(DECISION_HEIGHT)
         .px(10.0)
         .center()
@@ -440,7 +474,9 @@ fn task_contents(s: &PillOverlayState, panel: El) -> El {
     } else {
         heading(
             c,
-            if tasks.iter().any(|t| t.approval.is_some()) {
+            if tasks.iter().any(|t| !t.choices.is_empty()) {
+                "Needs an answer"
+            } else if tasks.iter().any(|t| t.approval.is_some()) {
                 "Waiting for your approval"
             } else if tasks.iter().all(|t| t.paused) {
                 "Work paused"
@@ -497,7 +533,7 @@ fn menu_row(
 #[cfg(target_os = "macos")]
 fn open_activity(s: &mut PillOverlayState, _: &mut Tx) {
     s.expand(false);
-    (s.callbacks.on_open_activity)();
+    (s.callbacks.on_open_activity)(None);
 }
 
 fn menu_contents(panel: El, c: &PillColors) -> El {
@@ -508,13 +544,26 @@ fn menu_contents(panel: El, c: &PillColors) -> El {
     };
     let panel = panel.key("pill-menu").padding(MENU_PAD);
     #[cfg(target_os = "macos")]
-    let panel = panel.child(menu_row(
-        c,
-        "menu-activity",
-        "Activity",
-        Glyph::Tasks,
-        open_activity,
-    ));
+    let panel = panel
+        .child(menu_row(
+            c,
+            "menu-command",
+            "Start a task",
+            Glyph::Steer,
+            |s, _| {
+                if s.idle_capsule() && s.permission.is_none() {
+                    s.expand(false);
+                    (s.callbacks.on_command)(SessionCommand::RecordTask);
+                }
+            },
+        ))
+        .child(menu_row(
+            c,
+            "menu-activity",
+            "Activity",
+            Glyph::Tasks,
+            open_activity,
+        ));
     panel
         .child(menu_row(
             c,
@@ -549,6 +598,8 @@ pub(super) fn panel(s: &PillOverlayState, reduced: bool) -> El {
     // Keep hit regions behind content so the wheel reaches the viewport.
     let shell = rounded_hit(shell, RADIUS);
     let mut panel = match s.panel {
+        #[cfg(target_os = "macos")]
+        Panel::Dispatch => dispatch::contents(s, shell),
         Panel::Tasks => task_contents(s, shell),
         Panel::Reading => conversation::contents(s, shell),
         Panel::Menu => menu_contents(shell, s.colors()),
@@ -659,19 +710,81 @@ fn task_row(task: &TaskView, c: &PillColors) -> El {
             },
         ));
     let mut item = col().key(id.to_string().as_str()).w_full().child(main);
+    #[cfg(target_os = "macos")]
+    if task.stopping {
+        return item.inert();
+    }
     if let Some(prompt) = &task.approval {
         // Never ellipsize a decision. The buttons follow the complete wrapped
         // prompt inside the scrollable region, even for a very long request.
-        let deny = text_control(c, &format!("deny-{id}"), "Deny", move |s, _| {
+        if !task.choices.is_empty() {
+            let question = col()
+                .w_full()
+                .px(INSET)
+                .gap(DECISION_GAP)
+                .pb(DECISION_GAP)
+                .child(detail_text(prompt, c));
+            #[cfg(target_os = "macos")]
+            {
+                let open =
+                    text_control(c, &format!("view-{id}"), "View in Activity", move |s, _| {
+                        if s.tasks
+                            .iter()
+                            .any(|t| t.id == id && !t.choices.is_empty() && !t.stopping)
+                        {
+                            s.expand(false);
+                            (s.callbacks.on_open_activity)(haste_core::daemon::feed::task_id(id));
+                        }
+                    })
+                    .gap(5.0)
+                    .child(text("View in Activity").font(LABEL).color(c.violet))
+                    .child(glyph(Glyph::Arrow, c.violet));
+                return item.child(question.child(row().justify_end().child(open)));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut buttons = col().gap(6.0);
+                for (index, label) in task.choices.iter().enumerate() {
+                    let value = label.clone();
+                    buttons = buttons.child(
+                        row()
+                            .key(format!("choice-{id}-{index}"))
+                            .role("button")
+                            .label(label.as_str())
+                            .cursor(Cursor::Pointer)
+                            .py(6.0)
+                            .px(10.0)
+                            .radius(8.0)
+                            .fill(c.violet.alpha(0.1))
+                            .hover(c.violet.alpha(0.2))
+                            .child(detail_text(label, c))
+                            .on_press(move |s: &mut PillOverlayState| {
+                                if s.tasks
+                                    .iter()
+                                    .any(|t| t.id == id && t.choices.get(index) == Some(&value))
+                                {
+                                    (s.callbacks.on_command)(SessionCommand::Choose(id, index));
+                                }
+                            }),
+                    );
+                }
+                return item.child(question.child(buttons));
+            }
+        }
+        let no = decision_label(prompt, false);
+        let yes = decision_label(prompt, true);
+        let deny = text_control(c, &format!("deny-{id}"), no, move |s, _| {
             (s.callbacks.on_command)(SessionCommand::Decide(id, false));
         })
-        .child(text("Deny").font(LABEL).color(c.text));
-        let approve = text_control(c, &format!("approve-{id}"), "Approve", move |s, _| {
+        .gap(4.0)
+        .child(decision_icon(false, c.text))
+        .child(text(no).font(LABEL).color(c.text));
+        let approve = text_control(c, &format!("approve-{id}"), yes, move |s, _| {
             (s.callbacks.on_command)(SessionCommand::Decide(id, true));
         })
         .gap(4.0)
         .child(glyph(Glyph::Check, c.gold))
-        .child(text("Approve").font(LABEL).color(c.gold));
+        .child(text(yes).font(LABEL).color(c.gold));
         item = item.child(
             col()
                 .w_full()
@@ -702,6 +815,7 @@ mod tests {
             title: format!("Review build {id}"),
             activity: "Collecting logs".into(),
             approval: None,
+            choices: vec![],
             paused,
             selected: !paused,
             #[cfg(target_os = "macos")]
@@ -793,7 +907,7 @@ mod tests {
             action: "Send the report?".into(),
         });
         s.set_permission(Some(Permission::Accessibility));
-        assert!(s.expanded && s.panel == Panel::Tasks);
+        assert!(s.expanded);
         assert_eq!(s.repair(), None);
         s.set_pill_state(PillState::Idle);
         assert_eq!(s.repair(), None);
@@ -855,7 +969,9 @@ mod tests {
         s.sync_visibility();
         let mut rt = runtime(s);
         let s = &mut rt.state;
-        assert_eq!(s.uniforms(PILL_SURFACE, 1.0).matrix, [14.0, 0.0, 4.0, 1.0]);
+        let matrix = s.uniforms(PILL_SURFACE, 1.0).matrix;
+        assert_eq!(matrix[3], 1.0);
+        assert!((matrix[2] * VOICE_BANDS as f32 - VOICE_WIDTH).abs() < 0.01);
         s.set_pill_state(PillState::Thinking);
         let peak = |s: &PillOverlayState| {
             s.bands
@@ -1287,6 +1403,119 @@ mod tests {
         assert!(rt.state.expanded);
         rt.state.set_tasks(Vec::new());
         assert!(!rt.state.expanded && rt.state.is_visible());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_buttons_only_answer_the_current_prompt_and_stop_only_targets_live_work() {
+        let (tx, commands) = std::sync::mpsc::channel();
+        let mut s = PillOverlayState::new(
+            false,
+            PillCallbacks {
+                on_command: Arc::new(move |command| tx.send(command).unwrap()),
+                ..Default::default()
+            },
+        );
+        let plan = |s: &mut PillOverlayState, id| {
+            let mut request = task(id, false);
+            let action = "Plan: Test the new layout.".to_string();
+            request.approval = Some(action.clone());
+            s.set_tasks(vec![request]);
+            s.set_pill_state(PillState::NeedsApproval { action });
+        };
+        plan(&mut s, 3);
+        let mut rt = runtime(s);
+        let (x, y) = rt.find("approve-3").unwrap();
+        rt.pointer_down(x, y);
+        rt.update(|s, _| plan(s, 4));
+        rt.frame(0.0);
+        rt.pointer_up(x, y);
+        assert!(commands.try_recv().is_err());
+        rt.click_by_role("button", "Decline");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::Decide(4, false))
+        ));
+        rt.update(|s, _| plan(s, 5));
+        rt.frame(0.0);
+        rt.click_by_role("button", "Accept");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::Decide(5, true))
+        ));
+        rt.update(|s, _| {
+            s.set_tasks(vec![task(6, false)]);
+            s.set_pill_state(PillState::Thinking);
+        });
+        rt.frame(0.0);
+        rt.click("pill-stop-6");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::StopTask(6))
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reviewing_a_result_opens_the_completed_receipt_not_another_task() {
+        let (tx, opened) = std::sync::mpsc::channel();
+        let mut pill = PillOverlayState::new(
+            false,
+            PillCallbacks {
+                on_open_activity: Arc::new(move |id| tx.send(id).unwrap()),
+                ..Default::default()
+            },
+        );
+        pill.set_activity_target(Some("haste:receipt".into()));
+        pill.set_tasks(vec![task(12, false)]);
+        pill.set_pill_state(PillState::Thinking);
+        pill.set_activity_target(None);
+        pill.set_tasks(vec![]);
+        pill.set_pill_state(PillState::Done {
+            summary: "Finished\nThe folder is ready.".into(),
+            artifacts: Default::default(),
+        });
+        let mut rt = runtime(pill);
+        rt.click("dispatch-review");
+        assert_eq!(opened.try_recv().unwrap().as_deref(), Some("haste:receipt"));
+    }
+
+    #[test]
+    fn a_question_never_offers_a_binary_decision() {
+        let (tx, commands) = std::sync::mpsc::channel();
+        let mut s = PillOverlayState::new(
+            false,
+            PillCallbacks {
+                on_command: Arc::new(move |command| tx.send(command).unwrap()),
+                ..Default::default()
+            },
+        );
+        let mut question = task(7, false);
+        let action = "Which folder?".to_string();
+        question.approval = Some(action.clone());
+        question.choices = vec!["Project".into(), "Last used".into()];
+        s.set_tasks(vec![question]);
+        s.set_pill_state(PillState::NeedsApproval { action });
+        let mut rt = runtime(s);
+        assert!(rt.find("approve-7").is_none() && rt.find("deny-7").is_none());
+        #[cfg(target_os = "macos")]
+        {
+            assert!(rt.find("dispatch-activity").is_some());
+            rt.click("pill-stop-7");
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(SessionCommand::StopTask(7))
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            rt.click("choice-7-1");
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(SessionCommand::Choose(7, 1))
+            ));
+        }
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]

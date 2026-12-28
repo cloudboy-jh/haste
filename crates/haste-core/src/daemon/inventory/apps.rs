@@ -150,16 +150,19 @@ pub(crate) fn running_apps(excluded: &[String]) -> Result<Vec<Running>, String> 
     enumerate(excluded, None)
 }
 
-/// Names of permitted running apps, without reading windows, displays or the process table.
-pub(crate) fn app_names() -> Result<Vec<String>, String> {
+/// Only verified, permitted identities leave this snapshot. No windows or process table.
+pub(crate) fn permitted_apps() -> Result<impl Iterator<Item = (u32, String)>, String> {
     let excluded = settings()?.excluded_apps;
     let apps = running_apps(&excluded)?;
     revalidate(&excluded)?;
     Ok(apps
         .into_iter()
-        .filter(|app| app.allowed)
-        .map(|app| app.name)
-        .collect())
+        .filter(|app| app.allowed && app.pid != 0)
+        .map(|app| (app.pid, app.name)))
+}
+
+pub(crate) fn app_names() -> Result<Vec<String>, String> {
+    Ok(permitted_apps()?.map(|(_, name)| name).collect())
 }
 
 pub(crate) struct Desktop {

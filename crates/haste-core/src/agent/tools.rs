@@ -67,6 +67,11 @@ impl ToolRegistry {
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
+        let apps = ToolSpec {
+            name: "list_apps".into(),
+            description: "List permitted running apps by name and process ID (pid).".into(),
+            parameters: json!({"type":"object","properties":{},"additionalProperties":false}),
+        };
         let launch = ToolSpec {
             name: "launch_app".into(),
             description: "Find an installed app by name or executable basename and verify it is running in the background. No paths or arguments.".into(),
@@ -104,14 +109,19 @@ impl ToolRegistry {
                     self.cua_specs.iter().find(|s| &s.name == name).cloned()
                 }
             })
-            .chain([launch, browser, native])
+            .chain([apps, launch, browser, native])
             .collect()
     }
 
     pub fn has(&self, name: &str) -> bool {
         matches!(
             name,
-            "launch_app" | "browser_tabs" | "native_action" | "clipboard_read" | "clipboard_write"
+            "list_apps"
+                | "launch_app"
+                | "browser_tabs"
+                | "native_action"
+                | "clipboard_read"
+                | "clipboard_write"
         ) || self.local.contains_key(name)
             || self.cua.as_ref().map(|c| c.has_tool(name)).unwrap_or(false)
     }
@@ -119,7 +129,9 @@ impl ToolRegistry {
     pub async fn run(&self, name: &str, arguments: Value) -> Result<String> {
         match name {
             "list_apps" => {
-                return crate::actions::report::read(crate::brain::Report::Apps, &Settings::load());
+                return tokio::task::spawn_blocking(list_apps)
+                    .await
+                    .map_err(|_| Error::new("unavailable: Could not read running apps."))?;
             }
             "browser_tabs" => return tabs(arguments).await,
             "native_action" => return self.native(&arguments).await,
@@ -214,6 +226,47 @@ impl ToolRegistry {
     }
 }
 
+// Discovery needs one identity per process, unlike the spoken, name-only report.
+#[cfg(target_os = "macos")]
+fn list_apps() -> Result<String> {
+    let apps = crate::daemon::inventory::permitted_apps()
+        .map_err(|reason| Error::new(format!("unavailable: {reason}")))?;
+    Ok(app_listing(apps))
+}
+
+#[cfg(windows)]
+fn list_apps() -> Result<String> {
+    // The Win32 snapshot already omits protected and excluded processes.
+    let mut windows = crate::platform::workspace::windows();
+    windows.sort_unstable_by_key(|window| window.pid);
+    windows.dedup_by_key(|window| window.pid);
+    Ok(app_listing(
+        windows
+            .into_iter()
+            .map(|window| (window.pid, window.process_name)),
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn list_apps() -> Result<String> {
+    Err(Error::new(
+        "unsupported: App discovery requires macOS or Windows.",
+    ))
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn app_listing(apps: impl Iterator<Item = (u32, String)>) -> String {
+    let mut listing = json!({});
+    listing["apps"] = apps
+        .map(|(pid, name)| {
+            let mut row = json!({"pid":pid});
+            row["name"] = name.into();
+            row
+        })
+        .collect();
+    listing.to_string()
+}
+
 fn read_clipboard() -> Result<String> {
     arboard::Clipboard::new()
         .and_then(|mut cb| cb.get_text())
@@ -293,4 +346,22 @@ async fn tabs(mut args: Value) -> Result<String> {
         "unavailable: {}",
         prior.unwrap_or_default()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_apps_without_a_driver_keeps_distinct_processes_for_the_same_app() {
+        let registry = ToolRegistry::empty();
+        assert!(registry.has("list_apps"));
+        assert!(registry.specs().iter().any(|spec| spec.name == "list_apps"));
+
+        let text = app_listing([(17, "Editor".into()), (23, "Editor".into())].into_iter());
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"apps":[{"pid":17,"name":"Editor"},{"pid":23,"name":"Editor"}]})
+        );
+    }
 }

@@ -93,7 +93,7 @@ struct Pairing: View {
     @ViewBuilder private var discovery: some View {
         VStack(spacing: 8) {
             Text("Pair a Mac").font(.title2.weight(.semibold))
-            Text("On your Mac, open Haste → Settings → iPhone. Turn on Share this Mac and choose Pair iPhone.")
+            Text("On your Mac, open Haste → Settings → Devices. Turn on Share this Mac and choose Pair iPhone.")
                 .font(.subheadline).foregroundStyle(.secondary)
         }
         if remote.computers.isEmpty {
@@ -116,7 +116,7 @@ struct Pairing: View {
             Label("You’re pairing Simulator, not a physical iPhone. Each has its own pairing and permissions.",
                   systemImage: "iphone.gen3")
             #endif
-            Label("Testing Haste Dev? Start pairing there, not in Haste. A Simulator pairing doesn’t connect your iPhone. Check existing pairings in Settings → iPhone on your Mac.",
+            Label("Testing Haste Dev? Start pairing there, not in Haste. A Simulator pairing doesn’t connect your iPhone. Check existing pairings in Settings → Devices on your Mac.",
                   systemImage: "laptopcomputer.and.iphone")
             if remote.notice == nil {
                 Label(Remote.networkHelp, systemImage: "wifi")

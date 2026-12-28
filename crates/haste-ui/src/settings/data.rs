@@ -524,7 +524,7 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
             .gap(8.0)
             .child(p.caption(&status).grow(1.0).min_w(0.0))
             .child(refresh)
-            .child(p.button("Privacy", |s| s.navigate(Tab::Privacy))),
+            .child(p.button("Privacy & permissions", |s| s.navigate(Tab::Privacy))),
     );
     if s.system.loading && s.system.profile.is_none() {
         return page
@@ -615,7 +615,10 @@ pub(crate) fn strategies(report: &Report, p: Paint) -> El {
         let line = format!("{}. {} · {}", index + 1, a.action, a.strategy);
         let outcome = format!(
             "{} of {} completed · {} ms · {}",
-            a.completed, a.requested, a.ms, a.code
+            a.completed,
+            a.requested,
+            a.ms,
+            a.explanation().unwrap_or(&a.code)
         );
         attempts = attempts.child(
             col()

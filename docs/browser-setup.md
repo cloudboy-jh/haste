@@ -6,7 +6,7 @@ Haste can list, switch, reload and navigate tabs in Brave and Chrome without an 
 
 ## Pair a browser
 
-**On Mac**, open Brave or Chrome. In Haste’s sidebar, choose **Browser**, select the browser and click **Connect**. Allow macOS Automation when asked. Try “Haste, list my tabs in Brave”. Listing, switching, reloading and going back or forward need no extension. This applies to normal windows across profiles, not private windows.
+**On Mac**, open Brave or Chrome. In Haste, choose **Settings → Devices → Browser**, select the browser and click **Connect**. Allow macOS Automation when asked. Try “Haste, list my tabs in Brave”. Listing, switching, reloading and going back or forward need no extension. This applies to normal windows across profiles, not private windows.
 
 **On Windows**, open **Settings → Connections** and choose **Connect** under Brave & Chrome. Choose your browser and turn on **Allow tab control**.
 
@@ -20,7 +20,7 @@ Haste can list, switch, reload and navigate tabs in Brave and Chrome without an 
 
 ### Background tabs (Haste Tabs)
 
-On Mac, open **Browser → Advanced → Background tabs → Show** for the optional Haste Tabs extension. On Windows, follow the browser setup guide in Settings. Download and unzip **Haste Tabs** from [GitHub Releases](https://github.com/cloudboy-jh/haste/releases). In `brave://extensions` or `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select that folder. Choose **Continue** in Haste, paste the extension ID and click **Pair extension**. Reload Haste Tabs, then click **Refresh** in Haste. Try “Haste, open one new tab in Brave”. Your current tab should stay selected.
+On Mac, open **Settings → Devices → Browser → Advanced → Background tabs → Show** for the optional Haste Tabs extension. On Windows, follow the browser setup guide in Settings. Download and unzip **Haste Tabs** from [GitHub Releases](https://github.com/cloudboy-jh/haste/releases). In `brave://extensions` or `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select that folder. Choose **Continue** in Haste, paste the extension ID and click **Pair extension**. Reload Haste Tabs, then click **Refresh** in Haste. Try “Haste, open one new tab in Brave”. Your current tab should stay selected.
 
 ## Related
 

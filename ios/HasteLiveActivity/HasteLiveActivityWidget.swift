@@ -20,20 +20,27 @@ struct HasteLiveActivityWidget: Widget {
             VStack(spacing: 12) {
                 HStack(spacing: 10) {
                     HareMark(size: 38, recording: status.recording)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Title()
-                        Computer(name: context.attributes.computer)
-                    }
+                    Title()
                     Spacer(minLength: 0)
-                    PhasePill(status: status, lockScreen: true)
-                        .layoutPriority(1)
+                    if status.phase == .approval, status.url != nil {
+                        Text(status.label).font(.subheadline.weight(.semibold)).foregroundStyle(lavender)
+                    } else {
+                        PhasePill(status: status, lockScreen: true).layoutPriority(1)
+                    }
                 }
-                RecordingRow(status: status, sessionID: context.attributes.sessionID)
+                if let key = status.planReference {
+                    PlanControls(route: .command, session: context.attributes.sessionID, reference: key)
+                } else if status.phase == .approval, let url = status.url {
+                    DecisionReview(url: url)
+                } else {
+                    RecordingRow(status: status, sessionID: context.attributes.sessionID)
+                }
             }
             .padding(14)
             .frame(minHeight: 84)
             .activityBackgroundTint(obsidian)
             .activitySystemActionForegroundColor(porcelain)
+            .widgetURL(status.url)
         } dynamicIsland: { context in
             let status = ActivityStatus(context)
             return DynamicIsland {
@@ -47,18 +54,15 @@ struct HasteLiveActivityWidget: Widget {
                     PhasePill(status: status)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(spacing: 10) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "desktopcomputer")
-                                .font(.caption)
-                                .foregroundStyle(lavender)
-                                .accessibilityHidden(true)
-                            Computer(name: context.attributes.computer)
-                        }
+                    if let key = status.planReference {
+                        PlanControls(route: .command, session: context.attributes.sessionID, reference: key, island: true)
+                            .padding(.horizontal, 6)
+                    } else if status.phase == .approval, let url = status.url {
+                        DecisionReview(url: url, island: true).padding(.horizontal, 6)
+                    } else {
                         RecordingRow(status: status, sessionID: context.attributes.sessionID)
+                            .padding(.horizontal, 6).padding(.top, 4)
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.top, 4)
                 }
             } compactLeading: {
                 IslandMark(status: status)
@@ -67,6 +71,7 @@ struct HasteLiveActivityWidget: Widget {
             } minimal: {
                 IslandMark(status: status, badged: true)
             }
+            .widgetURL(status.url)
             .keylineTint(status.tint)
         }
     }
@@ -79,8 +84,12 @@ private struct ActivityStatus {
     let bands: [Double]
     let runningStep: Int?
     let recording: Recording?
+    let url: URL?
+    let planReference: String?
 
     init(_ context: ActivityViewContext<HasteActivityAttributes>) {
+        planReference = context.isStale ? nil : context.state.planReference
+        url = context.isStale ? nil : context.state.reviewURL
         recording = context.isStale ? nil : context.state.recording
         runningStep = context.state.runningStep
         phase = context.isStale ? nil : context.state.phase
@@ -105,7 +114,7 @@ private struct ActivityStatus {
         return switch phase {
         case .listening: lavender
         case .finishing, .running: mercury
-        case .approval: .orange
+        case .approval: url == nil ? .orange : lavender
         case .done: .mint
         case .error: Color(red: 1, green: 0.46, blue: 0.43)
         case nil: porcelain.opacity(0.72)
@@ -244,19 +253,6 @@ private struct Title: View {
             .dynamicTypeSize(...DynamicTypeSize.xxLarge)
             .foregroundStyle(porcelain)
             .lineLimit(1)
-    }
-}
-
-private struct Computer: View {
-    let name: String
-
-    var body: some View {
-        Text(verbatim: name)
-            .font(.caption.weight(.medium))
-            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-            .foregroundStyle(porcelain.opacity(0.74))
-            .lineLimit(1)
-            .truncationMode(.middle)
     }
 }
 

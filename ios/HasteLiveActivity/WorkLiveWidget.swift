@@ -12,17 +12,22 @@ struct WorkLiveWidget: Widget {
             let status = WorkStatus(context)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    WorkBrand(size: 26)
+                    WorkBrand(size: 31)
                     Text("Haste").font(.subheadline.weight(.semibold))
                     Spacer(minLength: 4)
                     WorkPhase(status: status)
                 }
-                WorkProgress(status: status)
+                if let key = status.state?.planReference {
+                    PlanControls(route: .work, session: context.attributes.nonce.uuidString, reference: key)
+                } else if status.state?.phase == .waiting {
+                    DecisionReview(url: status.url)
+                } else {
+                    Text(status.headline).font(.title2.weight(.semibold))
+                    WorkProgress(status: status)
+                }
             }
             .foregroundStyle(porcelain)
-            .padding(15)
-            .background(LinearGradient(colors: [status.tint.opacity(0.13), .clear],
-                                       startPoint: .topLeading, endPoint: .trailing))
+            .padding(.horizontal, 19).padding(.vertical, 16)
             .activityBackgroundTint(obsidian)
             .activitySystemActionForegroundColor(porcelain)
             .widgetURL(status.url)
@@ -39,7 +44,14 @@ struct WorkLiveWidget: Widget {
                     WorkPhase(status: status)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    WorkProgress(status: status).padding(.horizontal, 6).padding(.top, 5)
+                    if let key = status.state?.planReference {
+                        PlanControls(route: .work, session: context.attributes.nonce.uuidString, reference: key, island: true)
+                            .padding(.horizontal, 6)
+                    } else if status.state?.phase == .waiting {
+                        DecisionReview(url: status.url, island: true).padding(.horizontal, 6)
+                    } else {
+                        WorkProgress(status: status).padding(.horizontal, 6).padding(.top, 5)
+                    }
                 }
             } compactLeading: {
                 WorkBrand(size: 23).accessibilityLabel("Haste")
@@ -62,17 +74,114 @@ private struct WorkStatus {
     let label, symbol: String
     let tint: Color
     var url: URL? { state?.reviewURL }
+    var headline: String {
+        switch state?.phase {
+        case .working: state?.passed == nil ? "Work in progress" : "Checking the changes"
+        case .waiting: "1 decision waiting"
+        case .finished: "Work ready to review"
+        case .failed: "Task failed"
+        case .cancelled: "Task stopped"
+        default: "Status unavailable"
+        }
+    }
 
     init(_ context: ActivityViewContext<WorkLiveAttributes>) {
         state = context.isStale || context.state.phase == .unavailable ? nil : context.state
         (label, symbol, tint) = switch state?.phase {
         case .working: ("Working", "gearshape.2.fill", lavender)
-        case .waiting: ("Needs you", "hand.raised.fill", lavender)
+        case .waiting: (state?.plan == true ? "Plan ready" : "Needs you", "questionmark.bubble", lavender)
         case .finished: ("Finished", "checkmark.circle.fill", .mint)
         case .failed: ("Failed", "exclamationmark.triangle.fill", .orange)
         case .cancelled: ("Cancelled", "stop.circle.fill", porcelain.opacity(0.8))
         case .unavailable, nil: ("Out of date", "clock", porcelain.opacity(0.7))
         }
+    }
+}
+
+// The background tap stays review-only. No title, prompt, plan text or
+// source-defined choice is ever shown outside the unlocked app.
+struct PlanControls: View {
+    let route: ReviewLink
+    let session: String
+    let reference: String
+    var island = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !island {
+                Label("Unlock to review the plan", systemImage: "lock")
+                    .font(.subheadline).foregroundStyle(porcelain.opacity(0.8))
+            }
+            HStack(spacing: 9) {
+                if island, let url = route.url(reference) {
+                    Link(destination: url) {
+                        HStack(spacing: 4) {
+                            Text("Review")
+                            Image(systemName: "arrow.up.right").font(.caption)
+                        }
+                        .foregroundStyle(lavender)
+                        .frame(minHeight: 44)
+                    }
+                    .accessibilityLabel("Review plan")
+                }
+                control(.decline)
+                control(.accept)
+            }
+            .id(reference)
+            .font(.subheadline.weight(.semibold))
+        }
+        .lineLimit(1).minimumScaleFactor(0.8)
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
+    }
+
+    private func control(_ answer: PlanAnswer) -> some View {
+        let accept = answer == .accept
+        return Button(intent: PlanDecisionIntent(source: route, session: session, reference: reference, answer: answer)) {
+            HStack(spacing: 5) {
+                Image(systemName: accept ? "checkmark" : "xmark").font(.caption.weight(.bold))
+                Text(verbatim: answer.title)
+            }
+            .foregroundStyle(accept ? obsidian : porcelain)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(accept ? lavender : porcelain.opacity(0.14), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accept ? "Accept plan" : "Decline plan")
+        .accessibilityHint("Unlocks Haste and checks the plan on your Mac.")
+    }
+}
+
+struct DecisionReview: View {
+    let url: URL?
+    var island = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("1 decision waiting").font(island ? .headline : .title2.weight(.semibold))
+                if !island {
+                    Text("Unlock to review").font(.subheadline).foregroundStyle(porcelain.opacity(0.75))
+                }
+            }
+            Spacer(minLength: 0)
+            if let url {
+                if island {
+                    Link(destination: url) {
+                        HStack(spacing: 6) {
+                            Text("Review")
+                            Image(systemName: "arrow.up.right")
+                        }
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(lavender)
+                        .padding(.horizontal, 14).frame(minHeight: 44)
+                        .background(lavender.opacity(0.17), in: .capsule)
+                    }
+                } else {
+                    Image(systemName: "chevron.right").foregroundStyle(lavender).accessibilityHidden(true)
+                }
+            }
+        }
+        .foregroundStyle(porcelain)
     }
 }
 
@@ -104,12 +213,10 @@ private struct WorkGlyph: View {
 private struct WorkPhase: View {
     let status: WorkStatus
     var body: some View {
-        Label(status.label, systemImage: status.symbol)
-            .font(.caption.weight(.semibold))
+        Text(status.label)
+            .font(.subheadline.weight(.semibold))
             .foregroundStyle(status.tint)
             .lineLimit(1).minimumScaleFactor(0.75)
-            .padding(.horizontal, 9).padding(.vertical, 6)
-            .background(status.tint.opacity(0.12), in: Capsule())
     }
 }
 

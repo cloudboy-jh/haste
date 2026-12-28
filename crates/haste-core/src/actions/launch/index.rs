@@ -274,7 +274,15 @@ impl Index {
     pub fn target(&self, exe: &str) -> Result<&App> {
         match self.images.get(exe) {
             Some(Some(app)) => Ok(app),
+            #[cfg(target_os = "macos")]
+            Some(None) if exe == "safari.exe" => Err(Error::new(
+                "ambiguous: I found different copies of Safari. Quit or rename the extra copy and try again.",
+            )),
             Some(None) => Err(ambiguous()),
+            #[cfg(target_os = "macos")]
+            None if exe == "safari.exe" => Err(Error::new(
+                "unavailable: I couldn't find Apple's Safari. Check Safari in Applications and try again.",
+            )),
             None => Err(Error::new(
                 "No verified installation or running instance found for this application.",
             )),

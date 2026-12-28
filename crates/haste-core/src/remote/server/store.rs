@@ -98,6 +98,8 @@ impl Store {
             "profile",
             "activity",
             "direct",
+            "review_plans",
+            "file_names",
         ] {
             if !self
                 .db
@@ -131,7 +133,9 @@ impl Store {
             .db
             .query_row(
                 "SELECT name, model, last_seen, expanded, intelligence, apps, dictation, profile,
-                        activity = 1, activity = 1 AND direct = 1 FROM phone WHERE id=1",
+                        activity = 1, activity = 1 AND direct = 1,
+                        activity = 1 AND direct = 1 AND review_plans = 1,
+                        activity = 1 AND file_names = 1 FROM phone WHERE id=1",
                 [],
                 |r| {
                     Ok(Device {
@@ -146,6 +150,8 @@ impl Store {
                         profile: r.get(7)?,
                         activity: r.get(8)?,
                         direct: r.get(9)?,
+                        review_plans: r.get(10)?,
+                        file_names: r.get(11)?,
                     })
                 },
             )
@@ -171,10 +177,11 @@ impl Store {
     pub fn remember(&self, device: &Device) -> Result<()> {
         self.db
             .execute(
-                "INSERT OR REPLACE INTO phone (id,name,model,last_seen,expanded,intelligence,apps,dictation,profile,activity,direct)
-                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO phone (id,name,model,last_seen,expanded,intelligence,apps,dictation,profile,activity,direct,review_plans,file_names)
+                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (&device.name, &device.model, device.last_seen, device.expanded, device.intelligence,
-                    device.apps, device.dictation, device.profile, device.activity, device.activity && device.direct),
+                    device.apps, device.dictation, device.profile, device.activity, device.activity && device.direct,
+                    device.activity && device.direct && device.review_plans, device.activity && device.file_names),
             )
             .map(|_| ())
             .map_err(|_| DB_ERROR)
@@ -384,13 +391,16 @@ mod tests {
         ).unwrap();
         let mut device = store.load().unwrap().device.unwrap();
         assert!(device.expanded && !device.intelligence && !device.apps && !device.dictation);
-        assert!(!device.profile && !device.activity && !device.direct);
+        assert!(!device.profile && !device.activity && !device.direct && !device.review_plans);
+        assert!(!device.file_names);
         device.intelligence = true;
         device.apps = true;
         device.dictation = true;
         device.profile = true;
         device.activity = true;
         device.direct = true;
+        device.review_plans = true;
+        device.file_names = true;
         store.remember(&device).unwrap();
         assert_eq!(store.load().unwrap().device, Some(device));
     }
@@ -402,6 +412,8 @@ mod tests {
         let mut device = Device {
             activity: true,
             direct: true,
+            review_plans: true,
+            file_names: true,
             ..Default::default()
         };
         store.remember(&device).unwrap();
@@ -415,7 +427,8 @@ mod tests {
         assert_eq!(store.receipt(id).unwrap(), None);
         assert!(!store.reserve(id).unwrap());
         let mut restored = store.load().unwrap().device.unwrap();
-        assert!(!restored.activity && !restored.direct);
+        assert!(!restored.activity && !restored.direct && !restored.review_plans);
+        assert!(!restored.file_names);
         restored.activity = true;
         store.remember(&restored).unwrap();
         assert!(!store.load().unwrap().device.unwrap().direct);

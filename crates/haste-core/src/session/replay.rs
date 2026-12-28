@@ -94,6 +94,130 @@ mod tests {
     }
 
     #[test]
+    fn everyday_suggestions_and_spoken_labels_keep_their_routes() {
+        for text in [
+            "Show my tasks",
+            "Hey Haste, could you show me all my active tasks, please?",
+            "Haste, what's the status of my tasks?",
+            "What can you do?",
+            "What can you do for me, Haste?",
+            "Can you hear me?",
+            "Check my microphone",
+        ] {
+            assert_eq!(replay(text)["route"], "conversation", "{text}");
+        }
+        for (text, report) in [
+            ("What’s running?", "apps"),
+            ("Check running apps", "apps"),
+            ("Hey Haste, what's running on my Mac right now?", "apps"),
+            ("How many displays?", "displays"),
+            ("Check connected displays", "displays"),
+            ("Could you tell me how many monitors do I have?", "displays"),
+            #[cfg(target_os = "macos")]
+            ("What’s playing?", "playing"),
+            #[cfg(target_os = "macos")]
+            ("Check what’s playing", "playing"),
+            #[cfg(target_os = "macos")]
+            ("What is currently playing?", "playing"),
+        ] {
+            assert_eq!(
+                one(text, "desktop_report"),
+                json!({"about":report}),
+                "{text}"
+            );
+        }
+        for text in [
+            "Open one new tab in Brave",
+            "Open a new Brave tab",
+            "Hey Haste, please open 1 blank tab in Brave.",
+        ] {
+            assert_eq!(
+                one(text, "browser_tabs"),
+                json!({"op":"create","browser":"brave","count":1}),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn machine_questions_and_follow_on_actions_stay_on_the_local_route() {
+        for (text, about) in [
+            ("What's my uptime on this machine", "uptime"),
+            ("Hey Haste, how long has this computer been on?", "uptime"),
+            ("How long has my Mac been running?", "uptime"),
+            ("Could you check my system up time for me?", "uptime"),
+            ("What’s my Mac’s current CPU usage?", "cpu"),
+            ("How much CPU is this machine using?", "cpu"),
+            ("How much of my RAM is in use?", "memory"),
+            ("Show me my memory usage", "memory"),
+            ("How much free disk space do I have?", "storage"),
+            ("How much storage is left on my computer?", "storage"),
+            ("Check battery charge", "battery"),
+            ("Am I connected?", "network"),
+            ("Check network status", "network"),
+            ("What's running on my Mac", "apps"),
+            ("How many screens do I have?", "displays"),
+        ] {
+            assert_eq!(
+                one(text, "desktop_report"),
+                json!({"about":about}),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            replay("Check CPU usage and memory usage")["actions"],
+            json!([
+                {"action":"desktop_report","args":{"about":"cpu"}},
+                {"action":"desktop_report","args":{"about":"memory"}},
+            ])
+        );
+        for text in [
+            "What’s my GPU temperature?",
+            "Show my battery health",
+            "How much memory is Safari using?",
+            "What's the uptime on my server?",
+            "Check my Wi-Fi speed",
+            "Open Safari and check my fan speed",
+            "What's my CPU usage and delete my downloads",
+        ] {
+            assert_eq!(replay(text)["route"], "clarify", "{text}");
+        }
+        for text in ["What is RAM?", "What is uptime?", "How does a CPU work?"] {
+            assert_eq!(replay(text)["route"], "question", "{text}");
+        }
+        assert_eq!(replay("Dictate what’s my uptime")["route"], "dictation");
+        assert_eq!(
+            replay("Copy to clipboard: Check CPU usage")["actions"],
+            json!([{"action":"clipboard_write"}])
+        );
+    }
+
+    #[test]
+    fn task_status_does_not_swallow_launches_payloads_or_other_actions() {
+        assert!(crate::brain::known("Show my tasks"));
+        for text in ["Open Tasks", "Launch my Tasks app", "Show the Tasks app"] {
+            assert_eq!(one(text, "launch_app")["name"], "tasks", "{text}");
+        }
+        assert_eq!(
+            one("Show Task Manager", "launch_app")["name"],
+            "task manager"
+        );
+        assert_eq!(replay("Dictate show my tasks")["route"], "dictation");
+        assert_eq!(
+            replay("Copy to clipboard: Show my tasks")["actions"],
+            json!([{"action":"clipboard_write"}])
+        );
+        for text in [
+            "Show my tasks and open Spotify",
+            "Show my tasks. Open Spotify.",
+            "Open Notes, then show me my tasks",
+            "Don't show my tasks",
+        ] {
+            assert_eq!(replay(text)["route"], "clarify", "{text}");
+        }
+    }
+
+    #[test]
     fn paraphrases_preserve_the_app_side_and_monitor() {
         for verb in [
             "Slide", "Shift", "Push", "Drag", "Put", "Position", "Move", "Snap",

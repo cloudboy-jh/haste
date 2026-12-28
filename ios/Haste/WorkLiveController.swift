@@ -1,7 +1,25 @@
+import SwiftUI
+
+extension View {
+    // Home keeps the app delegate for global taps. Controls inside settings
+    // and details observe only the original Mac, not the dispatch selection.
+    @MainActor @ViewBuilder func machinePush(_ remote: Remote) -> some View {
+        #if HASTE_PUSH
+        if let push = remote.push {
+            environmentObject(push).environmentObject(push.live)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
+}
+
 #if HASTE_PUSH
 import ActivityKit
 import Combine
-import SwiftUI
+import CryptoKit
 import UIKit
 
 @MainActor
@@ -41,9 +59,20 @@ final class WorkLiveController: ObservableObject {
     private var authorization: Task<Void, Never>?
     var ids: [UUID] { Array(leases.keys) }
 
+    private static func ownerTag(_ remote: Remote, nonce: UUID) -> Data {
+        Data(SHA256.hash(data: Data((remote.pairingID.uuidString + nonce.uuidString).utf8)))
+    }
+
     init(remote: Remote) {
         self.remote = remote
         for activity in Live.activities where activity.activityState == .active || activity.activityState == .stale {
+            let attributes = activity.attributes
+            if let tag = attributes.ownerTag {
+                guard tag == Self.ownerTag(remote, nonce: attributes.nonce) else { continue }
+            } else {
+                // Before multiple pairings, only the original Mac could own a lease.
+                guard remote.legacyPairing, ReviewLink.work.url(attributes.scope) != nil else { continue }
+            }
             observe(activity, start: nil)
         }
         authorization = Task { [weak self] in
@@ -51,6 +80,11 @@ final class WorkLiveController: ObservableObject {
                 if !enabled { self?.endAll() }
             }
         }
+    }
+
+    func detach() {
+        authorization?.cancel()
+        endAll()
     }
 
     func activated() {
@@ -115,9 +149,21 @@ final class WorkLiveController: ObservableObject {
 
     func tracking(_ ref: WorkRef) -> Bool { lease(for: ref) != nil }
 
+    func connecting(_ id: UUID) -> Bool { leases[id]?.confirmed == false }
+
+    func currentPlan(_ id: UUID, key: String, confirmed ref: WorkRef? = nil) -> Bool {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled, let lease = leases[id],
+              lease.activity.activityState == .active else { return false }
+        let content = lease.activity.content
+        guard content.state.planReference == key, (content.staleDate ?? .distantPast) > Date() else { return false }
+        guard let ref else { return true }
+        return lease.confirmed && lease.submitted == lease.token && lease.ref == ref &&
+            lease.activity.attributes.scope == remote.workKey(ref)
+    }
+
     func status(_ ref: WorkRef) -> String? {
         if let lease = lease(for: ref) {
-            return lease.confirmed ? "Showing status and counts only. Tap to review after unlocking." : "Connecting Live Activity…"
+            return lease.confirmed ? "Task details stay private. Unlock to review or respond to a plan." : "Connecting Live Activity…"
         }
         if let issue, remote.workKey(ref) == issue.scope { return issue.message }
         return nil
@@ -138,7 +184,9 @@ final class WorkLiveController: ObservableObject {
             return
         }
         do {
-            let activity = try Live.request(attributes: WorkLiveAttributes(nonce: UUID(), scope: scope),
+            let nonce = UUID()
+            let attributes = WorkLiveAttributes(nonce: nonce, scope: scope, ownerTag: Self.ownerTag(remote, nonce: nonce))
+            let activity = try Live.request(attributes: attributes,
                                             content: ActivityContent(state: state, staleDate: Date().addingTimeInterval(300)),
                                             pushType: .token)
             issue = nil
@@ -154,7 +202,8 @@ final class WorkLiveController: ObservableObject {
               let reference = remote.workKey(ref, state: item.state) else { return nil }
         return State(phase: phase, reference: reference, steps: min(4, item.evidence?.steps.count ?? 0),
                      workers: item.workers.count { $0.state == "working" },
-                     passed: item.evidence?.passed, failed: item.evidence?.failed)
+                     passed: item.evidence?.passed, failed: item.evidence?.failed,
+                     plan: item.isPlan && item.operation == .answer && remote.direct)
     }
 
     func synchronize() {
@@ -167,10 +216,10 @@ final class WorkLiveController: ObservableObject {
             if let ref = lease.ref {
                 item = feed.item(ref)
             } else {
-                item = feed.items.first { remote.workKey($0.ref(on: feed.machine)) == lease.activity.attributes.scope }
+                item = feed.items.first { remote.workKey(feed.ref($0)) == lease.activity.attributes.scope }
             }
             guard let item else { end(lease); continue }
-            let ref = item.ref(on: feed.machine)
+            let ref = feed.ref(item)
             guard let content = state(item, ref: ref) else { end(lease); continue }
             if let start = lease.start, start != ref {
                 fail(lease, "The task changed. Review it before starting a Live Activity.")
@@ -216,6 +265,7 @@ final class WorkLiveController: ObservableObject {
         objectWillChange.send()
         lease.confirmed = true
         synchronize()
+        remote.push?.checkTap()
     }
 
     private func fail(_ lease: Lease, _ message: String) {
@@ -230,6 +280,7 @@ final class WorkLiveController: ObservableObject {
         lease.states?.cancel()
         lease.update?.cancel()
         remote.sendWorkLive(id: id, token: "")
+        remote.push?.checkTap()
     }
 
     private func end(_ lease: Lease, final: State? = nil) {

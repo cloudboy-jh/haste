@@ -79,7 +79,7 @@ struct MachineRemote: View {
                 }
                 .font(.subheadline.weight(.medium)).padding(.vertical, 10)
             } else if !remote.expanded {
-                Label("Turn on Remote controls in Mac Settings → iPhone.", systemImage: "lock")
+                Label("Turn on Remote controls in Mac Settings → Devices.", systemImage: "lock")
                     .font(.subheadline).foregroundStyle(.secondary).padding(.vertical, 16)
             } else if let error = remote.snapshotError {
                 Button(action: remote.refresh) { Label(error, systemImage: "arrow.clockwise") }

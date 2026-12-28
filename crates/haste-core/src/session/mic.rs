@@ -19,6 +19,7 @@ pub(super) enum Route {
     Auto,
     WakeWord,
     Command,
+    Task,
     Reply,
 }
 
@@ -92,6 +93,15 @@ impl<T> Origin<T> {
                 .as_ref()
                 .map_or_else(String::new, |w| w.process_name.clone())
         };
+        if route == Route::Task {
+            return if dictated(&text).is_some() {
+                Err(Failure::Field(Error::new(
+                    "Use Talk in a text field to dictate.",
+                )))
+            } else {
+                Ok(Some(Spoken::Request(text, window)))
+            };
+        }
         if let Some(body) = after_word(address.unwrap_or(&text), "dictate") {
             let text = dictation_text(body)?;
             return match self.target().await {
@@ -794,6 +804,25 @@ impl Session {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn record_task(&mut self, activity: Option<mpsc::Sender<()>>) {
+        if self.machine_target || self.voice_paused || self.mic.busy() || self.answers.busy() {
+            return;
+        }
+        self.stop_preview();
+        self.mic.begin(
+            Ev::Down,
+            Talk::Command,
+            true,
+            &self.deps,
+            None,
+            Destination::Local(activity),
+        );
+        if let Some(capture) = &mut self.mic.capture {
+            capture.route = Route::Task;
+        }
+    }
+
     pub(super) fn start_from_pill(&mut self, command: bool, activity: Option<mpsc::Sender<()>>) {
         #[cfg(target_os = "macos")]
         if self.machine_target {
@@ -1231,6 +1260,24 @@ mod tests {
             assert!(matches!(
                 origin(None).resolve(speech, Route::WakeWord).await,
                 Ok(Some(Spoken::Unplaced { text, .. })) if &*text == expected
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn home_starts_work_without_inserting_or_dispatching_dictation() {
+        let origin = || Origin {
+            window: Some(WindowContext::unknown()),
+            field: Probe::Checking(tokio::spawn(async { Ok(Some(42u64)) })),
+        };
+        let task = StopOutcome::Transcript("Open Spotify".into());
+        assert!(matches!(origin().resolve(task, Route::Task).await,
+            Ok(Some(Spoken::Request(text, _))) if text == "Open Spotify"));
+        for text in ["Dictate open Spotify", "Haste, dictate cancel"] {
+            let speech = StopOutcome::Transcript(text.into());
+            assert!(matches!(
+                origin().resolve(speech, Route::Task).await,
+                Err(Failure::Field(_))
             ));
         }
     }

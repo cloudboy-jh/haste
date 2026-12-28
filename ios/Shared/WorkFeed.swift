@@ -8,18 +8,58 @@ struct WorkFeed: Codable, Equatable {
     let machine: String
     var items: [WorkItem]
     let sources, unavailable: [String]
+    var cleanup: Bool?
+    // Missing on older Macs. An explicit empty list means no retained results,
+    // even if another source is still showing the same turn in Activity.
+    var history: [WorkItem]?
+
+    // Local only. The same machine name, task and revision can be advertised
+    // by unrelated Macs. Never accept a pairing ID from the wire.
+    var pairingID: UUID? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case machine, items, sources, unavailable, cleanup, history
+    }
+
+    func ref(_ item: WorkItem) -> WorkRef {
+        WorkRef(machine: machine, id: item.id, revision: item.revision, pairingID: pairingID)
+    }
 
     var valid: Bool {
-        var ids = Set<String>()
-        return !machine.isEmpty && !machine.utf8.contains(0) && items.allSatisfy {
-            (1...96).contains($0.id.utf8.count) && (1...96).contains($0.revision.utf8.count)
-                && !$0.id.utf8.contains(0) && !$0.revision.utf8.contains(0) && !$0.state.utf8.contains(0)
-                && $0.evidence?.valid != false && ids.insert($0.id).inserted
+        func validItems(_ rows: [WorkItem], readOnly: Bool) -> Bool {
+            var ids = Set<String>()
+            return rows.allSatisfy {
+                (1...96).contains($0.id.utf8.count) && (1...96).contains($0.revision.utf8.count)
+                    && !$0.id.utf8.contains(0) && !$0.revision.utf8.contains(0) && !$0.state.utf8.contains(0)
+                    && $0.evidence?.valid != false && ids.insert($0.id).inserted
+                    && (!readOnly || ($0.group == .finished && $0.action == nil && $0.choices.isEmpty))
+            }
+        }
+        return !machine.isEmpty && !machine.utf8.contains(0) && validItems(items, readOnly: false)
+            && validItems(history ?? [], readOnly: true)
+    }
+
+    var recentResults: [WorkItem] {
+        if let history { return history }
+        return items.compactMap { item in
+            guard item.group == .finished else { return nil }
+            var result = item
+            result.action = nil
+            result.choices = []
+            return result
         }
     }
 
+    // A saved receipt cannot redirect to the next turn of a live session.
+    func reviewTarget(for result: WorkItem) -> WorkRef? {
+        let ref = ref(result)
+        guard result.group == .finished, let live = item(ref),
+              live.revision == ref.revision, live.state == result.state else { return nil }
+        return ref
+    }
+
     func item(_ ref: WorkRef) -> WorkItem? {
-        guard machine == ref.machine else { return nil }
+        guard machine == ref.machine, ref.pairingID == nil || ref.pairingID == pairingID else { return nil }
         return items.first { $0.id == ref.id }
     }
 
@@ -39,19 +79,62 @@ struct WorkFeed: Codable, Equatable {
             let matches = hash.finalize().enumerated().allSatisfy { index, byte in
                 expected[2 * index] == hex[Int(byte >> 4)] && expected[2 * index + 1] == hex[Int(byte & 15)]
             }
-            if matches { return item.ref(on: machine) }
+            if matches { return ref(item) }
         }
         return nil
     }
 
     func permits(_ ref: WorkRef, action: WorkAction, text: String, direct: Bool) -> Bool {
-        guard direct, let item = item(ref), item.revision == ref.revision, item.operation == action,
+        guard direct, ref.pairingID == pairingID, let item = item(ref), item.revision == ref.revision,
               Self.validText(text) else { return false }
         switch action {
-        case .answer: return item.choices.contains { $0.utf8.elementsEqual(text.utf8) }
-        case .followUp: return true
-        case .stop: return text == "stop"
+        case .answer:
+            return item.operation == .answer && item.choices.contains { $0.utf8.elementsEqual(text.utf8) }
+        case .followUp: return item.operation == .followUp
+        case .stop: return item.operation == .stop && text == "stop"
+        case .dismiss: return cleanup == true && text == "dismiss"
+        case .clear:
+            guard cleanup == true, let pairs = try? JSONDecoder().decode([[String]].self, from: Data(text.utf8)),
+                  pairs.first == [ref.id, ref.revision] else { return false }
+            var results = Dictionary(uniqueKeysWithValues: items.lazy.filter { $0.group == .finished }.map { ($0.id, $0.revision) })
+            return pairs.allSatisfy { $0.count == 2 && results.removeValue(forKey: $0[0]) == $0[1] }
         }
+    }
+
+    // Freeze just the results the user saw, not a query that could match new
+    // work by the time a later chunk reaches the Mac. Count JSON bytes, not
+    // Swift characters. Leave space for escaping in the outer wire frame.
+    static func resultBatches(_ displayed: [WorkItem], on machine: String, pairingID: UUID? = nil) -> [(ref: WorkRef, text: String)] {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        var batches: [(WorkRef, String)] = []
+        var first: WorkRef?
+        var text = "["
+        var escaped = 2
+        for item in displayed where item.group == .finished {
+            guard let data = try? encoder.encode([item.id, item.revision]) else { return [] }
+            let bytes = data.count + data.count { $0 == 34 || $0 == 92 || $0 == 47 }
+            if let ref = first, text.utf8.count + data.count + 2 > 4096 || escaped + bytes + 1 > 6700 {
+                text.append("]")
+                batches.append((ref, text))
+                first = nil
+                text = "["
+                escaped = 2
+            }
+            if first == nil {
+                first = WorkRef(machine: machine, id: item.id, revision: item.revision, pairingID: pairingID)
+            } else {
+                text.append(",")
+                escaped += 1
+            }
+            text += String(decoding: data, as: UTF8.self)
+            escaped += bytes
+        }
+        if let first {
+            text.append("]")
+            batches.append((first, text))
+        }
+        return batches
     }
 
     static func validText(_ text: String) -> Bool {
@@ -61,18 +144,19 @@ struct WorkFeed: Codable, Equatable {
     // The first snapshot after subscription is a baseline. Worker and model
     // changes, including a new revision of the same progress, are quiet.
     func alert(comparedTo previous: WorkFeed?, viewing: WorkRef?) -> WorkAlert? {
-        guard let previous, previous.machine == machine else { return nil }
+        guard let previous, previous.machine == machine, previous.pairingID == pairingID else { return nil }
         let prior = Dictionary(uniqueKeysWithValues: previous.items.indices.map { (previous.items[$0].id, $0) })
+        let viewedID = viewing?.machine == machine && viewing?.pairingID == pairingID ? viewing?.id : nil
         var finished: WorkAlert?
-        for item in items where viewing?.machine != machine || item.id != viewing?.id {
+        for item in items where item.id != viewedID {
             let old = prior[item.id].map { previous.items[$0] }
             if old == nil && previous.unavailable.contains(item.source) { continue }
             if old?.state == item.state {
                 guard item.state == "waiting", item.detail != old?.detail || item.choices != old?.choices else { continue }
             }
             switch item.state {
-            case "waiting", "failed": return WorkAlert(ref: item.ref(on: machine), state: item.state)
-            case "finished" where old != nil: finished = WorkAlert(ref: item.ref(on: machine), state: item.state)
+            case "waiting", "failed": return WorkAlert(ref: ref(item), state: item.state)
+            case "finished" where old != nil: finished = WorkAlert(ref: ref(item), state: item.state)
             default: break
             }
         }
@@ -111,10 +195,50 @@ struct WorkAlert: Equatable {
 }
 
 struct WorkEvidence: Codable, Equatable {
+    struct Changes: Codable, Equatable {
+        let files, added, removed: UInt32
+    }
+
+    struct FileActivity: Codable, Equatable {
+        let name: String
+        let edited: Bool
+        var added, removed: UInt32?
+
+        private static let sensitive = [
+            "credential", "secret", "password", "token", "private", "id_rsa", "id_dsa", "id_ecdsa",
+            "id_ed25519", "sk-", "ghp_", "github_pat_", "xoxb-", ".env"
+        ]
+
+        var valid: Bool {
+            guard (1...96).contains(name.utf8.count), name.first != ".", name.first != " ", name.last != " ",
+                  !name.contains(".."), name.utf8.allSatisfy({ byte in
+                      switch byte {
+                      case 65...90, 97...122, 48...57, 32, 95, 46, 45: true // A-Z a-z 0-9 space _ . -
+                      default: false
+                      }
+                  }) else { return false }
+            let lower = name.lowercased()
+            guard lower != "passwd", lower != "shadow",
+                  !Self.sensitive.contains(where: { lower.contains($0) }) else { return false }
+            let suffix = lower.lastIndex(of: ".").map { lower.index(after: $0) } ?? lower.startIndex
+            switch lower[suffix...] {
+            case "env", "pem", "key", "p12", "pfx", "jks", "keychain", "kdbx": return false
+            default: break
+            }
+            if let added, let removed { return edited && added <= 1_000_000 && removed <= 1_000_000 }
+            return added == nil && removed == nil
+        }
+    }
+
     let steps: [String]
     var passed: Int?
     var failed: Int?
     var artifact: String?
+    var changes: Changes?
+    var files: [FileActivity]?
+    var more_files: Bool?
+
+    var hasFiles: Bool { files?.isEmpty == false }
 
     // Never turn a session-supplied string into an arbitrary app or web link.
     var pullRequest: URL? {
@@ -126,7 +250,8 @@ struct WorkEvidence: Codable, Equatable {
 
     var valid: Bool {
         guard steps.count <= 4, steps.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 80 && !$0.contains(where: \.isNewline) }),
-              artifact == nil || pullRequest != nil else { return false }
+              artifact == nil || pullRequest != nil, more_files != true || hasFiles else { return false }
+        if let files, files.count > 24 || !files.allSatisfy(\.valid) { return false }
         if let passed, let failed {
             return (0...1_000_000).contains(passed) && (0...1_000_000).contains(failed)
         }
@@ -156,20 +281,25 @@ struct WorkItem: Codable, Equatable, Identifiable {
     enum Group: String, CaseIterable {
         case needsYou = "Needs you"
         case working = "Working"
-        case finished = "Recently finished"
+        case finished = "Recent results"
         case unknown = "Status unknown"
         case idle = "Idle sessions"
     }
 
     var group: Group {
         switch state {
-        case "waiting", "failed": .needsYou
+        case "waiting": .needsYou
         case "working": .working
-        case "finished", "cancelled": .finished
+        case "finished", "failed", "cancelled", "unknown": .finished
         case "idle": .idle
         default: .unknown
         }
     }
+
+    var isChoice: Bool { source == "Haste" && state == "waiting" && revision.hasSuffix("-choice") }
+    var isPlan: Bool { !isChoice && state == "waiting" && source == "Haste" && detail.hasPrefix("Plan: ") }
+
+    var isApp: Bool { source == "Haste" && evidence?.changes == nil && evidence?.hasFiles != true && !isPlan }
 
     var canWatchWorkers: Bool {
         source != "Haste" && state == "working" && workers.contains { $0.state == "working" }
@@ -181,9 +311,19 @@ struct WorkItem: Codable, Equatable, Identifiable {
         case .answer:
             guard state == "waiting", !choices.isEmpty, choices.allSatisfy(WorkFeed.validText),
                   Set(choices).count == choices.count else { return nil }
+            if source == "Haste" {
+                guard detail.contains(where: { !$0.isWhitespace }) else { return nil }
+                if isChoice {
+                    guard (2...8).contains(choices.count), choices.allSatisfy({ $0.utf8.count <= 64 }),
+                          choices != ["No, cancel", "Yes, run plan"], choices != ["Deny", "Approve"] else { return nil }
+                } else if choices != (isPlan ? ["No, cancel", "Yes, run plan"] : ["Deny", "Approve"]) {
+                    return nil
+                }
+            }
         case .followUp:
-            guard state == "idle" || state == "finished", choices.isEmpty else { return nil }
-        case .stop: guard source == "OMP", state == "working", choices.isEmpty else { return nil }
+            guard source != "Haste", state == "idle" || state == "finished", choices.isEmpty else { return nil }
+        case .stop: guard source == "OMP" || source == "Haste", state == "working", choices.isEmpty else { return nil }
+        case .dismiss, .clear: return nil // Advertised on the feed, never a session action.
         }
         return operation
     }
@@ -197,10 +337,12 @@ enum WorkAction: String {
     case answer
     case followUp = "follow_up"
     case stop
+    case dismiss, clear
 }
 
 struct WorkRef: Equatable {
     let machine, id, revision: String
+    var pairingID: UUID? = nil
 }
 
 // Deliberately not a PhoneRequest: a lost work target cannot turn this text

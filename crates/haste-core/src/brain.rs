@@ -6,7 +6,12 @@ pub(crate) use desktop::Plan;
 mod grammar;
 mod intent;
 mod questions;
-pub(crate) use questions::{local_answer, local_question};
+mod speech;
+pub(crate) use grammar::request;
+#[cfg(target_os = "macos")]
+pub(crate) use grammar::spoken;
+pub(crate) use questions::{battery_level, local_answer, local_question};
+pub(crate) use speech::{command_parts, corrected};
 pub(crate) mod local;
 pub use grammar::split_commands;
 mod commands;
@@ -14,8 +19,10 @@ mod commands;
 mod plan_tests;
 use crate::actions::launch;
 use crate::error::{Error, Result};
-use commands::Command;
-pub(crate) use commands::{report, Layout, Media, Report};
+#[cfg(target_os = "macos")]
+pub(crate) use commands::playback;
+pub(crate) use commands::Command;
+pub(crate) use commands::{measurement, report, task_status, Layout, Media, Report};
 use serde_json::{json, Value};
 use url::Url;
 
@@ -60,7 +67,9 @@ pub(crate) fn understand(text: &str, isolated: Option<&str>) -> Result<Option<Pl
 
 /// The whole request is something Haste can run without a planner.
 pub(crate) fn known(text: &str) -> bool {
-    local_question(text) || matches!(understand(text, None), Ok(Some(_)))
+    local_question(text)
+        || speech::task_request(text)
+        || matches!(understand(text, None), Ok(Some(_)))
 }
 
 impl Direct {

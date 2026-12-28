@@ -27,13 +27,13 @@ pub struct HoloUniforms {
     pub join: [f32; 4],
     /// Linear idle weight (negative disables Mercury), hover, pointer x, expansion direction (0 in window).
     pub mercury: [f32; 4],
-    /// Atlas tiles and interpolation weight.
-    pub hare: [f32; 4],
+    /// Offset, stretch, tilt; lower and upper ear rotation, eye stretch, glow boost.
+    pub hare: [f32; 8],
     /// Hare center relative to the capsule, width, Pearl theme flag.
     pub slot: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<HoloUniforms>() == 272);
+const _: () = assert!(std::mem::size_of::<HoloUniforms>() == 288);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoloMode {
@@ -61,7 +61,7 @@ pub struct HoloPainter {
     device: wgpu::Device,
     uniform_buf: wgpu::Buffer,
     bind_group: OnceLock<wgpu::BindGroup>,
-    atlas: Arc<OnceLock<wgpu::TextureView>>,
+    layers: Arc<OnceLock<wgpu::TextureView>>,
     pipeline: wgpu::RenderPipeline,
 }
 
@@ -71,13 +71,13 @@ impl HoloPainter {
     }
 
     pub(crate) fn for_layer(&self, format: wgpu::TextureFormat) -> Self {
-        Self::pipeline(&self.device, format, self.atlas.clone())
+        Self::pipeline(&self.device, format, self.layers.clone())
     }
 
     fn pipeline(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-        atlas: Arc<OnceLock<wgpu::TextureView>>,
+        layers: Arc<OnceLock<wgpu::TextureView>>,
     ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("haste-holo-pill"),
@@ -127,7 +127,7 @@ impl HoloPainter {
             device: device.clone(),
             uniform_buf,
             bind_group: OnceLock::new(),
-            atlas,
+            layers,
             pipeline,
         }
     }
@@ -138,11 +138,11 @@ impl HoloPainter {
         use wgpu::util::DeviceExt;
 
         let mut hare = rune::image::png_rgba8(include_bytes!(
-            "../../../ios/Haste/Assets.xcassets/HareMotion.imageset/motion.png"
+            "../../../ios/Haste/Assets.xcassets/HareLayers.imageset/layers.png"
         ))
-        .expect("valid embedded hare atlas");
-        assert_eq!((hare.width(), hare.height()), (1536, 1536));
-        // Premultiply before bilinear filtering to avoid dark fringes on fur.
+        .expect("valid embedded hare layers");
+        assert_eq!((hare.width(), hare.height()), (256, 5 * 182));
+        // Premultiply before bilinear filtering to avoid dark fringes.
         for pixel in hare.pixels_mut() {
             let alpha = u16::from(pixel.0[3]);
             for channel in &mut pixel.0[..3] {
@@ -172,7 +172,7 @@ impl HoloPainter {
     }
 
     fn bind(&self, queue: &wgpu::Queue) -> wgpu::BindGroup {
-        let view = self.atlas.get_or_init(|| self.upload(queue));
+        let view = self.layers.get_or_init(|| self.upload(queue));
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,

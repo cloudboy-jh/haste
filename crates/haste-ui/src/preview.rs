@@ -51,15 +51,26 @@ pub(crate) fn example_level(amplitude: f32) -> VoiceLevel {
     }
 }
 
-pub(crate) fn approval_tasks(state: &PillState) -> Vec<TaskView> {
-    let PillState::NeedsApproval { action } = state else {
-        return Vec::new();
+pub(crate) fn example_tasks(state: &PillState) -> Vec<TaskView> {
+    let (title, activity, approval) = match state {
+        PillState::NeedsApproval { action } => (
+            if action.starts_with("Plan: ") {
+                "Restore split panes?"
+            } else {
+                "Review request"
+            },
+            "Needs approval",
+            Some(action.clone()),
+        ),
+        PillState::ToolRunning { activity, .. } => ("Restore split panes", activity.as_str(), None),
+        _ => return Vec::new(),
     };
     vec![TaskView {
         id: 1,
-        title: "Review request".into(),
-        activity: "Needs approval".into(),
-        approval: Some(action.clone()),
+        title: title.into(),
+        activity: activity.into(),
+        approval,
+        choices: vec![],
         paused: false,
         selected: true,
         #[cfg(target_os = "macos")]
@@ -101,9 +112,14 @@ const PILLS: &[fn() -> PillState] = &[
         partial: String::new(),
     },
     || PillState::Thinking,
+    || {
+        PillState::NeedsApproval {
+        action: "Plan: Save each pane’s size and folder, reopen the layout, then test it locally. No push.".into(),
+    }
+    },
     || PillState::ToolRunning {
-        tool: "cdp_logs".into(),
-        activity: "Checking console and network logs…".into(),
+        tool: "compi".into(),
+        activity: "12 tests passed · Checking folders".into(),
     },
     || PillState::NeedsApproval {
         action: "Submit the test order?".into(),

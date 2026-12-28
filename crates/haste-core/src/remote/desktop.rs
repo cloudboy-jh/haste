@@ -20,6 +20,7 @@ pub(super) struct Desktop {
 pub(super) struct Access {
     pub expanded: bool,
     pub intelligence: bool,
+    pub review_plans: bool,
     pub apps: bool,
     pub dictation: bool,
     // None for clients that don't subscribe. Never an authorization to write.
@@ -59,22 +60,32 @@ impl Desktop {
                 // planner to reinterpret a refused control or retry a failed write.
                 // “Show the response” is a chat read, not an app named “the response”.
                 let chat = crate::session::chat::parse(&command);
-                if let Some(request) = chat.is_none().then(|| command::parse(&command)).flatten() {
+                let control = if chat.is_none() {
+                    match command::resolve(&command) {
+                        Ok(request) => request,
+                        Err(error) => return Outcome::Blocked(error.message),
+                    }
+                } else {
+                    None
+                };
+                if let Some(request) = control {
                     if let Some(ticket) = crate::daemon::current() {
                         use command::Request;
                         ticket.kind(match &request {
                             Request::App { verb, .. } => verb.label(),
                             Request::Apps => "apps",
                             Request::Displays => "displays",
+                            Request::Reading(_) => "system",
                             Request::NowPlaying => "playback",
                             Request::Brave(_) => "browser",
                             Request::Local(tool, _) => tool,
+                            Request::Sequence(_) => "multiple",
                         });
                     }
                     if !request.allowed(access) {
                         return if matches!(request, command::Request::App { .. }) {
                             Outcome::Blocked(
-                                "Enable App control in Haste → Settings → iPhone on your Mac."
+                                "Enable App control in Haste → Settings → Devices → Advanced access on your Mac."
                                     .into(),
                             )
                         } else {
@@ -98,7 +109,11 @@ impl Desktop {
                     return intelligence_disabled();
                 }
                 let reading = chat.and_then(|c| c.reading());
-                match (reading, self.submit(command, approval).await) {
+                let review = access.review_plans
+                    && !automatic
+                    && self.settings.read().unwrap().approval_policy
+                        != crate::storage::ApprovalPolicy::Strict;
+                match (reading, self.submit(command, approval, review).await) {
                     (Some(aloud), Outcome::Verified(text)) => {
                         conversation.expire_chat_reply();
                         Outcome::Chat { text, aloud }
@@ -134,6 +149,7 @@ impl Desktop {
         if access.expanded {
             add("On your Mac", "What’s running?");
             add("On your Mac", "How many displays?");
+            add("On your Mac", "How long has my Mac been running?");
             add("On your Mac", "What are you doing?");
             add("Sound", "What’s playing?");
             add("Sound", "Mute speakers");
@@ -179,7 +195,12 @@ impl Desktop {
         Outcome::Card(lines.join("\n"), Card::Tasks)
     }
 
-    async fn submit(&self, text: String, approval: watch::Sender<bool>) -> Outcome {
+    async fn submit(
+        &self,
+        text: String,
+        approval: watch::Sender<bool>,
+        review_plans: bool,
+    ) -> Outcome {
         let (result, response) = oneshot::channel();
         let cancel = CancellationToken::new();
         // The server drops this future on revocation, shutdown or expiry. A
@@ -191,6 +212,7 @@ impl Desktop {
         }
         let task = RemoteTask {
             activity,
+            review_plans,
             text,
             approval,
             result,
@@ -222,9 +244,74 @@ impl Desktop {
 }
 
 fn controls_disabled() -> Outcome {
-    Outcome::Blocked("Enable Remote controls in Haste → Settings → iPhone on your Mac.".into())
+    Outcome::Blocked("Enable Remote controls in Haste → Settings → Devices on your Mac.".into())
 }
 
 fn intelligence_disabled() -> Outcome {
-    Outcome::Blocked("Enable Desktop intelligence in Haste → Settings → iPhone on your Mac.".into())
+    Outcome::Blocked(
+        "Enable Desktop intelligence in Haste → Settings → Devices → Advanced access on your Mac."
+            .into(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn intelligence_cannot_retry_refused_or_ambiguous_phone_controls() {
+        let (desktop, mut commands) = Desktop::test();
+        commands.close();
+        let access = Access {
+            intelligence: true,
+            ..Default::default()
+        };
+        let mut phone = PhoneConversation::default();
+        for (text, reason) in [
+            ("Show my tasks", "Remote controls"),
+            ("Could you list my active tasks?", "Remote controls"),
+            ("What’s running?", "Remote controls"),
+            ("What’s playing?", "Remote controls"),
+            ("How many displays?", "Remote controls"),
+            ("What's my uptime on this machine", "Remote controls"),
+            ("How much battery do I have left?", "Remote controls"),
+            ("Check CPU usage and memory usage", "Remote controls"),
+            ("Show me my GPU temperature", "Nothing ran"),
+            ("Pause Spotify and check battery health", "Nothing ran"),
+            ("Open Tasks", "App control"),
+            ("Show the Tasks app", "App control"),
+            ("Show my tasks and open Notes", "Nothing ran"),
+            ("What's running on my Mac", "Remote controls"),
+            ("What’s running on my Mac?", "Remote controls"),
+            (
+                "Could you show me what apps are running on my Mac?",
+                "Remote controls",
+            ),
+            ("Pause Spotify, no, resume Spotify", "Remote controls"),
+            (
+                "Pause Spotify and turn it down, then list apps",
+                "Remote controls",
+            ),
+            ("Open Spotify", "App control"),
+            (
+                "What's running on my Mac and close the slow ones?",
+                "Nothing ran",
+            ),
+            ("Pause Spotify, never mind", "Nothing ran"),
+        ] {
+            let outcome = desktop
+                .respond(
+                    &mut phone,
+                    text.into(),
+                    false,
+                    access,
+                    watch::channel(false).0,
+                )
+                .await;
+            assert!(
+                matches!(&outcome, Outcome::Blocked(message) if message.contains(reason)),
+                "{text}: {outcome:?}"
+            );
+        }
+    }
 }

@@ -1,8 +1,7 @@
-//! Narrow, read-only v50 projections. In particular, skip launch arguments,
+//! Narrow, read-only projections. In particular, skip launch arguments,
 //! browser contents, tab labels, terminal titles and all transcript fields.
 
-use super::{CompiClient, UNAVAILABLE};
-use crate::integrations::compi::thread_model;
+use super::{metadata, CompiClient, UNAVAILABLE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -11,7 +10,6 @@ use std::collections::HashMap;
 pub(super) struct Workspace {
     pub server_id: String,
     pub server_generation: String,
-    pub revision: u64,
     pub sessions: Vec<Session>,
     pub surfaces: Vec<Surface>,
 }
@@ -32,8 +30,64 @@ pub(super) struct Layout {
     #[serde(rename = "type")]
     pub kind: String,
     pub surface_id: Option<String>,
+    content: Option<Box<Content>>,
+    view: Option<Box<View>>,
     pub first: Option<Box<Layout>>,
     pub second: Option<Box<Layout>>,
+}
+
+#[derive(Deserialize)]
+struct View {
+    content: Content,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Content {
+    Chat {
+        id: String,
+        harness: Option<String>,
+        environment: Environment,
+        folder: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct Environment {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+impl Layout {
+    fn has_host_chat(&self, thread: &str, agent: &str) -> bool {
+        let content = match self.kind.as_str() {
+            "content" => self.content.as_deref(),
+            "pane" => self.view.as_deref().map(|v| &v.content),
+            "split" => {
+                return [&self.first, &self.second]
+                    .into_iter()
+                    .flatten()
+                    .any(|child| child.has_host_chat(thread, agent))
+            }
+            _ => None,
+        };
+        matches!(content, Some(Content::Chat { id, harness, environment, folder })
+            if id == thread && harness.as_deref() == Some(agent) && environment.kind == "host"
+               && std::path::Path::new(folder).is_absolute())
+    }
+}
+
+impl Workspace {
+    // Metadata deliberately omits paths. Confirm a local, open destination
+    // independently before offering a follow-up, as on older daemons.
+    pub(super) fn has_host_chat(&self, thread: &str, agent: &str) -> bool {
+        self.sessions
+            .iter()
+            .flat_map(|s| &s.tabs)
+            .any(|tab| tab.layout.has_host_chat(thread, agent))
+    }
 }
 
 #[derive(Deserialize)]
@@ -71,13 +125,32 @@ pub(super) struct Chat {
 pub(super) struct Thread {
     pub chat: Chat,
     pub title: Option<String>,
-    #[serde(default, deserialize_with = "thread_model")]
-    pub model: Option<String>,
+    pub model: Option<Model>,
     pub project: Option<Project>,
     pub created_ms: u64,
     pub updated_ms: u64,
     pub activity: String,
     pub open: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub(super) enum Model {
+    Id(String),
+    Picker { value: String, name: Option<String> },
+}
+
+impl Model {
+    pub(super) fn display(&self) -> Option<String> {
+        match self {
+            Self::Id(value) => super::model(value),
+            Self::Picker { value, name } => name
+                .as_deref()
+                .and_then(super::session_title)
+                .map(str::to_owned)
+                .or_else(|| super::model(value)),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -156,6 +229,7 @@ pub(super) struct Listing {
     pub workspace: Workspace,
     pub reports: Reports,
     pub threads: Vec<Thread>,
+    pub metadata: Option<Vec<metadata::Thread>>,
 }
 
 pub(super) async fn inspect(client: &mut CompiClient) -> Result<Listing, String> {
@@ -168,29 +242,64 @@ pub(super) async fn inspect(client: &mut CompiClient) -> Result<Listing, String>
     if workspace.server_id.is_empty() || workspace.server_generation.is_empty() {
         return Err(UNAVAILABLE.into());
     }
+    // A v51 error is not permission to fall back to unguarded v50 writes.
+    let metadata = if client.protocol_version >= 51 {
+        Some(metadata::read(client).await?)
+    } else {
+        None
+    };
     reports
         .request(client, "watch_program_status", "program_status_watching")
         .await?;
-    let threads = reports
-        .request(client, "list_threads", "threads")
-        .await?
-        .threads
-        .ok_or(UNAVAILABLE)?;
+    let threads = if metadata.is_none() {
+        reports
+            .request(client, "list_threads", "threads")
+            .await?
+            .threads
+            .ok_or(UNAVAILABLE)?
+    } else {
+        Vec::new()
+    };
     Ok(Listing {
         workspace,
         reports,
         threads,
+        metadata,
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Target<'a> {
+    Legacy(&'a str),
+    Thread {
+        thread_id: &'a str,
+        session_id: &'a str,
+        reply_id: &'a str,
+    },
+    ReadOnly,
 }
 
 // A direct prompt is refused by Compi if the chat isn't running or ready.
 // Neither attach to a dormant session nor fall back to handoff/steer/queue.
 pub(super) async fn send(
     client: &mut CompiClient,
-    chat: &str,
+    target: Target<'_>,
     text: &str,
 ) -> Result<String, String> {
-    let prompt = json!({"type":"send_chat", "chat":chat, "delivery":"prompt", "text":text});
+    let prompt = match target {
+        Target::Legacy(chat) => {
+            json!({"type":"send_chat", "chat":chat, "delivery":"prompt", "text":text})
+        }
+        Target::Thread {
+            thread_id,
+            session_id,
+            reply_id,
+        } => json!({
+            "type":"send_thread_follow_up", "version":metadata::VERSION, "thread_id":thread_id,
+            "session_id":session_id, "reply_id":reply_id, "text":text
+        }),
+        Target::ReadOnly => return Err(super::STALE.into()),
+    };
     let exchange = client.exchange(prompt, |id, frame: Frame| {
         (frame.request_id == Some(id)).then_some(frame)
     });

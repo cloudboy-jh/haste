@@ -72,10 +72,19 @@ struct ProfileRead {
     task: tokio::task::JoinHandle<Result<Value, String>>,
 }
 
+// The phone must be able to direct a task while its original command is
+// pending. Each request owns a distinct replay ID, future and receipt.
+struct Direct {
+    id: Uuid,
+    activity: Option<daemon::Request>,
+    execution: BoxFuture<'static, Outcome>,
+}
+
 struct Running {
     id: Uuid,
     activity: Option<daemon::Request>,
     approval: watch::Receiver<bool>,
+    plan_updates: Option<activity::Updates>,
     execution: BoxFuture<'static, (Outcome, PhoneConversation)>,
 }
 
@@ -124,6 +133,8 @@ struct Server {
     preparing: Option<Preparing>,
     prepared: Option<Prepared>,
     running: Option<Running>,
+    directing: Option<Direct>,
+    last_direction: Option<(Uuid, Outcome)>,
     latest: Option<(Uuid, Outcome)>,
 }
 
@@ -160,6 +171,8 @@ impl Server {
             preparing: None,
             prepared: None,
             running: None,
+            directing: None,
+            last_direction: None,
             latest: None,
         })
     }
@@ -182,6 +195,7 @@ impl Server {
             // Controls take precedence over queued network input. An ordinary
             // disconnect drops the peer, not the execution or its result.
             let expires = self.conversation.expires();
+            let review_plans = self.alerts.is_some() && self.review_plans();
             let result = tokio::select! {
                 biased;
                 control = controls.recv() => {
@@ -211,6 +225,17 @@ impl Server {
                     } else {
                         self.disconnect()
                     }
+                }
+                outcome = async { self.directing.as_mut().unwrap().execution.as_mut().await }, if self.directing.is_some() => {
+                    let direction = self.directing.take().unwrap();
+                    let state = match outcome {
+                        Outcome::Verified(_) => State::Completed,
+                        Outcome::Blocked(_) => State::Blocked,
+                        _ => State::Unknown,
+                    };
+                    self.record(direction.id, direction.activity, state);
+                    self.last_direction = Some((direction.id, outcome));
+                    Ok(())
                 }
                 (outcome, conversation) = async { self.running.as_mut().unwrap().execution.as_mut().await }, if self.running.is_some() => {
                     self.complete(outcome, conversation);
@@ -270,7 +295,8 @@ impl Server {
                 open = async { self.activity.as_mut().unwrap().next().await }, if self.activity.is_some() => {
                     let snapshot = match &self.status.device {
                         Some(device) if open && device.activity => {
-                            self.activity.as_mut().unwrap().snapshot(device.direct)
+                            let plans = self.review_plans();
+                            self.activity.as_mut().unwrap().snapshot(device.direct, plans)
                         }
                         _ => {
                             self.activity = None;
@@ -295,7 +321,7 @@ impl Server {
                         } => if sent { Ok(()) } else { self.disconnect() },
                     }
                 }
-                result = async { self.alerts.as_mut().unwrap().next(&mut self.store).await }, if self.alerts.is_some() => {
+                result = async { self.alerts.as_mut().unwrap().next(&mut self.store, review_plans).await }, if self.alerts.is_some() => {
                     match result {
                         Ok(()) => Ok(()),
                         Err(message) => {
@@ -388,7 +414,10 @@ impl Server {
             | Control::SetDictation(_)
             | Control::SetProfile(_)
             | Control::SetActivity(_)
-            | Control::SetDirect(_) => {
+            | Control::SetFileNames(_)
+            | Control::SetDirect(_)
+            | Control::SetReviewPlans(_)
+            | Control::EnableReviewPlansWithPrerequisites => {
                 let Some(device) = &mut self.status.device else {
                     return Ok(());
                 };
@@ -401,12 +430,30 @@ impl Server {
                     Control::SetProfile(grant) => next.profile = grant,
                     Control::SetActivity(grant) => {
                         next.activity = grant;
+                        next.file_names &= grant;
                         next.direct &= grant;
+                        next.review_plans &= grant;
                     }
+                    Control::SetFileNames(true) if !next.activity => {
+                        return Err("Enable View Activity before sharing file names.");
+                    }
+                    Control::SetFileNames(grant) => next.file_names = grant,
                     Control::SetDirect(true) if !next.activity => {
                         return Err("Enable View Activity before Direct work.");
                     }
-                    Control::SetDirect(grant) => next.direct = grant,
+                    Control::SetDirect(grant) => {
+                        next.direct = grant;
+                        next.review_plans &= grant;
+                    }
+                    Control::SetReviewPlans(true) if !next.direct => {
+                        return Err("Enable Direct work before Review plans.");
+                    }
+                    Control::SetReviewPlans(grant) => next.review_plans = grant,
+                    Control::EnableReviewPlansWithPrerequisites => {
+                        next.activity = true;
+                        next.direct = true;
+                        next.review_plans = true;
+                    }
                     _ => unreachable!(),
                 }
                 if next != *device {
@@ -456,6 +503,10 @@ impl Server {
     }
 
     fn clear_requests(&mut self) {
+        if let Some(direction) = self.directing.take() {
+            self.record(direction.id, direction.activity, State::Cancelled);
+        }
+        self.last_direction = None;
         if let Some(running) = self.running.take() {
             self.record(running.id, running.activity, State::Cancelled);
         }
@@ -526,7 +577,7 @@ impl Server {
             Request::Pair { name, model, nonce } => {
                 if !self.status.pairing || self.candidate.is_some() || self.status.device.is_some()
                 {
-                    peer.reject("Choose Pair iPhone in Haste → Settings → iPhone on your Mac.")
+                    peer.reject("Choose Pair iPhone in Haste → Settings → Devices on your Mac.")
                         .await;
                     return Ok(());
                 }
@@ -565,7 +616,11 @@ impl Server {
                         .await;
                     return Ok(());
                 }
-                let ready = capabilities("ready", self.status.device.as_ref().unwrap());
+                let ready = capabilities(
+                    "ready",
+                    self.status.device.as_ref().unwrap(),
+                    self.review_plans(),
+                );
                 if peer.reply(ready).await {
                     self.drop_peer_state();
                     self.peer = Some(peer);
@@ -608,7 +663,7 @@ impl Server {
             return Err(error);
         }
         self.trust = Some(digest);
-        let mut paired = capabilities("paired", &device);
+        let mut paired = capabilities("paired", &device, false);
         paired["token"] = token.into();
         device.connected = peer.reply(paired).await;
         if device.connected {
@@ -622,6 +677,16 @@ impl Server {
         self.status.device.as_ref().is_some_and(|d| d.profile)
     }
 
+    fn review_plans(&self) -> bool {
+        self.status.device.as_ref().is_some_and(|device| {
+            device.activity
+                && device.direct
+                && device.review_plans
+                && self.desktop.settings.read().unwrap().approval_policy
+                    != crate::storage::ApprovalPolicy::Strict
+        })
+    }
+
     fn access(&self) -> Access {
         self.status
             .device
@@ -629,6 +694,7 @@ impl Server {
             .map_or_else(Access::default, |device| Access {
                 expanded: device.expanded,
                 intelligence: device.intelligence,
+                review_plans: self.review_plans(),
                 apps: device.apps,
                 dictation: device.dictation,
                 brave_tabs: self
@@ -702,13 +768,23 @@ impl Server {
                 self.watch_tabs();
                 return Ok(());
             }
-            Request::Push { version, token, live_ids } => {
-                Some(self.register_alerts(version, token, &live_ids).await)
-            }
-            Request::WorkLive { version, id, token, work, revision } => {
+            Request::Push {
+                version,
+                token,
+                live_ids,
+            } => Some(self.register_alerts(version, token, &live_ids).await),
+            Request::WorkLive {
+                version,
+                id,
+                token,
+                work,
+                revision,
+            } => {
                 let result = self.work_live(version, &id, token, work, revision);
-                Some(json!({"type":"work_live", "liveVersion":alerts::LIVE_VERSION,
-                    "id":id, "enabled":result.is_ok(), "message":result.err()}))
+                Some(
+                    json!({"type":"work_live", "liveVersion":alerts::LIVE_VERSION,
+                    "id":id, "enabled":result.is_ok(), "message":result.err()}),
+                )
             }
             Request::WatchWorkers {
                 version,
@@ -732,12 +808,14 @@ impl Server {
                     ))
                 } else if !self.status.device.as_ref().is_some_and(|d| d.activity) {
                     Some(activity::message(
-                        "Enable View Activity in Haste → Settings → iPhone on your Mac.",
+                        "Enable View Activity in Haste → Settings → Devices → Advanced access on your Mac.",
                     ))
                 } else {
                     if self.activity.is_none() {
-                        self.activity =
-                            Some(activity::Subscription::new((self.subscribe_activity)()));
+                        self.activity = Some(activity::Subscription::new(
+                            (self.subscribe_activity)(),
+                            self.status.device.as_ref().is_some_and(|d| d.file_names),
+                        ));
                     }
                     return Ok(());
                 }
@@ -773,7 +851,7 @@ impl Server {
                     let message = if self.running.is_some() {
                         "Wait for the current request to finish."
                     } else {
-                        "Enable Dictation in Haste → Settings → iPhone on your Mac."
+                        "Enable Dictation in Haste → Settings → Devices → Advanced access on your Mac."
                     };
                     Some(json!({"type":"prepared","id":id,"message":message}))
                 } else {
@@ -805,7 +883,7 @@ impl Server {
                     None
                 } else if !self.profile_access() {
                     Some(json!({"type":"profile", "id":id,
-                        "message":"Enable Profile in Haste → Settings → iPhone on your Mac."}))
+                        "message":"Enable Profile in Haste → Settings → Devices → Advanced access on your Mac."}))
                 } else if self.profile.is_some() {
                     Some(json!({"type":"profile", "id":id,
                         "message":"Profile is already loading. Try again in a moment."}))
@@ -839,7 +917,7 @@ impl Server {
                 return Ok(());
             }
             Request::Snapshot { .. } => Some(
-                json!({"type":"snapshot","message":"Enable Remote controls in Haste → Settings → iPhone on your Mac."}),
+                json!({"type":"snapshot","message":"Enable Remote controls in Haste → Settings → Devices on your Mac."}),
             ),
             _ => None,
         };
@@ -856,13 +934,21 @@ impl Server {
 
     fn complete(&mut self, outcome: Outcome, conversation: PhoneConversation) {
         let running = self.running.take().unwrap();
-        let state = match outcome {
+        if let (
+            Some(request),
+            Outcome::Card(summary, super::Card::Media { .. } | super::Card::Browser),
+        ) = (&running.activity, &outcome)
+        {
+            request.app_result(summary);
+        }
+        let state = match &outcome {
             Outcome::Reply(_)
             | Outcome::Answer(_)
             | Outcome::Chat { .. }
             | Outcome::Discover(_)
             | Outcome::Verified(_) => State::Completed,
             Outcome::Card(..) => State::Verified,
+            Outcome::Blocked(message) if message == crate::session::DECLINED => State::Cancelled,
             Outcome::Blocked(_) => State::Blocked,
             Outcome::Unknown(_) => State::Unknown,
         };
@@ -892,7 +978,7 @@ impl Server {
         }
     }
 
-    fn preflight(&self, direction: &activity::Direction) -> Result<()> {
+    fn preflight(&self, direction: &activity::Direction) -> Result<Vec<[u8; 32]>> {
         if !self
             .status
             .device
@@ -900,13 +986,31 @@ impl Server {
             .is_some_and(|d| d.activity && d.direct)
         {
             return Err(
-                "Enable View Activity and Direct work in Haste → Settings → iPhone on your Mac.",
+                "Enable View Activity and Direct work in Haste → Settings → Devices → Advanced access on your Mac.",
             );
         }
         self.activity
             .as_ref()
             .ok_or("Open Activity before sending a reply.")?
-            .preflight(direction)
+            .preflight(direction, self.review_plans())
+    }
+
+    // A suspended phone may stop watching Activity before its command
+    // reaches review. A lookup can locate that plan, never grant consent.
+    fn plan_reference(&self, active: &Running) -> Option<String> {
+        if !self.review_plans() {
+            return None;
+        }
+        let updates = active.plan_updates.as_ref()?;
+        updates.has_changed().ok()?;
+        let snapshot = updates.borrow();
+        let feed = snapshot.as_ref()?.as_ref().ok()?;
+        let work = format!("haste:{}", active.id);
+        let item = feed
+            .items
+            .iter()
+            .find(|item| item.id == work && activity::is_plan(item))?;
+        Some(alerts::reference(self.trust.as_ref()?, &feed.machine, item))
     }
 
     fn answer(&mut self, raw: &str, input: Option<Input>) -> Option<Value> {
@@ -914,7 +1018,15 @@ impl Server {
         let result = |status: &str, message: &str| {
             Some(json!({"type":"result", "id":raw, "status":status, "message":message}))
         };
-        if let Some((last, outcome)) = &self.latest {
+        if self.directing.as_ref().is_some_and(|work| work.id == id) {
+            return result("pending", "Updating Activity…");
+        }
+        if let Some((last, outcome)) = self
+            .last_direction
+            .as_ref()
+            .filter(|(key, _)| *key == id)
+            .or(self.latest.as_ref())
+        {
             if *last == id {
                 return match outcome {
                     // Additive fields keep v1 clients able to show the plain response.
@@ -954,8 +1066,17 @@ impl Server {
         }
         if let Some(active) = self.running.as_ref().filter(|active| active.id == id) {
             if *active.approval.borrow() {
-                let mut frame = result("pending", "Approve or decline this task on your Mac.")?;
+                let message = if self.review_plans() {
+                    "Review this request in Activity."
+                } else {
+                    "Approve or decline this task on your Mac."
+                };
+                let mut frame = result("pending", message)?;
                 frame["kind"] = "approval".into();
+                if let Some(reference) = self.plan_reference(active) {
+                    frame["reference"] = reference.into();
+                    frame["plan"] = true.into();
+                }
                 return Some(frame);
             }
             return result("pending", "Working on your Mac…");
@@ -965,13 +1086,30 @@ impl Server {
                 Ok(true) => {
                     // Reserve even denied IDs. A later grant cannot turn a
                     // replay into an action. Do not start discovery on demand.
-                    if let Input::DirectWork(direction) = &input {
-                        if let Err(message) = self.preflight(direction) {
-                            self.save_receipt(id, false);
-                            return result("blocked", message);
-                        }
-                    }
                     let activity = input.activity(id);
+                    if let Input::DirectWork(direction) = input {
+                        let keys = match self.preflight(&direction) {
+                            Ok(keys) if self.directing.is_none() => keys,
+                            other => {
+                                self.record(id, activity, State::Blocked);
+                                return result(
+                                    "blocked",
+                                    other.err().unwrap_or("Another reply is pending."),
+                                );
+                            }
+                        };
+                        if let Some(request) = &activity {
+                            request.executing();
+                        }
+                        let execution =
+                            daemon::scope(activity.as_ref(), direction.execute(self.respond, keys));
+                        self.directing = Some(Direct {
+                            id,
+                            activity,
+                            execution: Box::pin(execution),
+                        });
+                        return result("pending", "Updating Activity…");
+                    }
                     if self.running.is_some() {
                         self.record(id, activity, State::Blocked);
                         return result("blocked", "Another request is running.");
@@ -982,8 +1120,20 @@ impl Server {
                     }
                     let mut conversation = std::mem::take(&mut self.conversation);
                     let desktop = self.desktop.clone();
-                    let respond = self.respond;
                     let access = self.access();
+                    let plan_updates = if access.review_plans
+                        && access.intelligence
+                        && matches!(
+                            input,
+                            Input::Command {
+                                automatic: false,
+                                ..
+                            }
+                        ) {
+                        self.activity.as_ref().map(activity::Subscription::updates)
+                    } else {
+                        None
+                    };
                     let prepared = self.prepared.take();
                     self.preparing = None;
                     if let Some(request) = &activity {
@@ -997,13 +1147,7 @@ impl Server {
                                         .respond(&mut conversation, text, automatic, access, notify)
                                         .await
                                 }
-                                Input::DirectWork(direction) => {
-                                    // The owner polls this future only while the grants
-                                    // are valid. The source rechecks the exact live target
-                                    // and revision before accepting either operation.
-                                    conversation = PhoneConversation::default();
-                                    direction.execute(respond).await
-                                }
+                                Input::DirectWork(_) => unreachable!("handled independently above"),
                                 Input::Speakers { volume, muted } => {
                                     match command::Request::speakers(volume, muted) {
                                         Some(request) if request.allowed(access) => {
@@ -1040,6 +1184,7 @@ impl Server {
                         id,
                         activity,
                         approval,
+                        plan_updates,
                         execution: Box::pin(execution),
                     });
                     return result("pending", "Working on your Mac…");
@@ -1061,12 +1206,13 @@ impl Server {
     }
 }
 
-fn capabilities(kind: &str, device: &Device) -> Value {
+fn capabilities(kind: &str, device: &Device, review_plans: bool) -> Value {
     json!({"type":kind, "expanded":device.expanded, "intelligence":device.intelligence,
         "apps":device.apps, "dictation":device.dictation, "profileAccess":device.profile,
         "braveTabs":"checking", "activityVersion":activity::VERSION,
         "pushVersion":alerts::VERSION, "liveVersion":alerts::LIVE_VERSION,
-        "activity":device.activity, "direct":device.activity && device.direct})
+        "activity":device.activity, "direct":device.activity && device.direct,
+        "reviewPlans":review_plans})
 }
 
 fn valid_label(label: &str) -> bool {

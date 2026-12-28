@@ -2,7 +2,7 @@
 pub mod files;
 pub mod mac;
 pub mod ssh;
-mod system;
+pub(crate) mod system;
 pub mod terminal;
 
 use crate::daemon::inventory;

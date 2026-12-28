@@ -1,21 +1,64 @@
+import AVFAudio
+import Speech
 import SwiftUI
+
+extension MachineFleet {
+    func displayName(_ remote: Remote) -> String {
+        let label = remote.computer ?? remote.feed?.machine ?? "Mac"
+        guard machines.contains(where: {
+            $0 !== remote && ($0.computer ?? $0.feed?.machine ?? "Mac") == label
+        }) else { return label }
+        return "\(label) · \(remote.pairingID.uuidString.prefix(4))"
+    }
+}
 
 struct DeviceHeader<Actions: View>: View {
     @EnvironmentObject private var remote: Remote
-    let title: String
+    @EnvironmentObject private var fleet: MachineFleet
+    let select: (Remote) -> Void
+    let add: () -> Void
+    let machine: () -> Void
+    let settings: () -> Void
     @ViewBuilder let actions: () -> Actions
 
     var body: some View {
         HStack(spacing: 10) {
-            Text(title)
-                .font(.largeTitle.bold())
-                .lineLimit(1).minimumScaleFactor(0.64)
-                .accessibilityAddTraits(.isHeader)
+            Wordmark(connected: remote.connected)
+                .frame(maxWidth: 112).accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: 3) {
-                Text(remote.computer ?? "Mac")
-                    .font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8).truncationMode(.middle)
-                    .accessibilityIdentifier("computer")
+                Menu {
+                    if fleet.machines.count > 1 {
+                        Section("Send new tasks to") {
+                            ForEach(fleet.machines, id: \.pairingID) { mac in
+                                Button {
+                                    select(mac)
+                                } label: {
+                                    Label(fleet.displayName(mac) + (mac.connected ? "" : " · Offline"),
+                                          systemImage: mac === remote ? "checkmark" : "desktopcomputer")
+                                }
+                            }
+                        }
+                        .disabled(remote.commandBusy)
+                    }
+                    #if DEBUG
+                    if !fleet.previewing { Button("Pair another Mac", systemImage: "plus", action: add) }
+                    #else
+                    Button("Pair another Mac", systemImage: "plus", action: add)
+                    #endif
+                    Button("Machines", systemImage: "laptopcomputer", action: machine)
+                    Button("Settings", systemImage: "gearshape", action: settings)
+                } label: {
+                    HStack(spacing: 7) {
+                        Text(fleet.displayName(remote))
+                            .font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8).truncationMode(.middle)
+                        Image(systemName: "chevron.down").font(.caption.bold())
+                    }
+                    .contentShape(Rectangle().inset(by: -12))
+                }
+                .frame(minHeight: 26)
+                .accessibilityHint("Choose where new tasks go or pair another Mac")
+                .accessibilityIdentifier("computer")
                 HStack(spacing: 5) {
                     Circle().fill(remote.connected ? Color.mint : .orange).frame(width: 6, height: 6)
                     Text(remote.connected ? "Connected" : "Disconnected")
@@ -71,6 +114,7 @@ struct HeaderButtonStyle: ButtonStyle {
 }
 
 struct SettingsButton: View {
+    @EnvironmentObject private var remote: Remote
     @Binding var reviewBeforeSending: Bool
     @State private var showingSettings = false
 
@@ -80,6 +124,7 @@ struct SettingsButton: View {
             .accessibilityIdentifier("voiceSettings")
             .sheet(isPresented: $showingSettings) {
                 VoiceSettings(reviewBeforeSending: $reviewBeforeSending)
+                    .machinePush(remote)
             }
             .onAppear {
                 #if DEBUG
@@ -103,277 +148,320 @@ struct VoiceSettings: View {
     @EnvironmentObject private var push: ActivityPush
     #endif
     @State private var confirmingForget = false
+    @State private var category: Category = .general
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
 
-    private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
-    }
+    private enum Category: String, CaseIterable {
+        case general = "General"
+        case voice = "Voice"
+        case intelligence = "Intelligence"
+        case devices = "Devices"
+        case privacy = "Privacy & permissions"
 
-    private var macHint: String? {
-        if !remote.paired {
-            return "Open Haste → Settings → iPhone on your Mac to pair."
+        var icon: String {
+            switch self {
+            case .general: "gearshape"
+            case .voice: "mic"
+            case .intelligence: "sparkles"
+            case .devices: "laptopcomputer.and.iphone"
+            case .privacy: "lock"
+            }
         }
-        if !remote.connected {
-            return Remote.sharingHelp
-        }
-        let anyAccessOff = !remote.expanded || !remote.apps || !remote.dictation || !remote.intelligence
-        if anyAccessOff {
-            return "Change permissions in Mac Settings → iPhone."
-        }
-        if remote.braveTabs != .ready {
-            return remote.braveTabs.help
-        }
-        return nil
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 16) {
-                    macCard
-                    if remote.paired {
-                        NavigationLink {
-                            ProfileView()
-                        } label: {
-                            HStack {
-                                Label("Profile", systemImage: "person.crop.circle")
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                            }
-                            .font(.body.weight(.medium))
-                            .padding(16)
-                            .background(Color.porcelain.opacity(0.055), in: .rect(cornerRadius: 20))
-                            .contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("settingsProfile")
-                        PrivateRouteSettings()
+                VStack(alignment: .leading, spacing: 18) {
+                    switch category {
+                    case .general: general
+                    case .voice: voice
+                    case .intelligence: intelligence
+                    case .devices: devices
+                    case .privacy: privacy
                     }
-                    preferencesCard
-                    if remote.paired {
-                        activityCard
-                        forgetButton
-                    }
-                    Text("Haste \(appVersion)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary.opacity(0.7))
-                        .padding(.top, 4)
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 12)
-                .padding(.bottom, 24)
+                .frame(maxWidth: 560, alignment: .leading)
+                .padding(.horizontal, 22)
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
             }
-            .background {
-                ZStack {
-                    Color.obsidian
-                    RadialGradient(colors: [.mercury.opacity(0.11), .clear],
-                                   center: UnitPoint(x: 0.5, y: 0.05), startRadius: 0, endRadius: 340)
-                }
-                .ignoresSafeArea()
-            }
+            .id(category)
+            .scrollBounceBehavior(.basedOnSize)
+            .background(Color.obsidian)
             .toolbar(.hidden, for: .navigationBar)
             .safeAreaInset(edge: .top, spacing: 0) {
-                HStack {
-                    Text("Settings").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Button("Done") { dismiss() }
-                        .fontWeight(.semibold).frame(minHeight: 44)
-                        .accessibilityIdentifier("doneVoiceSettings")
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Settings").font(.title.bold()).accessibilityAddTraits(.isHeader)
+                        Spacer()
+                        Button("Done") { dismiss() }
+                            .fontWeight(.semibold).frame(minWidth: 44, minHeight: 44)
+                            .accessibilityIdentifier("doneVoiceSettings")
+                    }
+                    Menu {
+                        ForEach(Category.allCases, id: \.self) { entry in
+                            Button(entry.rawValue, systemImage: entry.icon) { category = entry }
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Label(category.rawValue, systemImage: category.icon)
+                            Image(systemName: "chevron.down").font(.caption.bold())
+                        }
+                        .font(.headline)
+                        .foregroundStyle(Color.lilac)
+                        .frame(minHeight: 44)
+                        .contentShape(.rect)
+                    }
+                    .accessibilityLabel("Settings category")
+                    .accessibilityValue(category.rawValue)
+                    .accessibilityIdentifier("settingsCategory")
                 }
-                .padding(.horizontal, 22).padding(.vertical, 8)
-                .background(.regularMaterial)
+                .frame(maxWidth: 560)
+                .padding(.horizontal, 22)
+                .padding(.top, 14)
+                .frame(maxWidth: .infinity)
+                .background(Color.obsidian)
             }
         }
         .foregroundStyle(Color.porcelain)
+        .tint(Color.mercury)
     }
 
-    private var macCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                Image(systemName: "laptopcomputer")
-                    .font(.title3.weight(.medium))
-                    .foregroundStyle(remote.connected ? Color.mercury : .secondary)
-                    .frame(width: 42, height: 42)
-                    .background(Color.mercury.opacity(remote.connected ? 0.14 : 0.06), in: .rect(cornerRadius: 13))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(remote.computer ?? "No Mac paired")
-                        .font(.headline)
-                        .lineLimit(1)
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(remote.connected ? Color.mint : remote.paired ? Color.orange : .secondary)
-                            .frame(width: 6, height: 6)
-                        Text(remote.connected ? "Connected" : remote.paired ? "Disconnected" : "Not paired")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 8)
-                if remote.paired && !remote.connected {
-                    Button("Reconnect") { remote.reconnect() }
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Color.mercury.opacity(0.18), in: Capsule())
-                        .foregroundStyle(Color.porcelain)
-                }
+    @ViewBuilder private var general: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Navigation").font(.headline)
+            Picker("Navigation", selection: $placement) {
+                ForEach(DockPlacement.allCases, id: \.self) { Text($0.rawValue) }
             }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("dockPlacement")
+            hint("Automatic puts navigation on the side when Duo is closed and at the bottom otherwise.")
+        }
+        Divider()
+        Toggle("Haptics", isOn: $hapticsEnabled)
+            .accessibilityIdentifier("hapticsEnabled")
+        if remote.paired {
+            Divider()
+            alerts
+            Divider()
+            NavigationLink {
+                ProfileView()
+            } label: {
+                HStack {
+                    Label("Profile", systemImage: "person.crop.circle")
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 44)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("settingsProfile")
+        }
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            hint("Haste \(version)")
+        }
+    }
 
-            if remote.connected {
-                let columns = [GridItem(.adaptive(minimum: 112), spacing: 8)]
-                LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
-                    accessBadge("Remote", on: remote.expanded, id: "remoteAccess")
-                    accessBadge("Apps", on: remote.apps, id: "appsAccess")
-                    accessBadge("Dictation", on: remote.dictation, id: "dictationAccess")
-                    accessBadge("Intelligence", on: remote.intelligence, id: "intelligenceAccess")
+    @ViewBuilder private var alerts: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Activity alerts", isOn: $activityAlerts)
+                .accessibilityIdentifier("activityAlerts")
+            hint("Show questions, failures and finished work while Haste is open.")
+        }
+        #if HASTE_PUSH
+        Divider()
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Lock Screen notifications", isOn: Binding(get: { push.optedIn }, set: push.setOptIn))
+                .disabled(!push.optedIn && !remote.supportsPush)
+                .accessibilityIdentifier("activityPush")
+            hint("Your Mac sends status updates through Apple’s sandbox. Titles, questions and answers stay private. Unlock to review. Track individual tasks from Activity.")
+            if push.denied {
+                Button("Allow notifications in iPhone Settings") {
+                    if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
+                }
+                .foregroundStyle(Color.lilac)
+                .frame(minHeight: 44)
+            }
+            if !remote.connected {
+                hint("Reconnect to your Mac to sync notifications.")
+            } else if remote.activityAccess == false {
+                hint("Allow View Activity on your Mac to use notifications.")
+            } else if !remote.supportsPush {
+                hint("Use a notification-enabled build of Haste on your Mac.")
+            } else if let status = push.status {
+                hint(status).accessibilityIdentifier("activityPushStatus")
+            }
+        }
+        #endif
+    }
+
+    @ViewBuilder private var voice: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Review before sending", isOn: $reviewBeforeSending)
+                .accessibilityIdentifier("reviewBeforeSending")
+            hint(reviewBeforeSending
+                 ? "Check your words and tap Send. Audio stays on this iPhone."
+                 : "Hold to talk, release to send. Audio stays on this iPhone.")
+        }
+        Divider()
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Show live words", isOn: $showLiveWords)
+                .accessibilityIdentifier("showLiveWords")
+            hint("Preview your task while speaking. Dictation appears only after your Mac confirms a text field. Words never appear on the Lock Screen or Dynamic Island.")
+        }
+        if remote.connected {
+            Divider()
+            access("Dictation", on: remote.dictation, id: "dictationAccess")
+            if !remote.dictation {
+                hint("On your Mac, open Haste → Settings → Devices → Advanced access and allow Dictation.")
+            }
+        }
+    }
+
+    @ViewBuilder private var intelligence: some View {
+        if remote.connected {
+            access("Desktop intelligence", on: remote.intelligence, id: "intelligenceAccess")
+            if !remote.intelligence {
+                hint("On your Mac, open Haste → Settings → Devices → Advanced access and allow Desktop intelligence.")
+            }
+        } else {
+            macConnection
+        }
+        Divider()
+        Text("AI provider").font(.headline)
+        hint("Choose a provider in Haste → Settings → Intelligence on your Mac. Your provider may receive instructions, screenshots and app accessibility data. Dictation and local commands don’t need an account.")
+        hint("Desktop context and browser chat require approval on your Mac. Review plans is a separate permission.")
+        devicesLink
+    }
+
+    @ViewBuilder private var devices: some View {
+        macConnection
+        if remote.connected {
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                if let allowed = remote.reviewPlans {
+                    access("Review plans", on: allowed, id: "reviewPlansAccess")
+                } else {
+                    Text("Review plans").font(.headline)
+                    hint("This Mac hasn’t reported plan access. Check your Mac’s settings.")
+                }
+                hint("Accept or decline shared Haste plans on this iPhone. Sensitive actions still need approval on your Mac.")
+                hint("Change permissions in Haste → Settings → Devices on your Mac.")
+            }
+            Divider()
+            access("Remote controls", on: remote.expanded, id: "remoteAccess")
+            Divider()
+            DisclosureGroup("Advanced access") {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let allowed = remote.activityAccess {
+                        access("View Activity", on: allowed, id: "activityAccess")
+                        hint("Shares task titles, projects, workers, changes and results, not transcripts or logs.")
+                        access("Direct work", on: remote.direct, id: "directAccess")
+                        hint("Allows replies, follow-ups, dismissals and stopping supported tasks. Review plans needs both permissions.")
+                    } else {
+                        hint("Update Haste on your Mac to use Activity.")
+                    }
+                    access("App control", on: remote.apps, id: "appsAccess")
+                    access("Dictation", on: remote.dictation, id: "dictationAccess")
+                    access("Desktop intelligence", on: remote.intelligence, id: "intelligenceAccess")
                     if let allowed = remote.profileAccess {
-                        accessBadge("Profile", on: allowed, id: "profileAccess")
+                        access("Profile", on: allowed, id: "profileAccess")
                     }
-                    accessBadge(remote.braveTabs == .ready ? "Brave" : "Brave off",
-                                on: remote.braveTabs == .ready, id: "braveTabsStatus")
+                    access("Background tabs in Brave", on: remote.braveTabs == .ready, id: "braveTabsStatus")
+                    if remote.braveTabs != .ready {
+                        hint(remote.braveTabs.help).accessibilityIdentifier("braveTabsHelp")
+                    }
                 }
+                .padding(.top, 14)
             }
-
-            if let hint = macHint {
-                Text(hint)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("braveTabsHelp")
-            }
+            .accessibilityIdentifier("advancedAccess")
         }
-        .padding(16)
-        .background(Color.porcelain.opacity(0.055), in: .rect(cornerRadius: 20))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20).strokeBorder(Color.porcelain.opacity(0.08))
+        if remote.paired {
+            PrivateRouteSettings()
+            forgetButton
         }
     }
 
-    private func accessBadge(_ title: String, on: Bool, id: String) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(on ? Color.mint : Color.porcelain.opacity(0.24))
-                .frame(width: 6, height: 6)
-            Text(title)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(on ? Color.porcelain : .secondary)
-                .lineLimit(1)
+    @ViewBuilder private var macConnection: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "laptopcomputer").font(.title2).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(remote.computer ?? (remote.paired ? "Paired Mac" : "No Mac paired")).font(.headline)
+                hint(remote.connected ? "Connected" : remote.paired ? "Disconnected" : "Not paired")
+            }
+            Spacer(minLength: 0)
+            if remote.paired && !remote.connected {
+                Button("Reconnect") { remote.reconnect() }
+                    .foregroundStyle(Color.lilac)
+                    .frame(minHeight: 44)
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.porcelain.opacity(on ? 0.06 : 0.025), in: .rect(cornerRadius: 11))
-        .overlay {
-            RoundedRectangle(cornerRadius: 11).strokeBorder(Color.porcelain.opacity(on ? 0.08 : 0.04))
+        if !remote.paired {
+            hint("Open Haste → Settings → Devices on your Mac. Turn on Share this Mac and choose Pair iPhone.")
+        } else if !remote.connected {
+            hint(Remote.sharingHelp)
         }
+    }
+
+    @ViewBuilder private var privacy: some View {
+        if scenePhase == .active {
+            LabeledContent("Microphone") {
+                switch AVAudioApplication.shared.recordPermission {
+                case .granted: Text("Allowed")
+                case .denied: Text("Denied")
+                default: Text("Not requested")
+                }
+            }
+            #if !(targetEnvironment(simulator) && canImport(HasteVoice))
+            LabeledContent("Speech recognition") {
+                switch SFSpeechRecognizer.authorizationStatus() {
+                case .authorized: Text("Allowed")
+                case .denied: Text("Denied")
+                case .restricted: Text("Restricted")
+                default: Text("Not requested")
+                }
+            }
+            #endif
+        }
+        hint("Haste asks for voice access when you use the microphone. Audio stays on this iPhone. Your Mac receives the text you send.")
+        hint("Allow Local Network to find your Mac over Wi-Fi.")
+        Button("Open iPhone Settings", systemImage: "arrow.up.right.square") {
+            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+        }
+        .foregroundStyle(Color.lilac)
+        .frame(minHeight: 44)
+        Divider()
+        Text("Mac permissions").font(.headline)
+        hint("Your Mac decides what this iPhone can see and control. Change access in Haste → Settings → Devices on your Mac.")
+        devicesLink
+    }
+
+    private var devicesLink: some View {
+        Button("View devices", systemImage: "laptopcomputer.and.iphone") { category = .devices }
+            .foregroundStyle(Color.lilac)
+            .frame(minHeight: 44)
+            .accessibilityIdentifier("viewDevices")
+    }
+
+    private func access(_ title: String, on: Bool, id: String) -> some View {
+        LabeledContent(title) {
+            Text(on ? "On" : "Off")
+                .foregroundStyle(on ? Color.mint : Color.porcelain.opacity(0.7))
+        }
+        .accessibilityElement(children: .combine)
         .accessibilityLabel(title)
         .accessibilityValue(on ? "On" : "Off")
         .accessibilityIdentifier(id)
     }
 
-    private var preferencesCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                Toggle("Review before sending", isOn: $reviewBeforeSending)
-                    .tint(Color.mercury)
-                    .accessibilityIdentifier("reviewBeforeSending")
-                Text(reviewBeforeSending
-                     ? "Check your words and tap Send. Audio stays on this iPhone."
-                     : "Hold to talk, release to send. Audio stays on this iPhone.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(16)
-
-            Divider().overlay(Color.porcelain.opacity(0.08)).padding(.horizontal, 16)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Toggle("Show live words", isOn: $showLiveWords)
-                    .tint(Color.mercury)
-                    .accessibilityIdentifier("showLiveWords")
-                Text("Preview dictation in the pill when your Mac confirms a text field. Never on the Lock Screen or Dynamic Island.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(16)
-
-            Divider().overlay(Color.porcelain.opacity(0.08)).padding(.horizontal, 16)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Toggle("Haptics", isOn: $hapticsEnabled)
-                    .tint(Color.mercury)
-                    .accessibilityIdentifier("hapticsEnabled")
-                Text("Subtle feedback when talking, navigating, and finishing tasks.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(16)
-
-            Divider().padding(.horizontal, 16)
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Navigation").font(.headline)
-                Picker("Navigation", selection: $placement) {
-                    ForEach(DockPlacement.allCases, id: \.self) { Text($0.rawValue) }
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("dockPlacement")
-                Text("Automatic puts navigation on the side when Duo is closed and at the bottom otherwise. Tap Machines for the remote or swipe up for all controls.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            .padding(16)
-        }
-        .background(Color.porcelain.opacity(0.055), in: .rect(cornerRadius: 20))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20).strokeBorder(Color.porcelain.opacity(0.08))
-        }
-    }
-
-    private var activityCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Activity").font(.headline)
-            if remote.connected, let allowed = remote.activityAccess {
-                HStack {
-                    accessBadge("View Activity", on: allowed, id: "activityAccess")
-                    accessBadge("Direct work", on: remote.direct, id: "directAccess")
-                }
-            }
-            Text("View Activity shares session titles, projects, models, workers, progress, reported test counts and any shared pull requests. No transcripts or logs.")
-            Text("Direct work lets you answer questions, send follow-ups and stop a turn if the session allows it. Approvals stay on your Mac.")
-            Text(remote.connected && remote.activityAccess == nil
-                 ? "Update Haste on your Mac to use Activity."
-                 : "Change access in Haste → Settings → iPhone on your Mac.")
-            Divider()
-            Toggle("Activity alerts", isOn: $activityAlerts)
-                .font(.body).foregroundStyle(Color.porcelain).tint(Color.mercury)
-                .accessibilityIdentifier("activityAlerts")
-            Text("Show cards for questions, failures and finished work while Haste is open.")
-            #if HASTE_PUSH
-            Divider()
-            Toggle("Lock Screen notifications", isOn: Binding(get: { push.optedIn }, set: push.setOptIn))
-                .font(.body).foregroundStyle(Color.porcelain).tint(Color.mercury)
-                .disabled(!push.optedIn && !remote.supportsPush)
-                .accessibilityIdentifier("activityPush")
-            Text("Your Mac sends status updates through Apple’s sandbox. Titles, questions and answers stay private. Unlock to review. Track individual tasks from Activity.")
-            if push.denied {
-                Button("Allow notifications in iPhone Settings") {
-                    if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
-                        UIApplication.shared.open(url)
-                    }
-                }.foregroundStyle(Color.lilac)
-            }
-            if !remote.connected {
-                Text("Reconnect to your Mac to sync notifications.")
-            } else if remote.activityAccess == false {
-                Text("Allow View Activity on your Mac to use notifications.")
-            } else if !remote.supportsPush {
-                Text("Use a notification-enabled build of Haste on your Mac.")
-            } else if let status = push.status {
-                Text(status).accessibilityIdentifier("activityPushStatus")
-            }
-            #endif
-        }
-        .font(.subheadline).foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(16).background(Color.porcelain.opacity(0.055), in: .rect(cornerRadius: 20))
+    private func hint(_ text: String) -> some View {
+        Text(text)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var forgetButton: some View {
@@ -400,7 +488,7 @@ struct VoiceSettings: View {
             }
         } message: {
             Text(remote.connected ? "You’ll need to pair again to use this Mac." :
-                 "Also remove this iPhone in Mac Settings → iPhone.")
+                 "Also remove this iPhone in Haste → Settings → Devices on your Mac.")
         }
     }
 }

@@ -1,6 +1,6 @@
 {
   "images": [
-    { "idiom": "universal", "filename": "motion.png" }
+    { "idiom": "universal", "filename": "layers.png" }
   ],
   "info": { "author": "xcode", "version": 1 },
   "properties": { "template-rendering-intent": "original" }

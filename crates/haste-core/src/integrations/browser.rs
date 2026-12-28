@@ -54,7 +54,7 @@ impl Browser {
         }
         if !settings.browser_access || !settings.browser.eq_ignore_ascii_case(self.name()) {
             let page = if cfg!(target_os = "macos") {
-                "Browser"
+                "Devices → Browser"
             } else {
                 "Connections"
             };

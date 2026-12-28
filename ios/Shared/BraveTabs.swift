@@ -31,13 +31,13 @@ enum BraveTabs: String {
         case .checking:
             "Checking Haste Tabs on your Mac."
         case .disabled:
-            "On your Mac, choose Brave in Haste → Settings → Browser and click Connect. For background tabs, set up Haste Tabs under Advanced."
+            "On your Mac, choose Brave in Haste → Settings → Devices → Browser and click Connect. For background tabs, set up Haste Tabs under Advanced."
         case .restricted:
             "Your Mac’s exclusions or approval policy prevent this shortcut. Review them in Haste settings on your Mac."
         case .locked:
             "Unlock your Mac to use background tabs."
         case .notPaired, .offline:
-            "On your Mac, open Haste → Settings → Browser → Advanced → Background tabs. Choose Show to set up Haste Tabs, or reload it in one Brave profile."
+            "On your Mac, open Haste → Settings → Devices → Browser → Advanced → Background tabs. Choose Show to set up Haste Tabs, or reload it in one Brave profile."
         case .ready:
             "The shortcut opens one blank tab without switching to it. Keep one normal Brave window open on your Mac."
         }

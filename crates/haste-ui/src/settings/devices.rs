@@ -1,10 +1,29 @@
 use super::*;
 use haste_core::remote::{Control, Device, Status};
 
+#[derive(Default)]
+pub(super) struct Options {
+    advanced: bool,
+    confirm_review: bool,
+    confirm_forget: bool,
+}
+
 impl SettingsState {
     pub(crate) fn set_remote(&mut self, status: Status) {
         if status.code != self.remote.code {
             self.code_confirmed = false;
+        }
+        // A confirmation belongs to the displayed pairing and grants, not
+        // to a later phone or a different set of prerequisites.
+        match (&self.remote.device, &status.device) {
+            (Some(old), Some(new)) if old.name == new.name && old.model == new.model => {
+                if (old.activity, old.direct, old.review_plans)
+                    != (new.activity, new.direct, new.review_plans)
+                {
+                    self.device_options.confirm_review = false;
+                }
+            }
+            _ => self.device_options = Options::default(),
         }
         self.remote = status;
     }
@@ -38,30 +57,32 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
                 .pb(12.0),
         );
     }
-    let phone = if let Some(device) = &status.device {
-        paired(p, device)
-    } else if status.pairing {
-        pairing(s, p)
-    } else {
-        let (hint, action) = if status.enabled {
-            (
-                "Use the same Wi-Fi, then choose Pair a Mac in Haste on iPhone.",
-                p.button("Pair iPhone", |s| {
-                    s.emit(UiAction::Remote(Control::StartPairing))
-                }),
-            )
-        } else {
-            ("Turn on sharing to pair an iPhone.", el())
-        };
-        p.surface("unpaired")
-            .child(p.item(&PHONE, "No iPhone paired", hint, action))
-    };
-    let mut page = p
-        .page("devices")
-        .child(p.section("Local network", sharing))
-        .child(p.section("Pairing", phone));
+    let mut page = p.page("devices");
     if let Some(device) = &status.device {
-        page = page.child(p.section("Allowed on this iPhone", permissions(p, device)));
+        page = page
+            .child(paired(s, p, device))
+            .child(permissions(s, p, device))
+            .child(p.section("Local network", sharing));
+    } else {
+        let phone = if status.pairing {
+            pairing(s, p)
+        } else {
+            let (hint, action) = if status.enabled {
+                (
+                    "Use the same Wi-Fi, then choose Pair a Mac in Haste on iPhone.",
+                    p.button("Pair iPhone", |s| {
+                        s.emit(UiAction::Remote(Control::StartPairing))
+                    }),
+                )
+            } else {
+                ("Turn on sharing to pair an iPhone.", el())
+            };
+            p.surface("unpaired")
+                .child(p.item(&PHONE, "No iPhone paired", hint, action))
+        };
+        page = page
+            .child(p.section("Local network", sharing))
+            .child(p.section("Pairing", phone));
     }
     if status.error.is_some() || !status.device.as_ref().is_some_and(|d| d.connected) {
         let help = p.surface("network-help").padding(16.0).gap(8.0)
@@ -77,12 +98,91 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
     page
 }
 
-fn permissions(p: Paint, device: &Device) -> El {
-    p.group("device-access", [
+fn permissions(s: &SettingsState, p: Paint, device: &Device) -> El {
+    let mut access = col()
+        .key("device-access")
+        .child(p.action_switch(
+            &icons::SHIELD,
+            "Review plans",
+            if device.review_plans {
+                "Accept or decline Haste plans on this iPhone. Sensitive actions still need this Mac. Turning this off leaves View Activity and Direct work on."
+            } else {
+                "Share task details so this iPhone can accept or decline Haste plans. Sensitive actions still need approval on this Mac."
+            },
+            device.review_plans,
+            |s| {
+                let Some(phone) = &s.remote.device else { return };
+                if phone.direct {
+                    s.emit(UiAction::Remote(Control::SetReviewPlans(!phone.review_plans)));
+                } else {
+                    s.device_options.confirm_review ^= true;
+                    s.device_options.confirm_forget = false;
+                }
+            },
+        ));
+    if s.device_options.confirm_review {
+        let (detail, action) = if device.activity {
+            (
+                "Review plans also needs Direct work. This lets your iPhone reply, follow up, dismiss results and stop supported tasks.",
+                "Allow both",
+            )
+        } else {
+            (
+                "Review plans also needs View Activity and Direct work. This shares task titles, projects, models, workers and results, and lets your iPhone reply, follow up, dismiss results and stop supported tasks.",
+                "Allow all three",
+            )
+        };
+        access = access.child(
+            p.surface("review-consent")
+                .padding(16.0)
+                .gap(10.0)
+                .child(p.caption(detail))
+                .child(p.caption("Desktop intelligence stays separate. It’s needed to start new AI tasks from this iPhone."))
+                .child(
+                    row().gap(8.0).child(spacer())
+                        .child(p.button("Cancel", |s| s.device_options.confirm_review = false))
+                        .child(p.button(action, |s| {
+                            if std::mem::take(&mut s.device_options.confirm_review) {
+                                s.emit(UiAction::Remote(Control::EnableReviewPlansWithPrerequisites));
+                            }
+                        })),
+                ),
+        );
+    }
+    let advanced = s.device_options.advanced;
+    access = access
+        .child(p.divider())
+        .child(p.action_switch(
+            &MONITOR,
+            "Remote controls",
+            "Share apps, windows, displays, task status and tracks. Allow window layout, playback and speaker controls.",
+            device.expanded,
+            |s| {
+                if let Some(phone) = &s.remote.device {
+                    s.emit(UiAction::Remote(Control::SetAccess(!phone.expanded)));
+                }
+            },
+        ))
+        .child(p.divider())
+        .child(p.item(
+            &SLIDERS,
+            "Advanced access",
+            "Activity, Direct work, apps, dictation, intelligence and profile.",
+            p.button(if advanced { "Hide" } else { "Show" }, |s| s.device_options.advanced ^= true)
+                .label(if advanced { "Hide advanced access" } else { "Show advanced access" }),
+        ));
+    if advanced {
+        access = access.child(advanced_access(p, device));
+    }
+    access
+}
+
+fn advanced_access(p: Paint, device: &Device) -> El {
+    p.group("advanced-access", [
         p.action_switch(
             &ACTIVITY,
             "View Activity",
-            "Share titles, project labels, models, workers, task status, reported milestones and test counts. GitHub pull request links require separate opt-in. Task text, logs and your app list stay private. Turning this off also turns off Direct work.",
+            "Share titles, projects, models, workers, progress and test counts. Turning this off also turns off File names, Direct work and Review plans.",
             device.activity,
             |s| {
                 if let Some(phone) = &s.remote.device {
@@ -92,9 +192,24 @@ fn permissions(p: Paint, device: &Device) -> El {
         ),
         if device.activity {
             p.action_switch(
+                &icons::FILE_DOCUMENT,
+                "File names",
+                "Show files read or edited and line counts in task details. No folders or file contents.",
+                device.file_names,
+                |s| {
+                    if let Some(phone) = &s.remote.device {
+                        s.emit(UiAction::Remote(Control::SetFileNames(!phone.file_names)));
+                    }
+                },
+            )
+        } else {
+            p.item(&icons::FILE_DOCUMENT, "File names", "Turn on View Activity first.", p.value("Off"))
+        },
+        if device.activity {
+            p.action_switch(
                 &CURSOR,
                 "Direct work",
-                "Send follow-ups and answers that can start work. A supported OMP turn can also be stopped if that session enables HASTE_ALLOW_STOP=1. Permissions and approvals stay on this Mac.",
+                "Reply, dismiss items, clear results and stop supported tasks. Turning this off also turns off Review plans.",
                 device.direct,
                 |s| {
                     if let Some(phone) = &s.remote.device {
@@ -126,17 +241,6 @@ fn permissions(p: Paint, device: &Device) -> El {
             |s| {
                 if let Some(phone) = &s.remote.device {
                     s.emit(UiAction::Remote(Control::SetDictation(!phone.dictation)));
-                }
-            },
-        ),
-        p.action_switch(
-            &ROUTE,
-            "Remote controls",
-            "Share apps, windows, displays, task status and tracks. Allow window layout, playback and speaker controls.",
-            device.expanded,
-            |s| {
-                if let Some(phone) = &s.remote.device {
-                    s.emit(UiAction::Remote(Control::SetAccess(!phone.expanded)));
                 }
             },
         ),
@@ -209,7 +313,7 @@ fn pairing(s: &SettingsState, p: Paint) -> El {
         )
 }
 
-fn paired(p: Paint, device: &Device) -> El {
+fn paired(s: &SettingsState, p: Paint, device: &Device) -> El {
     let (state, color) = if device.connected {
         ("Connected", p.success())
     } else {
@@ -221,24 +325,32 @@ fn paired(p: Paint, device: &Device) -> El {
         .role("status")
         .child(el().size(8.0, 8.0).radius(4.0).fill(color).a11y_hidden())
         .child(p.value(state));
-    let controls =
-        row()
-            .center_y()
-            .gap(12.0)
-            .child(connection)
-            .child(p.button("Forget iPhone", |s| {
-                s.emit(UiAction::Remote(Control::Revoke))
-            }));
-    p.surface("paired").child(p.item(
-        &PHONE,
-        &device.name,
-        &format!(
-            "{} · Last seen: {}\nForgetting this iPhone ends access immediately.",
+    let controls = row().center_y().gap(12.0).child(connection);
+    let controls = if s.device_options.confirm_forget {
+        controls
+            .child(p.button("Cancel", |s| s.device_options.confirm_forget = false))
+            .child(p.button("End access", |s| {
+                if std::mem::take(&mut s.device_options.confirm_forget) {
+                    s.emit(UiAction::Remote(Control::Revoke));
+                }
+            }))
+    } else {
+        controls.child(p.button("Forget iPhone", |s| {
+            s.device_options.confirm_forget = true;
+            s.device_options.confirm_review = false;
+        }))
+    };
+    let detail = if s.device_options.confirm_forget {
+        "Access ends immediately. You’ll need to pair again.".to_owned()
+    } else {
+        format!(
+            "{} · Last seen: {}",
             device.model,
             local_time(device.last_seen)
-        ),
-        controls,
-    ))
+        )
+    };
+    p.surface("paired")
+        .child(p.item(&PHONE, &device.name, &detail, controls))
 }
 
 pub(crate) fn local_time(seconds: u64) -> String {
@@ -287,7 +399,7 @@ mod tests {
             rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.frame(0.0);
-        rt.click_by_role("button", "iPhone");
+        rt.click_by_role("button", "Devices");
         rt.click("Share this Mac");
         assert!(matches!(
             rx.try_recv(),
@@ -320,6 +432,49 @@ mod tests {
             });
         });
         rt.frame(0.0);
+        rt.click_by_role("switch", "Review plans");
+        assert!(rx.try_recv().is_err());
+        rt.click_by_role("button", "Cancel");
+        assert!(rx.try_recv().is_err());
+        rt.click_by_role("switch", "Review plans");
+        rt.update(|_, tx| tx.scroll_into_view("review-consent"));
+        rt.frame(0.0);
+        rt.click_by_role("button", "Allow all three");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(
+                Control::EnableReviewPlansWithPrerequisites
+            ))
+        ));
+        assert!(rx.try_recv().is_err());
+        rt.update(|s, tx| {
+            let phone = s.remote.device.as_mut().unwrap();
+            phone.activity = true;
+            phone.direct = true;
+            phone.review_plans = true;
+            tx.scroll_into_view("Review plans");
+        });
+        rt.frame(0.0);
+        rt.click_by_role("switch", "Review plans");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(Control::SetReviewPlans(false)))
+        ));
+        assert!(rx.try_recv().is_err());
+        rt.update(|s, tx| {
+            let phone = s.remote.device.as_mut().unwrap();
+            phone.activity = false;
+            phone.direct = false;
+            phone.review_plans = false;
+            tx.scroll_into_view("Remote controls");
+        });
+        rt.frame(0.0);
+        rt.click("Remote controls");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(Control::SetAccess(true)))
+        ));
+        rt.click_by_role("button", "Show advanced access");
         rt.update(|_, tx| tx.scroll_into_view("View Activity"));
         rt.frame(0.0);
         rt.click_by_role("switch", "View Activity");
@@ -329,6 +484,13 @@ mod tests {
         ));
         rt.update(|s, _| s.remote.device.as_mut().unwrap().activity = true);
         rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_into_view("File names"));
+        rt.frame(0.0);
+        rt.click_by_role("switch", "File names");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(Control::SetFileNames(true)))
+        ));
         rt.update(|_, tx| tx.scroll_into_view("Direct work"));
         rt.frame(0.0);
         rt.click_by_role("switch", "Direct work");
@@ -357,11 +519,6 @@ mod tests {
             rx.try_recv(),
             Ok(UiAction::Remote(Control::SetIntelligence(true)))
         ));
-        rt.click("Remote controls");
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(UiAction::Remote(Control::SetAccess(true)))
-        ));
         rt.update(|_, tx| tx.scroll_into_view("iphone-profile"));
         rt.frame(0.0);
         rt.click_by_role("switch", "Profile");
@@ -372,6 +529,8 @@ mod tests {
         rt.update(|_, tx| tx.scroll_into_view("paired"));
         rt.frame(0.0);
         rt.click_by_role("button", "Forget iPhone");
+        assert!(rx.try_recv().is_err());
+        rt.click_by_role("button", "End access");
         assert!(matches!(
             rx.try_recv(),
             Ok(UiAction::Remote(Control::Revoke))

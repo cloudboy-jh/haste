@@ -14,9 +14,13 @@ mod remote_task;
 pub(crate) use answers::{PhoneConversation, PhoneIntent};
 #[cfg(target_os = "macos")]
 pub use remote_task::RemoteTask;
+#[cfg(target_os = "macos")]
+pub(crate) use remote_task::DECLINED;
 mod replay;
 pub use replay::replay;
 mod tasks;
+#[cfg(target_os = "macos")]
+pub(crate) use tasks::live;
 
 use crate::agent::model::ModelClient;
 use crate::agent::run::{AgentRun, RunChannels, RunEvent, RunOutcome, SteerMsg};
@@ -134,6 +138,7 @@ pub enum SessionCommand {
     Pause(u64, bool),
     StopTask(u64),
     Decide(u64, bool),
+    Choose(u64, usize),
     SteerTask(u64),
     /// A reviewed desktop draft, never parsed as a spoken approval or stop.
     #[cfg(target_os = "macos")]
@@ -141,6 +146,11 @@ pub enum SessionCommand {
         id: u64,
         text: String,
     },
+    /// Home always starts a new task, never an armed reply or a dictation.
+    #[cfg(target_os = "macos")]
+    Dispatch(String),
+    #[cfg(target_os = "macos")]
+    RecordTask,
     /// An explicit Discover selection starts new work, never a steering reply.
     Example(&'static str),
     #[cfg(target_os = "macos")]
@@ -301,11 +311,19 @@ fn normalize(text: &str) -> String {
 
 /// "stop", "cancel", "never mind": cancel the running task by voice.
 pub fn is_cancel_phrase(text: &str) -> bool {
+    let words = normalize(text);
+    let words = words.strip_prefix("please ").unwrap_or(&words);
     matches!(
-        normalize(text).as_str(),
+        words.strip_suffix(" please").unwrap_or(words),
         "stop"
             | "stop it"
+            | "stop that"
+            | "stop this task"
+            | "stop the task"
             | "cancel"
+            | "cancel this task"
+            | "cancel the task"
+            | "scratch that"
             | "cancel that"
             | "cancel it"
             | "never mind"
@@ -329,13 +347,15 @@ pub fn parse_decision(text: &str) -> Option<bool> {
         "go ahead",
         "do it",
         "send it",
+        "accept",
         "approve",
         "approved",
         "confirm",
         "confirmed",
     ];
     const NO: &[&str] = &[
-        "no", "nope", "nah", "don't", "do not", "deny", "reject", "stop", "cancel", "wait",
+        "no", "nope", "nah", "don't", "don’t", "deny", "decline", "reject", "stop", "cancel",
+        "wait",
     ];
     let normalized = normalize(text);
     if YES.contains(&normalized.as_str())
@@ -345,11 +365,8 @@ pub fn parse_decision(text: &str) -> Option<bool> {
     {
         return Some(true);
     }
-    if NO.contains(&normalized.as_str()) {
-        return Some(false);
-    }
     let first = normalized.split_whitespace().next()?;
-    if NO.contains(&first) {
+    if NO.contains(&first) || normalized.starts_with("do not ") || normalized == "do not" {
         return Some(false);
     }
     None
@@ -528,6 +545,8 @@ pub async fn run(
                 if let Some(cmd) = cmd {
                     if !acquire(&mut activity) { break; }
                     match cmd {
+                        #[cfg(target_os = "macos")]
+                        SessionCommand::RecordTask => session.record_task(activity.clone()),
                         SessionCommand::StartListening { command } => {
                             session.start_from_pill(command, activity.clone())
                         }
@@ -574,6 +593,8 @@ pub async fn run(
                 if !session.mic.owns_pill() {
                     let cue = match &event {
                         RunEvent::NeedsApproval { .. }
+                        | RunEvent::Choice { .. }
+                        | RunEvent::ReviewPlan { .. }
                         | RunEvent::Finished { outcome: RunOutcome::Question { .. }, .. } => Cue::Approval,
                         RunEvent::Finished { outcome: RunOutcome::Done { .. }, .. } => Cue::Complete,
                         RunEvent::Finished { outcome: RunOutcome::Cancelled, .. } => Cue::Cancelled,
@@ -680,6 +701,30 @@ impl Session {
     fn control(&mut self, command: SessionCommand) {
         match command {
             SessionCommand::Cancel => self.kill(),
+            #[cfg(target_os = "macos")]
+            SessionCommand::Dispatch(text) => {
+                if text.trim().is_empty() {
+                    return;
+                }
+                if self.mic.busy() || self.answers.busy() {
+                    self.respond(PillState::Reply {
+                        text: "Finish your current request, then send this task again.".into(),
+                    });
+                    return;
+                }
+                if dictated(&text).is_some() {
+                    self.respond(PillState::Reply {
+                        text: "Use Talk in a text field to dictate.".into(),
+                    });
+                    return;
+                }
+                let origin =
+                    context::capture_allowed(&self.deps.settings.read().unwrap().excluded_apps);
+                match origin {
+                    Ok(context) => self.start(text, context, Instant::now(), None),
+                    Err(error) => self.error(Failure::Access(error)),
+                }
+            }
             SessionCommand::Example(phrase) => {
                 if self.mic.busy() || self.answers.busy() {
                     return;
@@ -760,7 +805,10 @@ impl Session {
     }
 
     fn refresh(&self, terminal: Option<PillState>) {
-        self.deps.overlay.tasks(self.tasks.views());
+        let views = self.tasks.views();
+        #[cfg(target_os = "macos")]
+        self.tasks.publish(&views, &self.updates);
+        self.deps.overlay.tasks(views);
         self.project(terminal);
     }
 
@@ -988,6 +1036,11 @@ mod tests {
         assert_eq!(parse_decision("go ahead"), Some(true));
         assert_eq!(parse_decision("not yet, scroll down first"), None);
         assert!(is_cancel_phrase("Never mind"));
+        assert!(is_cancel_phrase("Please stop this task."));
+        assert!(is_cancel_phrase("Scratch that, please."));
+        assert!(!is_cancel_phrase("Scratch that, check the archive instead"));
+        assert_eq!(parse_decision("Don’t send that"), Some(false));
+        assert_eq!(parse_decision("Do not approve this"), Some(false));
         assert!(!is_cancel_phrase("stop the server and restart it"));
     }
 }

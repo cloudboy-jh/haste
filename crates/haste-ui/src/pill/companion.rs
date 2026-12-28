@@ -7,6 +7,7 @@ pub(crate) struct Feedback {
     pub revision: u64,
     pub body: String,
     pub partial: bool,
+    pub completion: bool,
     pub deadline: Option<Instant>,
     pub usage: bool,
     pub copied: Option<bool>,
@@ -43,7 +44,10 @@ impl PillOverlayState {
             }
         } else {
             self.expire(Instant::now());
-            if self.has_reading() || matches!(self.state, PillState::NeedsApproval { .. }) {
+            if self.has_reading()
+                || self.has_dispatch()
+                || matches!(self.state, PillState::NeedsApproval { .. })
+            {
                 self.expand(true);
             }
             self.sync_visibility();
@@ -64,6 +68,7 @@ impl PillOverlayState {
             revision: self.revision,
             body,
             partial: matches!(self.state, PillState::Listening { .. }),
+            completion: matches!(self.state, PillState::Done { .. } | PillState::Cancelled),
             deadline: self.auto_hide_at,
             usage: matches!(
                 self.state,

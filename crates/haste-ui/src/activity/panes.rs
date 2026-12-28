@@ -2,20 +2,14 @@ mod machines;
 
 use super::*;
 use crate::settings::{
-    controls::{Paint, ACTIVITY, MUSIC, NEXT},
+    controls::{Paint, ACTIVITY, BRAVE, CHROME, MUSIC, NEXT},
     mercury_height, mercury_slot, sidebar_width,
 };
 use cards::Card;
 use rune::{col, el, icon, row, spacer, text, Color, Cx, El, Icon, ScrollSpec, TextStyle, Tx};
 use rune_theme_opencode::icons;
 
-const SECTIONS: [&str; 5] = [
-    "Needs you",
-    "Working",
-    "Status unknown",
-    "Recent results",
-    "Idle sessions",
-];
+const SECTIONS: [&str; 3] = ["Needs you", "Working", "Recent results"];
 
 pub(super) static LAPTOP: Icon = Icon {
     name: "activity-laptop", view: 24.0,
@@ -178,12 +172,13 @@ fn tool(
 
 fn list(s: &SettingsState, p: Paint) -> El {
     let w = &s.workspace;
+    let inset = 11.0;
     let header = row()
         .h(72.0)
-        .pl(22.0)
-        .pr(12.0)
+        .pl(inset + 12.0)
+        .pr(inset)
         .center_y()
-        .child(title(p, "Activity").font(TextStyle::new(25.0, 620.0).lh(32.0)))
+        .child(title(p, "Activity").font(TextStyle::new(25.0, 620.0).lh(34.0)))
         .child(spacer())
         .child(tool(
             p,
@@ -208,7 +203,10 @@ fn list(s: &SettingsState, p: Paint) -> El {
                 }
             },
         ));
-    let mut pane = col().h_full().child(header);
+    let mut pane = col().min_h(0.0).grow(1.0).child(header);
+    if let Some(message) = &w.dismiss_error {
+        pane = pane.child(p.notice(message).px(inset).role("status"));
+    }
     if let Some(edit) = &w.search {
         pane = pane.child(
             col()
@@ -236,7 +234,7 @@ fn list(s: &SettingsState, p: Paint) -> El {
         }
         pane = pane.child(filters);
     }
-    let mut body = scroll("work").px(11.0);
+    let mut body = scroll("work").px(inset);
     match &w.feed {
         None => body = body.child(p.caption("Checking this Mac…").padding(12.0)),
         Some(Err(message)) => body = body.child(p.caption(message).role("status").padding(12.0)),
@@ -253,10 +251,16 @@ fn list(s: &SettingsState, p: Paint) -> El {
                 .as_ref()
                 .map(|e| e.text.trim().to_lowercase())
                 .unwrap_or_default();
-            let mut groups: [Vec<Card>; 5] = Default::default();
+            let mut groups: [Vec<Card>; 3] = Default::default();
             for item in &feed.items {
-                let index = section(item);
-                if index == 4 || w.filter.is_some_and(|f| f != index) {
+                let section = section(item);
+                let index = section.min(2);
+                if section == 4
+                    || w.filter.is_some_and(|f| match f {
+                        3 => !is_result(item),
+                        _ => f != section,
+                    })
+                {
                     continue;
                 }
                 let card = Card::new(s, item);
@@ -280,33 +284,35 @@ fn list(s: &SettingsState, p: Paint) -> El {
                     .pl(12.0)
                     .center_y()
                     .h(36.0);
-                if index == 3 {
-                    line = line.child(spacer()).child(tool(
-                        p,
-                        "Recent result actions",
-                        &icons::OUTLINE_DOTS,
-                        w.clearing,
-                        |s| s.workspace.clearing = !s.workspace.clearing,
-                    ));
+                if index == 2 {
+                    let keys: Vec<_> = group
+                        .iter()
+                        .filter(|c| is_result(c.item))
+                        .map(|c| result_key(c.item))
+                        .collect();
+                    if !keys.is_empty() {
+                        line = line.child(spacer()).child(
+                            button(p, "Clear results", move |s| s.dismiss_activity(&keys, true))
+                                .key("clear-results")
+                                .help("Dismiss the results shown here without deleting history")
+                                .h(32.0)
+                                .px(8.0)
+                                .child(p.caption("Clear results")),
+                        );
+                    }
                 }
-                let mut block = col().pb(10.0).gap(2.0).child(line);
-                if index == 3 && w.clearing {
-                    let keys: Vec<_> = group.iter().map(|c| result_key(c.item)).collect();
-                    block = block.child(p.button("Clear shown results from Activity", move |s| {
-                        s.dismiss_results(&keys)
-                    }));
-                }
+                let mut block = col().pb(12.0).child(line);
                 let mut previous: Option<bool> = None;
                 for card in group {
                     let active = w.id() == Some(&card.item.id);
                     if let Some(was_active) = previous {
-                        let mut rule = el().h(p.hair).ml(14.0).mr(14.0).a11y_hidden();
+                        let mut rule = el().h(p.hair).ml(57.0).mr(14.0).a11y_hidden();
                         if !was_active && !active {
                             rule = rule.fill(p.k.c.border_muted);
                         }
                         block = block.child(rule);
                     }
-                    block = block.child(card.row(p, active));
+                    block = block.child(card.row(w, p, active));
                     previous = Some(active);
                 }
                 body = body.child(block);
@@ -359,11 +365,28 @@ pub(super) fn ink(p: Paint, state: &str) -> Color {
     }
 }
 
+pub(super) fn app_target(item: &Item) -> Option<&str> {
+    if item.source == "Haste" {
+        item.project.as_deref().filter(|name| !name.is_empty())
+    } else {
+        None
+    }
+}
+
 pub(super) fn identity(item: &Item) -> &str {
-    if item.harness.is_empty() {
+    if let Some(app) = app_target(item) {
+        app
+    } else if item.harness.is_empty() {
         &item.source
     } else {
         &item.harness
+    }
+}
+
+pub(super) fn app_tile(w: &Workspace, name: &str, size: f32) -> El {
+    match w.app_icons.get(name) {
+        Some(Some(image)) => el().size(size, size).pixels(image).role("img").label(name),
+        _ => tile(name, size),
     }
 }
 
@@ -409,6 +432,8 @@ pub(super) fn tile(name: &str, size: f32) -> El {
             );
         }
         "Apple Music" => (0xf73456, 0xffffff, Some(&MUSIC)),
+        "Brave" | "Brave Browser" => (0xffffff, 0xe64513, Some(&BRAVE)),
+        "Chrome" | "Google Chrome" => (0xffffff, 0x2869c7, Some(&CHROME)),
         "OMP" => (0x432247, 0xd2b3ef, Some(&OMP)),
         "Claude Code" | "Claude" => (0x533521, 0xffb979, Some(&CLAUDE)),
         "OpenCode" => (0x343439, 0xf6f6f8, Some(&OPEN)),
@@ -440,12 +465,37 @@ pub(super) fn tile(name: &str, size: f32) -> El {
         .child(mark.color(Color::srgb(fg)).a11y_hidden())
 }
 
+pub(super) fn dismiss_button(p: Paint, item: &Item) -> El {
+    let key = result_key(item);
+    button(p, "Dismiss", move |s| s.dismiss_activity(&[key], false))
+        .key("dismiss-activity")
+        .help("Hide this update without stopping work or deleting history")
+        .h(40.0)
+        .child(
+            text("Dismiss")
+                .font(TextStyle::new(14.5, 505.0))
+                .color(p.k.c.text_muted),
+        )
+}
+
 fn detail(s: &SettingsState, p: Paint, width: f32, height: f32) -> El {
     let w = &s.workspace;
     let margin = ((width - 390.0) * 0.15).clamp(22.0, 42.0);
     let mut body = scroll(&format!("detail-{}", w.id().unwrap_or_default())).px(margin);
     let Some(item) = w.item() else {
         if let Some(id) = w.id() {
+            // The feed intentionally omits one-shot commands. An explicit
+            // link from Home may still address their private local receipt.
+            if !w.machines {
+                if let Some(entry) = w
+                    .links
+                    .get(id)
+                    .and_then(|linked| s.history.iter().find(|e| &e.id == linked))
+                {
+                    let title = title(p, crate::settings::pages::history_title(entry));
+                    return work::home::result(p, entry, body.pt(45.0).child(title));
+                }
+            }
             body = body
                 .pt(45.0)
                 .gap(12.0)
@@ -458,15 +508,22 @@ fn detail(s: &SettingsState, p: Paint, width: f32, height: f32) -> El {
             .center()
             .gap(12.0)
             .child(icon(&ACTIVITY, 30.0).color(p.k.c.icon_muted))
-            .child(heading(p, "Select a task to see its details"));
+            .child(heading(
+                p,
+                match &w.feed {
+                    None => "Checking this Mac…",
+                    Some(Err(_)) => "Activity unavailable",
+                    Some(Ok(_)) => "No activity yet",
+                },
+            ));
     };
     let card = Card::new(s, item);
-    let crumb = item.project.as_deref().unwrap_or(card.app);
     let mut header = row()
-        .h(72.0)
+        .h(if height < 540.0 { 60.0 } else { 72.0 })
         .center_y()
-        .gap(8.0)
-        .child(if w.machines {
+        .gap(10.0);
+    if w.machines {
+        header = header.child(
             button(p, "Back to machine", |s| s.workspace.select(None))
                 .px(0.)
                 .h(34.)
@@ -477,33 +534,38 @@ fn detail(s: &SettingsState, p: Paint, width: f32, height: f32) -> El {
                         .truncate()
                         .color(p.k.c.text_accent),
                 )
-        } else {
-            text("Activity")
-                .font(TextStyle::new(14.0, 500.0))
-                .color(p.k.c.text_muted)
-        })
-        .child(icon(&NEXT, 15.0).color(p.k.c.icon_muted).a11y_hidden())
-        .child(
-            text(crumb)
-                .font(TextStyle::new(14.0, 540.0))
-                .color(p.k.c.text_base)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(spacer())
-        .child(tool(p, "Task actions", &icons::OUTLINE_DOTS, w.more, |s| {
-            s.workspace.more = !s.workspace.more
-        }));
+                .child(icon(&NEXT, 15.0).color(p.k.c.icon_muted).a11y_hidden()),
+        );
+    }
+    let mut source = row().center_y().gap(7.0).child(
+        text(card.app)
+            .font(p.k.ty.ui_medium)
+            .color(p.k.c.text_base)
+            .min_w(0.0)
+            .truncate(),
+    );
+    if let Some(project) = item.project.as_deref().filter(|name| *name != card.app) {
+        source = source
+            .child(p.caption("/"))
+            .child(p.caption(project).min_w(0.0).truncate());
+    }
+    let mut byline = col().min_w(0.0).grow(1.0).child(source);
+    if let Some(model) = &item.model {
+        byline = byline.child(p.caption(model).truncate());
+    }
+    header = header.child(app_tile(w, card.app, 26.0)).child(byline);
+    if !w.machines {
+        header = header
+            .child(icon(&LAPTOP, 17.0).color(p.k.c.icon_muted).a11y_hidden())
+            .child(p.caption("This Mac"));
+    }
+    header = header.child(tool(p, "Task actions", &icons::OUTLINE_DOTS, w.more, |s| {
+        s.workspace.more = !s.workspace.more
+    }));
     if w.more {
         let id = item.id.clone();
         let revision = item.revision.clone();
-        let mut options = row().gap(8.0).flex_wrap();
-        if dismissible(item) {
-            let key = result_key(item);
-            options = options
-                .child(p.button("Dismiss from Activity", move |s| s.dismiss_results(&[key])));
-        }
-        options = options.child(p.button("Copy details", move |s| {
+        let options = row().child(p.button("Copy details", move |s| {
             let Some(i) = s
                 .workspace
                 .item()
@@ -533,23 +595,30 @@ fn detail(s: &SettingsState, p: Paint, width: f32, height: f32) -> El {
         body.child(simple(s, p, card, height))
     } else {
         body.child(
-            work::content(s, p, item, width - 2.0 * margin).pt(if height < 540.0 {
-                8.0
+            work::content(s, p, item, width - 2.0 * margin, height < 540.0).pt(if height < 540.0 {
+                2.0
             } else {
-                30.0
+                22.0
             }),
         )
     }
 }
 
-pub(super) fn is_simple(item: &Item) -> bool {
+fn is_simple(item: &Item) -> bool {
     item.source == "Haste"
-        && dismissible(item)
+        && is_result(item)
+        && artifact(item).is_none()
+        && !item.evidence.as_ref().is_some_and(|report| {
+            !report.files.is_empty()
+                || report.changes.is_some()
+                || report.passed.is_some()
+                || report.failed.is_some()
+        })
         && item.workers.is_empty()
         && item.available_action().is_none()
 }
 
-pub(super) fn simple(s: &SettingsState, p: Paint, card: Card, height: f32) -> El {
+fn simple(s: &SettingsState, p: Paint, card: Card, height: f32) -> El {
     let k = p.k;
     let item = card.item;
     let summary = if card.player.is_some() {
@@ -560,49 +629,65 @@ pub(super) fn simple(s: &SettingsState, p: Paint, card: Card, height: f32) -> El
             .filter(|s| !s.is_empty())
             .unwrap_or(&item.detail)
     };
-    let home = s.tab == Tab::Home;
-    let compact = home || height < 540.0;
+    let compact = height < 540.0;
     let mut result = col()
-        .min_h(if home {
-            height
-        } else {
-            (height - 128.0).max(0.0)
-        })
+        .min_h((height - 128.0).max(0.0))
         .center()
-        .child(tile(card.app, if compact { 64.0 } else { 84.0 }))
+        .child(app_tile(
+            &s.workspace,
+            card.app,
+            if compact { 64.0 } else { 84.0 },
+        ))
         .child(
-            text(summary)
-                .font(
-                    TextStyle::new(
-                        if summary.chars().nth(90).is_some() {
-                            21.0
-                        } else if home {
-                            25.0
-                        } else {
-                            31.0
-                        },
-                        610.0,
-                    )
-                    .tracking(-0.6),
-                )
-                .color(k.c.text_base)
-                .align(rune::Align::Center)
-                .wrap_anywhere()
-                .selectable(true)
-                .pt(if compact { 16.0 } else { 28.0 }),
-        )
-        .child(
-            text(if home {
-                format!("{}  ·  This Mac", card.app)
-            } else if item.updated_ms == 0 {
-                "This Mac".into()
+            text(if card.player.is_some() || summary.is_empty() {
+                card.title()
+            } else if card.entry.is_none() {
+                &item.title
             } else {
-                format!("This Mac  ·  {}", cards::age(item))
+                summary
             })
+            .font(
+                TextStyle::new(
+                    if summary.chars().nth(90).is_some() {
+                        21.0
+                    } else if compact {
+                        25.0
+                    } else {
+                        31.0
+                    },
+                    610.0,
+                )
+                .tracking(-0.6),
+            )
+            .color(k.c.text_base)
+            .align(rune::Align::Center)
+            .wrap_anywhere()
+            .selectable(true)
+            .pt(if compact { 16.0 } else { 28.0 }),
+        );
+    let context = if card.entry.is_none() && !summary.is_empty() && summary != item.title {
+        summary.to_owned()
+    } else if item.state == "finished" {
+        format!("{}  ·  This Mac", card.app)
+    } else {
+        format!("{}  ·  {}", card.app, status(&item.state))
+    };
+    result = result.child(
+        text(context)
             .font(TextStyle::new(15.5, 455.0).lh(22.0))
             .color(k.c.text_muted)
+            .align(rune::Align::Center)
+            .wrap_anywhere()
             .pt(12.0),
+    );
+    let mut actions = row().center().gap(10.0).flex_wrap().mt(28.0);
+    if s.tab == Tab::Activity {
+        actions = actions.child(
+            dismiss_button(p, item)
+                .fill(k.c.layer_01)
+                .border(p.hair, k.c.border_base),
         );
+    }
     let id = item.id.clone();
     let revision = item.revision.clone();
     if let Some(player) = card.player {
@@ -613,7 +698,7 @@ pub(super) fn simple(s: &SettingsState, p: Paint, card: Card, height: f32) -> El
             };
             result = result.child(p.caption(note).wrap_anywhere().pt(18.0).role("status"));
             if !matches!(status, Some(Err(_))) {
-                return result;
+                return result.child(actions);
             }
         }
         static PLAY: Icon = Icon {
@@ -621,10 +706,10 @@ pub(super) fn simple(s: &SettingsState, p: Paint, card: Card, height: f32) -> El
             view: 24.0,
             body: "<path fill='currentColor' d='M5 3q0-2 2-1l15 9q2 1 0 2L7 22q-2 1-2-1Z'/>",
         };
-        result = result.child(
+        actions = actions.child(
             button(p, "Resume", move |s| {
                 if s.preview
-                    || !matches!(s.tab, Tab::Activity | Tab::Home)
+                    || s.tab != Tab::Activity
                     || s.mercury.recording.is_some()
                     || !s.workspace.item().is_some_and(|i| {
                         i.id == id
@@ -641,7 +726,6 @@ pub(super) fn simple(s: &SettingsState, p: Paint, card: Card, height: f32) -> El
                     player,
                 });
             })
-            .mt(if home { 20.0 } else { 34.0 })
             .size(130.0, 42.0)
             .center()
             .fill(k.c.text_accent)
@@ -656,16 +740,17 @@ pub(super) fn simple(s: &SettingsState, p: Paint, card: Card, height: f32) -> El
         );
     } else if let Some(entry) = card.entry {
         let history = entry.id.clone();
-        result = result.child(
+        actions = actions.child(
             rune_kit::Button::new("Show in History")
                 .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
                     s.reveal_command(history.clone());
                     s.navigate(Tab::History);
                     tx.scroll_into_view_in("history-list", history.clone());
                 })
-                .build(k)
-                .mt(28.0),
+                .build(k),
         );
+    } else if item.state == "unknown" {
+        actions = actions.child(p.button("New task", |s| s.navigate(Tab::Home)));
     }
-    result
+    result.child(actions)
 }

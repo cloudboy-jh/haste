@@ -9,7 +9,8 @@ use crate::safety;
 #[cfg(test)]
 pub(crate) use apps::read_settings;
 pub(crate) use apps::{
-    allowed_app, allowed_name, app_names, revalidate, running_apps, settings, Desktop, Running,
+    allowed_app, allowed_name, app_names, permitted_apps, revalidate, running_apps, settings,
+    Desktop, Running,
 };
 use serde::{Serialize, Serializer};
 use std::fmt;

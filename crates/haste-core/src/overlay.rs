@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum SettingsPage {
     General,
+    Intelligence,
     History,
     Microphone,
 }
@@ -95,6 +96,8 @@ pub struct TaskView {
     pub title: String,
     pub activity: String,
     pub approval: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
     pub paused: bool,
     pub selected: bool,
     #[cfg(target_os = "macos")]

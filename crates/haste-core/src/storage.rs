@@ -426,6 +426,9 @@ impl DevArtifacts {
                     "- {} via {}: {}/{} · {} ms · {}",
                     a.action, a.strategy, a.completed, a.requested, a.ms, a.code
                 );
+                if let Some(reason) = a.explanation() {
+                    let _ = writeln!(out, "  {reason}");
+                }
             }
         }
         if !self.repro_steps.is_empty() {
@@ -745,6 +748,26 @@ mod tests {
         store.clear().unwrap();
         assert!(store.list().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn copied_history_explains_failed_discovery_and_keeps_local_readings_identifiable() {
+        let mut artifacts = DevArtifacts::default();
+        for (action, code) in [("list_apps", "invalid"), ("desktop_report", "ok")] {
+            artifacts.report.attempts.push(events::Attempt {
+                action: action.into(),
+                strategy: "haste".into(),
+                requested: 1,
+                completed: u32::from(code == "ok"),
+                code: code.into(),
+                ..Default::default()
+            });
+        }
+        let saved = serde_json::to_vec(&artifacts).unwrap();
+        let loaded: DevArtifacts = serde_json::from_slice(&saved).unwrap();
+        let text = loaded.to_markdown("What's running?", "");
+        assert!(text.contains("format of the app list"));
+        assert!(text.contains("desktop_report via haste: 1/1"));
     }
 
     #[test]

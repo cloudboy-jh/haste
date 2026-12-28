@@ -93,6 +93,11 @@ impl Overlay for RuneOverlay {
         };
         let pose = hare::Pose::for_state(&state);
         self.app.update_if(move |s, tx| {
+            #[cfg(target_os = "macos")]
+            let finished_dispatch =
+                activity.is_empty() && std::mem::take(&mut s.mercury.dispatching);
+            #[cfg(not(target_os = "macos"))]
+            let finished_dispatch = false;
             // Never replay a completion that happened off screen.
             let pose = if pose == hare::Pose::Success
                 && (!settings::home::mounted(s) || !s.mercury.visible() || !tx.window_visible())
@@ -101,7 +106,10 @@ impl Overlay for RuneOverlay {
             } else {
                 pose
             };
-            if s.activity == activity && s.mercury.recording == recording && s.mercury.pose == pose
+            if !finished_dispatch
+                && s.activity == activity
+                && s.mercury.recording == recording
+                && s.mercury.pose == pose
             {
                 return false;
             }
@@ -117,7 +125,7 @@ impl Overlay for RuneOverlay {
 
         self.pill.update(move |st, _| {
             if st.callbacks.preview {
-                st.set_tasks(preview::approval_tasks(&state));
+                st.set_tasks(preview::example_tasks(&state));
             }
             st.set_pill_state(state);
             st.sync_visibility();
@@ -130,16 +138,36 @@ impl Overlay for RuneOverlay {
             current.clear();
             current.extend(tasks.iter().map(haste_core::remote::TaskInfo::from));
         });
+        #[cfg(target_os = "macos")]
+        let selected = tasks
+            .iter()
+            .find(|t| t.selected)
+            .map(|t| (t.id, haste_core::daemon::feed::task_id(t.id)));
+        #[cfg(target_os = "macos")]
+        let target = selected.as_ref().and_then(|(_, receipt)| receipt.clone());
         let live = tasks.clone();
         self.app.update(move |s, _| {
             #[cfg(target_os = "macos")]
             if live.is_empty() && !s.tasks.is_empty() {
                 s.mercury.tasks_finished();
             }
+            #[cfg(target_os = "macos")]
+            if s.mercury.dispatching && s.tab == Tab::Home && live.len() > s.tasks.len() {
+                // Capture the receipt before posting to Rune: a quick command
+                // can finish before this frame, removing its live view ID.
+                if let Some((id, receipt)) =
+                    selected.filter(|(id, _)| !s.tasks.iter().any(|old| old.id == *id))
+                {
+                    s.mercury.dispatching = false;
+                    s.workspace.focus_home(receipt, id);
+                }
+            }
             s.tasks = live;
             s.sync_tray();
         });
         self.pill.update(move |st, _| {
+            #[cfg(target_os = "macos")]
+            st.set_activity_target(target);
             st.set_tasks(tasks);
             st.sync_visibility();
         });
@@ -292,6 +320,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         s.mercury.focused = false;
         #[cfg(target_os = "macos")]
         {
+            s.mercury.leave_home();
             settings::home::sync_host(s, false);
             s.observe(false);
         }
@@ -335,7 +364,12 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         #[cfg(target_os = "macos")]
         on_open_activity: Arc::new({
             let h = app_handle.clone();
-            move || h.update(|s, _| s.open_desktop(Tab::Activity))
+            move |task| {
+                h.update(move |s, _| {
+                    s.open_desktop(Tab::Activity);
+                    s.workspace.show_task(task);
+                })
+            }
         }),
         on_open_settings: Arc::new({
             let h = app_handle.clone();
@@ -484,6 +518,16 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
                                     }
                                 }
                                 SessionCommand::StopListening => PillState::Idle,
+                                #[cfg(target_os = "macos")]
+                                SessionCommand::RecordTask => PillState::Listening {
+                                    locked: true,
+                                    command: true,
+                                    partial: String::new(),
+                                },
+                                #[cfg(target_os = "macos")]
+                                SessionCommand::Dispatch(text) => PillState::Reply {
+                                    text: format!("Preview: {text}"),
+                                },
                                 SessionCommand::Example(phrase) => PillState::Reply {
                                     text: format!("Preview: {phrase}"),
                                 },
@@ -807,6 +851,16 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             UiAction::WatchActivity { epoch, closed } => {
                 activity::watch(app.clone(), epoch, closed);
+            }
+            #[cfg(target_os = "macos")]
+            UiAction::DismissActivity(keys) => activity::dismiss(app.clone(), keys),
+            #[cfg(target_os = "macos")]
+            UiAction::HomeSpeech { ticket, words } => {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let words = words.await.ok();
+                    app.update(move |s, tx| settings::home::review_speech(s, tx, ticket, words));
+                });
             }
             #[cfg(target_os = "macos")]
             UiAction::Respond {

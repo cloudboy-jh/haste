@@ -1,6 +1,7 @@
 //! The agent run loop: one task, from transcript to dev artifacts.
 //!
 //! - deterministic commands skip the model but share dispatch and approval;
+//! - desktop planner runs review a tool-free proposal before execution;
 //! - every call passes the safety gate before it runs;
 //! - steering cancels the in-flight model call, takes a fresh observation and
 //!   replans; the kill hotkey cancels outright;
@@ -9,9 +10,14 @@
 //! - a done check re-observes the target before "done" is accepted;
 //! - cleanup always runs, releasing whatever Cua Driver held.
 
+mod accounts;
 mod desktop;
 mod dispatch;
 mod evidence;
+mod repositories;
+mod review;
+mod software;
+mod workflow;
 
 use crate::agent::model::{ChatMessage, ModelClient, StreamEvent, ToolCall};
 use crate::agent::prompt::DEV_TASK_PROMPT;
@@ -64,6 +70,17 @@ pub enum SteerMsg {
 
 #[derive(Debug)]
 pub enum RunEvent {
+    Choice {
+        prompt: String,
+        options: Vec<String>,
+        share: bool,
+        respond: oneshot::Sender<usize>,
+    },
+    /// Consent to start a plan, never permission to perform a gated action.
+    ReviewPlan {
+        action: String,
+        respond: oneshot::Sender<bool>,
+    },
     NeedsApproval {
         action: String,
         respond: oneshot::Sender<bool>,
@@ -155,7 +172,9 @@ pub struct RunChannels {
 pub struct AgentRun {
     model: Option<Arc<dyn ModelClient>>,
     direct: Option<Plan>,
+    workflow: Option<workflow::Workflow>,
     plan_error: Option<String>,
+    plan_review: bool,
     pub(crate) settings: Settings,
     app: String,
     pause: Option<tokio::sync::watch::Receiver<bool>>,
@@ -219,17 +238,28 @@ impl AgentRun {
         plan: Option<Plan>,
     ) -> Self {
         let isolated = transcript.strip_prefix("isolated browser: ");
-        let (direct, plan_error) = match plan.map_or_else(
-            || crate::brain::understand(&transcript, isolated),
-            |plan| Ok(Some(plan)),
-        ) {
-            Ok(plan) => (plan, None),
-            Err(error) => (None, Some(error.message)),
+        let workflow = if plan.is_none() && isolated.is_none() {
+            workflow::Workflow::parse(&transcript)
+        } else {
+            None
+        };
+        let (direct, plan_error) = if workflow.is_some() {
+            (None, None)
+        } else {
+            match plan.map_or_else(
+                || crate::brain::understand(&transcript, isolated),
+                |plan| Ok(Some(plan)),
+            ) {
+                Ok(plan) => (plan, None),
+                Err(error) => (None, Some(error.message)),
+            }
         };
         Self {
             model,
             direct,
+            workflow,
             plan_error,
+            plan_review: false,
             settings: Settings::load(),
             app: context.process_name.clone(),
             pause: None,
@@ -248,6 +278,19 @@ impl AgentRun {
             events: channels.events,
             cancel: channels.cancel,
         }
+    }
+
+    /// Review model-driven work before tools are available. Direct commands
+    /// still take the local path, subject to their normal approval policy.
+    pub fn with_plan_review(mut self) -> Self {
+        self.plan_review |= self.direct.is_none();
+        self
+    }
+
+    /// An opted-in phone request needs consent even for a direct command.
+    pub(crate) fn with_remote_review(mut self) -> Self {
+        self.plan_review = true;
+        self
     }
 
     pub fn with_pause(mut self, pause: tokio::sync::watch::Receiver<bool>) -> Self {
@@ -272,11 +315,14 @@ impl AgentRun {
     // be interrupted, but cannot continue with a revised request.
     #[cfg(target_os = "macos")]
     pub(crate) fn supports_follow_up(&self) -> bool {
-        self.direct.is_none() && self.plan_error.is_none() && self.model.is_some()
+        self.workflow.is_none()
+            && self.direct.is_none()
+            && self.plan_error.is_none()
+            && self.model.is_some()
     }
 
     pub(crate) fn model_id(&self) -> &str {
-        if self.direct.is_some() || self.plan_error.is_some() {
+        if self.workflow.is_some() || self.direct.is_some() || self.plan_error.is_some() {
             "Haste Direct"
         } else {
             self.model
@@ -325,6 +371,21 @@ impl AgentRun {
         }
     }
 
+    async fn approval(
+        &mut self,
+        event: impl FnOnce(oneshot::Sender<bool>) -> RunEvent,
+    ) -> Result<bool, SteerMsg> {
+        let (respond, decision) = oneshot::channel();
+        self.events
+            .send(event(respond))
+            .map_err(|_| SteerMsg::Cancel)?;
+        tokio::select! {
+            biased;
+            msg = self.steer.recv() => Err(msg.unwrap_or(SteerMsg::Cancel)),
+            result = decision => Ok(result.unwrap_or(false)),
+        }
+    }
+
     async fn run_loop(&mut self) -> RunOutcome {
         if let Some(message) = self.plan_error.take() {
             self.steps
@@ -332,7 +393,24 @@ impl AgentRun {
             return RunOutcome::Error { message };
         }
         self.wait_running().await;
+        if let Some(workflow) = self.workflow.take() {
+            return workflow.execute(self).await;
+        }
         if let Some(plan) = self.direct.take() {
+            if self.plan_review {
+                let action = format!("Plan: Run on your Mac: {}", self.transcript);
+                if !matches!(
+                    self.approval(|respond| RunEvent::ReviewPlan { action, respond })
+                        .await,
+                    Ok(true)
+                ) {
+                    return RunOutcome::Cancelled;
+                }
+                self.wait_running().await;
+                if self.cancel.is_cancelled() {
+                    return RunOutcome::Cancelled;
+                }
+            }
             let commands = match plan {
                 Plan::Steps(commands) => commands,
                 Plan::Apps(names) => return self.open_apps(names).await,
@@ -378,8 +456,12 @@ impl AgentRun {
             ChatMessage::system(DEV_TASK_PROMPT),
             ChatMessage::user(initial_user_message(&self.transcript, &self.context)),
         ];
-        let mut tools = self.tools.specs();
-        tools.retain(|tool| self.isolated == tool.name.starts_with("cdp_"));
+        let mut review = self
+            .plan_review
+            .then(|| review::Review::new(&self.transcript));
+        let mut steering = None;
+        let mut tools = None;
+        let mut first_execution = true;
         let mut fallback = false;
         let mut turns: u32 = 0;
         let mut output_tokens: u64 = 0;
@@ -401,39 +483,61 @@ impl AgentRun {
                     manage_usage_url: None,
                 };
             }
+            if let Some(text) = steering.take() {
+                proof = Evidence::None;
+                let instruction = ChatMessage::user(format!("[steering] {text}"));
+                if let Some(review) = &mut review {
+                    review.approved = false;
+                    review.messages.push(instruction.clone());
+                }
+                messages.push(instruction);
+                if review.is_none() {
+                    self.refresh_target(&mut messages, target).await;
+                }
+            }
             turns += 1;
             self.overlay.set(PillState::Thinking);
-            // Wait for the model stream; steering or kill can preempt it.
+            let pending = review.as_mut().filter(|r| !r.approved);
+            let (request, offered) = if let Some(plan) = &pending {
+                (plan.messages.clone(), Vec::new())
+            } else {
+                let tools = tools.get_or_insert_with(|| {
+                    let mut tools = self.tools.specs();
+                    tools.retain(|tool| self.isolated == tool.name.starts_with("cdp_"));
+                    tools
+                });
+                let offered = tools
+                    .iter()
+                    .filter(|tool| {
+                        fallback
+                            || !self.tools.cua().is_some_and(|c| c.has_tool(&tool.name))
+                            || matches!(
+                                tool.name.as_str(),
+                                "list_windows"
+                                    | "get_browser_state"
+                                    | "get_window_state"
+                                    | "browser_click"
+                                    | "browser_type"
+                                    | "browser_select"
+                            )
+                    })
+                    .cloned()
+                    .collect();
+                (messages.clone(), offered)
+            };
+            // Both kinds of turn share cancellation, limits and usage accounting.
             let mut call = self.artifacts.lock().unwrap().report.start_call();
-            let offered = tools
-                .iter()
-                .filter(|tool| {
-                    fallback
-                        || !self.tools.cua().is_some_and(|c| c.has_tool(&tool.name))
-                        || matches!(
-                            tool.name.as_str(),
-                            "list_apps"
-                                | "list_windows"
-                                | "get_browser_state"
-                                | "get_window_state"
-                                | "browser_click"
-                                | "browser_type"
-                                | "browser_select"
-                        )
-                })
-                .cloned()
-                .collect();
             let stream = tokio::select! {
+                biased;
                 _ = self.cancel.cancelled() => return RunOutcome::Cancelled,
                 msg = self.steer.recv() => match msg {
                     None | Some(SteerMsg::Cancel) => return RunOutcome::Cancelled,
                     Some(SteerMsg::Steer(text)) => {
-                        proof = Evidence::None;
-                        self.apply_steer(&mut messages, target, text).await;
+                        steering = Some(text);
                         continue 'turns;
                     }
                 },
-                result = model.chat_stream(messages.clone(), offered) => result,
+                result = model.chat_stream(request, offered) => result,
             };
             let mut stream = match stream {
                 Ok(stream) => stream,
@@ -441,21 +545,29 @@ impl AgentRun {
             };
             let mut text = String::new();
             let mut accs: Vec<ToolCallAcc> = Vec::new();
-            let mut steer_pending: Option<String> = None;
+            let mut plan_complete = false;
             loop {
                 tokio::select! {
+                    biased;
                     _ = self.cancel.cancelled() => return RunOutcome::Cancelled,
                     msg = self.steer.recv() => match msg {
                         None | Some(SteerMsg::Cancel) => return RunOutcome::Cancelled,
                         Some(SteerMsg::Steer(text)) => {
-                            steer_pending = Some(text);
-                            break;
+                            steering = Some(text);
+                            continue 'turns;
                         }
                     },
                     event = stream.next() => match event {
                         None => break,
                         Some(Err(e)) => return error_to_outcome(e),
-                        Some(Ok(StreamEvent::Text(t))) => text.push_str(&t),
+                        Some(Ok(StreamEvent::Text(t))) => {
+                            if pending.is_some() && (plan_complete || text.len() + t.len() > review::MAX_BYTES) {
+                                return review::invalid();
+                            }
+                            text.push_str(&t);
+                        }
+                        Some(Ok(StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallArgs { .. }))
+                            if pending.is_some() => return review::invalid(),
                         Some(Ok(StreamEvent::ToolCallStart { index, id, name })) => {
                             let acc = acc_for(&mut accs, index);
                             if !id.is_empty() {
@@ -468,7 +580,14 @@ impl AgentRun {
                         Some(Ok(StreamEvent::ToolCallArgs { index, delta })) => {
                             acc_for(&mut accs, index).args.push_str(&delta);
                         }
-                        Some(Ok(StreamEvent::Finish(_))) => {}
+                        Some(Ok(StreamEvent::Finish(reason))) => {
+                            if pending.is_some() {
+                                if !matches!(reason.as_str(), "completed" | "stop") {
+                                    return review::invalid();
+                                }
+                                plan_complete = true;
+                            }
+                        }
                         Some(Ok(StreamEvent::Usage(usage))) => {
                             let mut artifacts = self.artifacts.lock().unwrap();
                             call.update(&mut artifacts.report, usage, &self.settings);
@@ -477,18 +596,54 @@ impl AgentRun {
                     },
                 }
             }
-            // Dropping the stream here cancels the in-flight model call.
-            if let Some(text) = steer_pending {
-                proof = Evidence::None;
-                self.apply_steer(&mut messages, target, text).await;
-                continue 'turns;
-            }
+            drop(stream);
 
             if output_tokens > self.config.max_output_tokens {
                 return RunOutcome::Limit {
                     reason: format!("output token cap reached (~{output_tokens} tokens)"),
                     manage_usage_url: None,
                 };
+            }
+
+            if let Some(plan) = pending {
+                if !plan_complete {
+                    return review::invalid();
+                }
+                if let Some(reason) = text.trim().strip_prefix("NOT DONE:").map(str::trim) {
+                    return if reason.ends_with('?') {
+                        RunOutcome::Question {
+                            text: reason.into(),
+                        }
+                    } else if reason.is_empty() {
+                        review::invalid()
+                    } else {
+                        RunOutcome::Stuck {
+                            note: reason.into(),
+                        }
+                    };
+                }
+                let Some(action) = review::action(&text) else {
+                    return review::invalid();
+                };
+                let proposal = ChatMessage::assistant(Some(action.clone()), None);
+                plan.messages.push(proposal.clone());
+                match self
+                    .approval(|respond| RunEvent::ReviewPlan { action, respond })
+                    .await
+                {
+                    Ok(true) => {
+                        plan.approved = true;
+                        messages.push(proposal);
+                        messages.push(ChatMessage::user(
+                            "Run only this plan within my request. Stop if the scope must change. Verify the result. This does not approve individual actions.",
+                        ));
+                        self.wait_running().await;
+                        self.refresh_target(&mut messages, target).await;
+                    }
+                    Ok(false) | Err(SteerMsg::Cancel) => return RunOutcome::Cancelled,
+                    Err(SteerMsg::Steer(text)) => steering = Some(text),
+                }
+                continue;
             }
 
             let tool_calls: Vec<ToolCall> = accs
@@ -574,12 +729,12 @@ impl AgentRun {
                 continue;
             }
 
-            let single_lookup = turns == 1
+            let single_lookup = std::mem::take(&mut first_execution)
                 && assistant_text.is_none()
                 && tool_calls.len() == 1
                 && matches!(
                     tool_calls[0].function.name.as_str(),
-                    "list_apps" | "list_displays" | "browser_tabs"
+                    "list_displays" | "browser_tabs"
                 );
             let mut calls = tool_calls.into_iter();
             while let Some(tool_call) = calls.next() {
@@ -621,8 +776,7 @@ impl AgentRun {
                                 "Not executed: user changed the instruction.",
                             ));
                         }
-                        proof = Evidence::None;
-                        self.apply_steer(&mut messages, target, text).await;
+                        steering = Some(text);
                         continue 'turns;
                     }
                     Err(Failure::Recover(reason)) => {
@@ -684,15 +838,8 @@ impl AgentRun {
         }
     }
 
-    /// Steering cancels the in-flight call, takes a fresh observation of the
-    /// tracked target, and replans with the new instruction.
-    async fn apply_steer(
-        &mut self,
-        messages: &mut Vec<ChatMessage>,
-        target: Option<Target>,
-        text: String,
-    ) {
-        messages.push(ChatMessage::user(format!("[steering] {text}")));
+    /// For reviewed tasks even a fresh observation waits for the revised plan.
+    async fn refresh_target(&self, messages: &mut Vec<ChatMessage>, target: Option<Target>) {
         if let Some(target) = target {
             let observation = self.observe(target).await;
             messages.push(ChatMessage::user(format!(
@@ -833,6 +980,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
+    mod plans;
+
     #[cfg(windows)]
     #[tokio::test]
     #[ignore = "requires two displays and a disposable HastePlacementProbe window on display 2"]
@@ -889,6 +1038,57 @@ mod tests {
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "read-only: requires an unlocked Mac with a battery and display"]
+    async fn native_machine_reports_without_a_provider() {
+        for (text, expected) in [
+            ("What's my uptime on this machine", "Uptime:"),
+            ("How much CPU am I using?", "CPU usage:"),
+            ("How much RAM am I using?", "RAM:"),
+            ("How much disk space is free?", "Startup disk:"),
+            ("Check battery charge", "Battery:"),
+            ("Am I connected?", "Network:"),
+            ("How many displays?", "display"),
+            ("What's running on my Mac", "running:"),
+        ] {
+            let (_tx, steer) = mpsc::unbounded_channel();
+            let (events, _rx) = mpsc::unbounded_channel();
+            let run = AgentRun::new(
+                None,
+                Arc::new(ToolRegistry::empty()),
+                Arc::new(crate::safety::DefaultGate::new()),
+                Arc::new(SilentOverlay),
+                RunConfig::default(),
+                text.into(),
+                WindowContext::unknown(),
+                RunChannels {
+                    steer,
+                    events,
+                    cancel: Default::default(),
+                },
+            );
+            let artifacts = run.artifacts.clone();
+            let outcome = run.run().await;
+            let answer = outcome.summary_text();
+            assert!(
+                matches!(outcome, RunOutcome::Done { .. }) && answer.contains(expected),
+                "{text}: {answer}"
+            );
+            let artifacts = artifacts.lock().unwrap();
+            assert_eq!(artifacts.report.model_calls, 0);
+            assert!(
+                matches!(artifacts.report.attempts.as_slice(), [a] if a.action == "desktop_report" && a.strategy == "haste" && a.code == "ok")
+            );
+            eprintln!(
+                "Desktop: {}",
+                answer
+                    .split_once("running:")
+                    .map_or(answer.as_str(), |(count, _)| count)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn blocked_counted_commands_leave_copyable_evidence_without_model_or_dispatch() {
         let (_tx, steer) = mpsc::unbounded_channel();
@@ -939,6 +1139,9 @@ mod tests {
             "Read my clipboard then open my project in VS Code",
             "isolated browser: close my last tab in Brave",
             "isolated browser: open Spotify and Steam",
+            "What's my GPU temperature?",
+            "Show me my battery health",
+            "Open Safari and check my fan speed",
         ] {
             let (_tx, steer) = mpsc::unbounded_channel();
             let (events, mut rx) = mpsc::unbounded_channel();
@@ -1115,7 +1318,8 @@ mod tests {
                 events,
                 cancel: Default::default(),
             },
-        );
+        )
+        .with_plan_review();
         let artifacts = run.artifacts.clone();
         let task = tokio::spawn(run.run());
         let Some(RunEvent::NeedsApproval { action, respond }) = rx.recv().await else {
@@ -1273,6 +1477,46 @@ mod tests {
         let outcome = drive(Arc::new(model), Arc::new(registry), config).await;
         assert!(matches!(&outcome, RunOutcome::Done { summary, .. } if summary == "echoed once"));
         assert!(matches!(outcome.pill(), PillState::Done { .. }));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    #[ignore = "read-only: requires an unlocked desktop; no external model or driver"]
+    async fn native_list_apps_is_discovery_not_a_raw_history_summary() {
+        let model = ScriptedModel {
+            replies: Mutex::new(VecDeque::from([
+                vec![
+                    StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: "lookup".into(),
+                        name: "list_apps".into(),
+                    },
+                    StreamEvent::ToolCallArgs {
+                        index: 0,
+                        delta: "{}".into(),
+                    },
+                    StreamEvent::Finish("tool_calls".into()),
+                ],
+                vec![StreamEvent::Text("DONE: Checked running apps.".into())],
+            ])),
+            default: vec![StreamEvent::Text("NOT DONE: discovery failed".into())],
+        };
+        let outcome = drive(
+            Arc::new(model),
+            Arc::new(ToolRegistry::empty()),
+            RunConfig::default(),
+        )
+        .await;
+        let RunOutcome::Done { summary, artifacts } = outcome else {
+            panic!("Native discovery did not complete");
+        };
+        assert!(summary == "Checked running apps.");
+        let [attempt] = artifacts.report.attempts.as_slice() else {
+            panic!("Expected one native discovery receipt");
+        };
+        assert_eq!(attempt.action, "list_apps");
+        assert_eq!(attempt.code, "ok");
+        assert_ne!(attempt.strategy, "cua");
     }
 
     #[tokio::test]

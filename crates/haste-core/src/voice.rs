@@ -147,13 +147,7 @@ impl ActiveCapture {
             duck: None,
         };
         match tokio::time::timeout(START_TIMEOUT, started).await {
-            Ok(Ok(())) => {
-                #[cfg(target_os = "macos")]
-                {
-                    capture.duck = crate::actions::Duck::begin();
-                }
-                Ok(capture)
-            }
+            Ok(Ok(())) => Ok(capture),
             Ok(Err(_)) => {
                 // The session or microphone failed before it signalled readiness.
                 capture.result().await?;
@@ -233,7 +227,15 @@ impl LocalVoiceEngine {
         let plan = tokio::task::spawn_blocking(move || compute::Plan::resolve(path))
             .await
             .map_err(|e| Error::new(format!("speech model check failed: {e}")))??;
-        *active = Some(self.capture(plan, updates, source).await?);
+        let capture = self.capture(plan, updates, source).await?;
+        // Only a live talk session should touch the system's output device.
+        #[cfg(target_os = "macos")]
+        let capture = {
+            let mut capture = capture;
+            capture.duck = crate::actions::Duck::begin();
+            capture
+        };
+        *active = Some(capture);
         Ok(())
     }
 
@@ -335,15 +337,62 @@ fn stt_worker(
         language: Some("en".to_string()),
         ..Default::default()
     };
-    let stream_opts = transcribe_cpp::StreamOptions::default();
-    let mut stream = session
-        .stream(&run_opts, &stream_opts)
-        .map_err(|e| Error::new(format!("STT stream failed: {e}")))?;
-    let mut last_partial = String::new();
+    // Parakeet Unified's 7-frame chunk and 2-frame lookahead keep short
+    // commands out of the 2.08 s default window's padded final pass.
+    let stream_opts = transcribe_cpp::StreamOptions {
+        family: Some(transcribe_cpp::StreamExtension::ParakeetBuffered(
+            transcribe_cpp::ParakeetBufferedStreamOptions {
+                chunk_ms: Some(560),
+                right_ms: Some(160),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
     // Isolation only forwards confirmed speech (including its buffered onset).
     // The pitch-only detector is for unprocessed input; it rejects whispers.
     let mut activity = capture::SpeechActivity::default();
-    let mut speech = false;
+    // The first streaming window often commits no tokens. Decode one short
+    // preview on the same session, then give the untouched audio to the stream.
+    // Only the stream's final result can lead to insertion or an action.
+    const PREVIEW: usize = TARGET_SAMPLE_RATE as usize * 560 / 1000;
+    let onset = if updates.is_closed() {
+        Vec::new()
+    } else {
+        recording.prefix(PREVIEW)
+    };
+    if !isolate {
+        activity.observe(&onset);
+    }
+    let mut speech = !onset.is_empty() && (isolate || activity.detected());
+    let mut last_partial = String::new();
+    let mut preview = |text: &str| {
+        let text = text.trim();
+        if !text.is_empty() && text != last_partial && !cancel.is_cancelled() {
+            last_partial.clear();
+            last_partial.push_str(text);
+            let _ = updates.send(VoiceUpdate::Partial(text.to_owned()));
+        }
+    };
+    if speech && onset.len() >= PREVIEW && !cancel.is_cancelled() {
+        // A speculative decode is optional; it can't veto the real stream.
+        if let Ok(result) = session.run(&onset, &run_opts) {
+            preview(&result.text);
+        }
+    }
+    if cancel.is_cancelled() {
+        recording.join()?;
+        return Ok(StopOutcome::NoSpeech);
+    }
+    let mut stream = session
+        .stream(&run_opts, &stream_opts)
+        .map_err(|e| Error::new(format!("STT stream failed: {e}")))?;
+    if !onset.is_empty() {
+        stream
+            .feed(&onset)
+            .map_err(|e| Error::new(format!("STT feed failed: {e}")))?;
+    }
+    drop(onset);
     recording.feed(|chunk| {
         if !isolate {
             activity.observe(chunk);
@@ -352,14 +401,8 @@ fn stt_worker(
         let update = stream
             .feed(chunk)
             .map_err(|e| Error::new(format!("STT feed failed: {e}")))?;
-        if update.result_changed && speech && !cancel.is_cancelled() {
-            let text = stream.text();
-            let full = text.full.trim();
-            if !full.is_empty() && full != last_partial {
-                last_partial.clear();
-                last_partial.push_str(full);
-                let _ = updates.send(VoiceUpdate::Partial(full.to_owned()));
-            }
+        if update.result_changed && speech && !updates.is_closed() {
+            preview(&stream.text().full);
         }
         Ok(())
     })?;

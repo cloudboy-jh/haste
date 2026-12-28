@@ -1,5 +1,17 @@
 import SwiftUI
 
+extension Remote {
+    // A result can arrive before the next Activity snapshot. Never infer its
+    // task from the title, feed position, or another device's pending work.
+    var homeCommand: (item: WorkItem, ref: WorkRef)? {
+        if case .dictation = requestTarget { return nil }
+        guard connected, activityAccess == true, let lastCommandID, let feed,
+              let item = feed.items.first(where: { $0.id == lastCommandID && $0.source == "Haste" }),
+              commandBusy || item.group == .finished else { return nil }
+        return (item, feed.ref(item))
+    }
+}
+
 struct LatestOutcome: View {
     @EnvironmentObject private var remote: Remote
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -7,15 +19,17 @@ struct LatestOutcome: View {
     @AppStorage("showLiveWords") private var showLiveWords = true
     @Environment(\.scenePhase) private var scenePhase
     @State private var collapsed = false
-    @State private var mediaDetail = false
     @State private var copied = false
-    @State private var contentHeight: CGFloat?
+    @State private var stopping: WorkRef?
+    @State private var decision: WorkRef?
+    @AccessibilityFocusState private var focused: Bool
     let request: String
     let wide: Bool
-    let readingHeight: CGFloat
+    let compact: Bool
     let runCommand: (String) -> Void
     let edit: () -> Void
     let dismiss: () -> Void
+    let review: (WorkRef) -> Void
 
     private var isDictation: Bool {
         if case .dictation = remote.requestTarget { return true }
@@ -31,23 +45,13 @@ struct LatestOutcome: View {
         }
     }
 
-    private var title: String {
-        if let section, let snapshot = remote.snapshot {
-            let prefix = snapshot.truncated ? "≥" : ""
-            switch section {
-            case .apps: return "Running apps · \(prefix)\(snapshot.appCount)"
-            case .displays: return "Displays · \(prefix)\(snapshot.displays.count)"
-            case .tasks: return "Tasks · \(prefix)\(snapshot.tasks.count)"
-            }
-        }
-        switch remote.status {
-        case "discover": return "Discover"
-        case "pending": return isDictation ? "Dictation" : "Request"
-        case "approval": return "Approval needed"
-        case "blocked": return isDictation ? "Dictation blocked" : "Blocked"
-        case "unknown": return "Check your Mac"
-        case "answer": return request
-        default: return ""
+    private var inventoryTitle: String? {
+        guard let section, let snapshot = remote.snapshot else { return nil }
+        let prefix = snapshot.truncated ? "≥" : ""
+        switch section {
+        case .apps: return "Running apps · \(prefix)\(snapshot.appCount)"
+        case .displays: return "Displays · \(prefix)\(snapshot.displays.count)"
+        case .tasks: return "Tasks · \(prefix)\(snapshot.tasks.count)"
         }
     }
 
@@ -55,127 +59,116 @@ struct LatestOutcome: View {
         section != nil || remote.status == "discover" || remote.status == "answer" || remote.card?.type == "media"
     }
 
-    private var hasDetails: Bool {
-        if isDictation { return !title.isEmpty }
-        if remote.card?.type == "browser" { return remote.canOpenBraveTab }
-        return expandable || !title.isEmpty || remote.card != nil
-    }
-
     private var targetedPlayback: Bool {
         remote.card?.type == "media" && targetApp?.playerName != nil
     }
 
-    private var showsContents: Bool { targetedPlayback ? mediaDetail : hasDetails && !collapsed }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Divider().padding(.horizontal, 6).padding(.bottom, 6)
-            header
-                .animation(nil, value: remote.status)
-            if showsContents {
-                ScrollView {
-                    contents
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 6).padding(.bottom, 6)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                            withAnimation(reduced ? nil : .smooth(duration: 0.24)) { contentHeight = height }
-                        }
+        let command = remote.homeCommand
+        let pendingDecision = command?.item.state == "waiting" ? command?.ref : nil
+        let detailed = command.map { $0.item.group != .finished || !$0.item.simpleResult } ?? false
+        VStack(alignment: .leading, spacing: compact ? 12 : 16) {
+            heading(command?.item)
+            if let command, detailed {
+                WorkDetail(item: command.item, machine: remote.computer ?? "Mac",
+                           ref: pendingDecision == nil ? command.ref : decision ?? command.ref,
+                           locked: false, compact: compact, select: { decision = $0 }, surface: .home,
+                           stop: { stopping = command.ref }, newTask: dismiss, runCommand: runCommand)
+                if command.item.group == .finished, let result = remote.result,
+                   result != command.item.title && result != command.item.detail {
+                    resultText(result)
                 }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(height: min(contentHeight ?? 44, readingHeight))
-                .transition(.asymmetric(insertion: reduced ? .identity : .opacity, removal: .identity))
+            } else {
+                receipt(command?.item)
             }
+            Divider()
+            footer(command?.ref)
         }
         .multilineTextAlignment(.leading)
-        .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, collapsed || !hasDetails ? 10 : 14)
-        .clipped()
-        .onChange(of: remote.busy) { _, busy in
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, compact ? 4 : 12)
+        .privacySensitive()
+        .accessibilityAction(.escape, dismiss)
+        .modifier(StopConfirmation(ref: command?.ref, locked: false, stopping: $stopping))
+        .animation(reduced ? nil : .smooth(duration: 0.22), value: remote.status)
+        .onChange(of: pendingDecision, initial: true) { old, new in
+            // Revision changes to a visible decision require "Review update".
+            if decision == nil || old?.machine != new?.machine || old?.id != new?.id { decision = new }
+        }
+        .onChange(of: remote.commandBusy, initial: true) { _, busy in
             if busy {
                 collapsed = false
-                mediaDetail = false
                 copied = false
-                contentHeight = nil
             }
         }
-        .privacySensitive()
+        .onAppear { focused = true }
     }
 
-    @ViewBuilder private var header: some View {
-        if title.isEmpty, !remote.busy, remote.card?.type != "media" || remote.card?.target != nil {
-            receipt
-                .overlay(alignment: .topTrailing) {
-                    HStack(spacing: 0) {
-                        if targetedPlayback { expandButton }
-                        dismissButton
+    private func heading(_ item: WorkItem?) -> some View {
+        let title = isDictation ? "Dictation" : inventoryTitle ?? (remote.status == "discover" ? "Discover" :
+            targetedPlayback ? targetApp?.name ?? request : item?.title ?? request)
+        return HStack(alignment: .top, spacing: 10) {
+            Group {
+                if let app = targetApp {
+                    AppIcon(app: app, size: 32)
+                } else if let item {
+                    SessionIcon(item: item, size: 32)
+                } else if isDictation {
+                    Image(systemName: "text.badge.plus").font(.title2).foregroundStyle(Color.lilac)
+                } else if let section {
+                    Image(systemName: section.symbol).font(.title2).foregroundStyle(Color.lilac)
+                } else {
+                    Image("Hare").resizable().scaledToFit().frame(width: 36, height: 32)
+                }
+            }
+            .frame(height: 44).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: title)
+                    .font(wide ? .title.bold() : .title2.bold())
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 44, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityFocused($focused)
+                    .accessibilityIdentifier(remote.status == "discover" ? "status" : title == request && !isDictation ? "request" : "taskTitle")
+                if let item {
+                    let byline = [item.project, item.harness == "Haste" ? nil : item.harness, item.model]
+                        .compactMap { $0 }.joined(separator: " · ")
+                    if !byline.isEmpty {
+                        Text(verbatim: byline).font(.subheadline).foregroundStyle(.secondary)
                     }
-                    .font(.subheadline.weight(.medium)).buttonStyle(.plain).foregroundStyle(.secondary)
                 }
-        } else {
-            detailHeader
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: dismiss) {
+                Image(systemName: "xmark").font(.headline).frame(width: 44, height: 44).contentShape(.circle)
+            }
+            .buttonStyle(.plain).foregroundStyle(.secondary)
+            .accessibilityLabel(remote.commandBusy ? "Close task" : "Close result")
+            .accessibilityHint(remote.commandBusy ? "Return Home without stopping this task" : "Return to the microphone")
+            .accessibilityIdentifier("dismissResult")
         }
     }
 
-    private var detailHeader: some View {
-        HStack(spacing: 0) {
-            if !title.isEmpty {
-                if remote.status == "pending" {
-                    MercuryMorph(size: 20).padding(.trailing, 8)
-                } else if remote.status == "approval" {
-                    Image(systemName: "hand.raised.fill")
-                        .foregroundStyle(.orange).padding(.trailing, 8).accessibilityHidden(true)
-                } else if remote.status != "answer" {
-                    Image(systemName: section?.symbol ?? (remote.status == "discover" ? "sparkles" : "exclamationmark.circle"))
-                        .foregroundStyle(remote.status == "blocked" || remote.status == "unknown" ? .orange : Color.mercury)
-                        .padding(.trailing, 8).accessibilityHidden(true)
+    private func footer(_ ref: WorkRef?) -> some View {
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            if let ref {
+                Button { review(ref) } label: {
+                    Label("View in Activity", systemImage: "arrow.up.right").frame(minHeight: 44).contentShape(.rect)
                 }
-                Text(title).font(.subheadline.weight(.semibold)).lineLimit(collapsed ? 1 : 2)
-                    .accessibilityIdentifier(remote.status == "answer" ? "request" : "status")
-            } else if remote.card?.type == "media" {
-                Label("Now playing", systemImage: "music.note").font(.headline)
+                .accessibilityIdentifier("viewInActivity")
             }
-            Spacer(minLength: 0)
-            if !remote.busy {
-                if remote.status == "blocked" && !isDictation {
-                    Button("Edit", systemImage: "pencil", action: edit)
-                        .frame(minHeight: 44).accessibilityIdentifier("editRequest")
-                }
-                if remote.status == "answer", let result = remote.result {
-                    Button {
-                        UIPasteboard.general.setItems([["public.utf8-plain-text": result]], options: [.localOnly: true])
-                        copied = true
-                    } label: {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc").frame(width: 44, height: 44).contentShape(.circle)
-                    }
-                    .accessibilityLabel(copied ? "Copied" : "Copy answer").accessibilityIdentifier("copyAnswer")
-                }
-                if expandable { expandButton }
-                dismissButton
+            if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
+            Button(action: dismiss) {
+                Label("New task", systemImage: "plus").frame(minHeight: 44).contentShape(.rect)
             }
+            .accessibilityIdentifier("newTask")
         }
-        .padding(.leading, 6).font(.subheadline.weight(.medium)).buttonStyle(.plain)
-        .foregroundStyle(.secondary).frame(minHeight: 44)
-    }
-
-    private var expandButton: some View {
-        Button {
-            withAnimation(reduced ? nil : .smooth(duration: 0.24)) {
-                if targetedPlayback { mediaDetail.toggle() } else { collapsed.toggle() }
-            }
-        } label: {
-            Image(systemName: showsContents ? "chevron.up" : "chevron.down").frame(width: 44, height: 44).contentShape(.circle)
-        }
-        .accessibilityLabel(showsContents ? "Collapse" : "Expand").accessibilityIdentifier("collapseResult")
-    }
-
-    private var dismissButton: some View {
-        Button(action: dismiss) {
-            Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(.circle)
-        }
-        .accessibilityLabel("Dismiss result").accessibilityIdentifier("dismissResult")
+        .buttonStyle(.plain).font(.callout.weight(.medium)).foregroundStyle(Color.lilac)
     }
 
     private var targetApp: MacSnapshot.App? {
-        guard let card = remote.card else { return nil }
+        guard remote.connected, remote.expanded, remote.snapshotError == nil, let card = remote.card else { return nil }
         return remote.snapshot?.apps.first { app in
             if card.type == "browser" { return ["brave", "brave browser"].contains(app.groupID) }
             guard let name = card.target else { return false }
@@ -184,34 +177,94 @@ struct LatestOutcome: View {
         }
     }
 
-    private var receipt: some View {
-        VStack(spacing: 8) {
-            if let app = targetApp {
-                AppIcon(app: app, size: 52)
+    @ViewBuilder private func receipt(_ item: WorkItem?) -> some View {
+        if remote.commandBusy {
+            if remote.status == "approval" {
+                Label("Approval needed", systemImage: "hand.raised.fill")
+                    .foregroundStyle(Color.lilac).accessibilityIdentifier("status")
+                Text(approvalHelp).accessibilityIdentifier("workUnavailable")
             } else {
-                Image(systemName: isDictation ? "text.badge.plus" : remote.card?.type == "browser" ? "plus.rectangle" : "checkmark.circle.fill")
-                    .font(.title).foregroundStyle(Color.workFinished).frame(height: 48).accessibilityHidden(true)
-            }
-            if let result = remote.result {
-                Text(result).font(isDictation ? .subheadline : .title3.weight(.semibold))
-                    .foregroundStyle(isDictation ? Color.secondary : Color.porcelain)
-                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("result")
-            }
-            if isDictation, remote.status == "verified", showLiveWords, scenePhase == .active {
-                Text(verbatim: request).font(.headline).lineLimit(3).multilineTextAlignment(.center)
-                    .accessibilityIdentifier("insertedText")
-                Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
-                    UIPasteboard.general.setItems([["public.utf8-plain-text": request]], options: [.localOnly: true])
-                    copied = true
+                HStack(spacing: 8) {
+                    MercuryMorph(size: 20).accessibilityHidden(true)
+                    Text(remote.result ?? "Waiting for your Mac…").accessibilityIdentifier("status")
                 }
-                .frame(minHeight: 44).tint(.lilac).accessibilityIdentifier("copyDictation")
-            } else if targetedPlayback, !mediaDetail, let player = targetApp?.playerName {
-                PlaybackReceipt(player: player, runCommand: runCommand)
+                .foregroundStyle(Color.workRunning)
+            }
+        } else {
+            if remote.status == "unknown" || remote.status == "blocked" || item?.state == "cancelled" {
+                if item?.state == "cancelled" {
+                    WorkState(state: "cancelled")
+                } else {
+                    Label(remote.status == "unknown" ? "Check your Mac" : "Blocked", systemImage: "exclamationmark.circle")
+                        .foregroundStyle(Color.workFailed).accessibilityIdentifier("status")
+                }
+                if let result = remote.result ?? item?.detail { resultText(result) }
+                if remote.status == "blocked", !isDictation, item?.state != "cancelled" {
+                    Button("Edit task", systemImage: "pencil", action: edit)
+                        .buttonStyle(TaskButtonStyle()).accessibilityIdentifier("editRequest")
+                }
+            } else if isDictation {
+                if let result = remote.result { resultText(result) }
+                if remote.status == "verified", showLiveWords, scenePhase == .active {
+                    Text(verbatim: request).font(.body).textSelection(.enabled)
+                        .accessibilityIdentifier("insertedText")
+                    copyButton(request, dictation: true)
+                }
+            } else {
+                if !expandable || targetedPlayback {
+                    if let result = remote.result, result != item?.title {
+                        resultText(result)
+                    } else if let item {
+                        WorkState(state: item.state)
+                        if !item.detail.isEmpty, item.detail != item.title { resultText(item.detail) }
+                    }
+                }
+                let expanded = targetedPlayback ? collapsed : !collapsed
+                if targetedPlayback && !expanded, let player = targetApp?.playerName {
+                    PlaybackReceipt(player: player, runCommand: runCommand)
+                } else if !expandable || expanded {
+                    contents
+                }
+                if expandable {
+                    HStack(spacing: 12) {
+                        if remote.status == "answer", let result = remote.result { copyButton(result, dictation: false) }
+                        Spacer(minLength: 0)
+                        Button(expanded ? "Collapse" : "Expand", systemImage: expanded ? "chevron.up" : "chevron.down") {
+                            withAnimation(reduced ? nil : .smooth(duration: 0.24)) { collapsed.toggle() }
+                        }
+                        .frame(minHeight: 44).accessibilityIdentifier("collapseResult")
+                    }
+                    .font(.subheadline.weight(.medium)).buttonStyle(.plain).foregroundStyle(Color.lilac)
+                }
             }
         }
-        .padding(.horizontal, 10).padding(.bottom, 8)
-        .frame(maxWidth: .infinity)
+    }
+
+    private var approvalHelp: String {
+        if !remote.connected { return "Reconnect to check the request, or continue on your Mac." }
+        if remote.activityAccess == nil { return "Continue on your Mac. Update Haste on your Mac to review requests here." }
+        if remote.activityAccess != true || !remote.direct {
+            return "Review on your Mac. To respond here, allow View Activity and Direct work in Haste → Settings → Devices → Advanced access on your Mac."
+        }
+        if remote.reviewPlans == false {
+            return "Review on your Mac. To review plans here, turn on Review plans in Haste → Settings → Devices on your Mac."
+        }
+        return "Check the request on your Mac. You can respond here once your Mac shares it."
+    }
+
+    private func resultText(_ result: String) -> some View {
+        Text(verbatim: result).font(.body).lineSpacing(3).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("result")
+    }
+
+    private func copyButton(_ text: String, dictation: Bool) -> some View {
+        Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
+            UIPasteboard.general.setItems([["public.utf8-plain-text": text]], options: [.localOnly: true])
+            copied = true
+        }
+        .frame(minHeight: 44).foregroundStyle(Color.lilac)
+        .accessibilityLabel(copied ? "Copied" : dictation ? "Copy dictation" : "Copy answer")
+        .accessibilityIdentifier(dictation ? "copyDictation" : "copyAnswer")
     }
 
     @ViewBuilder private var contents: some View {
@@ -235,12 +288,6 @@ struct LatestOutcome: View {
                     commandButton("Tell me more", symbol: "arrow.turn.down.right", command: "Tell me more", run: runCommand)
                         .buttonStyle(.glass).controlSize(.large).font(.subheadline.weight(.medium))
                 }
-            }
-        } else if !title.isEmpty, let result = remote.result {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(request).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
-                    .accessibilityIdentifier("request")
-                Text(result).font(.body).accessibilityIdentifier("result")
             }
         }
     }

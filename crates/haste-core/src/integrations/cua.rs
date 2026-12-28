@@ -4,9 +4,9 @@
 mod fallback;
 mod geometry;
 
-use crate::integrations::mcp::{McpStdioClient, McpTool};
 use crate::agent::model::ToolSpec;
 use crate::error::{Error, Result};
+use crate::integrations::mcp::{McpStdioClient, McpTool};
 use crate::which::{first_existing, which};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 /// Curated tools exposed to the model. Everything here runs in the background;
 /// foreground/real-input tools are deliberately not advertised.
 pub const CURATED_TOOLS: &[&str] = &[
-    "list_apps",
     "list_windows",
     "get_guide",
     "parse_visual_regions",

@@ -1,7 +1,7 @@
 //! Narrow, pre-authorized controls. A failed action never falls through to an agent.
 use super::{desktop::Access, snapshot, Card, Outcome};
 use crate::actions::{self, launch::named, Local};
-use crate::brain::{Direct, Report};
+use crate::brain::{self, Command, Direct, Media, Report};
 use crate::control;
 use crate::error::{Error, Result};
 use crate::integrations::extension::BlankResult;
@@ -18,10 +18,12 @@ use tokio_util::sync::CancellationToken;
 pub(super) enum Request {
     Apps,
     Displays,
+    Reading(Report),
     NowPlaying,
     Brave(Value),
     App { verb: named::Op, name: String },
     Local(&'static str, Value),
+    Sequence(Vec<Request>),
 }
 
 impl Request {
@@ -42,37 +44,89 @@ impl Request {
         match self {
             Self::Brave(_) => true,
             Self::App { .. } => access.apps,
+            Self::Sequence(steps) => steps.iter().all(|step| step.allowed(access)),
             _ => access.expanded,
         }
     }
 }
 
 fn explicit_tab(phrase: &str) -> bool {
-    let Some(body) = phrase.strip_suffix(" in brave") else {
-        return false;
-    };
     let target = ["open ", "create ", "add "]
         .iter()
-        .find_map(|verb| body.strip_prefix(verb))
-        .unwrap_or(body);
+        .find_map(|verb| phrase.strip_prefix(verb))
+        .unwrap_or(phrase);
     let tab = ["a ", "one ", "1 "]
         .iter()
         .find_map(|quantity| target.strip_prefix(quantity))
         .unwrap_or(target);
-    matches!(tab, "tab" | "new tab" | "blank tab")
+    matches!(
+        tab,
+        "tab in brave"
+            | "new tab in brave"
+            | "blank tab in brave"
+            | "brave tab"
+            | "new brave tab"
+            | "blank brave tab"
+    )
 }
 
-pub(super) fn parse(text: &str) -> Option<Request> {
-    let lower = text
-        .trim()
-        .trim_end_matches(['.', '?', '!'])
-        .trim_end()
-        .to_ascii_lowercase();
-    let phrase = lower.strip_prefix("please ").unwrap_or(&lower);
-    // Direct can infer a browser and coalesce a launch with a tab action.
+// Keep the phone grant narrower than desktop intelligence. A chain cannot
+// disguise an app launch, a browser action, or an implicit window selection.
+pub(super) fn resolve(text: &str) -> Result<Option<Request>> {
+    let text = brain::corrected(text)?;
+    let parts = brain::command_parts(&text)?;
+    let mut steps = Vec::new();
+    for part in &parts {
+        let Some(request) = parse(part) else {
+            continue;
+        };
+        if parts.len() == 1 {
+            return Ok(Some(request));
+        }
+        steps.push(request);
+    }
+    if !steps.is_empty() {
+        if steps.len() != parts.len()
+            || steps.len() > 20
+            || !steps.iter().all(|step| {
+                matches!(
+                    step,
+                    Request::Apps
+                        | Request::Displays
+                        | Request::Reading(_)
+                        | Request::NowPlaying
+                        | Request::Local("media_control", _)
+                )
+            })
+        {
+            return Err(Error::new("Nothing ran. Ask for playback, speaker controls or Mac status together. Send other commands separately."));
+        }
+        return Ok(Some(Request::Sequence(steps)));
+    }
+    // An incomplete control isn't consent to send it to a planner. Valid
+    // desktop-only actions such as quitting an app retain the Mac review path.
+    if let Some(brain::Plan::Steps(steps)) = brain::Plan::parse(&text)? {
+        if steps.iter().any(|step| {
+            matches!(
+                step,
+                Direct::Local(Command::Playback(..) | Command::Report(_))
+            )
+        }) {
+            return Err(Error::new("Name Spotify or Apple Music for playback, or specify the speakers for a sound change."));
+        }
+    }
+    Ok(None)
+}
+
+fn parse(text: &str) -> Option<Request> {
+    let lower = brain::spoken(brain::request(text)).to_ascii_lowercase();
+    let phrase = lower.as_str();
+    // The desktop parser can infer a browser and coalesce a launch with a tab action.
     // Require the exact single clause as well as the resulting argument shape.
     if explicit_tab(phrase) {
-        let mut plan = Direct::plan(phrase)?;
+        let brain::Plan::Steps(mut plan) = brain::Plan::parse(phrase).ok()?? else {
+            return None;
+        };
         let Direct::Action("browser_tabs", args) = plan.pop()? else {
             return None;
         };
@@ -88,7 +142,27 @@ pub(super) fn parse(text: &str) -> Option<Request> {
             Report::Apps => Request::Apps,
             Report::Displays => Request::Displays,
             Report::Playing => Request::NowPlaying,
+            Report::Uptime
+            | Report::Cpu
+            | Report::Memory
+            | Report::Storage
+            | Report::Battery
+            | Report::Network => Request::Reading(report),
         });
+    }
+    if let Some(Command::Playback(op, player)) = brain::playback(phrase) {
+        let allowed = match (op, player.as_deref()) {
+            (_, Some("spotify" | "apple music")) => true,
+            (Media::Mute | Media::Unmute, None) => phrase.ends_with(" speakers"),
+            (Media::Louder | Media::Quieter, None) => phrase.contains("volume"),
+            (Media::Volume(_), None) => phrase.contains("speaker volume"),
+            _ => false,
+        };
+        if !allowed {
+            return None;
+        }
+        let (tool, args) = Direct::Local(Command::Playback(op, player)).call();
+        return Some(Request::Local(tool, args));
     }
     let (verb, rest) = phrase.split_once(' ')?;
     if matches!(verb, "open" | "show" | "launch" | "minimize") {
@@ -110,28 +184,14 @@ pub(super) fn parse(text: &str) -> Option<Request> {
         }
         return None;
     }
-    let (tool, key, op, target) = match verb {
-        "center" | "maximize" | "restore" => ("arrange_window", "layout", verb, Some(rest)),
+    let (op, target) = match verb {
+        "center" | "maximize" | "restore" => (verb, rest),
         "split" => {
             let (app, side @ ("left" | "right")) = rest.rsplit_once(' ')? else {
                 return None;
             };
-            ("arrange_window", "layout", side, Some(app))
+            (side, app)
         }
-        "pause" | "resume" | "play" | "next" | "previous" => {
-            let (op, player) = match verb {
-                "next" | "previous" => (verb, rest.strip_prefix("track in ")?),
-                "resume" | "play" => ("play", rest),
-                _ => ("pause", rest),
-            };
-            if !matches!(player, "spotify" | "apple music") {
-                return None;
-            }
-            ("media_control", "op", op, Some(player))
-        }
-        "mute" | "unmute" if rest == "speakers" => ("media_control", "op", verb, None),
-        "volume" if rest == "up" => ("media_control", "op", "louder", None),
-        "volume" if rest == "down" => ("media_control", "op", "quieter", None),
         _ => return None,
     };
     let steps = Direct::plan(phrase)?;
@@ -139,25 +199,19 @@ pub(super) fn parse(text: &str) -> Option<Request> {
         return None;
     };
     let (name, args) = step.call();
-    let slot = if tool == "arrange_window" {
-        "application"
-    } else {
-        "player"
-    };
-    let target = if tool == "arrange_window" && target == Some("this window") {
-        None
-    } else {
-        target
-    };
-    (name == tool && args[key] == op && args[slot].as_str() == target && args["monitor"].is_null())
-        .then_some(Request::Local(name, args))
+    let target = (target != "this window").then_some(target);
+    (name == "arrange_window"
+        && args["layout"] == op
+        && args["application"].as_str() == target
+        && args["monitor"].is_null())
+    .then_some(Request::Local(name, args))
 }
 
 fn authorize(settings: &Settings, tool: &str, args: &Value) -> Result<()> {
     if tool == "browser_tabs" {
         browser::check_access("brave", settings).map_err(|error| {
             Error::new(format!(
-                "{} Check Haste → Settings → Browser on your Mac.",
+                "{} Check Haste → Settings → Devices → Browser on your Mac.",
                 error.message
             ))
         })?;
@@ -256,6 +310,65 @@ fn local(
     cancelled: CancellationToken,
     ticket: Option<crate::daemon::Ticket>,
 ) -> Result<Outcome> {
+    let Request::Sequence(steps) = request else {
+        return run(request, &cancelled, ticket, false);
+    };
+    let settings = snapshot::settings().map_err(Error::new)?;
+    let mut media = None;
+    // Preflight the entire grant before the first mutation. One media lock
+    // also prevents a desktop task from slipping between relative changes.
+    for step in &steps {
+        if let Request::Local(tool, args) = step {
+            authorize(&settings, tool, args)?;
+            if media.is_none() {
+                media = Some(reserve(tool, args)?);
+            }
+        }
+    }
+    let mut summary = String::new();
+    let mut last = None;
+    for step in steps {
+        let outcome = run(step, &cancelled, None, media.is_some());
+        let (message, card) = match outcome {
+            Ok(Outcome::Card(message, card)) => (message, Some(card)),
+            Ok(Outcome::Verified(message)) => (message, None),
+            Ok(Outcome::Unknown(message)) => {
+                if !summary.is_empty() {
+                    summary.push('\n');
+                }
+                summary.push_str(&message);
+                return Ok(Outcome::Unknown(summary));
+            }
+            Err(error) if summary.is_empty() => return Err(error),
+            Err(error) => {
+                return Ok(Outcome::Blocked(format!(
+                    "{summary}\nStopped: {}",
+                    error.message
+                )))
+            }
+            _ => unreachable!(),
+        };
+        if !summary.is_empty() {
+            summary.push('\n');
+        }
+        summary.push_str(&message);
+        last = card;
+    }
+    Ok(match last {
+        Some(card) => Outcome::Card(summary, card),
+        None => Outcome::Verified(summary),
+    })
+}
+
+fn run(
+    request: Request,
+    cancelled: &CancellationToken,
+    ticket: Option<crate::daemon::Ticket>,
+    reserved: bool,
+) -> Result<Outcome> {
+    if cancelled.is_cancelled() {
+        return Err(Error::new("Remote access changed."));
+    }
     let settings = snapshot::settings().map_err(Error::new)?;
     if let Request::App { verb, name } = request {
         let app = named::Prepared::bind(verb, &name, &settings)?;
@@ -282,6 +395,11 @@ fn local(
             Err(error) => Err(error),
         };
     }
+    if let Request::Reading(about) = request {
+        let message = actions::report::read(about, &settings)?;
+        crate::daemon::inventory::revalidate(&settings.excluded_apps).map_err(Error::new)?;
+        return Ok(Outcome::Verified(message));
+    }
     let Request::Local(tool, mut args) = request else {
         let card = match request {
             Request::Apps => Card::Apps,
@@ -290,7 +408,7 @@ fn local(
             _ => unreachable!(),
         };
         let message = if request == Request::NowPlaying {
-            "Check playback in Spotify or Apple Music.".into()
+            actions::report::read(Report::Playing, &settings)?
         } else {
             status(request)?
         };
@@ -306,7 +424,11 @@ fn local(
         None
     };
     authorize(&settings, tool, &args)?;
-    let _reservation = reserve(tool, &args)?;
+    let _reservation = if reserved {
+        None
+    } else {
+        Some(reserve(tool, &args)?)
+    };
     let mut attempted = false;
     let mut before_write = || {
         let live = snapshot::settings().map_err(Error::new)?;
@@ -392,17 +514,22 @@ mod tests {
     #[test]
     fn only_one_explicit_brave_clause() {
         for text in [
+            "Open one new tab in Brave",
             "Open one new tab in Brave.",
+            "Open a new Brave tab",
             "Please open a blank tab in Brave!",
             "Open 1 tab in Brave",
         ] {
-            let request = parse(text).unwrap();
+            let request = resolve(text).unwrap().unwrap();
             assert!(matches!(request, Request::Brave(_)), "{text}");
             assert!(request.allowed(Access::default()));
         }
         for text in [
             "open a new tab",
             "open two tabs in Brave",
+            "open two new Brave tabs",
+            "open a new Brave tab and close it",
+            "open a new Brave tab in Chrome",
             "open a tab in Chrome",
             "open Brave and open one new tab in Brave",
             "open one tab in Brave and close it",
@@ -420,7 +547,6 @@ mod tests {
 
     #[test]
     fn drawer_changes_only_one_system_speaker_property() {
-        use crate::brain::Media;
         for percent in [0, 37, 100] {
             let request = Request::speakers(Some(percent), None).unwrap();
             assert!(!request.allowed(Access::default()));
@@ -494,6 +620,23 @@ mod tests {
             ("What's playing?", Request::NowPlaying),
             ("How many displays?", Request::Displays),
             ("How many displays are connected?", Request::Displays),
+            ("Check connected displays", Request::Displays),
+            ("How many screens are connected?", Request::Displays),
+            ("Check what’s playing", Request::NowPlaying),
+            ("What's currently playing?", Request::NowPlaying),
+            ("Check running apps", Request::Apps),
+            (
+                "What's my uptime on this machine",
+                Request::Reading(Report::Uptime),
+            ),
+            (
+                "How much battery do I have left?",
+                Request::Reading(Report::Battery),
+            ),
+            ("How much CPU am I using?", Request::Reading(Report::Cpu)),
+            ("Check my RAM usage", Request::Reading(Report::Memory)),
+            ("Show me disk space", Request::Reading(Report::Storage)),
+            ("Am I online?", Request::Reading(Report::Network)),
         ] {
             assert!(!parse(text).unwrap().allowed(Access::default()));
             assert_eq!(parse(text), Some(expected));
@@ -501,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn no_implicit_targets_fallbacks_or_multiple_actions() {
+    fn single_controls_do_not_acquire_implicit_targets_or_fallbacks() {
         for text in [
             "Open Spotify and quit Notes",
             "Pause",
@@ -511,9 +654,7 @@ mod tests {
             "Resume Zoom",
             "Mute microphone",
             "Mute",
-            "Mute speakers and pause Spotify",
             "Volume up in Spotify",
-            "Volume down and pause Spotify",
             "Set volume to 50%",
             "Restore it",
             "Split left",
@@ -523,11 +664,83 @@ mod tests {
             "Split Finder left\nPause Spotify",
             "Open Haste Settings",
             "List windows",
-            "List apps and mute speakers",
             "Send a message",
             "Approve",
         ] {
             assert_eq!(parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn phone_sequences_preserve_order_targets_and_the_remote_controls_grant() {
+        let request = resolve("Please pause Spotify and turn it down a little, then show me what's running on my Mac?").unwrap().unwrap();
+        assert!(!request.allowed(Access {
+            apps: true,
+            intelligence: true,
+            ..Default::default()
+        }));
+        assert!(request.allowed(Access {
+            expanded: true,
+            ..Default::default()
+        }));
+        assert_eq!(
+            request,
+            Request::Sequence(vec![
+                Request::Local("media_control", json!({"op":"pause","player":"spotify"})),
+                Request::Local("media_control", json!({"op":"quieter","player":"spotify"})),
+                Request::Apps,
+            ])
+        );
+        assert_eq!(
+            resolve("Could you set Spotify volume to 50, no, thirty percent?").unwrap(),
+            Some(Request::Local(
+                "media_control",
+                json!({"op":{"volume":30},"player":"spotify"})
+            ))
+        );
+        assert_eq!(
+            resolve("Could you show me what apps are running on my Mac?").unwrap(),
+            Some(Request::Apps)
+        );
+        assert_eq!(
+            resolve("Set speaker volume to 45 percent").unwrap(),
+            Request::speakers(Some(45), None)
+        );
+        for text in [
+            "Mute speakers and pause Spotify",
+            "Volume down and pause Spotify",
+            "List apps and mute speakers",
+        ] {
+            assert!(
+                matches!(resolve(text), Ok(Some(Request::Sequence(_)))),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_clause_or_a_missing_target_cannot_escape_to_desktop_intelligence() {
+        for text in [
+            "What's running on my Mac and close the slow ones?",
+            "Please pause Spotify and do something else",
+            "Pause Spotify and turn Apple Music down or up",
+            "Pause Spotify then open a new tab in Brave",
+            "Open Brave and open a new tab in Brave",
+            "Pause Spotify, never mind",
+            "Pause Spotify or Apple Music",
+            "Pause music",
+            "Mute",
+            "Set volume to 101%",
+        ] {
+            assert!(resolve(text).is_err(), "{text}");
+        }
+        for text in [
+            "close Safari",
+            "Connect GitHub",
+            "Install Blender on BruisedPear",
+            "Use Oh My Pi to update sign-in across all three repos on BruisedPear",
+        ] {
+            assert!(matches!(resolve(text), Ok(None)), "{text}");
         }
     }
 

@@ -62,8 +62,12 @@ struct Track: Codable, Equatable {
 
 @MainActor
 final class Remote: ObservableObject {
-    static let sharingHelp = "On your Mac, open the copy of Haste you paired with. Go to Settings → iPhone and turn on “Share this Mac”."
+    static let sharingHelp = "On your Mac, open the copy of Haste you paired with. Go to Settings → Devices and turn on “Share this Mac”."
     static let networkHelp = "Use the same Wi-Fi and allow Local Network for Haste on iPhone. On your Mac, check System Settings → Network → Firewall → Options. Allow incoming connections for the copy of Haste you’re using."
+
+    let pairingID: UUID
+    let legacyPairing: Bool
+    weak var fleet: MachineFleet?
 
     @Published private(set) var computers: [String] = []
     @Published private(set) var computer: String?
@@ -73,7 +77,8 @@ final class Remote: ObservableObject {
     @Published private(set) var pairingCode: String?
     @Published private(set) var confirming = false
     @Published private(set) var notice: String?
-    @Published private(set) var busy = false
+    @Published private(set) var commandBusy = false
+    var busy: Bool { commandBusy || sendingWork }
     @Published private(set) var request: String?
     @Published private(set) var status: String?
     @Published private(set) var result: String?
@@ -84,19 +89,36 @@ final class Remote: ObservableObject {
     @Published private(set) var profileAccess: Bool?
     @Published private(set) var activityAccess: Bool?
     @Published private(set) var direct = false
+    @Published private(set) var reviewPlans: Bool?
+    private(set) var lastCommandID: String?
     @Published private(set) var feed: WorkFeed? {
         didSet {
             workGroups = feed.map { Dictionary(grouping: $0.items, by: \.group) } ?? [:]
             sessions = MachineSessions(feed)
-            // Build the deck only on a snapshot change, not on every microphone update.
-            homeWork = workGroups[.needsYou] ?? []
-            if let working = workGroups[.working] { homeWork.append(contentsOf: working) }
-            if let recent = workGroups[.finished] { homeWork.append(contentsOf: recent.prefix(3)) }
+            // Machines shows at most three active sessions.
+            activeWork = Array((workGroups[.needsYou] ?? []).prefix(3))
+            if let working = workGroups[.working] {
+                activeWork.append(contentsOf: working.prefix(3 - activeWork.count))
+            }
         }
     }
     private(set) var workGroups: [WorkItem.Group: [WorkItem]] = [:]
     private(set) var sessions = MachineSessions(nil)
-    private(set) var homeWork: [WorkItem] = []
+    private(set) var activeWork: [WorkItem] = []
+    var commandItem: WorkItem? {
+        guard let pendingID, !adjustingSpeakers else { return nil }
+        let id = "haste:\(pendingID.uuidString.lowercased())"
+        return feed?.items.first { $0.source == "Haste" && $0.id == id }
+    }
+
+    // A tap on this phone’s own command is independent of APNs enrolment.
+    // Only an opaque digest can leave the app, never a task ID or title.
+    @Published private(set) var commandReview: WorkRef?
+    private var lookupDecision: (key: String, plan: Bool)?
+    private var commandTap: String?
+    private var planTap: PlanTap?
+    private var commandTapDeadline: Task<Void, Never>?
+    private var reviewBarrier: UUID?
     @Published private(set) var feedError: String?
     @Published private(set) var workAlert: WorkAlert?
     @Published private(set) var workReceipt: String?
@@ -104,7 +126,6 @@ final class Remote: ObservableObject {
     weak var push: ActivityPush?
     private var pushVersion: Int?
     private var liveVersion: Int?
-    private var reviewBarrier: UUID?
     var supportsPush: Bool { connected && activityAccess == true && pushVersion == 1 }
     var supportsWorkLive: Bool { supportsPush && liveVersion == 1 }
     @Published private(set) var pendingWatch: WorkRef?
@@ -115,7 +136,14 @@ final class Remote: ObservableObject {
     private(set) var lastContact: Date?
     private var watchingActivity = false
     private var activityTimeout: Task<Void, Never>?
-    private var pendingWork: WorkAction?
+    // A command can wait for a decision from this same phone. Work directions
+    // have a separate ID, deadline and lookup cadence, never replacing it.
+    @Published private var pendingWork: WorkAction?
+    private var workID: UUID?
+    private var workTimer: Task<Void, Never>?
+    private var workPolls = 0
+    private var remainingResults: ArraySlice<(ref: WorkRef, text: String)> = []
+    private var interruptedClear = false
     var sendingWork: Bool { pendingWork != nil }
     private var submittedWork: [String: WorkRef] = [:]
     @Published private(set) var profile: MacProfile?
@@ -163,7 +191,6 @@ final class Remote: ObservableObject {
         return false
     }
     var routeName: String { usingPrivateRoute ? "Tailscale IP" : "Bonjour" }
-    private var keychainUnavailable = false
     private var browser: NWBrowser?
     private var endpoints: [String: NWEndpoint] = [:]
     private var connection: NWConnection?
@@ -184,6 +211,7 @@ final class Remote: ObservableObject {
     private static let previewQueue = ["Midnight City", "Reunion", "Wait"]
     private var previewSong = 0
     private var previewFeed: WorkFeed?
+    private var previewReviewToken: String { "preview-\(computer ?? "Mac")" }
     #endif
 
     func stopReading() {
@@ -191,33 +219,58 @@ final class Remote: ObservableObject {
         reader = nil
     }
 
-    init() {
+    init(notice: String? = nil) {
+        pairingID = UUID()
+        legacyPairing = false
+        self.notice = notice
+    }
+
+    private init(id: UUID, credential: Credential) {
+        pairingID = id
+        legacyPairing = credential.legacyID != nil
+        self.credential = credential
+        privateRoute = credential.privateAddress.flatMap(PrivateRoute.init)
+        computer = credential.name
+        paired = true
+    }
+
+    static func restorePairings() throws -> [Remote] {
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
-        if arguments.contains("-preview-paired") || arguments.contains("-preview-activity") {
-            loadPreview()
-            if arguments.contains("-preview-activity") {
-                previewActivity()
-                if arguments.contains("-preview-idle-only") {
-                    previewFeed?.items.removeAll { $0.group != .idle }
+        let fleet = arguments.contains("-preview-fleet")
+        if fleet || arguments.contains("-preview-paired") || arguments.contains("-preview-activity") {
+            let first = Remote()
+            first.loadPreview("MacBook Pro")
+            var previews = [first]
+            if fleet {
+                let studio = Remote()
+                studio.loadPreview("Mac Studio")
+                previews.append(studio)
+            }
+            if fleet || arguments.contains("-preview-activity") {
+                for remote in previews {
+                    remote.previewActivity()
+                    if arguments.contains("-preview-idle-only") {
+                        remote.previewFeed?.items.removeAll { $0.group != .idle }
+                    }
                 }
                 if arguments.contains("-preview-offline") {
-                    connected = false
-                    notice = "Connecting securely…"
+                    first.connected = false
+                    first.notice = "Connecting securely…"
                 }
             }
-            return
+            return previews
         }
         #endif
-        restorePairing()
+        return try Credential.load().map { Remote(id: $0.id, credential: $0.credential) }
     }
 
     #if DEBUG
-    private func loadPreview() {
+    private func loadPreview(_ name: String) {
         previewMode = true
         paired = true
         connected = true
-        computer = "MacBook Pro"
+        computer = name
         expanded = true
         apps = true
         dictation = true
@@ -268,12 +321,15 @@ final class Remote: ObservableObject {
     func preview(_ status: String?, request: String? = nil, result: String? = nil, card: String? = nil) {
         guard previewMode else { return }
         previewReply?.cancel()
-        if pendingWork != nil {
+        if status == nil {
+            requestTarget = nil
+            workTimer?.cancel()
+            workID = nil
             pendingWork = nil
-            pendingID = nil
+            remainingResults = []
             workReceipt = nil
         }
-        if status == nil { requestTarget = nil }
+        if status != "pending" && status != "approval" { pendingID = nil }
         notice = nil
         self.request = request
         self.result = result
@@ -281,24 +337,56 @@ final class Remote: ObservableObject {
         discover = status == "discover" ? Discovery(
             phrases: ["Can you hear me?", "What’s running?", "How many displays?", "What’s playing?"],
             groups: ["Voice", "Apps", "Displays", "Media"], tabs: .ready) : nil
-        busy = status == "pending" || status == "approval"
+        commandBusy = status == "pending" || status == "approval"
         self.status = status
     }
 
-    func previewActivity(_ sample: WorkFeed = .sample) {
+    private var previewSample: WorkFeed {
+        guard computer == "Mac Studio" else { return .sample }
+        let now = UInt64(Date.now.timeIntervalSince1970 * 1000)
+        return WorkFeed(machine: "sample-studio", items: [
+            WorkItem(id: "review", revision: "review-1", title: "Review phone approvals", source: "Compi",
+                     harness: "Claude Code", model: "Opus 4.6", project: "Haste", state: "working",
+                     detail: "Reading 12 files", updated_ms: now - 240_000, workers: [], choices: [],
+                     evidence: .init(steps: ["Compare changes", "Trace approvals", "Read notifications"],
+                                     files: ["Remote.swift", "command.rs", "WorkFeed.swift", "activity.rs",
+                                             "Home.swift", "WorkDetail.swift", "feed.rs", "ActivityBoard.swift",
+                                             "ActivityCard.swift", "HomeWork.swift", "ActivityTests.swift", "WorkFeedTests.swift"]
+                                         .map { .init(name: $0, edited: false) })),
+            WorkItem(id: "render", revision: "render-1", title: "Render product demo", source: "Haste",
+                     harness: "Haste", model: nil, project: "Blender", state: "working",
+                     detail: "Frame 86 of 120", updated_ms: now - 480_000, workers: [], action: "stop", choices: []),
+            WorkItem(id: "notes", revision: "notes-1", title: "Save release notes", source: "Haste",
+                     harness: "Haste", model: nil, project: "Notes", state: "finished",
+                     detail: "Saved to the Haste folder in Notes.", updated_ms: now - 960_000, workers: [], choices: [])
+        ], sources: ["Compi", "Haste"], unavailable: [], cleanup: true)
+    }
+
+    func previewActivity(_ sample: WorkFeed? = nil) {
         guard previewMode else { return }
         submittedWork.removeAll()
         workReceipt = nil
         activityAccess = true
         direct = true
-        previewFeed = sample
+        reviewPlans = true
+        previewFeed = sample ?? previewSample
+        previewFeed?.pairingID = pairingID
         if active { watchActivity() }
         dismissWorkAlert()
+    }
+
+    func previewIdle() {
+        guard previewMode else { return }
+        preview(nil)
+        lastCommandID = nil
+        let machine = previewFeed?.machine ?? "sample-mac"
+        previewActivity(WorkFeed(machine: machine, items: [], sources: previewFeed?.sources ?? [], unavailable: [], cleanup: true))
     }
 
     func previewReadOnly() {
         guard previewMode, var sample = previewFeed else { return }
         direct = false
+        reviewPlans = false
         for index in sample.items.indices {
             if sample.items[index].action == "answer" { sample.items[index].detail = "Waiting in Compi" }
             sample.items[index].action = nil
@@ -313,10 +401,14 @@ final class Remote: ObservableObject {
               let index = sample.items.firstIndex(where: { $0.state == "working" }) else { return }
         sample.items[index].state = failed ? "failed" : "finished"
         sample.items[index].detail = failed ? "Two regression tests failed" : "Turn finished"
-        let previous = sample.items[index].evidence?.steps ?? []
-        sample.items[index].evidence = WorkEvidence(steps: Array(previous.suffix(3)) + [failed ? "Blocked" : "Done"],
-                                                   passed: failed ? 40 : 42, failed: failed ? 2 : 0)
-        sample.items[index].action = failed ? nil : WorkAction.followUp.rawValue
+        let previous = sample.items[index].evidence
+        sample.items[index].evidence = WorkEvidence(steps: Array((previous?.steps ?? []).suffix(3)) + [failed ? "Blocked" : "Done"],
+                                                   passed: failed ? 40 : 42, failed: failed ? 2 : 0,
+                                                   changes: previous?.changes, files: previous?.files, more_files: previous?.more_files)
+        sample.items[index].action = failed || sample.items[index].source == "Haste" ? nil : WorkAction.followUp.rawValue
+        if sample.items[index].id == commandItem?.id {
+            preview(failed ? "blocked" : "verified", request: request, result: sample.items[index].detail)
+        }
         sample.items[index].choices = []
         sample.items[index].revision = UUID().uuidString
         previewFeed = sample
@@ -340,6 +432,25 @@ final class Remote: ObservableObject {
     func previewMissingField() {
         guard previewMode, let id = preparation?.id else { return }
         preparation = .noField(id, "No text field selected on your Mac.")
+    }
+
+    func previewApproval() {
+        guard previewMode else { return }
+        let id = UUID()
+        var sample = previewSample
+        sample.items[0] = WorkItem(id: "haste:\(id.uuidString.lowercased())", revision: "plan-1",
+            title: "Restore split panes", source: "Haste", harness: "Haste", model: nil, project: "Compi",
+            state: "waiting", detail: """
+            Plan: Restore the layout when Compi reopens?
+            Save the size and folder of each pane when Compi closes.
+            Reopen the same layout. If a folder is missing, use the project folder.
+            Test reopening with two and three panes.
+            """, updated_ms: UInt64(Date.now.timeIntervalSince1970 * 1000), workers: [],
+            action: "answer", choices: ["No, cancel", "Yes, run plan"])
+        pendingID = id
+        lastCommandID = sample.items[0].id
+        preview("approval", request: "Restore split panes", result: "Review this request in Activity.")
+        previewActivity(sample)
     }
 
     func previewRunning() {
@@ -406,18 +517,6 @@ final class Remote: ObservableObject {
     }
     #endif
 
-    private func restorePairing() {
-        do {
-            credential = try Credential.load()
-            computer = credential?.name
-            paired = credential != nil
-            keychainUnavailable = false
-        } catch {
-            keychainUnavailable = true
-            notice = "Couldn’t read the pairing from Keychain. Unlock your iPhone and try again."
-        }
-    }
-
     func setActive(_ active: Bool, preservingRecording: Bool) {
         self.active = active
         if active {
@@ -432,7 +531,6 @@ final class Remote: ObservableObject {
         if previewMode { return }
         #endif
         if active {
-            if keychainUnavailable { restorePairing() }
             #if HASTE_PUSH
             push?.activated()
             #endif
@@ -457,7 +555,7 @@ final class Remote: ObservableObject {
         #if DEBUG
         if previewMode { return }
         #endif
-        guard paired, !forgetting else { return }
+        guard !forgetting else { return }
         stopDiscovery()
         close()
     }
@@ -468,6 +566,7 @@ final class Remote: ObservableObject {
         if previewMode {
             watchingActivity = true
             receiveActivity(previewFeed)
+            resolveCommandTap()
             return
         }
         #endif
@@ -492,9 +591,13 @@ final class Remote: ObservableObject {
         activityTimeout?.cancel()
         activityTimeout = nil
         watchingActivity = false
-        #if HASTE_PUSH
         reviewBarrier = nil
-        #endif
+        commandReview = nil
+        planTap = nil
+        if !remainingResults.isEmpty {
+            interruptedClear = true
+            remainingResults = []
+        }
         feed = nil
         feedError = nil
         workAlert = nil
@@ -510,12 +613,13 @@ final class Remote: ObservableObject {
 
     private func receiveActivity(_ next: WorkFeed?) {
         guard active, watchingActivity, activityAccess == true else { return }
-        guard let next, next.valid, direct || !next.items.contains(where: { $0.action != nil || !$0.choices.isEmpty }) else {
+        guard var next, next.valid, direct || !next.items.contains(where: { $0.action != nil || !$0.choices.isEmpty }) else {
             feed = nil
             workAlert = nil
             feedError = "Activity unavailable. Check Haste on your Mac."
             return
         }
+        next.pairingID = pairingID
         if feedError != nil { feedError = nil }
         guard next != feed else { return }
         // Keep the replay fence while the same item is still actionable. A
@@ -544,49 +648,117 @@ final class Remote: ObservableObject {
     }
 
     func sendWorkLive(id: UUID, token: String, start: WorkRef? = nil) {
-        guard supportsWorkLive else { return }
+        guard supportsWorkLive, start == nil || start?.pairingID == pairingID else { return }
         write(Frame(type: "work_live", id: id, token: token, liveVersion: 1,
                     work: start?.id, revision: start?.revision), timeout: nil)
+    }
+
+    #endif
+
+    private var reviewToken: String? {
+        #if DEBUG
+        if previewMode { return previewReviewToken }
+        #endif
+        return credential?.token
     }
 
     // Immutable attributes bind an ActivityKit instance to a single pairing
     // and task. Only the rotating content reference includes the revision.
     func workKey(_ ref: WorkRef, state: String? = nil) -> String? {
-        guard let credential else { return nil }
+        guard ref.pairingID == pairingID, let reviewToken else { return nil }
         var hash = SHA256()
-        let pairing = SHA256.hash(data: Data(credential.token.utf8))
+        let pairing = SHA256.hash(data: Data(reviewToken.utf8))
         pairing.withUnsafeBytes { hash.update(bufferPointer: $0) }
         hash.update(data: Data("\0\(ref.machine)\0\(ref.id)".utf8))
         if let state { hash.update(data: Data("\0\(ref.revision)\0\(state)".utf8)) }
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    var decision: (key: String, plan: Bool)? {
+        guard connected, direct, reviewPlans != false, pendingID != nil else { return nil }
+        // The full feed is deliberately unsubscribed when the screen locks.
+        // A lookup for this same command can still carry its opaque locator.
+        guard active, let feed else { return lookupDecision }
+        guard let item = commandItem, item.operation == .answer,
+              let key = workKey(feed.ref(item), state: item.state) else { return nil }
+        return (key, item.isPlan)
+    }
+
+    func openCommandReview(_ key: String, plan: PlanTap? = nil) {
+        guard paired else { return }
+        planTap = plan
+        commandReview = nil
+        commandTap = key
+        commandTapDeadline?.cancel()
+        commandTapDeadline = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            guard let self, commandTap == key else { return }
+            commandTap = nil
+            planTap = nil
+            workReceipt = "Couldn’t verify this decision. Reconnect and check Activity."
+        }
+        #if DEBUG
+        if previewMode { resolveCommandTap(); return }
+        #endif
+        if active && connected && activityAccess != true { resolveCommandTap() }
+        else { refreshForNotification() }
+    }
+
+    func finishCommandReview(deferred: Bool) {
+        if !deferred, let ref = commandReview { planTap?.submit(to: self, ref: ref) }
+        planTap = nil
+        commandReview = nil
+        if deferred { workReceipt = "Finish your current review, then open this decision in Activity." }
+    }
+
+    private func resolveCommandTap() {
+        guard let key = commandTap, active, UIApplication.shared.applicationState == .active,
+              UIApplication.shared.isProtectedDataAvailable, reviewBarrier == nil else { return }
+        commandTap = nil
+        commandTapDeadline?.cancel()
+        guard let ref = reviewTarget(key), feed?.item(ref)?.source == "Haste" else {
+            planTap = nil
+            workReceipt = "This decision changed or is no longer shared. Check Activity for the latest update."
+            return
+        }
+        commandReview = ref
+    }
+
     func refreshForNotification() {
         // A tap can arrive after activation. Wait for a new authenticated
         // snapshot, even if it is byte-for-byte identical to the last one.
-        guard active, supportsPush, watchingActivity else { return }
-        reviewBarrier = supportsWorkLive ? UUID() : nil
+        guard active, connected, watchingActivity else { return }
+        reviewBarrier = feed?.cleanup == true ? UUID() : nil
+        #if HASTE_PUSH
+        if supportsWorkLive { reviewBarrier = UUID() }
+        #endif
         write(Frame(type: "unwatch_activity", id: reviewBarrier, activityVersion: WorkFeed.version), timeout: nil)
         watchingActivity = false
         watchActivity()
     }
 
+    func reviewTarget(_ key: String) -> WorkRef? {
+        guard active, connected, watchingActivity, activityAccess == true, feedError == nil, reviewBarrier == nil,
+              UIApplication.shared.isProtectedDataAvailable, UIApplication.shared.applicationState == .active,
+              let reviewToken else { return nil }
+        return feed?.notificationTarget(key, pairingToken: reviewToken)
+    }
+
+    #if HASTE_PUSH
     func notificationTarget(_ key: String) -> WorkRef? {
-        guard active, supportsPush, watchingActivity, UIApplication.shared.isProtectedDataAvailable,
-              UIApplication.shared.applicationState == .active, let credential else { return nil }
-        return feed?.notificationTarget(key, pairingToken: credential.token)
+        supportsPush ? reviewTarget(key) : nil
     }
 
     func showWorkerMilestone(_ key: String) -> Bool {
         guard let ref = notificationTarget(key) else { return false }
-        if feed?.item(ref)?.state == "working", viewingWork?.id != ref.id {
+        if feed?.item(ref)?.state == "working", viewingWork?.pairingID != pairingID || viewingWork?.id != ref.id {
             workAlert = WorkAlert(ref: ref, state: "working")
         }
         return true
     }
 
     func watchWorkers(_ ref: WorkRef) {
-        guard active, supportsPush, watchingActivity, push?.enabled == true, !busy, pendingWatch == nil,
+        guard ref.pairingID == pairingID, active, supportsPush, watchingActivity, push?.enabled == true, !busy, pendingWatch == nil,
               UIApplication.shared.applicationState == .active, UIApplication.shared.isProtectedDataAvailable,
               let item = feed?.item(ref), item.revision == ref.revision, item.canWatchWorkers else { return }
         pendingWatch = ref
@@ -606,15 +778,37 @@ final class Remote: ObservableObject {
     }
     #endif
 
+    private var canDirect: Bool {
+        active && connected && watchingActivity && direct && activityAccess == true && !sendingWork &&
+            UIApplication.shared.applicationState == .active && UIApplication.shared.isProtectedDataAvailable
+    }
+
+    var canCleanUp: Bool { canDirect && feed?.cleanup == true }
+
     func canRespond(_ ref: WorkRef) -> Bool {
-        guard active, connected, !busy, direct, activityAccess == true,
-              submittedWork[ref.id] != ref, let item = feed?.item(ref) else { return false }
-        return item.revision == ref.revision && item.operation != nil
+        guard ref.pairingID == pairingID, canDirect, submittedWork[ref.id] != ref, let item = feed?.item(ref),
+              item.revision == ref.revision, item.operation != nil else { return false }
+        if item.source == "Haste" && item.operation == .answer && reviewPlans == false { return false }
+        // Older Macs serialize all requests behind the current command.
+        return !commandBusy || feed?.cleanup == true
+    }
+
+    func clearResults(_ displayed: [WorkItem], on machine: String, pairingID: UUID) {
+        guard self.pairingID == pairingID, canCleanUp else { return }
+        let batches = WorkFeed.resultBatches(displayed, on: machine, pairingID: pairingID)
+        guard let first = batches.first else { return }
+        interruptedClear = false
+        remainingResults = batches.dropFirst()
+        if !respond(first.ref, action: .clear, text: first.text) {
+            remainingResults = []
+            workReceipt = "Activity changed. Check the results before clearing them."
+        }
     }
 
     @discardableResult
     func respond(_ ref: WorkRef, action: WorkAction, text: String) -> Bool {
-        guard UIApplication.shared.applicationState == .active, canRespond(ref),
+        let cleanup = action == .dismiss || action == .clear
+        guard cleanup ? canCleanUp : canRespond(ref),
               feed?.permits(ref, action: action, text: text, direct: direct) == true else { return false }
         let id = UUID()
         let frame = Frame(type: "direct_work", id: id, text: text, work: ref.id, revision: ref.revision, action: action.rawValue)
@@ -623,53 +817,121 @@ final class Remote: ObservableObject {
             return false
         }
         stopReading()
-        submittedWork[ref.id] = ref
+        if !cleanup { submittedWork[ref.id] = ref }
         pendingWork = action
-        pendingID = id
-        polls = 0
-        busy = true
-        workReceipt = action == .stop ? "Stop requested · Waiting for the source…" : "Sent · Waiting for the source…"
+        workID = id
+        workPolls = 0
+        workReceipt = switch action {
+        case .dismiss: "Dismissing…"
+        case .clear: "Clearing results…"
+        case .stop: "Stop requested · Waiting for the source…"
+        default: "Sent · Waiting for the source…"
+        }
         #if DEBUG
         if previewMode {
-            previewReply = Task { [weak self] in
-                do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
-                guard let self, pendingID == id else { return }
-                if var sample = previewFeed, let index = sample.items.firstIndex(where: { $0.id == ref.id }) {
-                    sample.items[index].state = action == .stop ? "cancelled" : "working"
-                    sample.items[index].detail = action == .stop ? "Turn cancelled" : "Checking the change"
-                    sample.items[index].evidence = nil
-                    sample.items[index].action = nil
-                    sample.items[index].choices = []
-                    sample.items[index].revision = UUID().uuidString
-                    previewFeed = sample
-                    receiveActivity(sample)
-                }
-                workResult("verified")
-                workReceipt = action == .stop ? "Preview · Stop request accepted." : "Preview · Reply accepted."
+            workTimer = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+                guard let self, workID == id else { return }
+                previewDirection(ref, action: action, text: text)
             }
             return true
         }
         #endif
-        sendLine(line, timeout: 15)
+        sendWork(line)
         return true
     }
 
+    #if DEBUG
+    private func previewDirection(_ ref: WorkRef, action: WorkAction, text: String) {
+        guard var sample = previewFeed, sample.permits(ref, action: action, text: text, direct: direct),
+              let index = sample.items.firstIndex(where: { $0.id == ref.id }) else { return workResult("blocked") }
+        if action == .dismiss || action == .clear { sample.history = sample.recentResults }
+        switch action {
+        case .dismiss:
+            sample.items.remove(at: index)
+        case .clear:
+            guard let pairs = try? JSONDecoder().decode([[String]].self, from: Data(text.utf8)) else { return workResult("blocked") }
+            let ids = Set(pairs.map { $0[0] })
+            sample.items.removeAll { ids.contains($0.id) }
+        default:
+            let native = sample.items[index].source == "Haste"
+            let declined = native && action == .answer && text == sample.items[index].choices.first
+            let stopped = action == .stop || declined
+            sample.items[index].state = stopped ? "cancelled" : "working"
+            sample.items[index].detail = declined ? "Request declined" : stopped ? "Turn cancelled" : "Checking the change"
+            sample.items[index].evidence = nil
+            sample.items[index].action = native && !stopped ? "stop" : nil
+            sample.items[index].choices = []
+            sample.items[index].revision = UUID().uuidString
+            if ref.id == commandItem?.id {
+                preview(stopped ? "blocked" : "pending", request: request, result: sample.items[index].detail)
+            }
+        }
+        previewFeed = sample
+        receiveActivity(sample)
+        workResult("verified")
+    }
+    #endif
+
+    private func sendWork(_ line: Data) {
+        workTimer?.cancel()
+        workTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            self?.disconnected()
+        }
+        sendLine(line, timeout: nil)
+    }
+
+    private func lookupWork() {
+        guard connected, let workID, let line = Frame(type: "lookup", id: workID).line else { return }
+        sendWork(line)
+    }
+
     private func workResult(_ status: String) {
-        if status == "pending", polls < 310 {
-            polls += 1
-            after(polls <= 3 ? 0.15 : 1) { $0.lookup() }
+        guard let action = pendingWork else { return }
+        workTimer?.cancel()
+        if status == "pending", workPolls < 310 {
+            workPolls += 1
+            let delay = workPolls <= 3 ? 150 : 1000
+            workTimer = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                self?.lookupWork()
+            }
             return
         }
+        workTimer = nil
+        pendingWork = nil
+        workID = nil
+        if status == "verified", action == .clear, let next = remainingResults.popFirst() {
+            if respond(next.ref, action: .clear, text: next.text) { return }
+            remainingResults = []
+            workReceipt = "Activity changed. Review the remaining results before clearing them."
+            return
+        }
+        remainingResults = []
         switch status {
         case "verified":
-            workReceipt = pendingWork == .stop ? "Stop request accepted by the source." : "Reply accepted by the source."
+            switch action {
+            case .dismiss: workReceipt = "Dismissed from Activity."
+            case .clear:
+                workReceipt = interruptedClear ? "Cleanup was interrupted. Check the remaining results." : "Results cleared."
+            default:
+                #if DEBUG
+                if previewMode {
+                    workReceipt = action == .stop ? "Preview · Stop request accepted." : "Preview · Reply accepted."
+                    return
+                }
+                #endif
+                workReceipt = action == .stop ? "Stop request accepted by the source." : "Reply accepted by the source."
+            }
         case "blocked":
-            workReceipt = pendingWork == .stop ? "Stop blocked. Check the session on your Mac." : "Reply blocked. Check the original session on your Mac."
+            switch action {
+            case .stop: workReceipt = "Stop blocked. Check the session on your Mac."
+            case .dismiss, .clear: workReceipt = "Activity changed or cleanup was blocked. Review the latest update."
+            default: workReceipt = "Reply blocked. Check the original session on your Mac."
+            }
         default: workReceipt = "Outcome unknown. Check the original session before sending again."
         }
-        pendingWork = nil
-        pendingID = nil
-        busy = false
     }
 
     // Profile reads are independent of commands and inventory. Closing the
@@ -787,7 +1049,7 @@ final class Remote: ObservableObject {
         adjustingSpeakers = true
         pendingID = id
         polls = 0
-        busy = true
+        commandBusy = true
         write(Frame(type: "speakers", id: id, volume: volume, muted: muted))
     }
 
@@ -801,7 +1063,7 @@ final class Remote: ObservableObject {
         }
         pendingID = nil
         adjustingSpeakers = false
-        busy = false
+        commandBusy = false
         let next = queuedVolume
         queuedVolume = nil
         guard showingSpeakers else { return }
@@ -888,7 +1150,7 @@ final class Remote: ObservableObject {
     func setPrivateRoute(_ route: PrivateRoute?) -> Bool {
         guard active, paired, !forgetting, var credential else { return false }
         credential.privateAddress = route?.address
-        guard credential.update() else { return false }
+        guard credential.update(id: pairingID) else { return false }
         self.credential = credential
         // Never keep using a removed address. Preserve any pending request ID
         // across the switch, just as for an interrupted network connection.
@@ -906,13 +1168,16 @@ final class Remote: ObservableObject {
 
     // Called on activation as well as by the discovery button. Never replace a live session.
     func start() {
+        guard let fleet, connection == nil, browser == nil else { return }
         #if DEBUG
-        if previewMode { return }
+        if fleet.previewing {
+            if !previewMode { notice = "Leave preview mode to pair a Mac." }
+            return
+        }
         #endif
-        guard connection == nil, browser == nil else { return }
-        if keychainUnavailable {
-            restorePairing()
-            guard !keychainUnavailable else { return }
+        if fleet.keychainUnavailable {
+            fleet.retryKeychain(startDiscovery: true)
+            return
         }
         reconnectTimer?.cancel()
         reconnectTimer = nil
@@ -1022,32 +1287,29 @@ final class Remote: ObservableObject {
     }
 
     func cancelPairing() {
-        guard !paired, !forgetting else { return }
+        guard !paired, !forgetting, fleet?.keychainUnavailable != true else { return }
         close()
         stopDiscovery()
         notice = nil
     }
 
     func forget() {
+        guard paired, !forgetting else { return }
         #if DEBUG
         if previewMode {
             previewReply?.cancel()
-            clearActivity()
             previewFeed = nil
-            paired = false
-            connected = false
-            computer = nil
+            removePairing("Pairing removed.")
             return
         }
         #endif
-        guard paired, !forgetting else { return }
         #if HASTE_PUSH
         push?.forget()
         #endif
         if connected {
             requestRemoval()
         } else {
-            removePairing("Forgot this Mac on iPhone. Also remove the phone in Haste → Settings → iPhone on your Mac.")
+            removePairing("Forgot this Mac on iPhone. Also remove the phone in Haste → Settings → Devices on your Mac.")
         }
     }
 
@@ -1056,7 +1318,7 @@ final class Remote: ObservableObject {
         forgetting = true
         stopSnapshots()
         connected = false
-        busy = true
+        commandBusy = true
         notice = "Removing this iPhone from the Mac…"
         write(Frame(type: "forget"), timeout: 5)
     }
@@ -1067,15 +1329,20 @@ final class Remote: ObservableObject {
         push?.forget()
         #endif
         stopDiscovery()
-        let interrupted = pendingID != nil
-        pendingID = nil
-        pendingWork = nil
-        submittedWork.removeAll()
-        workReceipt = nil
-        guard Credential.delete() else {
+        if let credential, !credential.delete(id: pairingID) {
             notice = "Couldn’t remove the pairing from Keychain. Unlock your iPhone and try Forget again."
             return
         }
+        TaskUsage(pairing: pairingID).clear()
+        let interrupted = pendingID != nil || sendingWork
+        pendingID = nil
+        lastCommandID = nil
+        pendingWork = nil
+        workID = nil
+        commandTap = nil
+        commandTapDeadline?.cancel()
+        submittedWork.removeAll()
+        workReceipt = nil
         credential = nil
         lastContact = nil
         request = nil
@@ -1084,6 +1351,7 @@ final class Remote: ObservableObject {
         paired = false
         computer = nil
         notice = interrupted ? "\(message) The last request’s outcome is unknown. Check your Mac before sending again." : message
+        fleet?.didForget(self)
     }
 
     // Capture before audio or when a typed request first says “Dictate”.
@@ -1152,6 +1420,7 @@ final class Remote: ObservableObject {
         if previewMode {
             clearPreparation()
             requestTarget = target
+            lastCommandID = nil
             previewSend(request)
             return true
         }
@@ -1175,10 +1444,12 @@ final class Remote: ObservableObject {
         self.request = request.intent == .dictation ? text : request.original
         discover = nil
         card = nil
+        pendingID = id
+        lastCommandID = target == .command ? "haste:\(id.uuidString.lowercased())" : nil
+        lookupDecision = nil
         status = "pending"
         result = "Waiting for the Mac…"
-        busy = true
-        pendingID = id
+        commandBusy = true
         polls = 0
         sendLine(line, timeout: 15)
         return true
@@ -1187,10 +1458,8 @@ final class Remote: ObservableObject {
     // A timeout, reconnect or pending result can only query the original ID.
     private func lookup() {
         guard let pendingID, connected else { return }
-        busy = true
-        if pendingWork != nil {
-            workReceipt = pendingWork == .stop ? "Checking the stop request on your Mac…" : "Checking the reply on your Mac…"
-        } else if !adjustingSpeakers && status != "pending" && status != "approval" {
+        commandBusy = true
+        if !adjustingSpeakers && status != "pending" && status != "approval" {
             status = "pending"
             result = "Checking the outcome on the Mac…"
         }
@@ -1335,7 +1604,7 @@ final class Remote: ObservableObject {
                 return
             }
             let credential = Credential(name: name, pin: pin, token: token)
-            guard credential.save() else {
+            guard credential.save(id: pairingID) else {
                 // The Mac has already authorized us. Don't strand a credential we can't use.
                 pairingCode = nil
                 confirming = false
@@ -1350,6 +1619,7 @@ final class Remote: ObservableObject {
             status = nil
             result = nil
             paired = true
+            fleet?.didPair(self)
             authenticated(frame)
         case "ready" where paired && !connected:
             authenticated(frame)
@@ -1359,12 +1629,13 @@ final class Remote: ObservableObject {
             guard active, watchingActivity, activityAccess == true else { return }
             armActivityTimeout()
             receiveActivity(frame.activityVersion == WorkFeed.version && frame.message == nil ? frame.feed : nil)
+            resolveCommandTap()
             #if HASTE_PUSH
             if reviewBarrier == nil { push?.receivedSnapshot() }
             #endif
-        #if HASTE_PUSH
         case "unwatch_activity" where connected:
             if frame.id == reviewBarrier { reviewBarrier = nil }
+        #if HASTE_PUSH
         case "work_live" where connected:
             guard supportsWorkLive, frame.liveVersion == 1, let id = frame.id, let enabled = frame.enabled else { return }
             push?.live.confirmed(id: id, enabled: enabled, message: frame.message)
@@ -1401,9 +1672,13 @@ final class Remote: ObservableObject {
         case "prepared" where connected:
             prepared(frame)
         case "result" where connected:
-            guard let id = frame.id, id == pendingID, let status = frame.status, let message = frame.message,
+            guard let id = frame.id, id == pendingID || id == workID, let status = frame.status, let message = frame.message,
                   ["verified", "blocked", "unknown", "pending"].contains(status) else {
                 fail("The Mac returned an unexpected result. Reconnect to check the outcome.")
+                return
+            }
+            if id == workID {
+                workResult(status)
                 return
             }
             timer?.cancel()
@@ -1411,14 +1686,16 @@ final class Remote: ObservableObject {
                 speakerResult(frame)
                 return
             }
-            if pendingWork != nil {
-                workResult(status)
-                return
-            }
             let kind = status == "verified" || (status == "pending" && frame.kind == "approval") ? frame.kind : nil
             webReply = kind == "chat" || kind == "chatAloud"
+            if direct, status == "pending", kind == "approval",
+               let key = frame.reference, ReviewLink.command.url(key) != nil {
+                lookupDecision = (key, frame.plan == true)
+            } else {
+                lookupDecision = nil
+            }
             self.status = webReply ? "answer" : kind ?? status
-            if kind == "chatAloud", active, intelligence, requestTarget == .command,
+            if kind == "chatAloud", active, fleet?.selected === self, intelligence, requestTarget == .command,
                UIApplication.shared.applicationState == .active {
                 reader = AVSpeechSynthesizer()
                 reader?.speak(AVSpeechUtterance(string: message))
@@ -1439,7 +1716,7 @@ final class Remote: ObservableObject {
                     result = "The Mac hasn’t confirmed the outcome. Check your Mac before sending again."
                 }
                 pendingID = nil
-                busy = false
+                commandBusy = false
                 if status == "verified", kind == nil { refresh() }
             }
         default:
@@ -1462,6 +1739,7 @@ final class Remote: ObservableObject {
         lastContact = .now
         activityAccess = frame.activityVersion == WorkFeed.version ? frame.activity == true : nil
         direct = activityAccess == true && frame.direct == true
+        reviewPlans = frame.reviewPlans.map { direct && $0 }
         watchActivity()
         #if HASTE_PUSH
         pushVersion = frame.pushVersion
@@ -1475,7 +1753,9 @@ final class Remote: ObservableObject {
             updateTabs(.checking)
             write(Frame(type: "watchtabs"), timeout: nil)
         }
+        if activityAccess != true { resolveCommandTap() }
         lookup()
+        lookupWork()
         refresh()
     }
 
@@ -1543,9 +1823,9 @@ final class Remote: ObservableObject {
                 : "Reconnecting to your Mac…"
             scheduleReconnect()
         } else if !paired && confirming {
-            fail("Pairing was interrupted. Check Haste → Settings → iPhone on your Mac before pairing again.")
+            fail("Pairing was interrupted. Check Haste → Settings → Devices on your Mac before pairing again.")
         } else if !paired {
-            fail("Couldn’t pair. Choose Pair iPhone in Haste → Settings → iPhone on your Mac. \(Self.networkHelp)")
+            fail("Couldn’t pair. Choose Pair iPhone in Haste → Settings → Devices on your Mac. \(Self.networkHelp)")
         } else {
             fail("Couldn’t connect. \(Self.sharingHelp) \(Self.networkHelp)")
         }
@@ -1554,10 +1834,10 @@ final class Remote: ObservableObject {
     private func fail(_ message: String) {
         if forgetting {
             if paired {
-                removePairing("Forgot this Mac on iPhone. Check Haste → Settings → iPhone on your Mac to finish removing the phone.")
+                removePairing("Forgot this Mac on iPhone. Check Haste → Settings → Devices on your Mac to finish removing the phone.")
             } else {
                 close()
-                notice = "Couldn’t save this pairing in Keychain. Remove the phone in Haste → Settings → iPhone on your Mac, then pair again."
+                notice = "Couldn’t save this pairing in Keychain. Remove the phone in Haste → Settings → Devices on your Mac, then pair again."
             }
             return
         }
@@ -1578,6 +1858,7 @@ final class Remote: ObservableObject {
         clearProfile()
         activityAccess = nil
         direct = false
+        reviewPlans = nil
         clearActivity()
         #if HASTE_PUSH
         pushVersion = nil
@@ -1613,12 +1894,13 @@ final class Remote: ObservableObject {
         pairingCode = nil
         confirming = false
         forgetting = false
-        busy = false
+        commandBusy = false
         if !paired { computer = nil }
+        workTimer?.cancel()
         if pendingWork != nil {
-            workReceipt = pendingWork == .stop ? "Connection lost. Reconnect to check the stop request." : "Connection lost. Reconnect to check the reply."
+            workReceipt = "Connection lost. Reconnect to check the Activity request."
         }
-        if pendingID == nil || pendingWork != nil {
+        if pendingID == nil {
             request = nil
             status = nil
             result = nil
@@ -1658,8 +1940,11 @@ private struct Frame: Codable {
     var enabled: Bool?
     #endif
     var activity, direct: Bool?
+    var reviewPlans: Bool?
     var feed: WorkFeed?
     var work, revision, action: String?
+    var reference: String?
+    var plan: Bool?
     var braveTabs: String?
     var kind: String?
     var examples: [String]?
@@ -1742,39 +2027,76 @@ private struct Credential: Codable {
     let token: String
     var privateAddress: String?
 
-    private static var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "Haste.Remote",
-         kSecAttrAccount as String: "paired-mac"]
+    // New accounts are UUIDs. The original item keeps its account and access
+    // policy; one atomic update gives it a stable ID without copying its token.
+    var legacyID: UUID?
+    private static let legacyAccount = "paired-mac"
+
+    private static var service: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "Haste.Remote"]
     }
 
-    static func load() throws -> Credential? {
-        var query = Self.query
-        query[kSecReturnData as String] = true
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = item as? Data else {
+    private static func query(_ account: String) -> [String: Any] {
+        var query = service
+        query[kSecAttrAccount as String] = account
+        return query
+    }
+
+    static func load() throws -> [(id: UUID, credential: Credential)] {
+        // Enumerate metadata only. Never mistake an unreadable password for
+        // an empty list or let a partial restore change the active destination.
+        var search = service
+        search[kSecMatchLimit as String] = kSecMatchLimitAll
+        search[kSecReturnAttributes as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(search as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let entries = result as? [[String: Any]] else {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
-        return try JSONDecoder().decode(Self.self, from: data)
+
+        var pairings: [(id: UUID, credential: Credential)] = []
+        for entry in entries {
+            guard let account = entry[kSecAttrAccount as String] as? String else { throw CocoaError(.coderReadCorrupt) }
+            let id = UUID(uuidString: account)
+            guard id != nil || account == legacyAccount else { continue }
+            var read = query(account)
+            read[kSecReturnData as String] = true
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(read as CFDictionary, &item)
+            guard status == errSecSuccess, let data = item as? Data else {
+                throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+            }
+            var credential = try JSONDecoder().decode(Self.self, from: data)
+            if let id = id ?? credential.legacyID {
+                pairings.append((id, credential))
+            } else {
+                let id = UUID()
+                credential.legacyID = id
+                guard credential.update(id: id) else { throw CocoaError(.fileWriteUnknown) }
+                pairings.append((id, credential))
+            }
+        }
+        return pairings
     }
 
-    func save() -> Bool {
+    func save(id: UUID) -> Bool {
         guard let data = try? JSONEncoder().encode(self) else { return false }
-        var query = Self.query
+        var query = Self.query(id.uuidString)
         query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         query[kSecValueData as String] = data
         return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
     }
 
-    func update() -> Bool {
+    func update(id: UUID) -> Bool {
         guard let data = try? JSONEncoder().encode(self) else { return false }
+        let query = Self.query(legacyID == nil ? id.uuidString : Self.legacyAccount)
         let changes = [kSecValueData as String: data]
-        return SecItemUpdate(Self.query as CFDictionary, changes as CFDictionary) == errSecSuccess
+        return SecItemUpdate(query as CFDictionary, changes as CFDictionary) == errSecSuccess
     }
 
-    static func delete() -> Bool {
+    func delete(id: UUID) -> Bool {
+        let query = Self.query(legacyID == nil ? id.uuidString : Self.legacyAccount)
         let status = SecItemDelete(query as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
     }

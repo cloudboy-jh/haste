@@ -37,7 +37,9 @@ pub struct Device {
     pub dictation: bool,
     pub profile: bool,
     pub activity: bool,
+    pub file_names: bool,
     pub direct: bool,
+    pub review_plans: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +55,10 @@ pub enum Control {
     SetDictation(bool),
     SetProfile(bool),
     SetActivity(bool),
+    SetFileNames(bool),
     SetDirect(bool),
+    SetReviewPlans(bool),
+    EnableReviewPlansWithPrerequisites,
     Revoke,
 }
 

@@ -29,8 +29,13 @@ pub(crate) fn execute(command: Media, target: Option<&str>, settings: &Settings)
                 .transpose()?;
             platform::playback(command, player, settings)
         }
-        Media::Volume(101..) => Err(Error::new("Choose an output volume from 0 to 100%.")),
-        _ if target.is_some() => Err(Error::new("Only system output volume can be changed.")),
+        Media::Volume(101..) => Err(Error::new("Choose a volume from 0 to 100%.")),
+        #[cfg(target_os = "macos")]
+        Media::Volume(_) | Media::Louder | Media::Quieter => match target {
+            Some(name) => platform::player_volume(command, player_named(name, settings)?),
+            None => platform::output(command),
+        },
+        _ if target.is_some() => Err(Error::new("That player control isn't available.")),
         _ => platform::output(command),
     }
 }
@@ -117,6 +122,10 @@ mod tests {
         assert!(player_named("Zoom", &settings).is_err());
         assert!(execute(Media::Mute, Some("Teams"), &settings).is_err());
         assert!(execute(Media::Volume(101), None, &settings).is_err());
+        for op in [Media::Quieter, Media::Louder, Media::Volume(45)] {
+            assert!(execute(op, Some("Spotify"), &settings).is_err());
+            assert!(execute(op, Some("Teams"), &settings).is_err());
+        }
     }
 
     #[cfg(target_os = "macos")]

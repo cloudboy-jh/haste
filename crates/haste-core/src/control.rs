@@ -126,6 +126,8 @@ pub(crate) fn strategy(tool: &str) -> &'static str {
         "arrange_window" => "win32",
         "media_control" => "media",
         "haste_settings" | "desktop_report" => "haste",
+        "list_apps" if cfg!(target_os = "macos") => "haste",
+        "list_apps" if cfg!(windows) => "win32",
         "browser_tabs" => "cdp",
         "launch_app" => "launcher",
         "clipboard_write" | "clipboard_read" => "clipboard",

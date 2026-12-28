@@ -1,5 +1,5 @@
-//! CPAL only publishes raw packets. The mic thread converts them, independently
-//! of the (occasionally much slower) native decoder on the STT thread.
+//! CPAL only publishes raw packets. The mic thread converts them independently
+//! of both native workers: optional isolation and speech recognition.
 
 use super::{isolation, VoiceLevel, VoiceUpdate, START_TIMEOUT, TARGET_SAMPLE_RATE};
 use crate::error::{Error, Result};
@@ -19,6 +19,9 @@ mod spectrum;
 pub(super) use activity::SpeechActivity;
 
 const CHUNK: usize = isolation::BLOCK;
+// Bound native worker lag in 16 kHz blocks, independent of the device's
+// callback size, channel count and sample rate.
+const BUFFERED_CHUNKS: usize = 256;
 const PACKETS: usize = 128;
 const PACKET_SAMPLES: usize = 2048;
 const POLL: Duration = Duration::from_millis(5);
@@ -135,7 +138,7 @@ impl Recorder {
         source: impl FnOnce(Self, &Samples) -> Result<()> + Send + 'static,
     ) -> Result<Recording> {
         // Bound decoder lag without ever blocking the mic behind inference.
-        let (tx, rx) = std_mpsc::sync_channel(256);
+        let (tx, rx) = std_mpsc::sync_channel(BUFFERED_CHUNKS);
         let cancel = self.cancel.clone();
         let mic_cancel = cancel.clone();
         let mic = thread::Builder::new()
@@ -186,11 +189,8 @@ impl Recorder {
         if self.cancel.is_cancelled() {
             return Ok(0);
         }
-        let (input, errors, mut audio) = Audio::new(channels, format, rate);
-        let mut resampler = Resampler::new(rate, samples);
-        let level = |value| {
-            let _ = self.updates.send(VoiceUpdate::Level(value));
-        };
+        let (input, errors, mut audio) =
+            Audio::new(channels, format, (!self.isolate).then_some(rate));
         let stream = open(input, errors, &mut audio)?;
         audio.last_packet = Instant::now();
         // Starting a stream doesn't mean the headset is delivering audio yet.
@@ -207,38 +207,43 @@ impl Recorder {
         if self.cancel.is_cancelled() || self.ready.send(()).is_err() {
             return Ok(0);
         }
-        if self.isolate {
-            resampler.filter = Some(Box::new(Filter {
-                stream: isolation::Stream::new()?,
-                meter: spectrum::Spectrum::new(TARGET_SAMPLE_RATE),
-                updates: self.updates.clone(),
-            }));
-        }
-        while !self.cancel.is_cancelled() {
-            // The first packet is already queued; don't defer it a poll period.
-            audio.drain(Some(&mut resampler), level)?;
-            if !matches!(
-                self.stop.recv_timeout(POLL),
-                Err(std_mpsc::RecvTimeoutError::Timeout)
-            ) {
-                break;
+        let capture = |target: &Samples| {
+            let mut resampler = Resampler::new(rate, target);
+            let level = |value| {
+                let _ = self.updates.send(VoiceUpdate::Level(value));
+            };
+            while !self.cancel.is_cancelled() {
+                // The first packet is already queued; don't defer it a poll period.
+                audio.drain(Some(&mut resampler), level)?;
+                if !matches!(
+                    self.stop.recv_timeout(POLL),
+                    Err(std_mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
             }
+            // Drop joins the WASAPI callback. Only then is the packet queue closed.
+            drop(stream);
+            if self.cancel.is_cancelled() {
+                return Ok(0);
+            }
+            audio.drain(Some(&mut resampler), level)?;
+            resampler.finish()?;
+            let gaps = audio.queue.gaps.load(Ordering::Relaxed);
+            let denied = audio.queue.realtime_denied.load(Ordering::Relaxed);
+            if gaps != 0 || denied {
+                eprintln!(
+                    "haste mic: {gaps} stream discontinuities, realtime scheduling denied: {denied}"
+                );
+            }
+            Ok(audio.queue.xruns.load(Ordering::Relaxed))
+        };
+        if !self.isolate {
+            return capture(samples);
         }
-        // Drop joins the WASAPI callback. Only then is the packet queue closed.
-        drop(stream);
-        if self.cancel.is_cancelled() {
-            return Ok(0);
-        }
-        audio.drain(Some(&mut resampler), level)?;
-        resampler.finish()?;
-        let gaps = audio.queue.gaps.load(Ordering::Relaxed);
-        let denied = audio.queue.realtime_denied.load(Ordering::Relaxed);
-        if gaps != 0 || denied {
-            eprintln!(
-                "haste mic: {gaps} stream discontinuities, realtime scheduling denied: {denied}"
-            );
-        }
-        Ok(audio.queue.xruns.load(Ordering::Relaxed))
+        with_isolation(&self.cancel, capture, |blocks, cancel| {
+            isolate(blocks, samples, &self.updates, cancel)
+        })
     }
 }
 
@@ -249,12 +254,32 @@ pub(super) struct Recording {
 }
 
 impl Recording {
+    fn chunks(&self) -> impl Iterator<Item = Vec<f32>> + '_ {
+        self.rx.iter().take_while(|_| !self.cancel.is_cancelled())
+    }
+
+    // The stream still needs every sample used for the one-shot preview.
+    // Reuse the first buffer and stop at the first complete block past `min`.
+    pub(super) fn prefix(&self, min: usize) -> Vec<f32> {
+        let mut chunks = self.chunks();
+        let Some(mut pcm) = chunks.next() else {
+            return Vec::new();
+        };
+        if pcm.len() < min {
+            pcm.reserve(min + CHUNK - pcm.len());
+            for chunk in chunks {
+                pcm.extend_from_slice(&chunk);
+                if pcm.len() >= min {
+                    break;
+                }
+            }
+        }
+        pcm
+    }
+
     pub(super) fn feed(self, mut feed: impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
         let mut result = Ok(());
-        for chunk in &self.rx {
-            if self.cancel.is_cancelled() {
-                break;
-            }
+        for chunk in self.chunks() {
             if let Err(e) = feed(&chunk) {
                 // Native cancellation can interrupt a feed already in progress.
                 if !self.cancel.is_cancelled() {
@@ -366,14 +391,18 @@ struct Audio {
     format: SampleFormat,
     channels: usize,
     mono: Vec<f32>,
-    spectrum: spectrum::Spectrum,
+    spectrum: Option<spectrum::Spectrum>,
     last_packet: Instant,
     name: String,
     received: bool,
 }
 
 impl Audio {
-    fn new(channels: usize, format: SampleFormat, rate: u32) -> (Input, StreamErrors, Self) {
+    fn new(
+        channels: usize,
+        format: SampleFormat,
+        meter_rate: Option<u32>,
+    ) -> (Input, StreamErrors, Self) {
         let queue = Arc::new(Queue {
             packets: (0..PACKETS)
                 .map(|_| Packet {
@@ -406,7 +435,7 @@ impl Audio {
             format,
             channels,
             mono: Vec::with_capacity(frames),
-            spectrum: spectrum::Spectrum::new(rate),
+            spectrum: meter_rate.map(spectrum::Spectrum::new),
             last_packet: Instant::now(),
             name: String::new(),
             received: false,
@@ -482,7 +511,9 @@ impl Audio {
                 if let Some(resampler) = &mut resampler {
                     resampler.end_segment()?;
                 }
-                self.spectrum.reset();
+                if let Some(meter) = &mut self.spectrum {
+                    meter.reset();
+                }
                 self.generation = generation;
             }
             let data = &slot.data[..len];
@@ -517,8 +548,8 @@ impl Audio {
                     "reconnect it or select another input in Settings",
                 ));
             }
-            if resampler.as_ref().is_none_or(|r| r.filter.is_none()) {
-                self.spectrum.push(&self.mono, &mut on_level);
+            if let Some(meter) = &mut self.spectrum {
+                meter.push(&self.mono, &mut on_level);
             }
             if let Some(resampler) = &mut resampler {
                 resampler.push(&self.mono)?;
@@ -528,10 +559,78 @@ impl Audio {
     }
 }
 
-struct Filter {
-    stream: isolation::Stream,
-    meter: spectrum::Spectrum,
-    updates: mpsc::UnboundedSender<VoiceUpdate>,
+// Loading and priming a cold isolator can outlast the entire callback ring.
+// Drain it on the mic thread even then, and close the device on release before
+// waiting for isolation to catch up. Only clean PCM goes to the meter and STT.
+fn with_isolation(
+    cancel: &CancelToken,
+    capture: impl FnOnce(&Samples) -> Result<usize>,
+    filter: impl FnOnce(&std_mpsc::Receiver<Vec<f32>>, &CancelToken) -> Result<()> + Send,
+) -> Result<usize> {
+    thread::scope(|scope| {
+        let (tx, rx) = std_mpsc::sync_channel(BUFFERED_CHUNKS);
+        let worker_cancel = cancel.clone();
+        let worker = thread::Builder::new()
+            .name("haste-isolation".into())
+            .spawn_scoped(scope, move || {
+                let result = filter(&rx, &worker_cancel);
+                if result.is_err() {
+                    worker_cancel.cancel();
+                }
+                result
+            })
+            .map_err(|e| Error::new(format!("could not spawn isolation thread: {e}")))?;
+        let result = capture(&tx);
+        if result.is_err() {
+            cancel.cancel();
+        }
+        drop(tx);
+        // Prefer the worker's actual error to a disconnected channel.
+        worker
+            .join()
+            .map_err(|_| Error::new("voice isolation thread exited unexpectedly"))??;
+        result
+    })
+}
+
+fn isolate(
+    blocks: &std_mpsc::Receiver<Vec<f32>>,
+    samples: &Samples,
+    updates: &mpsc::UnboundedSender<VoiceUpdate>,
+    cancel: &CancelToken,
+) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let mut stream = isolation::Stream::new()?;
+    let mut meter = spectrum::Spectrum::new(TARGET_SAMPLE_RATE);
+    let mut emit = |_, pcm: &[f32]| send_samples(samples, pcm.to_vec());
+    for block in blocks {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        if block.len() < CHUNK {
+            return stream.finish(&block, &mut emit);
+        }
+        stream.push(&block, &mut emit, |pcm| {
+            meter.push(pcm, |v| {
+                let _ = updates.send(VoiceUpdate::Level(v));
+            });
+        })?;
+    }
+    if !cancel.is_cancelled() {
+        stream.finish(&[], &mut emit)?;
+    }
+    Ok(())
+}
+
+fn send_samples(samples: &Samples, pcm: Vec<f32>) -> Result<()> {
+    samples.try_send(pcm).map_err(|e| match e {
+        std_mpsc::TrySendError::Full(_) => {
+            Error::new("speech recognition fell behind; please repeat")
+        }
+        std_mpsc::TrySendError::Disconnected(_) => Error::new("speech recognition worker stopped"),
+    })
 }
 
 struct Resampler<'a> {
@@ -540,7 +639,6 @@ struct Resampler<'a> {
     previous: Option<f32>,
     chunk: Vec<f32>,
     samples: &'a Samples,
-    filter: Option<Box<Filter>>,
 }
 
 impl<'a> Resampler<'a> {
@@ -551,7 +649,6 @@ impl<'a> Resampler<'a> {
             previous: None,
             chunk: Vec::with_capacity(CHUNK),
             samples,
-            filter: None,
         }
     }
 
@@ -582,40 +679,10 @@ impl<'a> Resampler<'a> {
     fn emit(&mut self, value: f32) -> Result<()> {
         self.chunk.push(value);
         if self.chunk.len() == CHUNK {
-            if let Some(filter) = &mut self.filter {
-                let Filter {
-                    stream,
-                    meter,
-                    updates,
-                } = &mut **filter;
-                let samples = self.samples;
-                stream.push(
-                    &self.chunk,
-                    &mut |_, pcm| Self::send(samples, pcm.to_vec()),
-                    |pcm| {
-                        meter.push(pcm, |v| {
-                            let _ = updates.send(VoiceUpdate::Level(v));
-                        });
-                    },
-                )?;
-                self.chunk.clear();
-            } else {
-                Self::send(self.samples, std::mem::take(&mut self.chunk))?;
-                self.chunk = Vec::with_capacity(CHUNK);
-            }
+            send_samples(self.samples, std::mem::take(&mut self.chunk))?;
+            self.chunk = Vec::with_capacity(CHUNK);
         }
         Ok(())
-    }
-
-    fn send(samples: &Samples, pcm: Vec<f32>) -> Result<()> {
-        samples.try_send(pcm).map_err(|e| match e {
-            std_mpsc::TrySendError::Full(_) => {
-                Error::new("speech recognition fell behind; please repeat")
-            }
-            std_mpsc::TrySendError::Disconnected(_) => {
-                Error::new("speech recognition worker stopped")
-            }
-        })
     }
 
     fn end_segment(&mut self) -> Result<()> {
@@ -630,12 +697,8 @@ impl<'a> Resampler<'a> {
 
     fn finish(mut self) -> Result<()> {
         self.end_segment()?;
-        if let Some(mut filter) = self.filter {
-            filter.stream.finish(&self.chunk, &mut |_, pcm| {
-                Self::send(self.samples, pcm.to_vec())
-            })?;
-        } else if !self.chunk.is_empty() {
-            Self::send(self.samples, self.chunk)?;
+        if !self.chunk.is_empty() {
+            send_samples(self.samples, self.chunk)?;
         }
         Ok(())
     }

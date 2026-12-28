@@ -17,13 +17,22 @@ extension WorkItem {
         return "\(passed) \(passed == 1 ? "test" : "tests") passed"
     }
 
+    var origin: String { project ?? source }
+
     var progressTitle: String {
         switch state {
-        case "waiting": return operation == .answer ? "Needs an answer" : "Needs review"
-        case "working": return detail.isEmpty ? "Working" : detail
-        case "finished", "failed": return testOutcome ?? (detail.isEmpty ? state.capitalized : detail)
-        default: return state.capitalized
+        case "waiting":
+            if isPlan { return "Plan ready" }
+            if isChoice && operation == .answer { return "Choose an option" }
+            if source == "Haste" && operation == .answer { return "Needs permission" }
+            return operation == .answer ? "Needs an answer" : "Needs review"
+        case "finished", "failed": return testOutcome ?? step
+        default: return step
         }
+    }
+
+    private var step: String {
+        detail.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? state.capitalized
     }
 
     var projectLabel: String? {
@@ -98,8 +107,6 @@ struct WorkByline: View {
     let item: WorkItem
     let machine: String
     var size: CGFloat = 26
-    enum Trailing { case machine, project, time }
-    var trailing: Trailing = .machine
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -107,7 +114,8 @@ struct WorkByline: View {
         layout {
             HStack(spacing: 6) {
                 SessionIcon(item: item, size: size)
-                let agent = Text(item.harness == "Terminal" ? item.identity : item.harness.isEmpty ? item.source : item.harness).fontWeight(.semibold)
+                let name = item.isApp ? item.origin : item.harness == "Terminal" ? item.identity : item.harness.isEmpty ? item.source : item.harness
+                let agent = Text(name).font(.callout.weight(.semibold))
                 if let model = item.model {
                     Text("\(agent)\(Text("  ·  \(model)").foregroundStyle(.secondary))")
                 } else {
@@ -115,17 +123,7 @@ struct WorkByline: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Group {
-                switch trailing {
-                case .machine:
-                    Label(machine, systemImage: "laptopcomputer")
-                case .project:
-                    if let project = item.projectLabel { Text(project) }
-                case .time:
-                    WorkTime(item: item)
-                }
-            }
-            .foregroundStyle(.secondary)
+            Text(machine).foregroundStyle(.secondary)
         }
         .font(size < 26 ? .caption : .footnote)
         .lineLimit(typeSize.isAccessibilitySize ? nil : 1).minimumScaleFactor(0.82)
@@ -134,63 +132,89 @@ struct WorkByline: View {
 
 struct WorkerRow: View {
     let worker: WorkItem.Worker
-    var showModel = true
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        HStack(spacing: 10) {
-            HarnessTile(name: worker.harness ?? "", size: showModel ? 28 : 24)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(worker.name).font(.subheadline.weight(.semibold))
-                if showModel {
-                    let identity = [worker.harness, worker.model].compactMap { $0 }.joined(separator: " · ")
-                    if !identity.isEmpty { Text(identity).font(.footnote).foregroundStyle(.secondary) }
-                }
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 12))
+        layout {
+            HarnessTile(name: worker.harness ?? "", size: 32)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(worker.name).font(.callout.weight(.semibold))
+                let identity = [worker.harness, worker.model].compactMap { $0 }.joined(separator: " · ")
+                if !identity.isEmpty { Text(identity).font(.footnote).foregroundStyle(.secondary) }
             }
-            Spacer(minLength: 0)
-            WorkState(state: worker.state).labelStyle(.iconOnly).imageScale(.large)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            WorkState(state: worker.state)
         }
-        .frame(minHeight: showModel ? 50 : 40)
+        .frame(minHeight: 54)
         .accessibilityElement(children: .combine)
     }
 }
 
-struct ActivityCard: View {
+struct ChangeCounts: View {
+    let changes: WorkEvidence.Changes
+    var showFiles = true
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if showFiles { Text("\(changes.files) \(changes.files == 1 ? "file" : "files")") }
+            Text("+\(changes.added)").foregroundStyle(Color.workFinished).fontWeight(.semibold)
+            Text("−\(changes.removed)").foregroundStyle(Color.workRemoved).fontWeight(.semibold)
+        }
+        .monospacedDigit()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(changes.files) \(changes.files == 1 ? "file" : "files"), \(changes.added) additions, \(changes.removed) deletions")
+    }
+}
+
+struct ActivityRow: View {
     let item: WorkItem
     let machine: String
     let compact: Bool
-    var selected = false
+    let selected: Bool
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 17, style: .continuous)
-        VStack(alignment: .leading, spacing: 6) {
-            WorkByline(item: item, machine: machine, size: 22, trailing: .time)
-            Text(item.title).font(.headline).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
-            listStatus
-        }
-        .multilineTextAlignment(.leading)
-        .padding(.horizontal, compact ? 12 : 14)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            shape.fill(Color.workSurface)
-            shape.strokeBorder(selected ? Color.lilac : Color.porcelain.opacity(0.14), lineWidth: selected ? 1.5 : 0.8)
-        }
-        .contentShape(shape).accessibilityElement(children: .combine)
-    }
-
-    private var listStatus: some View {
-        HStack(spacing: 6) {
-            WorkState(state: item.state).labelStyle(.iconOnly)
-            Text(item.state == "working" ? item.testOutcome ?? item.progressTitle : item.progressTitle)
-                .foregroundStyle(item.group == .needsYou ? item.tint : Color.porcelain.opacity(0.85))
-                .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
-                .layoutPriority(1)
-            Spacer(minLength: 0)
-            if let project = item.projectLabel, !typeSize.isAccessibilitySize {
-                Text(project).lineLimit(1).foregroundStyle(.secondary)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        HStack(spacing: 12) {
+            if item.harness == "Terminal" && item.source != "Compi" {
+                Image(systemName: "terminal.fill").font(.title).frame(width: 36, height: 36).accessibilityHidden(true)
+            } else {
+                SessionIcon(item: item, size: 36)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(item.title).font(.headline)
+                    Spacer(minLength: 0)
+                    WorkTime(item: item).font(.footnote).foregroundStyle(.secondary).fixedSize()
+                }
+                let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 6))
+                layout {
+                    HStack(spacing: 5) {
+                        WorkState(state: item.state).labelStyle(.iconOnly)
+                        Text(item.progressTitle)
+                            .foregroundStyle(item.state == "waiting" || item.state == "failed" ? item.tint : Color.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if let changes = item.evidence?.changes {
+                        ChangeCounts(changes: changes, showFiles: false).font(.footnote).layoutPriority(1)
+                    }
+                    Text(machine).font(.caption).truncationMode(.middle)
+                        .frame(maxWidth: typeSize.isAccessibilitySize ? nil : 93, alignment: .trailing)
+                }
+                .font(.subheadline).foregroundStyle(.secondary)
             }
         }
-        .font(.footnote.weight(.medium))
+        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+        .multilineTextAlignment(.leading)
+        .padding(.horizontal, 12).padding(.vertical, compact ? 11 : 14)
+        .frame(maxWidth: .infinity, minHeight: compact ? 69 : 76, alignment: .leading)
+        .background {
+            if selected {
+                shape.fill(Color.mercury.opacity(0.13))
+                shape.strokeBorder(Color.lilac.opacity(0.42), lineWidth: 0.8)
+            }
+        }
+        .contentShape(shape).accessibilityElement(children: .combine)
     }
 }

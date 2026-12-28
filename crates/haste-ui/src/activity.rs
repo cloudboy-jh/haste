@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use tokio::sync::{oneshot, watch};
 
 pub(crate) use panes::view;
-pub(crate) use work::home::home_card;
+pub(crate) use work::home::{current_task, home_decision, home_target};
 
 #[derive(Default)]
 struct Subscription {
@@ -51,16 +51,17 @@ pub(crate) struct Workspace {
     filtering: bool,
     filter: Option<usize>,
     more: bool,
-    clearing: bool,
+    dismiss_error: Option<String>,
     pub(crate) links: HashMap<String, String>,
     playback: HashMap<String, Option<Result<String, String>>>,
     activity: Subscription,
     inventory: Subscription,
     feed: Option<Result<Feed, String>>,
+    app_icons: HashMap<String, Option<rune::Pixels>>,
     machine: Dashboard,
     machines: bool,
+    current: Option<work::home::Current>,
     selected: Option<String>,
-    swipe: f32,
     inspected: Option<String>,
     reviewed: Option<String>,
     confirming_stop: Option<(String, String)>,
@@ -108,6 +109,9 @@ impl Receipt {
 
 impl Workspace {
     fn id(&self) -> Option<&str> {
+        if let Some(current) = &self.current {
+            return current.id.as_deref();
+        }
         if self.machines {
             &self.inspected
         } else {
@@ -132,6 +136,32 @@ impl Workspace {
             self.selected = id;
         }
         self.review();
+    }
+
+    // Choose once, never while filtering or because new work arrived ahead
+    // of the selection. An explicit dismissal can advance past the hidden rows.
+    fn first_task(&self, hidden: &[[u8; 32]]) -> Option<String> {
+        self.snapshot()?
+            .items
+            .iter()
+            .filter(|i| section(i) != 4 && (hidden.is_empty() || !hidden.contains(&result_key(i))))
+            .min_by_key(|i| {
+                let actionable = i.available_action().is_some()
+                    && !self
+                        .receipts
+                        .get(&i.id)
+                        .is_some_and(|r| r.blocks(&i.revision));
+                (!actionable, section(i).min(2))
+            })
+            .map(|i| i.id.clone())
+    }
+
+    fn ensure_selection(&mut self) {
+        if !self.machines && self.current.is_none() && self.selected.is_none() {
+            if let Some(id) = self.first_task(&[]) {
+                self.select(Some(id));
+            }
+        }
     }
 
     fn select_presented(&mut self, id: &str, revision: &str) {
@@ -181,24 +211,22 @@ impl Workspace {
         } else {
             self.work.reset();
         }
+        let previous_state = self.item().map(section);
         self.feed = Some(result);
+        self.ensure_selection();
+        // The selected receipt can arrive after the user's click. Present its
+        // first real controls immediately, but never re-arm a changed question.
+        if self.item().is_some_and(|i| {
+            self.reviewed.is_none()
+                || (i.source == "Haste" && previous_state.is_some_and(|state| state != section(i)))
+        }) {
+            self.review();
+        }
         if !self
             .item()
             .is_some_and(|i| can_stop(i) && self.confirming(i))
         {
             self.confirming_stop = None;
-        }
-        if self.selected.is_none() {
-            self.selected = self.snapshot().and_then(|feed| {
-                feed.items
-                    .iter()
-                    .filter(|i| i.state != "idle")
-                    .min_by_key(|i| section(i))
-                    .map(|item| item.id.clone())
-            });
-            if !self.machines {
-                self.review();
-            }
         }
     }
 
@@ -227,15 +255,15 @@ impl SettingsState {
         let was_visible = std::mem::replace(&mut w.visible, visible);
         w.confirming_stop = None;
         w.more = false;
-        w.clearing = false;
         let machines = self.tab == Tab::Machines;
-        if w.machines != machines {
+        let left_task = self.tab != Tab::Home && w.current.take().is_some();
+        if w.machines != machines || left_task {
             w.machines = machines;
             w.inspected = None;
             w.review();
         }
-        if self.tab == Tab::Home {
-            w.select_home_item();
+        if self.tab == Tab::Activity {
+            w.ensure_selection();
         }
         if self.preview {
             return;
@@ -246,6 +274,7 @@ impl SettingsState {
         if !visible || !self.settings.first_run_complete {
             w.activity.stop = None;
             w.feed = None;
+            w.app_icons.clear();
             return;
         }
         if w.activity.stop.is_none() {
@@ -270,13 +299,16 @@ impl SettingsState {
         }
     }
 
-    fn respond(&mut self, id: &str, revision: &str, reply: Reply<'_>) {
-        if self.preview
-            || !(matches!(self.tab, Tab::Activity | Tab::Machines)
+    fn reviewing_task(&self) -> bool {
+        !self.preview
+            && (matches!(self.tab, Tab::Activity | Tab::Machines)
                 || (self.tab == Tab::Home
-                    && matches!(reply, Reply::Answer(_))
+                    && self.workspace.current.is_some()
                     && self.mercury.recording.is_none()))
-        {
+    }
+
+    fn respond(&mut self, id: &str, revision: &str, reply: Reply<'_>) {
+        if !self.reviewing_task() {
             return;
         }
         let w = &mut self.workspace;
@@ -315,6 +347,45 @@ impl SettingsState {
     }
 }
 
+fn local_results(feed: &Feed) -> impl Iterator<Item = (&str, &str)> {
+    feed.items
+        .iter()
+        .filter(|item| item.source == "Haste" && is_result(item))
+        .map(|item| (item.id.as_str(), item.revision.as_str()))
+}
+
+// App discovery belongs to Machines. Activity only looks up known local logos
+// named by the feed, once per visible subscription and off the UI thread.
+fn load_icons(
+    s: &mut SettingsState,
+    feed: &Feed,
+    epoch: u64,
+    app: AppHandle<SettingsState>,
+    runtime: tokio::runtime::Handle,
+) {
+    for name in feed.items.iter().filter_map(panes::app_target) {
+        if s.workspace.app_icons.contains_key(name) {
+            continue;
+        }
+        s.workspace.app_icons.insert(name.to_owned(), None);
+        let name = name.to_owned();
+        let excluded = s.settings.excluded_apps.clone();
+        let target = app.clone();
+        runtime.spawn_blocking(move || {
+            let Some(icon) = machine::known_icon(&name, &excluded) else {
+                return;
+            };
+            target.update_if(move |s, _| {
+                if !s.workspace.activity.current(epoch) || s.settings.excluded_apps != excluded {
+                    return false;
+                }
+                s.workspace.app_icons.insert(name, Some(icon));
+                true
+            });
+        });
+    }
+}
+
 // Each sender is held only by the visible page. Epochs also invalidate deliveries
 // already waiting on the UI queue when a window closes and immediately reopens.
 pub(crate) fn watch(app: AppHandle<SettingsState>, epoch: u64, mut closed: oneshot::Receiver<()>) {
@@ -323,23 +394,23 @@ pub(crate) fn watch(app: AppHandle<SettingsState>, epoch: u64, mut closed: onesh
             biased;
             _ = &mut closed => (),
             _ = async {
-                    forward(feed::subscribe(), Feed::clone, move |result| {
-                        app.update_if(move |s, _| {
-                            if !s.workspace.activity.current(epoch) { return false; }
-                            let mut result = result;
-                            if let Ok(feed) = &mut result {
-                                let hidden = &s.settings.dismissed_activity;
-                                if !hidden.is_empty() {
-                                    feed.items.retain(|i| !dismissible(i) || !hidden.contains(&result_key(i)));
-                                }
+                forward(feed::subscribe(), feed::desktop, move |result| {
+                    let runtime = tokio::runtime::Handle::current();
+                    let target = app.clone();
+                    app.update_if(move |s, _| {
+                        if !s.workspace.activity.current(epoch) { return false; }
+                        if let Ok(feed) = &result {
+                            if s.workspace.snapshot().is_some_and(|previous| {
+                                local_results(previous).ne(local_results(feed))
+                            }) {
+                                s.emit(UiAction::RefreshHistory);
                             }
-                            s.workspace.update(result);
-                            if s.tab == Tab::Home {
-                                s.workspace.select_home_item();
-                            }
-                            true
-                        });
-                    }).await;
+                            load_icons(s, feed, epoch, target, runtime);
+                        }
+                        s.workspace.update(result);
+                        true
+                    });
+                }).await;
             } => (),
         }
     });
@@ -370,54 +441,59 @@ fn elapsed(item: &Item) -> Option<u64> {
         .then(|| haste_core::storage::now_unix_ms().saturating_sub(item.updated_ms) / 1000)
 }
 
-fn dismissible(item: &Item) -> bool {
-    matches!(section(item), 2 | 3)
+fn is_result(item: &Item) -> bool {
+    matches!(
+        item.state.as_str(),
+        "finished" | "cancelled" | "failed" | "unknown"
+    )
 }
 
 fn result_key(item: &Item) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    Sha256::new()
-        .chain_update(&item.id)
-        .chain_update([0])
-        .chain_update(&item.revision)
-        .finalize()
-        .into()
+    feed::claim_key(&item.id, &item.revision)
 }
 
 impl SettingsState {
-    // Only remove the exact results the user saw, never a later turn with the same ID.
-    fn dismiss_results(&mut self, keys: &[[u8; 32]]) {
-        let w = &mut self.workspace;
-        w.clearing = false;
-        w.more = false;
-        if self.tab != Tab::Activity || self.preview {
+    // Capture only the revisions shown when the user clicked. The shared feed
+    // owns persistence and removal; hiding work never dispatches a reply.
+    fn dismiss_activity(&mut self, keys: &[[u8; 32]], results_only: bool) {
+        if self.preview || self.tab != Tab::Activity {
             return;
         }
-        let Some(Ok(feed)) = &mut w.feed else { return };
-        let hidden = &mut self.settings.dismissed_activity;
-        let before = hidden.len();
-        feed.items.retain(|item| {
-            if !dismissible(item) {
-                return true;
+        let w = &mut self.workspace;
+        let Some(feed) = w.snapshot() else { return };
+        let mut shown = Vec::new();
+        let mut close = false;
+        for item in &feed.items {
+            let selected = w.id() == Some(&item.id);
+            if (results_only && !is_result(item)) || (!results_only && !selected) {
+                continue;
             }
             let key = result_key(item);
-            if !keys.contains(&key) {
-                return true;
+            if keys.contains(&key) {
+                shown.push(key);
+                close |= selected;
             }
-            hidden.push(key);
-            if w.selected.as_deref() == Some(&item.id) {
-                w.selected = None;
-            }
-            false
-        });
-        if hidden.len() != before {
-            hidden.drain(..hidden.len().saturating_sub(512));
-            if w.selected.is_none() {
-                w.review();
-            }
-            self.save();
         }
+        if shown.is_empty() {
+            return;
+        }
+        if close {
+            w.select(w.first_task(&shown));
+        }
+        w.dismiss_error = None;
+        self.emit(UiAction::DismissActivity(shown));
     }
+}
+
+pub(crate) fn dismiss(app: AppHandle<SettingsState>, keys: Vec<[u8; 32]>) {
+    tokio::task::spawn_blocking(move || {
+        if let Err(message) = feed::dismiss(keys) {
+            app.update_if(move |s, _| {
+                s.workspace.dismiss_error = Some(message);
+                true
+            });
+        }
+    });
 }
 
 impl Workspace {

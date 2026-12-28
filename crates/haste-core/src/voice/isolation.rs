@@ -74,7 +74,9 @@ pub(super) struct Stream {
     emitted: usize,
 }
 
-const PREROLL: usize = 3 * BLOCK;
+// Late confirmation (e.g. an initial unvoiced "sh") still needs the
+// consonant and the original timeline for the first live transcript.
+const PREROLL: usize = 4 * BLOCK;
 
 impl Stream {
     pub(super) fn new() -> Result<Self> {

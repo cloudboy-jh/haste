@@ -1,7 +1,8 @@
-//! Activity reads a short-lived program-status watch, not a chat watch. The
+//! Activity reads thread metadata and program status, not a chat watch. The
 //! latter would start the harness, replace its approval settings and return
 //! its transcript. Keep the fresh preflight connection for the one write.
 
+mod metadata;
 mod panes;
 #[cfg(test)]
 mod tests;
@@ -9,7 +10,7 @@ mod wire;
 
 use super::{candidate_endpoints, unix_euid, CompiClient};
 use crate::daemon::{
-    feed::{Evidence, Item},
+    feed::{session_title, Evidence, Item},
     inventory,
 };
 use crate::storage::{ApprovalPolicy, Settings};
@@ -21,7 +22,7 @@ use std::collections::HashSet;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::time::Duration;
-use wire::{Listing, Record, Thread};
+use wire::{Listing, Record, Target, Thread};
 
 const DEADLINE: Duration = Duration::from_secs(3);
 const UNAVAILABLE: &str = "Compi is unavailable.";
@@ -193,7 +194,7 @@ fn model(id: &str) -> Option<String> {
     {
         return None;
     }
-    Some(name.to_owned())
+    session_title(name).map(str::to_owned)
 }
 
 impl Listing {
@@ -203,7 +204,7 @@ impl Listing {
         policy: &Settings,
         id: &str,
         revision: &str,
-    ) -> Result<&str, String> {
+    ) -> Result<Target<'_>, String> {
         let mut target = None;
         self.chats(endpoint, policy, |item, chat| {
             if item.id == id
@@ -220,8 +221,11 @@ impl Listing {
         &'a self,
         endpoint: &str,
         policy: &Settings,
-        mut visit: impl FnMut(Item, &'a str),
+        mut visit: impl FnMut(Item, Target<'a>),
     ) -> Result<(), String> {
+        if let Some(rows) = &self.metadata {
+            return metadata::project(rows, &self.workspace, endpoint, policy, visit);
+        }
         let prefix = scope(endpoint);
         let mut native = HashSet::new();
         let mut sessions = HashSet::new();
@@ -272,34 +276,42 @@ impl Listing {
                 checkout.map(|w| &w.repo),
             ));
             let id = format!("{prefix}{key}");
+            // A tab resize or an unrelated chat changing must not resurface
+            // a dismissed result. Bind the report to the observed thread.
             let revision = digest((
                 &id,
                 &self.workspace.server_generation,
-                self.workspace.revision,
                 thread,
+                report.map(|r| (&r.state, &r.kind)),
             ));
-            // ThreadInfo.title falls back to the first user prompt. Only the
-            // non-error program report carries the actual session title.
-            let title = report
-                .filter(|r| matches!(r.state.as_str(), "working" | "blocked" | "done"))
-                .and_then(|r| r.message.as_deref())
-                .and_then(label)
-                .filter(|title| Some(*title) == thread.title.as_deref())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{agent} session · {}", &key[..7]));
             let root = thread
                 .project
                 .as_ref()
                 .map(|p| p.root.as_str())
                 .or_else(|| checkout.map(|w| w.repo.as_str()))
                 .unwrap_or(&chat.folder);
-            let project =
-                basename(root).map(|name| match checkout.and_then(|_| basename(&chat.folder)) {
-                    Some(tree) => format!("{name} · {tree}"),
-                    None => name.to_owned(),
+            // Older Compi worktree folders are random IDs and the branch may
+            // be copied from a prompt. Only the parent project is displayable.
+            let project = basename(root).map(str::to_owned);
+            // ThreadInfo.title alone may be the first user prompt. Require
+            // corroboration by the matching non-error session title report.
+            let title = report
+                .filter(|r| {
+                    matches!(
+                        (state, r.state.as_str()),
+                        ("working", "working") | ("waiting", "blocked") | ("finished", "done")
+                    )
+                })
+                .and_then(|r| r.message.as_deref())
+                .and_then(session_title)
+                .filter(|title| Some(*title) == thread.title.as_deref())
+                .map(str::to_owned)
+                .unwrap_or_else(|| match project.as_deref() {
+                    Some(project) => format!("{project} · {agent}"),
+                    None => format!("{agent} session"),
                 });
             let actionable = matches!(state, "idle" | "finished")
-                && thread.activity == "idle"
+                && report.is_none_or(|r| matches!(r.state.as_str(), "done" | "idle"))
                 && policy.approval_policy != ApprovalPolicy::Strict
                 && thread.addressable();
             visit(
@@ -309,17 +321,17 @@ impl Listing {
                     title,
                     source: "Compi".into(),
                     harness: agent.into(),
-                    model: thread.model.as_deref().and_then(model),
+                    model: thread.model.as_ref().and_then(wire::Model::display),
                     project,
                     state: state.into(),
-                    detail: detail.into(),
+                    detail: format!("{agent} · {detail}"),
                     updated_ms: thread.updated_ms,
                     workers: Vec::new(),
                     evidence: Evidence::status(state),
                     action: actionable.then(|| "follow_up".into()),
                     choices: Vec::new(),
                 },
-                &chat.id,
+                Target::Legacy(&chat.id),
             );
         }
         Ok(())
@@ -351,22 +363,27 @@ impl Thread {
 
 fn lifecycle(thread: &Thread, report: Option<&Record>) -> (&'static str, &'static str) {
     match (thread.activity.as_str(), report.map(|r| r.state.as_str())) {
-        ("waiting", _) | (_, Some("blocked")) => (
+        // list_threads is read after the status watch. A retained record
+        // from a previous turn cannot promote an idle thread to live work.
+        ("waiting", _) => (
             "waiting",
-            match report.and_then(|r| r.kind.as_deref()) {
+            match report
+                .filter(|r| r.state == "blocked")
+                .and_then(|r| r.kind.as_deref())
+            {
                 Some("permission") => "Permission requested. Review in Compi.",
                 Some("question") => "Question waiting. Answer in Compi.",
                 Some("auth") => "Sign in through Compi.",
                 _ => "Waiting for input in Compi.",
             },
         ),
-        ("working", _) | (_, Some("working")) => ("working", "Turn in progress in Compi."),
+        ("working", _) => ("working", "Working in Compi."),
         ("idle", Some("error")) => (
             "failed",
             "Compi reported an error. Check the session in Compi.",
         ),
-        ("idle", Some("done")) => ("finished", "Compi reported that the turn finished."),
-        ("idle", None) => ("idle", "Open in Compi. No active turn reported."),
+        ("idle", Some("done")) => ("finished", "Finished the turn in Compi."),
+        ("idle", _) => ("idle", "No active turn in Compi."),
         _ => ("unknown", "Check the session in Compi."),
     }
 }

@@ -59,7 +59,7 @@ impl Access {
             -1744 => error(
                 "denied",
                 format_args!(
-                    "Choose Request access for {player} in Haste Settings → Media on the Mac."
+                    "Choose Request access for {player} in Haste Settings → Devices → Media on the Mac."
                 ),
             ),
             -1743 => error(
@@ -167,6 +167,8 @@ enum Event {
     Title,
     Artist,
     Artwork,
+    Volume,
+    SetVolume(u8),
     Control(Media),
 }
 
@@ -237,6 +239,8 @@ impl Running {
         const TRACK: Part = Property(b"pTrk");
         let (class, action, path): (_, _, &[Part]) = match request {
             Event::State => (b"core", b"getd", &[Property(b"pPlS")]),
+            Event::Volume => (b"core", b"getd", &[Property(b"pVol")]),
+            Event::SetVolume(_) => (b"core", b"setd", &[Property(b"pVol")]),
             Event::TrackId if spotify => (b"core", b"getd", &[TRACK, Property(b"ID  ")]),
             Event::TrackId => (b"core", b"getd", &[TRACK, Property(b"pPIS")]),
             Event::Title => (b"core", b"getd", &[TRACK, Property(b"pnam")]),
@@ -295,6 +299,11 @@ impl Running {
         if !object.is_null() {
             let _: () = msg_send![event, setParamDescriptor: object, forKeyword: code(b"----")];
         }
+        if let Event::SetVolume(volume) = request {
+            let data: *mut AnyObject =
+                msg_send![descriptor, descriptorWithInt32: i32::from(volume)];
+            let _: () = msg_send![event, setParamDescriptor: data, forKeyword: code(b"data")];
+        }
         // kAEWaitReply | kAENeverInteract | kAEDoNotPromptForUserConsent.
         // No command, discovery read or snapshot may prompt or switch layers.
         const OPTIONS: usize = 0x03 | 0x10 | 0x20000;
@@ -335,6 +344,18 @@ impl Running {
             return Err(Error::new("Cannot read player state."));
         }
         Ok(item)
+    }
+
+    unsafe fn volume(&self) -> Result<u8> {
+        let item = self.value(Event::Volume)?;
+        let kind: u32 = msg_send![item, descriptorType];
+        if matches!(&kind.to_be_bytes(), b"long" | b"shor") {
+            let percent: i32 = msg_send![item, int32Value];
+            if (0..=100).contains(&percent) {
+                return Ok(percent as u8);
+            }
+        }
+        Err(Error::new("Could not read the player’s volume."))
     }
 
     unsafe fn state(&self) -> Result<State> {
@@ -710,6 +731,41 @@ fn verify(
     Ok(())
 }
 
+// Target the running player, not the user's system output or last active session.
+pub(super) fn player_volume(command: Media, player: &'static Player) -> Result<String> {
+    change_player_volume(command, player, Access::Local, || Ok(()))
+}
+
+fn change_player_volume(
+    command: Media,
+    player: &'static Player,
+    access: Access,
+    before_write: impl FnOnce() -> Result<()>,
+) -> Result<String> {
+    autoreleasepool(|_| unsafe {
+        let running = Running::require(player, access)?;
+        let current = running.volume()?;
+        let desired = match command {
+            Media::Volume(n @ 0..=100) => n,
+            Media::Louder => (current + 10).min(100),
+            Media::Quieter => current.saturating_sub(10),
+            _ => return Err(Error::new("Choose a player volume from 0 to 100%.")),
+        };
+        if current != desired {
+            if !player.allowed(&Settings::load()) {
+                return Err(Error::new("This player is excluded."));
+            }
+            before_write()?;
+            running.send(Event::SetVolume(desired))?;
+            verify(
+                || Ok(running.volume()? == desired),
+                || Error::new(format!("unverified: Check the volume in {}.", player.label)),
+            )?;
+        }
+        Ok(format!("{} volume: {desired}%.", player.label))
+    })
+}
+
 pub(crate) fn verified(
     command: Media,
     target: Option<&str>,
@@ -757,6 +813,9 @@ pub(crate) fn verified(
     }
 
     let player = player_named(target.unwrap_or_default(), settings)?;
+    if matches!(command, Media::Volume(_) | Media::Louder | Media::Quieter) {
+        return change_player_volume(command, player, Access::Remote, before_write);
+    }
     autoreleasepool(|_| unsafe {
         let running = Running::require(player, Access::Remote)?;
         let current = running.state()?;
@@ -821,7 +880,7 @@ mod tests {
         assert!(Access::Local
             .failure("Spotify", -1744)
             .message
-            .contains("Haste Settings → Media"));
+            .contains("Haste Settings → Devices → Media"));
         assert!(denied.message.contains("Privacy & Security → Automation"));
         assert!(!denied.message.contains("Haste Settings"));
         assert!(Access::Remote

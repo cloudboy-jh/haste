@@ -26,10 +26,18 @@ pub(in crate::remote::server) fn feed() -> Feed {
             state: "working".into(),
         }],
         evidence: Some(Evidence {
+            changes: None,
             steps: vec!["Edited".into(), "Tests".into(), "Waiting".into()],
             passed: Some(4),
             failed: Some(1),
             artifact: Some("https://github.com/example/project/pull/42".into()),
+            files: vec![crate::daemon::feed::FileActivity {
+                name: "Layout.swift".into(),
+                edited: true,
+                added: Some(5),
+                removed: Some(2),
+            }],
+            more_files: false,
         }),
         action: Some("answer".into()),
         choices: vec![CHOICE.into(), "Both".into()],
@@ -46,6 +54,7 @@ pub(in crate::remote::server) fn feed() -> Feed {
     Feed {
         machine: "Test Mac".into(),
         items: vec![item, idle],
+        history: vec![],
         sources: vec!["Compi".into()],
         unavailable: vec![],
     }
@@ -79,6 +88,7 @@ async fn pair_mac() -> (Mac, Phone, Value, Source) {
                     ("idle", "follow_up", FOLLOW_UP) => Err(format!("unknown: {FOLLOW_UP}")),
                     ("idle", "follow_up", "Wait") => std::future::pending().await,
                     ("omp:active", "stop", "stop") => Ok("stop requested".into()),
+                    ("haste:plan", "answer", "Yes, run plan") => Ok("accepted".into()),
                     _ => panic!("unreviewed input reached the source"),
                 }
             })
@@ -115,6 +125,180 @@ async fn direct_mac() -> (Mac, Phone, Value, Source) {
     assert_eq!(items[0]["action"], "answer");
     assert_eq!(items[1]["action"], "follow_up");
     (mac, phone, auth, source)
+}
+
+#[tokio::test]
+async fn plan_requires_separate_permission_and_does_not_replace_the_pending_command() {
+    let (mut mac, mut phone, auth, source) = direct_mac().await;
+    let mut latest = feed();
+    let item = &mut latest.items[0];
+    item.id = "haste:plan".into();
+    item.source = "Haste".into();
+    item.harness = "Haste".into();
+    item.detail = "Plan: Inspect the checkout. Verify the result.".into();
+    item.choices = vec!["No, cancel".into(), "Yes, run plan".into()];
+    source.send_replace(Some(Ok(latest.clone())));
+    let hidden = phone.receive().await;
+    assert!(!hidden.to_string().contains("checkout"));
+    let mut decision = direct(810, "answer", "Yes, run plan");
+    decision["work"] = json!("haste:plan");
+    phone.send(decision.clone()).await;
+    assert_eq!(phone.receive().await["status"], "blocked");
+    mac.controls.send(Control::SetIntelligence(true)).unwrap();
+    mac.controls.send(Control::SetReviewPlans(true)).unwrap();
+    phone.ended().await;
+    mac.wait(|s| s.device.as_ref().is_some_and(|d| d.review_plans))
+        .await;
+    let (mut phone, _) = mac.reconnect(&auth).await;
+    phone.send(watch_request()).await;
+    let frame = phone.receive().await;
+    assert_eq!(frame["feed"]["items"][0]["detail"], latest.items[0].detail);
+    assert_eq!(frame["feed"]["cleanup"], true);
+    phone
+        .send(json!({"type":"command","id":ID,"text":"Review the checkout changes"}))
+        .await;
+    assert_eq!(phone.receive().await["status"], "pending");
+    let Some(SessionCommand::Remote(task)) = timeout(WAIT, mac.commands.recv()).await.unwrap()
+    else {
+        panic!("missing original command")
+    };
+    assert!(task.review_plans);
+    task.approval.send_replace(true);
+    phone.send(json!({"type":"lookup", "id":ID})).await;
+    assert!(phone.receive().await.get("reference").is_none());
+    let mut command = latest.clone();
+    command.items[0].id = format!("haste:{}", ID.to_ascii_lowercase());
+    source.send_replace(Some(Ok(command)));
+    assert_eq!(phone.receive().await["type"], "activity");
+    phone.send(json!({"type":"lookup", "id":ID})).await;
+    let receipt = phone.receive().await;
+    assert_eq!(receipt["plan"], true);
+    assert_eq!(receipt["reference"].as_str().unwrap().len(), 64);
+    assert!(!receipt.to_string().contains("checkout"));
+    task.approval.send_replace(false);
+    source.send_replace(Some(Ok(latest.clone())));
+    assert_eq!(phone.receive().await["type"], "activity");
+    decision["id"] = direct(811, "answer", CHOICE)["id"].clone();
+    phone.send(decision.clone()).await;
+    assert_eq!(phone.receive().await["status"], "pending");
+    phone
+        .send(json!({"type":"lookup", "id":decision["id"]}))
+        .await;
+    assert_eq!(phone.receive().await["status"], "verified");
+    phone.send(json!({"type":"lookup", "id":ID})).await;
+    assert_eq!(phone.receive().await["status"], "pending");
+    task.result
+        .send(Ok("Completed on your Mac.".into()))
+        .unwrap();
+    phone.send(json!({"type":"lookup", "id":ID})).await;
+    assert_eq!(phone.receive().await["message"], "Completed on your Mac.");
+    latest.items[0].choices = vec!["Deny".into(), "Approve".into()];
+    latest.items[0].revision = "r2".into();
+    source.send_replace(Some(Ok(latest)));
+    let private = phone.receive().await;
+    assert!(private["feed"]["items"][0]["action"].is_null());
+    assert!(!private.to_string().contains("checkout"));
+}
+
+#[test]
+fn history_is_read_only_even_when_direct_work_is_enabled() {
+    let mut latest = feed();
+    let mut hidden = latest.items[1].clone();
+    hidden.id = "hidden".into();
+    hidden.state = "finished".into();
+    latest.history = vec![hidden, latest.items[0].clone()];
+    let (source, updates) = watch::channel(Some(Ok(latest.clone())));
+    let mut stream = super::super::activity::Subscription::new(updates, false);
+    for direct in [false, true] {
+        let frame: Value = serde_json::from_slice(&stream.snapshot(direct, true).unwrap()).unwrap();
+        let history = &frame["feed"]["history"];
+        assert_eq!(history.as_array().unwrap().len(), 1);
+        assert_eq!(history[0]["id"], "hidden");
+        assert!(history[0]["action"].is_null());
+        assert_eq!(history[0]["choices"], json!([]));
+        for (action, text) in [
+            ("follow_up", FOLLOW_UP),
+            ("dismiss", "dismiss"),
+            ("clear", r#"[["hidden","r1"]]"#),
+        ] {
+            let request = serde_json::from_value(json!({
+                "work":"hidden", "revision":"r1", "action":action, "text":text
+            }))
+            .unwrap();
+            assert!(stream.preflight(&request, true).is_err());
+        }
+    }
+    latest.history.clear();
+    source.send_replace(Some(Ok(latest)));
+    let frame: Value = serde_json::from_slice(&stream.snapshot(true, true).unwrap()).unwrap();
+    assert_eq!(frame["feed"]["history"], json!([]));
+}
+
+#[test]
+fn large_file_lists_yield_to_tasks_and_never_appear_in_history() {
+    let mut latest = feed();
+    let mut row = latest.items.remove(0);
+    let files = &mut row.evidence.as_mut().unwrap().files;
+    files[0].name = "a".repeat(96);
+    files.resize(24, files[0].clone());
+    let mut saved = row.clone();
+    saved.state = "finished".into();
+    latest.history.push(saved);
+    for n in 0..24 {
+        row.id = n.to_string();
+        latest.items.push(row.clone());
+    }
+    let (_source, updates) = watch::channel(Some(Ok(latest)));
+    let mut stream = super::super::activity::Subscription::new(updates, true);
+    let frame: Value = serde_json::from_slice(&stream.snapshot(false, false).unwrap()).unwrap();
+    let items = &frame["feed"]["items"];
+    assert_eq!(items[24]["id"], "23");
+    assert_eq!(items[1]["evidence"]["files"][0]["added"], 5);
+    assert!(items[24]["evidence"].get("files").is_none());
+    assert!(frame["feed"]["history"][0]["evidence"]
+        .get("files")
+        .is_none());
+}
+
+#[test]
+fn cleanup_only_addresses_visible_revisions_and_never_clears_active_work() {
+    let mut latest = feed();
+    latest.items[1].state = "cancelled".into();
+    let (source, updates) = watch::channel(Some(Ok(latest.clone())));
+    let mut stream = super::super::activity::Subscription::new(updates, false);
+    let direction = |action: &str, text: &str| {
+        serde_json::from_value::<super::super::activity::Direction>(json!({
+            "work":"idle", "revision":"r1", "action":action, "text":text
+        }))
+        .unwrap()
+    };
+    let clear = direction("clear", r#"[["idle","r1"]]"#);
+    stream.snapshot(false, false).unwrap();
+    assert!(stream.preflight(&clear, false).is_err());
+    stream.snapshot(true, false).unwrap();
+    assert_eq!(
+        stream.preflight(&clear, false).unwrap(),
+        vec![daemon::feed::claim_key("idle", "r1")]
+    );
+    for invalid in [
+        r#"[["idle","r1"],["question","r1"]]"#,
+        r#"[["idle","old"]]"#,
+        "[]",
+    ] {
+        assert!(stream
+            .preflight(&direction("clear", invalid), false)
+            .is_err());
+    }
+    latest.items[1].state = "working".into();
+    source.send_replace(Some(Ok(latest)));
+    let dismiss = direction("dismiss", "dismiss");
+    assert!(stream.preflight(&dismiss, false).is_err());
+    stream.snapshot(true, false).unwrap();
+    assert!(stream.preflight(&clear, false).is_err());
+    assert_eq!(
+        stream.preflight(&dismiss, false).unwrap(),
+        vec![daemon::feed::claim_key("idle", "r1")]
+    );
 }
 
 #[tokio::test]
@@ -192,9 +376,13 @@ async fn tls_subscription_is_per_connection_and_viewing_does_not_grant_answers()
     assert_eq!(items[0]["workers"][0]["state"], "working");
     assert_eq!(items[0]["workers"][0]["harness"], "OMP");
     assert!(items[0]["workers"][0].get("run").is_none());
-    assert_eq!(items[0]["evidence"]["steps"], json!(["Edited", "Tests", "Waiting"]));
+    assert_eq!(
+        items[0]["evidence"]["steps"],
+        json!(["Edited", "Tests", "Waiting"])
+    );
     assert_eq!(items[0]["evidence"]["passed"], 4);
     assert_eq!(items[0]["evidence"]["failed"], 1);
+    assert!(items[0]["evidence"].get("files").is_none());
     assert_eq!(
         items[0]["evidence"]["artifact"],
         "https://github.com/example/project/pull/42"
@@ -227,6 +415,36 @@ async fn tls_subscription_is_per_connection_and_viewing_does_not_grant_answers()
     phone.send(direct(103, "answer", CHOICE)).await;
     assert_eq!(phone.receive().await["status"], "blocked");
     assert!(mac.commands.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn sharing_file_names_is_independent_of_replies_and_revoked_with_activity() {
+    let (mut mac, mut phone, auth, _source) = pair_mac().await;
+    mac.controls.send(Control::SetActivity(true)).unwrap();
+    mac.controls.send(Control::SetFileNames(true)).unwrap();
+    phone.ended().await;
+    mac.wait(|s| s.device.as_ref().is_some_and(|d| d.file_names))
+        .await;
+    let (mut phone, ready) = mac.reconnect(&auth).await;
+    assert_eq!(ready["direct"], false);
+    phone.send(watch_request()).await;
+    let frame = phone.receive().await;
+    let file = &frame["feed"]["items"][0]["evidence"]["files"][0];
+    assert_eq!(file["name"], "Layout.swift");
+    assert_eq!(file["added"], 5);
+    assert!(!frame.to_string().contains(QUESTION));
+    mac.controls.send(Control::SetActivity(false)).unwrap();
+    phone.ended().await;
+    mac.controls.send(Control::SetActivity(true)).unwrap();
+    mac.wait(|s| {
+        s.device
+            .as_ref()
+            .is_some_and(|d| d.activity && !d.file_names)
+    })
+    .await;
+    let (mut phone, _) = mac.reconnect(&auth).await;
+    phone.send(watch_request()).await;
+    assert!(!phone.receive().await.to_string().contains("Layout.swift"));
 }
 
 #[tokio::test]
@@ -267,7 +485,9 @@ async fn tls_stop_requires_an_explicit_current_omp_capability() {
     request["id"] = direct(407, "stop", "stop")["id"].clone();
     phone.send(request.clone()).await;
     assert_eq!(phone.receive().await["status"], "pending");
-    phone.send(json!({"type":"lookup","id":request["id"]})).await;
+    phone
+        .send(json!({"type":"lookup","id":request["id"]}))
+        .await;
     let result = phone.receive().await;
     assert_eq!(result["status"], "verified");
     assert_eq!(result["message"], "OMP accepted the stop request.");

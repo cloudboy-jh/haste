@@ -74,6 +74,7 @@ static OWNER: OnceLock<mpsc::SyncSender<Message>> = OnceLock::new();
 enum Message {
     Update(Ticket, u64, Change),
     Claim([u8; 32], tokio::sync::oneshot::Sender<Result<bool>>),
+    Dismiss(Vec<[u8; 32]>, mpsc::Sender<Result<()>>),
     Forget(Option<String>, mpsc::Sender<Result<()>>),
     Prune,
 }
@@ -110,6 +111,13 @@ pub fn start(settings: Arc<RwLock<Settings>>) -> Result<()> {
                     Message::Claim(key, reply) => {
                         let _ = reply.send(match &journal {
                             Ok(db) => db.claim(&key),
+                            Err(e) => Err(e.clone()),
+                        });
+                        continue;
+                    }
+                    Message::Dismiss(keys, reply) => {
+                        let _ = reply.send(match &journal {
+                            Ok(db) => db.dismiss(&keys),
                             Err(e) => Err(e.clone()),
                         });
                         continue;
@@ -216,6 +224,10 @@ impl Ticket {
     pub(crate) fn kind(&self, kind: &'static str) {
         self.send(Change::Kind(kind));
     }
+
+    pub(crate) fn changes(&self, counts: feed::Changes) {
+        self.send(Change::Changes(counts));
+    }
 }
 
 #[derive(Debug)]
@@ -253,6 +265,10 @@ impl Request {
         }
     }
 
+    pub(crate) fn activity_id(&self) -> Option<&str> {
+        self.ticket.as_ref().map(|ticket| ticket.0.as_ref())
+    }
+
     pub(crate) fn executing(&self) {
         self.progress("running");
     }
@@ -263,14 +279,37 @@ impl Request {
         }
     }
 
+    /// Project only fixed outcomes from a checked action, not arbitrary model
+    /// output, track names, tab titles or the user's request.
+    pub(crate) fn app_result(&self, summary: &str) {
+        let Some(ticket) = &self.ticket else { return };
+        let (kind, app) = match summary {
+            "Spotify is paused." => ("paused_playback", "Spotify"),
+            "Apple Music is paused." => ("paused_playback", "Apple Music"),
+            "Opened one inactive tab in Brave." => ("blank_tab", "Brave"),
+            _ => return,
+        };
+        ticket.send(Change::AppResult(kind, app));
+    }
+
     pub(crate) fn finish_task(&self, result: &RunOutcome, history: Option<&str>) {
         if let (Some(ticket), Some(id)) = (&self.ticket, history) {
             ticket.send(Change::History(id.to_owned()));
         }
         self.finish(match result {
-            RunOutcome::Done { artifacts, .. } => {
+            RunOutcome::Done { artifacts, summary } => {
                 // A model's answer isn't independent evidence of execution.
                 let report = &artifacts.report;
+                if report.model_calls == 0 {
+                    if let [attempt] = report.attempts.as_slice() {
+                        if attempt.code == "ok"
+                            && attempt.completed == attempt.requested
+                            && matches!(attempt.action.as_str(), "media_control" | "browser_tabs")
+                        {
+                            self.app_result(summary);
+                        }
+                    }
+                }
                 if report.model_calls == 0
                     && !report.attempts.is_empty()
                     && report

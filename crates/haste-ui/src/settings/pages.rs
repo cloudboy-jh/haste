@@ -82,7 +82,12 @@ impl SettingsState {
     fn voice(&self) -> Voice<'_> {
         if self.paused {
             Voice::Paused
-        } else if !self.activity.is_empty() {
+        } else if !self.activity.is_empty()
+            && !(cfg!(target_os = "macos")
+                && self.tab == Tab::Home
+                && !self.tasks.is_empty()
+                && self.mercury.recording.is_none())
+        {
             Voice::Active(self.activity)
         } else if self.preview {
             Voice::Preview
@@ -120,7 +125,7 @@ pub(super) fn voice_card(s: &SettingsState, p: Paint) -> El {
     let k = p.k;
     let home = s.tab == Tab::Home;
     let voice = s.voice();
-    let mut status = voice.label();
+    let status = voice.label();
     let hint;
     let (message, action, color) = match voice {
         Voice::Paused => (
@@ -131,7 +136,7 @@ pub(super) fn voice_card(s: &SettingsState, p: Paint) -> El {
         Voice::Active(_) => ("Haste Voice", el(), k.c.text_accent),
         Voice::Preview => (
             "Try the pill and cursor without recording or running a task.",
-            p.button("Appearance", |s| s.navigate(Tab::Appearance)),
+            if home { p.button("Appearance", |s| s.navigate(Tab::Appearance)) } else { el() },
             k.c.text_accent,
         ),
         Voice::Access(Permission::Microphone) => (
@@ -168,14 +173,6 @@ pub(super) fn voice_card(s: &SettingsState, p: Paint) -> El {
             p.button("Set up voice", |s| s.navigate(Tab::Voice)),
             k.c.text_accent,
         ),
-        Voice::Ready if !home && !s.signed_in() && !s.openrouter_configured => {
-            status = "Dictation and local commands ready";
-            (
-                "Connect a model for tasks that need reasoning.",
-                p.button("Connect", |s| s.navigate(Tab::Intelligence)),
-                k.c.text_muted,
-            )
-        }
         Voice::Ready => {
             hint = shortcut_hint(&s.settings);
             let action = if home {
@@ -253,18 +250,11 @@ pub(super) fn general(s: &SettingsState, p: Paint) -> El {
             )],
         )
     };
-    let page = p
-        .page("general")
+    p.page("general")
         .child(voice_card(s, p))
-        .child(p.section("Shortcuts", activation));
-    #[cfg(target_os = "macos")]
-    let page = if s.preview {
-        page
-    } else {
-        page.child(mac_permissions(s, p))
-    };
-    page.child(updates::section(s, p))
+        .child(p.section("Shortcuts", activation))
         .child(p.section("Startup", desktop))
+        .child(updates::section(s, p))
 }
 
 #[cfg(target_os = "macos")]
@@ -807,25 +797,26 @@ fn accounts(s: &SettingsState, p: Paint) -> El {
         },
         action,
     ));
-    if !s.openrouter_configured {
-        let input = row()
-            .center_y()
-            .gap(8.0)
-            .child(
-                p.field("OpenRouter API key", &s.key, |s| &mut s.key)
-                    .w(214.0),
-            )
-            .child(p.button("Save key", |s| {
-                if s.key.text.trim().is_empty() {
-                    s.notice = Some("Enter an OpenRouter key first.".into());
-                    return;
-                }
-                s.emit(UiAction::SaveOpenRouterKey(s.key.text.trim().to_owned()));
-                s.key = TextEdit::new("").secure();
-            }));
-        rows.push(p.item(&icons::LOCK, "Use an API key", "", input));
-    }
     p.group("accounts", rows)
+}
+
+fn api_key(s: &SettingsState, p: Paint) -> El {
+    let input = row()
+        .center_y()
+        .gap(8.0)
+        .child(
+            p.field("OpenRouter API key", &s.key, |s| &mut s.key)
+                .w(214.0),
+        )
+        .child(p.button("Save key", |s| {
+            if s.key.text.trim().is_empty() {
+                s.notice = Some("Enter an OpenRouter key first.".into());
+                return;
+            }
+            s.emit(UiAction::SaveOpenRouterKey(s.key.text.trim().to_owned()));
+            s.key = TextEdit::new("").secure();
+        }));
+    p.item(&icons::LOCK, "Use an API key", "", input)
 }
 
 pub(super) fn models(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
@@ -873,6 +864,35 @@ pub(super) fn models(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
         };
         rows.push(p.item(&icons::MODELS, "ChatGPT model", "", control));
     }
+    let mut page = p.page("models")
+        .child(p.caption("Dictation and local commands work without an account. For other tasks, a connected provider may receive instructions, screenshots and app accessibility data."))
+        .child(p.section("Accounts", accounts(s, p)));
+    if !rows.is_empty() {
+        page = page.child(p.section("Model selection", p.group("selection", rows)));
+    }
+    page = page.child(
+        p.item(
+            &SLIDERS,
+            "Advanced",
+            if s.openrouter_configured {
+                "OpenRouter model and local dictation cleanup."
+            } else {
+                "OpenRouter API key, model ID and local dictation cleanup."
+            },
+            p.button(if s.model_options { "Hide" } else { "Show" }, |s| {
+                s.model_options ^= true;
+                s.menu = None;
+            })
+            .label(if s.model_options {
+                "Hide advanced models"
+            } else {
+                "Show advanced models"
+            }),
+        ),
+    );
+    if !s.model_options {
+        return page;
+    }
     let model = row()
         .gap(8.0)
         .center_y()
@@ -886,7 +906,6 @@ pub(super) fn models(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
             s.settings.openrouter_model = model.to_owned();
             s.save();
         }));
-    rows.push(p.item(&icons::CUBE, "OpenRouter model", "", model));
     let local = row()
         .gap(8.0)
         .center_y()
@@ -906,15 +925,16 @@ pub(super) fn models(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
             s.settings.local_model = model.to_owned();
             s.save();
         }));
-    rows.push(p.item(
-        &icons::CUBE,
-        "Local model",
-        "Optional Ollama model for dictation cleanup. Voice commands use Haste’s built-in model.",
-        local,
-    ));
-    p.page("models")
-        .child(p.section("Accounts", accounts(s, p)))
-        .child(p.section("Model selection", p.group("selection", rows)))
+    let key = (!s.openrouter_configured).then(|| api_key(s, p));
+    page.child(p.group("advanced-models", key.into_iter().chain([
+        p.item(&icons::CUBE, "OpenRouter model", "", model),
+        p.item(
+            &icons::CUBE,
+            "Local model",
+            "Optional Ollama model for dictation cleanup. Voice commands use Haste’s built-in model.",
+            local,
+        ),
+    ])))
 }
 
 pub(super) fn safety(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
@@ -955,7 +975,8 @@ pub(super) fn safety(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
     let page = if s.preview {
         page
     } else {
-        page.child(p.section("Optional task access", p.surface("screen").child(p.item(
+        page.child(mac_permissions(s, p))
+            .child(p.section("Optional task access", p.surface("screen").child(p.item(
             &icons::SHIELD,
             "Screen Recording",
             "Lets tasks capture screenshots and read window titles. Dictation and shortcuts don’t need it.",
@@ -1461,12 +1482,11 @@ fn onboarding_can_finish_without_grants_and_screen_access_is_only_in_privacy() {
     );
     rt.frame(0.0);
     assert!(rt.find("screen").is_none());
-    rt.update(|_, tx| tx.scroll_into_view("finish-setup"));
-    rt.frame(0.0);
     rt.click("finish-setup");
     assert!(matches!(actions.try_recv(), Ok(UiAction::SaveSettings(s)) if s.first_run_complete));
     rt.click("Settings");
-    rt.click("Privacy");
+    rt.click("Privacy & permissions");
+    assert!(rt.find("mac-permissions").is_some());
     assert!(rt.find("screen").is_some());
 }
 
@@ -1548,18 +1568,22 @@ fn mac_permissions(s: &SettingsState, p: Paint) -> El {
 pub(super) fn onboarding(s: &SettingsState, p: Paint, brand: El) -> El {
     let k = p.k;
     let ready = matches!(s.voice(), Voice::Ready);
-    let heading = if ready {
-        "Your voice is ready"
-    } else {
-        "Start with dictation"
-    };
-    let content = col().w_full().max_w(640.0).px(24.0).gap(24.0).py(32.0)
-        .child(brand)
+    let open = Button::new("Open Haste")
+        .variant(ButtonVariant::Contrast)
+        .on_press(|s: &mut SettingsState| {
+            s.settings.first_run_complete = true;
+            s.save();
+            s.navigate(Tab::Home);
+        })
+        .build(k)
+        .key("finish-setup");
+    let content = col().w_full().max_w(680.0).px(24.0).gap(24.0).py(32.0)
+        .child(row().center_y().child(brand).child(spacer()).child(open))
         .child(
             col().gap(6.0)
-                .child(text(heading).role("heading")
+                .child(text(if ready { "Your voice is ready" } else { "Start with or without voice" }).role("heading")
                     .font(TextStyle::new(24.0, 620.0).tracking(-0.7)).color(k.c.text_base))
-                .child(text("Audio stays on this device. Dictation and direct commands work without an account.")
+                .child(text("Open Haste now or set up voice here. Audio stays on this device. Dictation and local commands don’t need an account.")
                     .font(k.ty.ui).color(k.c.text_muted).wrap()),
         )
         .child(col().gap(10.0)
@@ -1582,29 +1606,9 @@ pub(super) fn onboarding(s: &SettingsState, p: Paint, brand: El) -> El {
     if let Some(note) = &s.notice {
         content = content.child(p.notice(note));
     }
-    content = content.child(
-        row().center_y().child(spacer()).child(
-            Button::new(if ready {
-                "Continue"
-            } else {
-                "Finish setup later"
-            })
-            .variant(ButtonVariant::Contrast)
-            .on_press(|s: &mut SettingsState| {
-                s.settings.first_run_complete = true;
-                s.save();
-                s.navigate(Tab::Home);
-            })
-            .build(k)
-            .key("finish-setup"),
-        ),
-    ).child(
-        col().gap(10.0)
-            .child(text("Connect a provider (optional)").role("heading")
-                .font(TextStyle::new(17.0, 600.0).tracking(-0.3)).color(k.c.text_base))
-            .child(p.caption("For tasks beyond local commands and simple questions, your provider may receive instructions, screenshots and app accessibility data."))
-            .child(accounts(s, p)),
-    );
+    content = content.child(p.caption(
+        "Choose a model in Settings → Voice or connect a provider in Settings → Intelligence.",
+    ));
     col()
         .w_full()
         .h_full()

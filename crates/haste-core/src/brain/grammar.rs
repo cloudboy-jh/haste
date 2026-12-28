@@ -2,41 +2,66 @@ use super::{launch, Direct};
 use crate::storage::Settings;
 use serde_json::{json, Value};
 
-pub(super) fn request(text: &str) -> &str {
+pub(crate) fn request(text: &str) -> &str {
     let mut text = text.trim();
+    // Only peel complete leading words. The rest may be a case-sensitive URL
+    // or literal clipboard content, so don't normalize the utterance in place.
     while let Some(rest) = [
-        "please ",
-        "please, ",
-        "can you ",
-        "could you ",
-        "would you ",
+        "please",
+        "can you",
+        "could you",
+        "would you mind",
+        "would you",
+        "will you",
+        "i want you to",
+        "i need you to",
+        "kindly",
+        "just",
+        "um",
+        "uh",
+        "hey haste",
+        "actually",
     ]
     .iter()
     .find_map(|prefix| {
-        text.get(..prefix.len())
-            .filter(|s| s.eq_ignore_ascii_case(prefix))
-            .map(|_| text[prefix.len()..].trim_start())
+        let (head, rest) = text.split_at_checked(prefix.len())?;
+        (head.eq_ignore_ascii_case(prefix) && rest.starts_with([' ', ',']))
+            .then(|| rest.trim_start_matches([',', ' ']))
     }) {
         text = rest;
     }
-    text
-}
-
-// Only strip speech punctuation outside literal clipboard payloads.
-pub(super) fn spoken(text: &str) -> &str {
-    let text = text.trim_end_matches(['.', '!', '?']).trim_end();
-    if let Some(i) = text.len().checked_sub(" please".len()) {
-        if text
-            .get(i..)
-            .is_some_and(|s| s.eq_ignore_ascii_case(" please"))
+    if let Some((first, rest)) = text.split_once(' ') {
+        let verb = first.trim_end_matches(',');
+        if ["pause", "resume", "open", "show", "list", "set", "turn"]
+            .iter()
+            .any(|v| verb.eq_ignore_ascii_case(v))
+            && rest
+                .split_once(' ')
+                .is_some_and(|(next, _)| next.eq_ignore_ascii_case(verb))
         {
-            return text[..i].trim_end_matches(',').trim_end();
+            return rest;
         }
     }
     text
 }
 
-fn clipboard_payload(text: &str) -> Option<&str> {
+// Only strip speech punctuation outside literal clipboard payloads.
+pub(crate) fn spoken(text: &str) -> &str {
+    let mut text = text.trim_end_matches(['.', '!', '?']).trim_end();
+    for suffix in [" please", " for me"] {
+        if let Some(i) = text.len().checked_sub(suffix.len()) {
+            if text
+                .get(i..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(suffix))
+            {
+                text = text[..i].trim_end_matches(',').trim_end();
+            }
+        }
+    }
+    text
+}
+
+pub(super) fn clipboard_payload(text: &str) -> Option<&str> {
     for prefix in [
         "copy to clipboard",
         "copy to the clipboard",
@@ -80,22 +105,22 @@ pub fn split_commands(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut rest = text.trim();
     loop {
-        if clipboard_payload(request(rest)).is_some() {
+        let body = request(rest);
+        if clipboard_payload(body).is_some() {
             parts.push(rest.to_owned());
             break;
         }
-        let separator = rest.match_indices(char::is_whitespace).find_map(|(i, _)| {
-            let after = rest[i..].trim_start();
-            let before = &rest[..i];
-            if before.eq_ignore_ascii_case("please,")
-                || after
-                    .trim_end_matches(['.', '!', '?'])
-                    .eq_ignore_ascii_case("please")
+        let separator = body.match_indices(char::is_whitespace).find_map(|(i, _)| {
+            let after = body[i..].trim_start();
+            let before = &body[..i];
+            if after
+                .trim_end_matches(['.', '!', '?'])
+                .eq_ignore_ascii_case("please")
             {
                 return None;
             }
             let before = before.strip_suffix([',', ';']).unwrap_or(before);
-            for conjunction in ["and then ", "then ", "and "] {
+            for conjunction in ["and then ", "and also ", "then ", "and "] {
                 if after
                     .get(..conjunction.len())
                     .is_some_and(|s| s.eq_ignore_ascii_case(conjunction))
@@ -103,7 +128,10 @@ pub fn split_commands(text: &str) -> Vec<String> {
                     return Some((before, after[conjunction.len()..].trim_start()));
                 }
             }
-            (before.len() != i || rest.as_bytes()[i] == b'\n').then_some((before, after))
+            (before.len() != i
+                || body.as_bytes()[i] == b'\n'
+                || before.ends_with(['?', '!', '.']) && !before.contains("://"))
+            .then_some((before, after))
         });
         let Some((command, tail)) = separator else {
             parts.push(rest.to_owned());
@@ -132,13 +160,17 @@ impl BrowserTarget {
 }
 
 pub(super) fn plan(text: &str) -> Option<Vec<Direct>> {
-    let commands = split_commands(text);
+    let text = super::corrected(text).ok()?;
+    plan_parts(&super::command_parts(&text).ok()?)
+}
+
+pub(super) fn plan_parts(commands: &[String]) -> Option<Vec<Direct>> {
     if commands.len() > 20 {
         return None;
     }
     let mut browser = BrowserTarget::Default;
     let mut actions = Vec::with_capacity(commands.len());
-    for command in &commands {
+    for command in commands {
         let raw = request(command);
         if let Some(payload) = clipboard_payload(raw) {
             if payload.is_empty() {
@@ -215,6 +247,13 @@ pub(super) fn plan(text: &str) -> Option<Vec<Direct>> {
             let parsed = Direct::isolated(original);
             if !explicit && !new_tab && parsed.is_none() {
                 if let Some(mut action) = super::desktop::named_action(phrase, monitor.is_some()) {
+                    if commands.len() > 1
+                        && matches!(&action,
+                        Direct::Action("native_action", args) if args["application"].is_null()
+                            && matches!(args["op"].as_str(), Some("close" | "quit")))
+                    {
+                        return None;
+                    }
                     match action {
                         Direct::Launch(exe) => browser = BrowserTarget::launched(exe),
                         // Never silently send follow-up tabs to the default

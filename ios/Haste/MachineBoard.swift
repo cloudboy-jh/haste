@@ -158,7 +158,7 @@ struct MachineBoard<Tools: View>: View {
                 .frame(maxWidth: .infinity)
             VStack(alignment: .leading, spacing: 10) {
                 if let feed {
-                    let active = remote.homeWork.prefix { $0.group == .needsYou || $0.group == .working }
+                    let active = remote.activeWork
                     if !active.isEmpty {
                         Button(action: openActivity) {
                             HStack {
@@ -168,8 +168,8 @@ struct MachineBoard<Tools: View>: View {
                                 Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(Color.lilac)
                             }.frame(minHeight: 44).contentShape(.rect)
                         }.buttonStyle(.plain)
-                        ForEach(active.prefix(3)) { item in
-                            SessionButton(item: item) { select(item.ref(on: feed.machine)) }
+                        ForEach(active) { item in
+                            SessionButton(item: item) { select(feed.ref(item)) }
                         }
                     }
                     if !feed.unavailable.isEmpty {
