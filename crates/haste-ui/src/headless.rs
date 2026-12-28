@@ -289,6 +289,21 @@ fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
     st.preview = false;
     st.speech_checking = false;
     st.snapshot_connections();
+    #[cfg(windows)]
+    if tab == Tab::Devices {
+        st.set_remote(haste_core::remote::Status {
+            enabled: true,
+            device: Some(haste_core::remote::Device {
+                name: "iPhone".into(),
+                model: "iPhone Duo".into(),
+                connected: true,
+                last_seen: 1_800_000_000,
+                uptime: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
     #[cfg(target_os = "macos")]
     if matches!(tab, Tab::Devices | Tab::Machines) {
         st.set_remote(haste_core::remote::Status {
@@ -1001,7 +1016,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         #[cfg(not(target_os = "macos"))]
         ("settings-connections.png", Tab::Connections, false),
         ("settings-browser.png", Tab::Browser, false),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         ("settings-devices.png", Tab::Devices, false),
         #[cfg(target_os = "macos")]
         ("settings-media.png", Tab::Media, false),
@@ -1033,7 +1048,10 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         state.settings.browser_access = false;
         render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
         written.push(path);
+    }
 
+    #[cfg(any(target_os = "macos", windows))]
+    {
         let path = out_dir.join("settings-iphone-setup.png");
         let mut state = demo_settings_state(Tab::Devices, false);
         state.set_remote(Default::default());

@@ -431,7 +431,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         dictations: Arc::new(HistoryStore::dictations()),
         voice: Arc::new(voice),
         hotkeys: Arc::new(Mutex::new(None)),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         remote: None,
         commands,
         preview,
@@ -453,8 +453,12 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
                 #[cfg(windows)]
                 tokio::spawn(tray::windows::watch(runtime.app.clone()));
                 if !preview {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     {
+                        #[cfg(windows)]
+                        let (controls, mut updates) =
+                            haste_core::remote::start(runtime.settings.clone());
+                        #[cfg(target_os = "macos")]
                         let (controls, mut updates) = haste_core::remote::start(
                             task_state,
                             runtime.commands.clone(),
@@ -562,7 +566,7 @@ struct Desktop {
     dictations: Arc<DictationStore>,
     voice: Arc<LocalVoiceEngine>,
     hotkeys: Arc<Mutex<Option<Hotkeys>>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     remote: Option<mpsc::UnboundedSender<haste_core::remote::Control>>,
     commands: mpsc::UnboundedSender<SessionCommand>,
     preview: bool,
@@ -885,7 +889,7 @@ impl Desktop {
                     app.update(move |s, _| s.workspace.finish(id, revision, result));
                 });
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             UiAction::Remote(control) => {
                 if let Some(tx) = &self.remote {
                     if tx.send(control).is_err() {

@@ -1,0 +1,296 @@
+use super::*;
+use crate::storage::events::TRACE_DIR;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::{client::TlsStream, rustls, TlsConnector};
+
+const WAIT: Duration = Duration::from_secs(4);
+const ID: &str = "F1EBAA79-767B-4526-97AA-C6258B5C6931";
+const DENIED: &str = "65C98E5D-BB81-43C8-85C2-81A086A985AE";
+
+fn server(store: Store) -> Server {
+    let mut server = Server::new(store, Arc::new(RwLock::new(Settings::default()))).unwrap();
+    server.publish = |identity| {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        Endpoint::new(identity, socket.into())
+    };
+    server
+}
+
+struct Phone(BufReader<TlsStream<TcpStream>>);
+
+impl Phone {
+    async fn send(&mut self, mut frame: Value) {
+        frame["version"] = 1.into();
+        let stream = self.0.get_mut();
+        stream
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn read(&mut self) -> Value {
+        let mut line = String::new();
+        timeout(WAIT, self.0.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["version"], 1);
+        reply
+    }
+
+    async fn ask(&mut self, frame: Value) -> Value {
+        self.send(frame).await;
+        self.read().await
+    }
+
+    async fn disconnected(&mut self) {
+        let mut line = String::new();
+        assert!(matches!(
+            timeout(WAIT, self.0.read_line(&mut line)).await.unwrap(),
+            Ok(0) | Err(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn pairing_reconnect_uptime_and_revocation() {
+    let traces = tempfile::tempdir().unwrap();
+    TRACE_DIR.with_borrow_mut(|dir| *dir = Some(traces.path().into()));
+    let mut pc = server(Store::ephemeral());
+    assert!(!pc.status.enabled);
+    assert!(pc.control(Control::StartPairing).await.is_err());
+    assert!(pc.endpoint.is_none());
+    pc.control(Control::Enable).await.unwrap();
+    let cert = pc.store.identity(true).await.unwrap().cert;
+    let nonce = "ab".repeat(32);
+    let digest = Sha256::new()
+        .chain_update(&cert)
+        .chain_update(&nonce)
+        .finalize();
+    let code = digest[..6]
+        .chunks_exact(2)
+        .map(|b| format!("{:02x}{:02x}", b[0], b[1]))
+        .collect::<Vec<_>>()
+        .join("-");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.into()).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(config));
+    let address = pc.endpoint.as_ref().unwrap().local_addr().unwrap();
+    let connect = || async {
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let stream = timeout(
+            WAIT,
+            connector.connect("localhost".try_into().unwrap(), tcp),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        Phone(BufReader::new(stream))
+    };
+    let (control, rx) = mpsc::unbounded_channel();
+    let (state, mut status) = watch::channel(Status::default());
+    let task = tokio::spawn(pc.serve(rx, state));
+    let pair = json!({"type":"pair", "name":"Test", "model":"iPhone", "nonce":nonce});
+    let command = json!({"type":"command", "id":ID, "text":"What's my uptime on this machine?"});
+    assert_eq!(connect().await.ask(pair.clone()).await["type"], "error");
+    assert_eq!(connect().await.ask(command.clone()).await["type"], "error");
+    control.send(Control::StartPairing).unwrap();
+    timeout(WAIT, status.wait_for(|s| s.pairing))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut phone = connect().await;
+    assert_eq!(phone.ask(pair.clone()).await["type"], "compare");
+    timeout(WAIT, status.wait_for(|s| s.code.as_ref() == Some(&code)))
+        .await
+        .unwrap()
+        .unwrap();
+    control.send(Control::Confirm("stale".into())).unwrap();
+    phone.send(json!({"type":"confirm"})).await;
+    // A stale desktop confirmation must not release a token to the peer.
+    assert_eq!(phone.ask(command.clone()).await["type"], "error");
+    phone.disconnected().await;
+    control.send(Control::StartPairing).unwrap();
+    timeout(WAIT, status.wait_for(|s| s.pairing && s.code.is_none()))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut phone = connect().await;
+    assert_eq!(phone.ask(pair).await["type"], "compare");
+    control.send(Control::Confirm(code)).unwrap();
+    let paired = phone.ask(json!({"type":"confirm"})).await;
+    assert_eq!(paired["type"], "paired");
+    assert_eq!(paired["uptime"], false);
+    let auth = json!({"type":"auth", "token":paired["token"]});
+    assert_eq!(
+        connect()
+            .await
+            .ask(json!({"type":"auth", "token":"invalid"}))
+            .await["code"],
+        "unauthorized"
+    );
+    let denied = json!({"type":"command", "id":DENIED, "text":"uptime"});
+    assert_eq!(phone.ask(denied.clone()).await["status"], "blocked");
+    control.send(Control::SetUptime(true)).unwrap();
+    phone.disconnected().await;
+    let mut phone = connect().await;
+    let ready = phone.ask(auth.clone()).await;
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(ready["uptime"], true);
+    for flag in [
+        "expanded",
+        "apps",
+        "dictation",
+        "intelligence",
+        "profileAccess",
+    ] {
+        assert_eq!(ready[flag], false);
+    }
+    assert_eq!(phone.ask(denied).await["status"], "unknown");
+    let result = phone.ask(command.clone()).await;
+    assert_eq!(result["status"], "verified");
+    assert_eq!(result["id"], ID);
+    assert!(result["message"].as_str().unwrap().starts_with("Uptime: "));
+    drop(phone);
+    let mut phone = connect().await;
+    assert_eq!(phone.ask(auth.clone()).await["type"], "ready");
+    assert_eq!(phone.ask(json!({"type":"lookup", "id":ID})).await, result);
+    assert_eq!(phone.ask(command.clone()).await, result);
+    let entries = trace::list().unwrap();
+    assert_eq!(entries.len(), 2);
+    let trace = &entries[0];
+    assert_eq!(trace.id, ID.to_ascii_lowercase());
+    assert_eq!(trace.source, Source::Phone);
+    let origin = trace.origin.unwrap();
+    assert_eq!(origin.platform, trace::Platform::Ios);
+    assert_eq!(origin.activation, trace::Activation::Submit);
+    assert_eq!(origin.input, trace::Input::Unknown);
+    assert_eq!(trace.destination.unwrap().platform, trace::Platform::Windows);
+    assert_eq!(trace.intents, [Intent::Uptime]);
+    assert_eq!(trace.route, Route::Native);
+    assert_eq!(trace.verification, Verification::Read);
+    assert_eq!(trace.report.model_calls, 0);
+    assert_eq!(trace.provider_calls, 0);
+    assert_eq!(trace.report.attempts[0].strategy, "win32");
+    let saved = std::fs::read_to_string(traces.path().join("events.jsonl")).unwrap();
+    assert!(!saved.contains("my uptime") && !saved.contains("Uptime: "));
+    let unsupported =
+        json!({"type":"command","id":Uuid::from_u128(1).to_string(),"text":"Dictate uptime"});
+    assert_eq!(phone.ask(unsupported).await["status"], "blocked");
+    let automatic = json!({"type":"command","id":Uuid::from_u128(2).to_string(),"text":"uptime","automatic":true});
+    assert_eq!(phone.ask(automatic).await["status"], "blocked");
+    control.send(Control::SetUptime(false)).unwrap();
+    phone.disconnected().await;
+    let mut phone = connect().await;
+    assert_eq!(phone.ask(auth.clone()).await["uptime"], false);
+    assert_eq!(phone.ask(command).await["status"], "unknown");
+    let revoked = json!({"type":"command","id":Uuid::from_u128(3).to_string(),"text":"uptime"});
+    assert_eq!(phone.ask(revoked).await["status"], "blocked");
+    assert!(trace::list().unwrap()[..3]
+        .iter()
+        .all(|t| t.verification == Verification::NotRun
+            && t.report.attempts.is_empty()
+            && t.report.model_calls == 0));
+    assert_eq!(
+        phone.ask(json!({"type":"forget"})).await["type"],
+        "forgotten"
+    );
+    assert_eq!(connect().await.ask(auth).await["code"], "unauthorized");
+    control.send(Control::Disable).unwrap();
+    timeout(WAIT, status.wait_for(|s| !s.enabled && s.device.is_none()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(TcpStream::connect(address).await.is_err());
+    drop(control);
+    task.await.unwrap();
+    TRACE_DIR.with_borrow_mut(|dir| *dir = None);
+}
+
+#[tokio::test]
+async fn restore_requires_credentials_and_never_replays_an_interrupted_id() {
+    let mut pc = server(Store::ephemeral());
+    assert!(pc.enable(true).await.is_err());
+    pc.enable(false).await.unwrap();
+    let identity = pc.store.identity(true).await.unwrap();
+    assert!(
+        serde_json::to_string(&identity)
+            .unwrap()
+            .encode_utf16()
+            .count()
+            * 2
+            <= 2560
+    );
+    let mut phone = Device {
+        name: "Test".into(),
+        model: "iPhone".into(),
+        ..Default::default()
+    };
+    pc.store.remember(&phone).unwrap();
+    pc.disable().unwrap();
+    assert!(pc.enable(false).await.is_err());
+    assert!(pc.endpoint.is_none());
+    phone.uptime = true;
+    pc.store.pair(&[42; 32], &phone).await.unwrap();
+    pc.enable(false).await.unwrap();
+    assert!(pc.store.reserve(Uuid::parse_str(ID).unwrap()).unwrap());
+    let mut restarted = server(pc.store);
+    restarted.enable(true).await.unwrap();
+    assert_eq!(restarted.trust, Some([42; 32]));
+    assert!(restarted.status.device.as_ref().unwrap().uptime);
+    let duplicate = Request::Command {
+        id: ID.to_ascii_lowercase(),
+        text: "uptime".into(),
+        automatic: false,
+    };
+    assert_eq!(restarted.answer(duplicate).unwrap()["status"], "unknown");
+    restarted.control(Control::Revoke).await.unwrap();
+    assert!(restarted.trust.is_none());
+    assert!(restarted.store.trust(true).await.is_err());
+    assert!(restarted.store.load().unwrap().device.is_none());
+    restarted
+        .store
+        .pair(&[23; 32], &Device::default())
+        .await
+        .unwrap();
+    assert!(!restarted.store.load().unwrap().device.unwrap().uptime);
+    assert!(!restarted
+        .store
+        .reserve(Uuid::parse_str(ID).unwrap())
+        .unwrap());
+}
+
+#[test]
+fn uptime_only_accepts_whole_local_requests() {
+    for text in [
+        "uptime",
+        "Haste, check uptime!",
+        "How long has this PC been running?",
+        "What's the uptime on my machine?",
+    ] {
+        assert!(uptime_request(text), "{text}");
+    }
+    for text in [
+        "Dictate uptime",
+        "uptime and open Notepad",
+        "check uptime on my Mac",
+        "my Mac’s uptime",
+        "uptime on a server",
+        "",
+        "mute speakers",
+    ] {
+        assert!(!uptime_request(text), "{text}");
+    }
+}

@@ -45,7 +45,7 @@ pub(super) struct Filters {
     /// Input type, e.g. voice, text, preset or paste
     #[arg(long)]
     input: Option<Input>,
-    /// What Talk resolved to, including automatic dictation
+    /// Filter by command, dictation or task reply, including earlier automatic recordings
     #[arg(long, value_enum)]
     mode: Option<RequestMode>,
     /// Execution route, e.g. native, agent or dictation

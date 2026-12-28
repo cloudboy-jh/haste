@@ -55,6 +55,8 @@ Coding agents work in your repository and terminal. Haste handles the work aroun
 
 ## Haste for iPhone (development)
 
+An iPhone can select a Windows PC alongside a Mac. Windows sharing is off by default. Pair with matching codes, then enable **System uptime** separately. Only explicit uptime requests run, using the Windows system reading without a provider. Reconnecting or looking up a request must not repeat it. Record the phone source and Windows destination without the submitted words or result.
+
 The phone is another way to use Haste across apps, not a Compi client or a switch for the desktop microphone. The user chooses a computer, speaks or types and sees the response. The desktop owns execution, permissions and approvals.
 
 [Haste for iPhone](docs/haste-remote-ios.md) remembers each paired Mac separately. Select the destination for new tasks on Home. Swipe through active work on all connected Macs without changing that destination. Decisions come first. Open a task on Home or in Activity; replies and notification taps stay with the original Mac and task. When idle, suggest available shortcuts using local counts per Mac and time of day, never saved speech or task text.

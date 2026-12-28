@@ -98,7 +98,7 @@ glyph!(
     MUSIC,
     "M9 17.5a3.5 2.5 0 1 1-7 0 3.5 2.5 0 1 1 7 0ZM21 15.5a3.5 2.5 0 1 1-7 0 3.5 2.5 0 1 1 7 0ZM9 17.5V5l12-2v12.5M9 9l12-2"
 );
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 glyph!(
     PHONE,
     "M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2ZM10 18.5h4"

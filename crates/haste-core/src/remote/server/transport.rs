@@ -3,9 +3,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Socket, TcpKeepalive, Type};
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::CStr;
+#[cfg(target_os = "macos")]
+use std::ffi::{c_char, c_void};
+#[cfg(target_os = "macos")]
 use std::ptr::{null, null_mut};
 use std::time::Duration;
+#[cfg(target_os = "macos")]
 use tokio::io::{unix::AsyncFd, Interest};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -43,12 +47,15 @@ pub(super) enum Request {
         #[serde(default)]
         automatic: bool,
     },
+    #[cfg(target_os = "macos")]
     Prepare {
         id: String,
     },
+    #[cfg(target_os = "macos")]
     Discard {
         id: String,
     },
+    #[cfg(target_os = "macos")]
     Dictate {
         id: String,
         text: String,
@@ -56,7 +63,9 @@ pub(super) enum Request {
     Lookup {
         id: String,
     },
+    #[cfg(target_os = "macos")]
     WatchTabs,
+    #[cfg(target_os = "macos")]
     Push {
         #[serde(rename = "pushVersion")]
         version: u32,
@@ -64,6 +73,7 @@ pub(super) enum Request {
         #[serde(default, rename = "liveIDs")]
         live_ids: Vec<String>,
     },
+    #[cfg(target_os = "macos")]
     #[serde(rename = "work_live")]
     WorkLive {
         #[serde(rename = "liveVersion")]
@@ -73,6 +83,7 @@ pub(super) enum Request {
         work: Option<String>,
         revision: Option<String>,
     },
+    #[cfg(target_os = "macos")]
     #[serde(rename = "watch_workers")]
     WatchWorkers {
         #[serde(rename = "pushVersion")]
@@ -80,31 +91,37 @@ pub(super) enum Request {
         work: String,
         revision: String,
     },
+    #[cfg(target_os = "macos")]
     #[serde(rename = "watch_activity")]
     WatchActivity {
         #[serde(rename = "activityVersion")]
         version: u32,
     },
+    #[cfg(target_os = "macos")]
     #[serde(rename = "unwatch_activity")]
     UnwatchActivity {
         #[serde(rename = "activityVersion")]
         version: u32,
         id: Option<String>,
     },
+    #[cfg(target_os = "macos")]
     #[serde(rename = "direct_work")]
     DirectWork {
         id: String,
         #[serde(flatten)]
         direction: super::activity::Direction,
     },
+    #[cfg(target_os = "macos")]
     Profile {
         id: String,
     },
+    #[cfg(target_os = "macos")]
     Speakers {
         id: String,
         volume: Option<u8>,
         muted: Option<bool>,
     },
+    #[cfg(target_os = "macos")]
     Snapshot {
         #[serde(default)]
         read_speakers: bool,
@@ -116,10 +133,14 @@ pub(super) enum Request {
 }
 
 pub(super) struct Endpoint {
+    #[cfg(windows)]
+    listener: tokio::net::TcpListener,
+    #[cfg(target_os = "macos")]
     listener: AsyncFd<Socket>,
     pub tls: TlsAcceptor,
     cert: Sha256,
     _network: Option<Registration>,
+    #[cfg(target_os = "macos")]
     _simulator: Option<Registration>,
 }
 
@@ -127,8 +148,12 @@ impl Endpoint {
     pub fn new(identity: Identity, socket: Socket) -> Result<Self> {
         // SAFETY: AsyncFd owns the socket and we never replace it or close its
         // descriptor while registered. Accept only borrows the listener.
+        #[cfg(target_os = "macos")]
         let listener = unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) }
             .map_err(|_| LISTEN_ERROR)?;
+        #[cfg(windows)]
+        let listener =
+            tokio::net::TcpListener::from_std(socket.into()).map_err(|_| LISTEN_ERROR)?;
         let cert = Sha256::new().chain_update(&identity.cert);
         let config = rustls::ServerConfig::builder_with_provider(
             rustls::crypto::aws_lc_rs::default_provider().into(),
@@ -146,6 +171,7 @@ impl Endpoint {
             tls: TlsAcceptor::from(std::sync::Arc::new(config)),
             cert,
             _network: None,
+            #[cfg(target_os = "macos")]
             _simulator: None,
         })
     }
@@ -155,10 +181,13 @@ impl Endpoint {
             let socket = Socket::new(Domain::IPV6, Type::STREAM, None)?;
             socket.set_only_v6(false)?;
             socket.set_nonblocking(true)?;
+            #[cfg(target_os = "macos")]
             socket.set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(30)))?;
             // Bonjour advertises the actual port. Prefer a stable one for a
             // paired phone on a private network, without a second listener.
-            let port = if simulator.is_some() { 48979 } else { 48978 };
+            let dev = simulator.is_some()
+                || (cfg!(windows) && std::env::var_os("HASTE_INSTANCE").is_some());
+            let port = if dev { 48979 } else { 48978 };
             let bind = |port| socket.bind(&std::net::SocketAddr::from(([0u16; 8], port)).into());
             if let Err(error) = bind(port) {
                 if error.kind() != std::io::ErrorKind::AddrInUse {
@@ -171,15 +200,28 @@ impl Endpoint {
         };
         let mut endpoint = Self::new(identity, listen().map_err(|_| LISTEN_ERROR)?)?;
         let port = endpoint.local_addr()?.port();
-        endpoint._network = Some(Registration::new(port, None)?);
-        // Simulator shares the Mac's loopback interface. Give it a local-only
-        // Bonjour entry even when the firewall blocks incoming LAN connections.
-        if let Some(name) = simulator {
-            endpoint._simulator = Some(Registration::new(port, Some(name))?);
+        #[cfg(windows)]
+        {
+            endpoint._network = Some(Registration::publish(port, &endpoint.cert)?);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            endpoint._network = Some(Registration::new(port, None)?);
+            // Simulator shares the Mac's loopback interface. Give it a local-only
+            // Bonjour entry even when the firewall blocks incoming LAN connections.
+            if let Some(name) = simulator {
+                endpoint._simulator = Some(Registration::new(port, Some(name))?);
+            }
         }
         Ok(endpoint)
     }
 
+    #[cfg(windows)]
+    pub fn local_addr(&self) -> Result<std::net::SocketAddr> {
+        self.listener.local_addr().map_err(|_| LISTEN_ERROR)
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn local_addr(&self) -> Result<std::net::SocketAddr> {
         self.listener
             .get_ref()
@@ -189,6 +231,15 @@ impl Endpoint {
             .ok_or(LISTEN_ERROR)
     }
 
+    #[cfg(windows)]
+    pub async fn accept(&mut self) -> std::io::Result<TcpStream> {
+        let (stream, _) = self.listener.accept().await?;
+        socket2::SockRef::from(&stream)
+            .set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(30)))?;
+        Ok(stream)
+    }
+
+    #[cfg(target_os = "macos")]
     // macOS can supply a non-IP peer address for local Network.framework
     // connections. Keep the accepted socket; authenticate by TLS and token,
     // not by converting the address to a Rust IP SocketAddr.
@@ -299,6 +350,66 @@ impl Peer {
     }
 }
 
+#[cfg(windows)]
+struct Registration {
+    daemon: mdns_sd::ServiceDaemon,
+    name: String,
+}
+
+#[cfg(windows)]
+impl Registration {
+    fn publish(port: u16, cert: &Sha256) -> Result<Self> {
+        use mdns_sd::{ServiceDaemon, ServiceInfo};
+        use windows_sys::Win32::System::SystemInformation::{
+            ComputerNameDnsHostname, GetComputerNameExW,
+        };
+        const ERROR: &str = "Could not advertise this PC on the local network.";
+        let mut buffer = [0u16; 256];
+        let mut len = buffer.len() as u32;
+        // SAFETY: len is the capacity in UTF-16 code units; success excludes the terminator.
+        if unsafe { GetComputerNameExW(ComputerNameDnsHostname, buffer.as_mut_ptr(), &mut len) }
+            == 0
+        {
+            return Err(ERROR);
+        }
+        let computer = String::from_utf16(&buffer[..len as usize]).map_err(|_| ERROR)?;
+        // MachineFleet reconnects by service instance name, then verifies the pin.
+        // Keep parallel dev checkouts distinct even when the port changes.
+        let hash = cert.clone().finalize();
+        let suffix = format!("{:02x}{:02x}{:02x}", hash[0], hash[1], hash[2]);
+        let kind = if std::env::var_os("HASTE_INSTANCE").is_some() {
+            "Dev"
+        } else {
+            "PC"
+        };
+        let label = &computer[..computer.floor_char_boundary(50)];
+        let service = ServiceInfo::new(
+            "_haste._tcp.local.",
+            &format!("{label} ({kind} {suffix})"),
+            &format!("haste-{suffix}.local."),
+            "",
+            port,
+            None,
+        )
+        .map_err(|_| ERROR)?
+        .enable_addr_auto();
+        let name = service.get_fullname().to_owned();
+        let daemon = ServiceDaemon::new().map_err(|_| ERROR)?;
+        let registration = Self { daemon, name };
+        registration.daemon.register(service).map_err(|_| ERROR)?;
+        Ok(registration)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let _ = self.daemon.unregister(&self.name);
+        let _ = self.daemon.shutdown();
+    }
+}
+
+#[cfg(target_os = "macos")]
 // DNS-SD owns the registration until deallocation. A null name uses the Mac’s
 // computer name, with conflict handling by Bonjour; publish only in local.
 #[link(name = "System")]
@@ -330,12 +441,15 @@ extern "C" {
     fn DNSServiceRefDeallocate(service: *mut c_void);
 }
 
+#[cfg(target_os = "macos")]
 struct Registration(*mut c_void);
 
 // There are no callbacks or shared references; the sole owner can deregister
 // on a different runtime thread from the one that registered the service.
+#[cfg(target_os = "macos")]
 unsafe impl Send for Registration {}
 
+#[cfg(target_os = "macos")]
 impl Registration {
     fn new(port: u16, simulator: Option<&CStr>) -> Result<Self> {
         let mut service = null_mut();
@@ -367,6 +481,7 @@ impl Registration {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Registration {
     fn drop(&mut self) {
         unsafe { DNSServiceRefDeallocate(self.0) };

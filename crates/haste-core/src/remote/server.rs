@@ -1,21 +1,34 @@
 //! A single owner serializes authorization, revocation and request admission.
 //! Handshakes can run concurrently, but no socket task can dispatch a command.
+#[cfg(target_os = "macos")]
 mod activity;
+#[cfg(target_os = "macos")]
 mod alerts;
+#[cfg(target_os = "macos")]
 mod profile;
 mod store;
 mod transport;
+#[cfg(windows)]
+mod windows;
 
+#[cfg(target_os = "macos")]
 use super::command::{self, BraveTabs};
+#[cfg(target_os = "macos")]
 use super::desktop::{Access, Desktop};
-use super::{dictation, snapshot, Control, Device, Outcome, Status};
+#[cfg(target_os = "macos")]
+use super::{dictation, snapshot, Outcome};
+use super::{Control, Device, Status};
+#[cfg(target_os = "macos")]
 use crate::daemon::{self, State};
+#[cfg(target_os = "macos")]
 use crate::session::PhoneConversation;
+#[cfg(target_os = "macos")]
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(target_os = "macos")]
 pub(super) use store::keychain;
 use store::{Identity, Store};
 use subtle::ConstantTimeEq;
@@ -29,6 +42,7 @@ const PAIRING_WINDOW: Duration = Duration::from_secs(120);
 const MAX_HANDSHAKES: usize = 12;
 type Result<T, E = &'static str> = std::result::Result<T, E>;
 
+#[cfg(target_os = "macos")]
 enum Input {
     Command {
         text: String,
@@ -42,6 +56,7 @@ enum Input {
     },
 }
 
+#[cfg(target_os = "macos")]
 impl Input {
     fn activity(&self, id: Uuid) -> Option<daemon::Request> {
         let kind = match self {
@@ -56,17 +71,20 @@ impl Input {
     }
 }
 
+#[cfg(target_os = "macos")]
 struct Preparing {
     id: Uuid,
     capture: BoxFuture<'static, Result<Option<dictation::Target>, String>>,
 }
 
+#[cfg(target_os = "macos")]
 struct Prepared {
     id: Uuid,
     expires: Instant,
     target: dictation::Target,
 }
 
+#[cfg(target_os = "macos")]
 struct ProfileRead {
     id: Option<String>,
     task: tokio::task::JoinHandle<Result<Value, String>>,
@@ -74,12 +92,14 @@ struct ProfileRead {
 
 // The phone must be able to direct a task while its original command is
 // pending. Each request owns a distinct replay ID, future and receipt.
+#[cfg(target_os = "macos")]
 struct Direct {
     id: Uuid,
     activity: Option<daemon::Request>,
     execution: BoxFuture<'static, Outcome>,
 }
 
+#[cfg(target_os = "macos")]
 struct Running {
     id: Uuid,
     activity: Option<daemon::Request>,
@@ -91,7 +111,8 @@ struct Running {
 pub(super) async fn run(
     controls: mpsc::UnboundedReceiver<Control>,
     state: watch::Sender<Status>,
-    desktop: Desktop,
+    #[cfg(target_os = "macos")] desktop: Desktop,
+    #[cfg(windows)] desktop: Arc<std::sync::RwLock<crate::storage::Settings>>,
 ) {
     if std::env::var_os("HASTE_PREVIEW").is_some() {
         return;
@@ -108,6 +129,22 @@ struct Candidate {
     phone_confirmed: bool,
 }
 
+#[cfg(windows)]
+struct Server {
+    store: Store,
+    status: Status,
+    publish: fn(Identity) -> Result<Endpoint>,
+    endpoint: Option<Endpoint>,
+    handshakes: JoinSet<Option<(Peer, Request)>>,
+    peer: Option<Peer>,
+    deadline: Option<Instant>,
+    candidate: Option<Candidate>,
+    trust: Option<[u8; 32]>,
+    settings: Arc<std::sync::RwLock<crate::storage::Settings>>,
+    latest: Option<(Uuid, bool, String)>,
+}
+
+#[cfg(target_os = "macos")]
 struct Server {
     store: Store,
     status: Status,
@@ -138,6 +175,7 @@ struct Server {
     latest: Option<(Uuid, Outcome)>,
 }
 
+#[cfg(target_os = "macos")]
 impl Server {
     fn new(store: Store, desktop: Desktop) -> Result<Self> {
         Ok(Self {
@@ -343,21 +381,7 @@ impl Server {
                 }
                 connection = async { self.endpoint.as_mut().unwrap().accept().await },
                     if self.endpoint.is_some() && self.handshakes.len() < MAX_HANDSHAKES => {
-                    match connection {
-                        Ok(stream) => {
-                            let tls = self.endpoint.as_ref().unwrap().tls.clone();
-                            self.handshakes.spawn(Peer::hello(tls, stream));
-                            Ok(())
-                        }
-                        // Network.framework can abandon a racing IPv4 or IPv6
-                        // connection before accept. The listener is still usable.
-                        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionAborted
-                            | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted) => Ok(()),
-                        Err(e) => {
-                            eprintln!("Haste: iPhone listener: {e}");
-                            self.disable().and(Err("Could not accept iPhone connections. Enable sharing again."))
-                        }
-                    }
+                    self.accept(connection)
                 }
             };
             if let Err(error) = result {
@@ -389,6 +413,35 @@ impl Server {
         }
         reply
     }
+}
+
+impl Server {
+    fn accept(&mut self, connection: std::io::Result<tokio::net::TcpStream>) -> Result<()> {
+        match connection {
+            Ok(stream) => {
+                let tls = self.endpoint.as_ref().unwrap().tls.clone();
+                self.handshakes.spawn(Peer::hello(tls, stream));
+                Ok(())
+            }
+            // A racing IPv4 or IPv6 connection can be abandoned before accept.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("Haste: iPhone listener: {e}");
+                self.disable().and(Err(
+                    "Could not accept iPhone connections. Enable sharing again.",
+                ))
+            }
+        }
+    }
 
     async fn control(&mut self, control: Control) -> Result<()> {
         self.status.error = None;
@@ -396,6 +449,10 @@ impl Server {
             Control::Enable => self.enable(false).await?,
             Control::Disable => self.disable()?,
             Control::StartPairing => {
+                #[cfg(windows)]
+                if !self.status.enabled {
+                    return Err("Turn on Share this PC before pairing.");
+                }
                 if self.status.device.is_some() {
                     return Err("Forget the paired iPhone before pairing another.");
                 }
@@ -414,21 +471,18 @@ impl Server {
                     }
                 }
             }
-            Control::SetAccess(_)
-            | Control::SetIntelligence(_)
-            | Control::SetApps(_)
-            | Control::SetDictation(_)
-            | Control::SetProfile(_)
-            | Control::SetActivity(_)
-            | Control::SetFileNames(_)
-            | Control::SetDirect(_)
-            | Control::SetReviewPlans(_)
-            | Control::EnableReviewPlansWithPrerequisites => {
+            Control::Revoke => self.revoke().await?,
+            grant => {
                 let Some(device) = &mut self.status.device else {
                     return Ok(());
                 };
                 let mut next = device.clone();
-                match control {
+                #[cfg(windows)]
+                if let Control::SetUptime(allow) = grant {
+                    next.uptime = allow;
+                }
+                #[cfg(target_os = "macos")]
+                match grant {
                     Control::SetAccess(grant) => next.expanded = grant,
                     Control::SetIntelligence(grant) => next.intelligence = grant,
                     Control::SetApps(grant) => next.apps = grant,
@@ -470,6 +524,7 @@ impl Server {
                         return Err(error);
                     }
                     *device = next;
+                    #[cfg(target_os = "macos")]
                     if !device.activity {
                         self.end_alerts();
                     } else if let Some(monitor) = &mut self.alerts {
@@ -479,7 +534,6 @@ impl Server {
                     self.disconnect()?;
                 }
             }
-            Control::Revoke => self.revoke().await?,
         }
         Ok(())
     }
@@ -499,6 +553,7 @@ impl Server {
             }
             self.endpoint = Some(endpoint);
             self.status.enabled = true;
+            #[cfg(target_os = "macos")]
             if self.activity_access() {
                 if let Err(message) = self.restore_alerts().await {
                     self.status.error = Some(message.into());
@@ -508,6 +563,7 @@ impl Server {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     fn clear_requests(&mut self) {
         if let Some(direction) = self.directing.take() {
             self.record(direction.id, direction.activity, State::Cancelled);
@@ -521,6 +577,7 @@ impl Server {
     }
 
     fn disable(&mut self) -> Result<()> {
+        #[cfg(target_os = "macos")]
         self.end_alerts();
         self.endpoint = None;
         self.trust = None;
@@ -534,8 +591,11 @@ impl Server {
     }
 
     async fn revoke(&mut self) -> Result<()> {
-        self.end_alerts();
-        self.drop_peer_state();
+        #[cfg(target_os = "macos")]
+        {
+            self.end_alerts();
+            self.drop_peer_state();
+        }
         self.trust = None;
         self.peer = None;
         self.handshakes = JoinSet::new();
@@ -562,6 +622,7 @@ impl Server {
     }
 
     fn disconnect(&mut self) -> Result<()> {
+        #[cfg(target_os = "macos")]
         self.drop_peer_state();
         self.peer = None;
         if self.candidate.is_some() {
@@ -583,8 +644,10 @@ impl Server {
             Request::Pair { name, model, nonce } => {
                 if !self.status.pairing || self.candidate.is_some() || self.status.device.is_some()
                 {
-                    peer.reject("Choose Pair iPhone in Haste → Settings → Devices on your Mac.")
-                        .await;
+                    peer.reject(
+                        "Choose Pair iPhone in Haste → Settings → Devices on your computer.",
+                    )
+                    .await;
                     return Ok(());
                 }
                 if !valid_label(&name)
@@ -618,16 +681,18 @@ impl Server {
                     .is_some_and(|hash| bool::from(hash.ct_eq(digest.as_slice())))
                 {
                     peer.reply(json!({"type":"error", "code":"unauthorized",
-                        "message":"This iPhone is no longer paired. Pair again on the Mac."}))
+                        "message":"This iPhone is no longer paired. Pair again on your computer."}))
                         .await;
                     return Ok(());
                 }
                 let ready = capabilities(
                     "ready",
                     self.status.device.as_ref().unwrap(),
+                    #[cfg(target_os = "macos")]
                     self.review_plans(),
                 );
                 if peer.reply(ready).await {
+                    #[cfg(target_os = "macos")]
                     self.drop_peer_state();
                     self.peer = Some(peer);
                     let device = self.status.device.as_mut().unwrap();
@@ -650,7 +715,7 @@ impl Server {
         }
         if self.deadline.is_none_or(|end| Instant::now() >= end) {
             self.cancel_pairing();
-            return Err("Pairing expired. Start pairing again on the Mac.");
+            return Err("Pairing expired. Start pairing again on your computer.");
         }
         let mut device = self.candidate.take().unwrap().device;
         self.cancel_pairing();
@@ -669,7 +734,12 @@ impl Server {
             return Err(error);
         }
         self.trust = Some(digest);
-        let mut paired = capabilities("paired", &device, false);
+        let mut paired = capabilities(
+            "paired",
+            &device,
+            #[cfg(target_os = "macos")]
+            false,
+        );
         paired["token"] = token.into();
         device.connected = peer.reply(paired).await;
         if device.connected {
@@ -678,7 +748,10 @@ impl Server {
         self.status.device = Some(device);
         Ok(())
     }
+}
 
+#[cfg(target_os = "macos")]
+impl Server {
     fn profile_access(&self) -> bool {
         self.status.device.as_ref().is_some_and(|d| d.profile)
     }
@@ -746,7 +819,9 @@ impl Server {
             capture.abort();
         }
     }
+}
 
+impl Server {
     async fn request(&mut self, request: Request) -> Result<()> {
         if let Some(candidate) = &mut self.candidate {
             if matches!(request, Request::Confirm) {
@@ -769,6 +844,9 @@ impl Server {
             peer.reply(json!({"type":"forgotten"})).await;
             return Ok(());
         }
+        #[cfg(windows)]
+        let reply = self.answer(request);
+        #[cfg(target_os = "macos")]
         let reply = match request {
             Request::WatchTabs => {
                 self.watch_tabs();
@@ -937,7 +1015,10 @@ impl Server {
         }
         Ok(())
     }
+}
 
+#[cfg(target_os = "macos")]
+impl Server {
     fn complete(&mut self, outcome: Outcome, conversation: PhoneConversation) {
         let running = self.running.take().unwrap();
         if let (
@@ -1212,6 +1293,14 @@ impl Server {
     }
 }
 
+#[cfg(windows)]
+fn capabilities(kind: &str, device: &Device) -> Value {
+    // `expanded` implies inventory, speakers and layout on v1 phones.
+    json!({"type":kind, "expanded":false, "intelligence":false, "apps":false,
+        "dictation":false, "profileAccess":false, "uptime":device.uptime})
+}
+
+#[cfg(target_os = "macos")]
 fn capabilities(kind: &str, device: &Device, review_plans: bool) -> Value {
     json!({"type":kind, "expanded":device.expanded, "intelligence":device.intelligence,
         "apps":device.apps, "dictation":device.dictation, "profileAccess":device.profile,
@@ -1232,5 +1321,5 @@ fn now() -> u64 {
         .as_secs()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;

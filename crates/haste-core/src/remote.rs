@@ -1,16 +1,24 @@
 //! Opt-in iPhone control. Only the desktop runtime starts a listener; previews
 //! and snapshot renders never touch the network or read paired credentials.
 
+#[cfg(target_os = "macos")]
 mod command;
+#[cfg(target_os = "macos")]
 mod desktop;
+#[cfg(target_os = "macos")]
 mod dictation;
+#[cfg(target_os = "macos")]
 pub mod push;
 mod server;
+#[cfg(target_os = "macos")]
 mod snapshot;
 
+#[cfg(target_os = "macos")]
 pub(crate) use snapshot::{app_icon, bundle_icon};
 
+#[cfg(target_os = "macos")]
 use crate::agent::model::ModelClient;
+#[cfg(target_os = "macos")]
 use crate::session::SessionCommand;
 use crate::storage::Settings;
 use std::sync::{Arc, RwLock};
@@ -31,6 +39,8 @@ pub struct Device {
     pub model: String,
     pub last_seen: u64,
     pub connected: bool,
+    #[cfg(windows)]
+    pub uptime: bool,
     pub expanded: bool,
     pub intelligence: bool,
     pub apps: bool,
@@ -49,19 +59,32 @@ pub enum Control {
     StartPairing,
     CancelPairing,
     Confirm(String),
+    #[cfg(windows)]
+    SetUptime(bool),
+    #[cfg(target_os = "macos")]
     SetAccess(bool),
+    #[cfg(target_os = "macos")]
     SetIntelligence(bool),
+    #[cfg(target_os = "macos")]
     SetApps(bool),
+    #[cfg(target_os = "macos")]
     SetDictation(bool),
+    #[cfg(target_os = "macos")]
     SetProfile(bool),
+    #[cfg(target_os = "macos")]
     SetActivity(bool),
+    #[cfg(target_os = "macos")]
     SetFileNames(bool),
+    #[cfg(target_os = "macos")]
     SetDirect(bool),
+    #[cfg(target_os = "macos")]
     SetReviewPlans(bool),
+    #[cfg(target_os = "macos")]
     EnableReviewPlansWithPrerequisites,
     Revoke,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Outcome {
     Reply(String),
@@ -74,6 +97,7 @@ enum Outcome {
     Unknown(String),
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Card {
@@ -86,12 +110,14 @@ enum Card {
     Speakers(crate::actions::Speakers),
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Example {
     group: &'static str,
     phrase: &'static str,
 }
 
+#[cfg(target_os = "macos")]
 /// Strip titles, approval text and activity descriptions before crossing
 /// from the desktop overlay into the remote runtime.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -101,6 +127,7 @@ pub struct TaskInfo {
     selected: bool,
 }
 
+#[cfg(target_os = "macos")]
 impl From<&crate::overlay::TaskView> for TaskInfo {
     fn from(task: &crate::overlay::TaskView) -> Self {
         Self {
@@ -117,6 +144,7 @@ impl From<&crate::overlay::TaskView> for TaskInfo {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn start(
     tasks: watch::Receiver<Vec<TaskInfo>>,
     commands: mpsc::UnboundedSender<SessionCommand>,
@@ -132,5 +160,15 @@ pub fn start(
         settings,
     };
     tokio::spawn(server::run(rx, state, desktop));
+    (controls, updates)
+}
+
+#[cfg(windows)]
+pub fn start(
+    settings: Arc<RwLock<Settings>>,
+) -> (mpsc::UnboundedSender<Control>, watch::Receiver<Status>) {
+    let (controls, rx) = mpsc::unbounded_channel();
+    let (state, updates) = watch::channel(Status::default());
+    tokio::spawn(server::run(rx, state, settings));
     (controls, updates)
 }

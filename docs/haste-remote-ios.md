@@ -6,6 +6,17 @@
 
 [Product spec](../spec.md) · [Getting started](getting-started.md) · [Desktop control rules](control-layer-plan.md) · [Roadmap](next-steps.md#iphone-remote)
 
+## Add a Windows PC
+
+Windows development builds support a local uptime check. Sharing and the **System uptime** permission are both off by default. The iPhone app still labels the pairing buttons “Mac”.
+
+1. On the PC, open **Settings → Devices**, turn on **Share this PC** and choose **Pair iPhone**. Use the same private network as the iPhone. Allow Haste on private networks if Windows prompts.
+2. On iPhone Home, tap the current Mac name and choose **Pair another Mac**. For the first computer, choose **Pair a Mac**. Select the PC by name and confirm only if the codes match on both screens.
+3. On the PC, enable **System uptime** for the paired phone. On iPhone Home, select the PC and ask “How long has this PC been running?”
+4. Run `haste trace list --source phone` against the same desktop profile. Use `haste trace show <id>` to check the iOS source, Windows destination, native reading and zero model calls.
+
+Turn off **System uptime** to deny new readings. **Forget iPhone** ends the pairing. Neither action changes the phone’s pairing with a Mac. Mac controls, dictation and agent work are not available through the PC connection.
+
 ## Try Haste for iPhone (development)
 
 The iPhone app is a separate Xcode install, not part of the desktop download. Use matching development builds on each Mac and your iPhone.

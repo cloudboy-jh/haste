@@ -23,5 +23,5 @@ zip = { version = "9.10", default-features = false, features = ["deflate-flate2-
  [target.'cfg(windows)'.dependencies]
  windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
- [target.'cfg(target_os = "macos")'.dependencies]
+ [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 libc = "0.2"

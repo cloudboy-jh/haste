@@ -1,5 +1,6 @@
 //! Preferences, pairing metadata, replay keys and text-free status receipts.
-//! Even dev builds must use Keychain, not the dev file-secret store.
+//! Even dev builds use the OS credential store, never the dev file-secret store.
+#[cfg(target_os = "macos")]
 mod alerts;
 use super::{Device, Result, Status};
 use rusqlite::{Connection, OptionalExtension};
@@ -7,20 +8,42 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const DB_ERROR: &str = "Could not access Haste’s device settings.";
+#[cfg(target_os = "macos")]
 const KEY_ERROR: &str = "Allow Haste to access the Mac Keychain, then try again.";
+#[cfg(windows)]
+const KEY_ERROR: &str = "Could not access Haste’s credentials in Windows Credential Manager.";
 const IDENTITY: &str = "remote_tls";
 const PHONE: &str = "remote_phone";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Identity {
+    #[cfg_attr(windows, serde(with = "compact"))]
     pub cert: Vec<u8>,
+    #[cfg_attr(windows, serde(with = "compact"))]
     pub key: Vec<u8>,
+}
+
+// Windows limits generic credentials to 2560 bytes, including UTF-16 encoding.
+#[cfg(windows)]
+mod compact {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD
+            .decode(<&str>::deserialize(d)?)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl Identity {
     pub fn create() -> Result<Self> {
         let signed = rcgen::generate_simple_self_signed(vec!["localhost".into()])
-            .map_err(|_| "Could not create a secure Mac identity.")?;
+            .map_err(|_| "Could not create a secure identity for this computer.")?;
         Ok(Self {
             cert: signed.cert.der().to_vec(),
             key: signed.signing_key.serialize_der(),
@@ -100,6 +123,8 @@ impl Store {
             "direct",
             "review_plans",
             "file_names",
+            #[cfg(windows)]
+            "uptime",
         ] {
             if !self
                 .db
@@ -118,6 +143,7 @@ impl Store {
                     .map_err(|_| DB_ERROR)?;
             }
         }
+        #[cfg(target_os = "macos")]
         self.init_alerts()?;
         let enabled = self
             .db
@@ -129,6 +155,25 @@ impl Store {
             .optional()
             .map_err(|_| DB_ERROR)?
             .unwrap_or(false);
+        #[cfg(windows)]
+        let device = self
+            .db
+            .query_row(
+                "SELECT name, model, last_seen, uptime = 1 FROM phone WHERE id=1",
+                [],
+                |r| {
+                    Ok(Device {
+                        name: r.get(0)?,
+                        model: r.get(1)?,
+                        last_seen: r.get(2)?,
+                        uptime: r.get(3)?,
+                        ..Device::default()
+                    })
+                },
+            )
+            .optional()
+            .map_err(|_| DB_ERROR)?;
+        #[cfg(target_os = "macos")]
         let device = self
             .db
             .query_row(
@@ -175,16 +220,22 @@ impl Store {
     }
 
     pub fn remember(&self, device: &Device) -> Result<()> {
+        #[cfg(windows)]
+        let result = self.db.execute(
+            "INSERT OR REPLACE INTO phone (id,name,model,last_seen,uptime) VALUES (1,?,?,?,?)",
+            (&device.name, &device.model, device.last_seen, device.uptime),
+        );
+        #[cfg(target_os = "macos")]
+         let result =
         self.db
             .execute(
                 "INSERT OR REPLACE INTO phone (id,name,model,last_seen,expanded,intelligence,apps,dictation,profile,activity,direct,review_plans,file_names)
                  VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (&device.name, &device.model, device.last_seen, device.expanded, device.intelligence,
                     device.apps, device.dictation, device.profile, device.activity, device.activity && device.direct,
-                    device.activity && device.direct && device.review_plans, device.activity && device.file_names),
-            )
-            .map(|_| ())
-            .map_err(|_| DB_ERROR)
+                     device.activity && device.direct && device.review_plans, device.activity && device.file_names),
+             );
+        result.map(|_| ()).map_err(|_| DB_ERROR)
     }
 
     pub fn seen(&self, last_seen: u64) -> Result<()> {
@@ -232,7 +283,12 @@ impl Store {
             return serde_json::from_str(&value).map_err(|_| KEY_ERROR);
         }
         if restoring || self.load()?.device.is_some() {
+            #[cfg(target_os = "macos")]
             return Err("Missing Mac identity. Check Keychain before pairing again.");
+            #[cfg(windows)]
+            return Err(
+                "Missing PC identity. Check Windows Credential Manager before pairing again.",
+            );
         }
         let identity = Identity::create()?;
         self.set(
@@ -267,6 +323,7 @@ impl Store {
             .execute("DELETE FROM phone", [])
             .map_err(|_| DB_ERROR);
         self.set(PHONE, None).await?;
+        #[cfg(target_os = "macos")]
         self.set(alerts::TOKEN, None).await?;
         // Keep only the opaque replay keys: even re-pairing must not make
         // an old, possibly already executed request dispatchable again.
@@ -278,15 +335,15 @@ impl Store {
         if let Some(items) = &self.ephemeral {
             return Ok(items.get(account).cloned());
         }
-        keychain(
-            account,
-            restoring && (self.dev || account == alerts::TOKEN),
-            |entry| match entry.get_password() {
-                Ok(secret) => Ok(Some(secret)),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(e),
-            },
-        )
+        #[cfg(target_os = "macos")]
+        let silent = restoring && (self.dev || account == alerts::TOKEN);
+        #[cfg(windows)]
+        let silent = restoring;
+        keychain(account, silent, |entry| match entry.get_password() {
+            Ok(secret) => Ok(Some(secret)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e),
+        })
         .await
     }
 
@@ -300,17 +357,17 @@ impl Store {
             }
             return Ok(());
         }
-        keychain(
-            account,
-            account == alerts::TOKEN,
-            move |entry| match value {
-                Some(value) => entry.set_password(&value),
-                None => match entry.delete_credential() {
-                    Err(keyring::Error::NoEntry) => Ok(()),
-                    result => result,
-                },
+        #[cfg(target_os = "macos")]
+        let silent = account == alerts::TOKEN;
+        #[cfg(windows)]
+        let silent = false;
+        keychain(account, silent, move |entry| match value {
+            Some(value) => entry.set_password(&value),
+            None => match entry.delete_credential() {
+                Err(keyring::Error::NoEntry) => Ok(()),
+                result => result,
             },
-        )
+        })
         .await
     }
 }
@@ -318,14 +375,17 @@ impl Store {
 // Login Keychain prompts belong to explicit settings actions, never a hot
 // reload. The dev remote actor is the only dev login-Keychain client. Scope
 // the process-wide setting to one synchronous read, including on unwind.
+#[cfg(target_os = "macos")]
 #[link(name = "Security", kind = "framework")]
 extern "C" {
     fn SecKeychainGetUserInteractionAllowed(allowed: *mut u8) -> i32;
     fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> i32;
 }
 
+#[cfg(target_os = "macos")]
 struct SilentRead(u8);
 
+#[cfg(target_os = "macos")]
 impl SilentRead {
     fn begin() -> Result<Self> {
         let mut previous = 0;
@@ -341,6 +401,7 @@ impl SilentRead {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for SilentRead {
     fn drop(&mut self) {
         unsafe {
@@ -362,10 +423,11 @@ pub(in crate::remote) async fn keychain<T: Send + 'static>(
         // SilentRead changes a process-wide Security.framework flag.
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = SERIAL.lock().map_err(|_| KEY_ERROR)?;
+        #[cfg(target_os = "macos")]
         let _silent = silent.then(SilentRead::begin).transpose()?;
         let entry = keyring::Entry::new(&service, account).map_err(|_| KEY_ERROR)?;
         operation(entry).map_err(|_| {
-            if silent {
+            if cfg!(target_os = "macos") && silent {
                 "Turn on Share this Mac to allow this build to use the existing pairing."
             } else {
                 KEY_ERROR
@@ -376,7 +438,7 @@ pub(in crate::remote) async fn keychain<T: Send + 'static>(
     .map_err(|_| KEY_ERROR)?
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::remote::server::{Desktop, Server};

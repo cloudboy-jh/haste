@@ -77,11 +77,13 @@ Double-tap either shortcut for hands-free recording. [Voice shortcuts and live d
 
 ### Pair your iPhone
 
+**Windows development builds:** Turn on **Settings → Devices → Share this PC**, then choose **Pair iPhone**. [Add the PC alongside your Mac](docs/haste-remote-ios.md#add-a-windows-pc). Windows currently supports an optional, local uptime check only.
+
 Install the [matching iPhone app from Xcode](docs/haste-remote-ios.md#try-haste-for-iphone-development) separately. On the same Wi-Fi, choose **iPhone → Share this Mac → Pair iPhone** on Mac, tap **Pair a Mac** on the phone and confirm the matching codes. Enable only the controls you want, such as playback, volume or window layout. Desktop action approvals stay on the Mac.
 
 ## What stays private
 
-- **Audio** stays on the device you speak into. The iPhone sends submitted text to the paired Mac, not recordings or partial transcripts.
+- **Audio** stays on the device you speak into. The iPhone sends submitted text to the selected computer, not recordings or partial transcripts.
 - **Dictation and built-in commands** run locally. A failed dictation never becomes an agent request.
 - **AI is optional.** Connect ChatGPT or OpenRouter for Haste’s AI features. General questions don’t include desktop context. Agent tasks can share the transcript, window context and tool results with your provider.
 

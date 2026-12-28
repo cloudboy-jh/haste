@@ -2,7 +2,7 @@
 mod connections;
 pub(crate) mod controls;
 pub(crate) mod data;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) mod devices;
 pub(crate) mod home;
 pub(crate) mod microphone;
@@ -52,7 +52,7 @@ pub enum Tab {
     #[cfg(not(target_os = "macos"))]
     Connections,
     Browser,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     Devices,
     #[cfg(target_os = "macos")]
     Media,
@@ -83,7 +83,7 @@ impl Tab {
         Self::Intelligence,
         #[cfg(not(target_os = "macos"))]
         Self::Connections,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         Self::Devices,
         Self::Privacy,
     ];
@@ -125,7 +125,7 @@ impl Tab {
             #[cfg(not(target_os = "macos"))]
             Self::Connections => ("Connections", &ROUTE),
             Self::Browser => ("Browser", &icons::GLOBE),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             Self::Devices => ("Devices", &PHONE),
             #[cfg(target_os = "macos")]
             Self::Media => ("Media", &MUSIC),
@@ -172,7 +172,7 @@ pub enum UiAction {
     PasteboardAccess {
         prompt: bool,
     },
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     Remote(haste_core::remote::Control),
     #[cfg(target_os = "macos")]
     Machine(crate::activity::MachineRequest),
@@ -282,11 +282,11 @@ pub struct SettingsState {
     pasteboard: pages::Pasteboard,
     #[cfg(target_os = "macos")]
     media: [connections::Access; 2],
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) remote: haste_core::remote::Status,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     code_confirmed: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     device_options: devices::Options,
     model_options: bool,
     speech_path: TextEdit,
@@ -385,11 +385,11 @@ impl SettingsState {
             pasteboard: Default::default(),
             #[cfg(target_os = "macos")]
             media: Default::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             remote: Default::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             code_confirmed: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             device_options: Default::default(),
             model_options: false,
             speech_path: TextEdit::new(""),
@@ -435,7 +435,7 @@ impl SettingsState {
         if self.tab != tab {
             self.stop_preview();
             self.model_options = false;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             {
                 self.device_options = Default::default();
             }
@@ -669,7 +669,7 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
             .page("projects")
             .child(projects::roots(s, p))
             .child(projects::aliases(s, p)),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         Tab::Devices => devices::page(s, p),
         Tab::Skills => skills::page(s, p),
         Tab::Profile => data::profile(s, p),
