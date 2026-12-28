@@ -9,13 +9,13 @@ pub mod brain;
 pub mod clipboard;
 pub mod context;
 pub mod control;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod daemon;
 pub mod dictation;
 pub mod error;
 pub mod hotkey;
 pub mod integrations;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod machines;
 pub mod overlay;
 pub mod platform;

@@ -6,7 +6,7 @@
 //! and as direct-control tools (`compi_list_threads`, `compi_send_message`) in
 //! Haste's agent loop.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod work;
 
 use crate::agent::model::ToolSpec;

@@ -2,7 +2,7 @@
 //! start a server, attach, or request names, titles, commands or pane text.
 
 use super::process::{executable, Records};
-use super::ProcessId;
+use super::{Pane, ProcessId};
 use std::fs;
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -13,16 +13,6 @@ use std::time::{Duration, Instant};
 
 const FORMAT: &str =
     "#{pid} #{session_id} #{window_id} #{pane_id} #{session_attached} #{pane_pid} #{pane_dead}";
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Pane {
-    pub(super) server: u32,
-    pub(super) session: u32,
-    pub(super) window: u32,
-    pub(super) pane: u32,
-    pub(super) attached: bool,
-    pub(super) child: u32,
-}
 
 fn parse(row: &str) -> Option<Pane> {
     let mut fields = row.split(' ');

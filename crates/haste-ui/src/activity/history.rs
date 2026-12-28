@@ -776,7 +776,7 @@ fn dictated(s: &SettingsState, p: Paint, e: &DictationEntry, width: f32, height:
     if ago != 0 {
         time = format!("{} at {time}", date_label(ago, local));
     }
-    let machine = h.sample.map_or("This Mac", |(_, machine)| machine);
+    let machine = h.sample.map_or(crate::activity::this_computer(), |(_, machine)| machine);
     let font = if long {
         TextStyle::new(17.0, 440.0).lh(27.0)
     } else if compact {

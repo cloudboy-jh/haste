@@ -204,7 +204,10 @@ impl<'a> Card<'a> {
                 .into();
         }
         if self.player.is_some() {
-            return "Paused on Mac".into();
+            let host = crate::activity::this_computer()
+                .strip_prefix("This ")
+                .unwrap_or("Mac");
+            return format!("Paused on {host}").into();
         }
         if item.state == "working" && item.source == "Compi" {
             if let Some(step) = item.detail.lines().next() {
@@ -240,7 +243,7 @@ impl<'a> Card<'a> {
             .project
             .as_deref()
             .filter(|name| !name.is_empty() && *name != self.app);
-        let location = project.unwrap_or("This Mac");
+        let location = project.unwrap_or(crate::activity::this_computer());
         let status = self.status();
         let changes = item.evidence.as_ref().and_then(|e| {
             e.changes

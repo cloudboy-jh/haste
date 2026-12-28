@@ -56,7 +56,7 @@ pub(crate) fn home_target(s: &SettingsState, p: Paint) -> El {
         .center_y()
         .gap(8.0)
         .child(icon(&LAPTOP, 17.0).color(p.k.c.icon_muted).a11y_hidden())
-        .child(p.caption("This Mac"));
+        .child(p.caption(crate::activity::this_computer()));
     if let Some(item) = s.workspace.item() {
         let card = cards::Card::new(s, item);
         if card.app != "Haste" {
@@ -89,6 +89,7 @@ fn heading(p: Paint, mark: El, title: &str, compact: bool) -> El {
             panes::button(p, "Close task", |s| {
                 if s.tab == Tab::Home {
                     s.workspace.close_task();
+                    #[cfg(target_os = "macos")]
                     s.mercury.close_controls();
                 }
             })
@@ -153,7 +154,14 @@ fn footer(s: &SettingsState, p: Paint) -> El {
         .press(p.k.c.pressed)
         .child(icon(&ADD, 16.0).color(p.k.c.icon_base).a11y_hidden())
         .child(copy("New task", 14.0, 520.0, p.k.c.text_base))
-        .on_press(crate::settings::home::new_task);
+        .on_press(|s: &mut crate::settings::SettingsState, tx: &mut Tx| {
+            #[cfg(target_os = "macos")]
+            crate::settings::home::new_task(s, tx);
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (s, tx);
+            }
+        });
     col()
         .pt(19.0)
         .gap(12.0)
@@ -212,6 +220,8 @@ pub(in crate::activity) fn result(
         row().pt(16.0).child(
             rune_kit::Button::new("Show in History")
                 .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
+                    s.selected_history_id = Some(id.clone());
+                    #[cfg(target_os = "macos")]
                     s.reveal_command(id.clone());
                     s.navigate(Tab::History);
                     tx.scroll_into_view_in("history-list", id.clone());
@@ -239,7 +249,7 @@ pub(crate) fn current_task(s: &SettingsState, p: Paint, width: f32, compact: boo
     } else if let Some(task) = live {
         &task.title
     } else {
-        "Task on this Mac"
+        crate::activity::this_computer()
     };
     let mark = panes::app_tile(w, name, if compact { 29.0 } else { 34.0 });
     let mut body = col()
@@ -254,7 +264,17 @@ pub(crate) fn current_task(s: &SettingsState, p: Paint, width: f32, compact: boo
         let message = task.approval.as_deref().unwrap_or(&task.activity);
         body = body
             .child(supporting(p, message).pt(18.0))
-            .child(crate::settings::home::live_controls(s, p, task).pt(16.0));
+            .child({
+                #[cfg(target_os = "macos")]
+                {
+                    crate::settings::home::live_controls(s, p, task).pt(16.0)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (s, task);
+                    p.caption(message)
+                }
+            });
     } else {
         let message = match &w.feed {
             Some(Err(error)) => error.as_str(),

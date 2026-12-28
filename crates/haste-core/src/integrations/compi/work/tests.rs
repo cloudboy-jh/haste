@@ -4,6 +4,10 @@ use serde_json::{json, Value};
 use tokio::io::{duplex, DuplexStream};
 
 const ENDPOINT: &str = "/private/runtime/default.sock";
+#[cfg(windows)]
+const PROJECT: &str = r"C:\private\project";
+#[cfg(unix)]
+const PROJECT: &str = "/private/project";
 
 fn workspace() -> Value {
     json!({"server_id":"server", "server_generation":"boot", "revision":7,
@@ -13,9 +17,9 @@ fn workspace() -> Value {
 
 fn thread() -> Value {
     json!({"chat":{"id":"chat-1","harness":"omp","environment":{"type":"host"},
-        "session":"private-session","folder":"/private/project/tree",
-        "worktree":{"repo":"/private/project","branch":"compi/tree"}},
-        "project":{"environment":{"type":"host"},"root":"/private/project"},
+        "session":"private-session","folder":Path::new(PROJECT).join("tree"),
+        "worktree":{"repo":PROJECT,"branch":"compi/tree"}},
+        "project":{"environment":{"type":"host"},"root":PROJECT},
         "model":{"value":"provider/model","name":"Model"},
         "title":"private first prompt","open":true,"activity":"idle","created_ms":12,"updated_ms":22})
 }
@@ -291,7 +295,7 @@ fn snapshot_row() -> Value {
 fn chat_workspace() -> Value {
     let mut ws = workspace();
     ws["sessions"][0]["tabs"][0]["layout"] = json!({"type":"content",
-        "content":{"kind":"chat","id":"chat-1","harness":"omp","environment":{"type":"host"},"folder":"/private/project"}});
+        "content":{"kind":"chat","id":"chat-1","harness":"omp","environment":{"type":"host"},"folder":PROJECT}});
     ws
 }
 

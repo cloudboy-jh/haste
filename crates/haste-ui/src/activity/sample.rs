@@ -2,13 +2,17 @@
 use super::*;
 use daemon::inventory::{Agent, App, Process, ProcessId, Terminal, Window};
 use feed::{Evidence, FileActivity, Worker};
-use haste_core::machines::{files, mac, ssh::Host, terminal::Pane};
+use haste_core::machines::{self, files, ssh::Host, terminal::Pane};
 
 impl Workspace {
     pub(crate) fn sample_inventory(&mut self, case: &str) {
         use InventoryPage::*;
         let d = &mut self.machine;
-        d.local_name = "MacBook Pro".into();
+        d.local_name = if cfg!(windows) {
+            "This PC".into()
+        } else {
+            "MacBook Pro".into()
+        };
         d.names.insert("desktop".into(), "Windows PC".into());
         d.names.insert("server".into(), "Ubuntu VPS".into());
         let windows = case.starts_with("windows");
@@ -32,6 +36,8 @@ impl Workspace {
             "Windows 11 Pro · 64 GB · SSH: desktop"
         } else if ubuntu {
             "Ubuntu 24.04 LTS · 4 vCPU · 8 GB · SSH: server"
+        } else if cfg!(windows) {
+            "Windows"
         } else {
             "macOS · Apple M4 Pro · 48 GB"
         }
@@ -106,7 +112,7 @@ impl Workspace {
             }
             data.sessions = vec![task];
         } else {
-            data.playback = Some(mac::Playback {
+            data.playback = Some(machines::Playback {
                 player: "Spotify".into(),
                 title: "Midnight City".into(),
                 artist: "M83".into(),
@@ -114,6 +120,7 @@ impl Workspace {
                 volume: Some(58),
             });
         }
+        #[cfg(target_os = "macos")]
         for app in &mut data.apps {
             app.icon = machine::known_icon(&app.name, &[]);
         }
@@ -158,6 +165,7 @@ impl Workspace {
             _ => Overview,
         };
         if ubuntu || d.page == Terminals {
+            #[cfg(target_os = "macos")]
             if windows {
                 data.compi_icon = machine::known_icon("Compi", &[]);
             }
@@ -559,6 +567,30 @@ mod tests {
         (state, received)
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn machines_opens_devices_without_enabling_sharing_until_requested() {
+        let (mut state, received) = desktop();
+        state.navigate(Tab::Machines);
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            WINDOW_MIN_SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.);
+        rt.click("iPhone sharing");
+        rt.frame(0.);
+        assert_eq!(rt.state.tab, Tab::Devices);
+        assert!(received.try_recv().is_err());
+        rt.click("Share this PC");
+        assert!(matches!(
+            received.try_recv(),
+            Ok(UiAction::Remote(haste_core::remote::Control::Enable))
+        ));
+    }
+
     #[test]
     fn activity_opens_on_an_answerable_task_and_keeps_it_when_another_moves_ahead() {
         let (mut state, received) = desktop();
@@ -658,6 +690,9 @@ mod tests {
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         state.mercury.commands = Some(tx);
         state.sync_machine_voice(true);
+        #[cfg(windows)]
+        assert!(commands.try_recv().is_err());
+        #[cfg(target_os = "macos")]
         assert!(matches!(
             commands.try_recv(),
             Ok(haste_core::session::SessionCommand::MachineTarget(true))
@@ -772,6 +807,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn home_dictation_temporarily_replaces_a_decision_without_answering_it() {
         let (mut state, received) = desktop();
@@ -833,6 +869,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn reviewing_a_plan_from_home_does_not_run_it() {
         let (mut state, received) = desktop();
@@ -864,6 +901,7 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn home_tracks_the_dispatched_receipt_without_redirecting_or_stopping_other_tasks() {
         let (mut state, received) = desktop();
@@ -901,6 +939,7 @@ mod tests {
         assert!(received.try_recv().is_err());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn home_distinguishes_plan_decisions_from_questions_and_preserves_wire_answers() {
         let (mut state, received) = desktop();

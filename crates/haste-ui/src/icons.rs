@@ -11,7 +11,6 @@ fn pixels(png: &[u8]) -> Pixels {
     Pixels::from_rgba(image.width(), image.height(), image.into_raw())
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn file_icon(name: &str, size: f32, muted: rune::Color) -> rune::El {
     use rune_theme_opencode::icons;
 

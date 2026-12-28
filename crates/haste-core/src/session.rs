@@ -19,7 +19,7 @@ pub(crate) use remote_task::DECLINED;
 mod replay;
 pub use replay::replay;
 mod tasks;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use tasks::live;
 
 use crate::agent::model::ModelClient;
@@ -842,7 +842,7 @@ impl Session {
 
     fn refresh(&self, terminal: Option<PillState>) {
         let views = self.tasks.views();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         self.tasks.publish(&views, &self.updates);
         self.deps.overlay.tasks(views);
         self.project(terminal);

@@ -4,7 +4,7 @@ use std::future::poll_fn;
 use std::task::Poll;
 use tokio::sync::watch;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod live;
 
 /// AgentRun writes to this proxy, never to the shared pill. In particular a
@@ -17,7 +17,7 @@ struct TaskOverlay {
 
 pub(super) enum Update {
     Activity(u64, PillState),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     Control(live::Control),
     Cursor(u64, i64, i64),
     Click(u64, i64, i64),
@@ -62,7 +62,7 @@ impl Overlay for TaskOverlay {
 
 struct Approval {
     action: String,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     plan: bool,
     response: Response,
 }
@@ -101,7 +101,7 @@ pub(super) struct Launch {
 
 struct Task {
     run: u64,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     receipt: crate::daemon::Request,
     // Opaque UI capability. Rotate whenever a different question is asked,
     // even if its text is identical, so a queued click cannot authorize it.
@@ -191,7 +191,7 @@ impl Task {
         run.describe_route(&mut self.request);
         self.model = run.model_id().to_owned();
         let work = run.run();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         let work = crate::daemon::scope(Some(&self.receipt), work);
         tokio::spawn(work);
     }
@@ -304,6 +304,11 @@ impl Task {
             && !self.steer.is_closed()
     }
 
+    #[cfg(windows)]
+    fn can_follow_up(&self) -> bool {
+        false
+    }
+
     fn steer(&mut self, text: String) -> bool {
         // Queue the instruction before withdrawing approval. Dispatch gives
         // steering priority when both channels become ready together.
@@ -346,7 +351,7 @@ impl Task {
     ) -> HistoryEntry {
         let mut request = self.request;
         let id = request.trace.id.clone();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         self.receipt.finish_task(&outcome, Some(&id));
         #[cfg(target_os = "macos")]
         if let Some(phone) = self.phone {
@@ -462,7 +467,7 @@ impl Tasks {
             request,
             CancellationToken::new(),
         )?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             task.receipt = crate::daemon::Request::desktop();
             task.receipt.executing();
@@ -501,7 +506,7 @@ impl Tasks {
         let (tx, events) = mpsc::unbounded_channel();
         self.live.push(Task {
             run: id,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             receipt: crate::daemon::Request::borrowed(None),
             id,
             transcript: (!mentions_clipboard(&transcript)).then(|| {
@@ -833,10 +838,10 @@ impl Tasks {
         task.approval = Some(Approval {
             action,
             response,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             plan: _plan,
         });
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         task.receipt.progress("approval");
         #[cfg(target_os = "macos")]
         if let Some(phone) = &task.phone {
@@ -870,7 +875,7 @@ impl Tasks {
         foreground: bool,
     ) -> bool {
         match update {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             Update::Control(request) => return self.act(request),
             Update::Activity(run, state) => {
                 if let Some(task) = self.live.iter_mut().find(|t| t.run == run) {
@@ -903,9 +908,9 @@ impl Tasks {
                 },
                 paused: *task.pause.borrow(),
                 selected: self.selected == Some(task.run),
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 can_follow_up: task.can_follow_up(),
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 stopping: task.cancel.is_cancelled(),
             })
             .collect()

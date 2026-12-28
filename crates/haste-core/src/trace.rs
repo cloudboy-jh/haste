@@ -369,7 +369,6 @@ impl Request {
         self
     }
 
-    #[cfg(target_os = "macos")]
     pub fn follow_up(source: Source) -> Self {
         let mut request = Self::new(Instant::now(), source).with_input(
             Activation::Submit,

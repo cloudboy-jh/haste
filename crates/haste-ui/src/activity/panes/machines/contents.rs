@@ -1,6 +1,6 @@
 use super::*;
 use crate::activity::machine::Application;
-use haste_core::machines::mac::Playback;
+use haste_core::machines::Playback;
 
 fn app_icon(data: &Computer, name: &str, size: f32) -> El {
     let pixels = match name {

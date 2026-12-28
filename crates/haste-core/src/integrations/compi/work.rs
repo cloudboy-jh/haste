@@ -8,7 +8,9 @@ mod panes;
 mod tests;
 mod wire;
 
-use super::{candidate_endpoints, unix_euid, CompiClient};
+use super::{candidate_endpoints, CompiClient};
+#[cfg(unix)]
+use super::unix_euid;
 use crate::daemon::{
     feed::{session_title, Evidence, Item},
     inventory,
@@ -19,6 +21,7 @@ use futures_util::{stream, StreamExt};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::time::Duration;
@@ -49,6 +52,20 @@ fn revalidate(before: &Settings, now: &Settings) -> Result<(), String> {
 
 // Only Compi's own private runtime directory and same-user socket files. A
 // phone-supplied ID is never interpreted as a socket name or a native chat ID.
+#[cfg(windows)]
+fn endpoints(settings: &Settings) -> Vec<String> {
+    candidate_endpoints()
+        .into_iter()
+        .filter(|endpoint| {
+            endpoint.starts_with(r"\\.\pipe\compi-daemon-")
+                && !endpoint.chars().any(char::is_control)
+                && (!endpoint.contains("-dev")
+                    || inventory::allowed_name("Compi Dev", &settings.excluded_apps))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
 fn endpoints(settings: &Settings) -> Vec<String> {
     let uid = unix_euid();
     let mut endpoints = candidate_endpoints();

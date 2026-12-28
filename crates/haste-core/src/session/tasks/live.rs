@@ -156,7 +156,11 @@ impl Current {
         if let Some(action) = self.view.approval.as_ref().filter(|_| !self.view.stopping) {
             item.state = "waiting".into();
             if !self.view.choices.is_empty() {
-                item.detail = "Review on your Mac.".into();
+                item.detail = if cfg!(windows) {
+                    "Review on your PC.".into()
+                } else {
+                    "Review on your Mac.".into()
+                };
                 return;
             }
             item.action = Some("answer".into());
@@ -164,7 +168,11 @@ impl Current {
             item.detail = if self.plan {
                 action.clone()
             } else {
-                "Review on your Mac.".into()
+                if cfg!(windows) {
+                    "Review on your PC.".into()
+                } else {
+                    "Review on your Mac.".into()
+                }
             };
         } else {
             item.state = "working".into();

@@ -141,7 +141,10 @@ fn supporting(p: Paint, message: &str) -> El {
 fn context(p: Paint, detail: &str) -> El {
     let mut lines = col().gap(6.0);
     for line in detail.lines() {
-        let note = match line.strip_prefix("Branch: ").filter(|name| !name.is_empty()) {
+        let note = match line
+            .strip_prefix("Branch: ")
+            .filter(|name| !name.is_empty())
+        {
             Some(name) => row()
                 .center_y()
                 .gap(7.0)
@@ -590,13 +593,18 @@ fn details(s: &SettingsState, p: Paint, item: &Item, width: f32, compact: bool) 
     if item.state == "waiting" {
         body = body.child(decision(p, item, compact).pt(if compact { 12.0 } else { 30.0 }));
     } else {
-        let gap = if compact || report.is_some() { 22.0 } else { 40.0 };
+        let gap = if compact || report.is_some() {
+            22.0
+        } else {
+            40.0
+        };
         body = body.child(activity(p, item, width).pt(gap));
     }
     body = evidence(p, item, body);
     // Keep live decisions and replies above potentially long file and worker lists.
     let controls = item.available_action().is_some() || artifact(item).is_some();
-    let with_actions = |body| outcome(w, p, &item.id, body).child(actions(s, p, item, width, compact));
+    let with_actions =
+        |body| outcome(w, p, &item.id, body).child(actions(s, p, item, width, compact));
     if controls {
         body = with_actions(body);
     }
@@ -641,9 +649,12 @@ pub(super) fn outcome(w: &Workspace, p: Paint, id: &str, mut body: El) -> El {
     });
     if !can_edit {
         if let Some(edit) = w.drafts.get(id).filter(|e| !e.text.is_empty()) {
-            body = body
-                .child(p.caption("Draft on this Mac").pt(14.0))
-                .child(copy(&edit.text, 15.0, 460.0, p.k.c.text_base));
+            body = body.child(p.caption("Local draft").pt(14.0)).child(copy(
+                &edit.text,
+                15.0,
+                460.0,
+                p.k.c.text_base,
+            ));
         }
     }
     body
@@ -1013,6 +1024,7 @@ fn actions(s: &SettingsState, p: Paint, item: &Item, width: f32, compact: bool) 
                     },
                 ));
                 submit = Some(send_answer(p, choice, s.preview));
+                #[cfg(target_os = "macos")]
                 if item.source == "Haste" && !s.preview {
                     if let Some(task) = s.tasks.iter().find(|task| {
                         !task.choices.is_empty()
@@ -1051,7 +1063,7 @@ fn actions(s: &SettingsState, p: Paint, item: &Item, width: f32, compact: bool) 
             _ if item.state == "waiting" && !blocked && item.source == "Haste" => {
                 panel = panel
                     .pt(16.0)
-                    .child(p.caption("Use the Haste pill on this Mac to review this task."));
+                    .child(p.caption("Use the Haste pill on this computer to review this task."));
             }
             _ if item.state == "waiting" && !blocked && item.detail.is_empty() => {
                 panel = panel.pt(16.0).child(p.caption(&format!(

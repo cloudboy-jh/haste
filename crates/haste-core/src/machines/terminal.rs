@@ -1,20 +1,18 @@
 //! Read-only terminal observations. Listing never reads a screen. Run both
 //! entry points on a worker, and request a preview only for an explicit click.
 
-use crate::daemon::inventory::{self, Inventory, ProcessId, Terminal};
-use crate::platform::macos;
+use crate::daemon::inventory;
+#[cfg(any(target_os = "macos", test))]
+use crate::daemon::inventory::{Inventory, ProcessId, Terminal};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::Path;
-use std::process::Command;
-use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::{process::Command, time::Duration};
 
-const STALE: &str = "The terminal changed or is unavailable. Refresh Machines.";
 const UNAVAILABLE: &str = "Could not read this terminal screen.";
-const SCREEN_LIMIT: u64 = 256 * 1024;
+#[cfg(target_os = "macos")]
 const TIMEOUT: Duration = Duration::from_millis(650);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +30,7 @@ pub(super) fn opaque(identity: impl Serialize) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn tmux(inv: &Inventory) -> impl Iterator<Item = (Pane, ProcessId, u32)> + '_ {
     inv.terminals.iter().filter_map(|terminal| {
         let Terminal::TmuxPane {
@@ -65,7 +64,12 @@ pub(super) fn compi_allowed(excluded: &[String]) -> bool {
 
 // Never run a PATH entry, shell shim or inherited --connect target. Use only
 // the running installed application and its existing, private default socket.
+
+#[cfg(target_os = "macos")]
 fn compi_client(inv: &Inventory, excluded: &[String]) -> Option<(Command, String)> {
+    use crate::platform::macos;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::Path;
     if !compi_allowed(excluded) {
         return None;
     }
@@ -248,6 +252,7 @@ pub(super) fn compi_panes(bytes: &[u8], excluded: &[String], host: &str) -> Vec<
     panes
 }
 
+#[cfg(target_os = "macos")]
 fn list(mut command: Command, host: &str, excluded: &[String]) -> Vec<(Pane, String)> {
     let Some(bytes) =
         inventory::bounded_output(command.args(["pane", "list"]), 2 * 1024 * 1024, TIMEOUT)
@@ -257,6 +262,7 @@ fn list(mut command: Command, host: &str, excluded: &[String]) -> Vec<(Pane, Str
     compi_panes(&bytes, excluded, host)
 }
 
+#[cfg(target_os = "macos")]
 pub fn panes(inv: &Inventory) -> Vec<Pane> {
     let Ok(policy) = inventory::settings() else {
         return Vec::new();
@@ -281,7 +287,9 @@ pub fn panes(inv: &Inventory) -> Vec<Pane> {
 
 // Resolve from fresh inventory, never parse a UI-provided ID as an argument.
 // Repeating the resolution after the read also rejects a respawn or move.
+#[cfg(target_os = "macos")]
 fn selected(pane: &Pane, excluded: &[String]) -> Result<Command, String> {
+    const STALE: &str = "The terminal changed or is unavailable. Refresh Machines.";
     let inv = Inventory::capture()?;
     match pane.app.as_str() {
         "tmux" if inventory::allowed_name("tmux", excluded) => {
@@ -309,7 +317,9 @@ fn selected(pane: &Pane, excluded: &[String]) -> Result<Command, String> {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn capture(pane: &Pane) -> Result<String, String> {
+    const SCREEN_LIMIT: u64 = 256 * 1024;
     let excluded = inventory::settings()?.excluded_apps;
     let mut command = selected(pane, &excluded)?;
     inventory::revalidate(&excluded)?;

@@ -231,7 +231,6 @@ pub struct Settings {
     pub sound: crate::sound::SoundSettings,
     pub project_roots: Vec<String>,
     /// SSH config aliases only. Credentials and host keys stay with OpenSSH.
-    #[cfg(target_os = "macos")]
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub machine_hosts: std::collections::BTreeMap<String, bool>,
     pub repo_aliases: std::collections::BTreeMap<String, String>,
@@ -285,7 +284,6 @@ impl Default for Settings {
             output_price: 0.0,
             sound: Default::default(),
             project_roots: Vec::new(),
-            #[cfg(target_os = "macos")]
             machine_hosts: Default::default(),
             repo_aliases: Default::default(),
         }

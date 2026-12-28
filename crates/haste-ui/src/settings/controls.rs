@@ -52,7 +52,7 @@ glyph!(
     HOME,
     "M3 10l9-7 9 7v10a1 1 0 0 1-1 1h-5v-8H9v8H4a1 1 0 0 1-1-1Z"
 );
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 glyph!(ACTIVITY, "M2 13h4l4-10 5 18 3-8h4");
 glyph!(NEXT, "M9 6l6 6-6 6");
 glyph!(HISTORY, "M3 4v6h6M4 9a9 9 0 1 1 2 10M12 7v6l4 2");

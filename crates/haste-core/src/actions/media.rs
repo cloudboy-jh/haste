@@ -14,6 +14,17 @@ pub(crate) use platform::{now_playing, playing, speakers, verified, Duck, Speake
 #[cfg(windows)]
 #[path = "media/windows.rs"]
 mod platform;
+#[cfg(windows)]
+pub(crate) use platform::{observe as media_observe, volume_percent};
+
+#[cfg(windows)]
+pub(crate) fn machine_media(
+    command: crate::brain::Media,
+    target: Option<&str>,
+    settings: &Settings,
+) -> Result<String> {
+    execute(command, target, settings)
+}
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn execute(_: Media, _: Option<&str>, _: &Settings) -> Result<String> {

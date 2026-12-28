@@ -100,10 +100,10 @@ pub struct TaskView {
     pub choices: Vec<String>,
     pub paused: bool,
     pub selected: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     #[serde(skip)]
     pub can_follow_up: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     #[serde(skip)]
     pub stopping: bool,
 }

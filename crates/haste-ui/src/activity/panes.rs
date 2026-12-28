@@ -1,9 +1,11 @@
 mod machines;
 
 use super::*;
+#[cfg(target_os = "macos")]
+use crate::settings::{controls::MUSIC, mercury_height, mercury_slot};
 use crate::settings::{
-    controls::{Paint, ACTIVITY, BRAVE, CHROME, MUSIC, NEXT},
-    mercury_height, mercury_slot, sidebar_width,
+    controls::{Paint, ACTIVITY, BRAVE, CHROME, NEXT},
+    sidebar_width,
 };
 use cards::Card;
 use rune::{col, el, icon, row, spacer, text, Color, Cx, El, Icon, ScrollSpec, TextStyle, Tx};
@@ -30,10 +32,18 @@ pub(crate) fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     let available = width - sidebar_width(s);
     let list_width = (available * 0.34).clamp(288.0, 354.0);
     let width = available - list_width;
+    #[cfg(target_os = "macos")]
     let height = height - mercury_height(height);
     let w = &s.workspace;
-    let (left, right) = if s.tab == Tab::History {
-        (history::list(s, p), history::detail(s, p, width, height))
+    let (left, right) = if cfg!(target_os = "macos") && s.tab == Tab::History {
+        #[cfg(target_os = "macos")]
+        {
+            (history::list(s, p), history::detail(s, p, width, height))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            unreachable!()
+        }
     } else if w.machines {
         let right = if w.id().is_none() {
             machines::inventory(s, p, width, height)
@@ -45,6 +55,28 @@ pub(crate) fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         (list(s, p), detail(s, p, width, height))
     };
     let rule = || el().w(p.hair).fill(p.k.c.border_muted).a11y_hidden();
+    let detail = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(p.k.c.bg_base)
+        .child(col().min_h(0.0).grow(1.0).child(right));
+    #[cfg(target_os = "macos")]
+    let detail = detail.child(if w.machines {
+        machines::voice(s, p, cx)
+    } else {
+        mercury_slot(s, p, cx)
+    });
+    #[cfg(windows)]
+    let detail = if s.remote_machine() {
+        detail.child(
+            p.caption("Read-only connection. Voice commands run on this PC.")
+                .px(16.)
+                .pb(12.),
+        )
+    } else {
+        detail
+    };
     row()
         .key("workspace")
         .w_full()
@@ -54,19 +86,7 @@ pub(crate) fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         .child(rule())
         .child(col().w(list_width - 2.0 * p.hair).h_full().child(left))
         .child(rule())
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .fill(p.k.c.bg_base)
-                .child(col().min_h(0.0).grow(1.0).child(right))
-                .child(if w.machines {
-                    machines::voice(s, p, cx)
-                } else {
-                    mercury_slot(s, p, cx)
-                }),
-        )
+        .child(detail)
 }
 
 pub(super) fn button(
@@ -236,7 +256,7 @@ fn list(s: &SettingsState, p: Paint) -> El {
     }
     let mut body = scroll("work").px(inset);
     match &w.feed {
-        None => body = body.child(p.caption("Checking this Mac…").padding(12.0)),
+        None => body = body.child(p.caption("Checking activity…").padding(12.0)),
         Some(Err(message)) => body = body.child(p.caption(message).role("status").padding(12.0)),
         Some(Ok(feed)) => {
             if !feed.unavailable.is_empty() {
@@ -326,7 +346,7 @@ fn list(s: &SettingsState, p: Paint) -> El {
         .center_y()
         .child(icon(&LAPTOP, 17.0).color(p.k.c.icon_muted))
         .child(
-            text("This Mac")
+            text(crate::activity::this_computer())
                 .font(TextStyle::new(13.0, 520.0))
                 .color(p.k.c.text_muted),
         );
@@ -431,6 +451,7 @@ pub(super) fn tile(name: &str, size: f32) -> El {
                     .child(icon(&MARK, size * 0.9).color(black).a11y_hidden()),
             );
         }
+        #[cfg(target_os = "macos")]
         "Apple Music" => (0xf73456, 0xffffff, Some(&MUSIC)),
         "Brave" | "Brave Browser" => (0xffffff, 0xe64513, Some(&BRAVE)),
         "Chrome" | "Google Chrome" => (0xffffff, 0x2869c7, Some(&CHROME)),
@@ -511,7 +532,7 @@ fn detail(s: &SettingsState, p: Paint, width: f32, height: f32) -> El {
             .child(heading(
                 p,
                 match &w.feed {
-                    None => "Checking this Mac…",
+                    None => "Checking activity…",
                     Some(Err(_)) => "Activity unavailable",
                     Some(Ok(_)) => "No activity yet",
                 },
@@ -557,7 +578,7 @@ fn detail(s: &SettingsState, p: Paint, width: f32, height: f32) -> El {
     if !w.machines {
         header = header
             .child(icon(&LAPTOP, 17.0).color(p.k.c.icon_muted).a11y_hidden())
-            .child(p.caption("This Mac"));
+            .child(p.caption(crate::activity::this_computer()));
     }
     header = header.child(tool(p, "Task actions", &icons::OUTLINE_DOTS, w.more, |s| {
         s.workspace.more = !s.workspace.more
@@ -668,7 +689,7 @@ fn simple(s: &SettingsState, p: Paint, card: Card, height: f32) -> El {
     let context = if card.entry.is_none() && !summary.is_empty() && summary != item.title {
         summary.to_owned()
     } else if item.state == "finished" {
-        format!("{}  ·  This Mac", card.app)
+        format!("{}  ·  {}", card.app, crate::activity::this_computer())
     } else {
         format!("{}  ·  {}", card.app, status(&item.state))
     };
@@ -743,6 +764,8 @@ fn simple(s: &SettingsState, p: Paint, card: Card, height: f32) -> El {
         actions = actions.child(
             rune_kit::Button::new("Show in History")
                 .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
+                    s.selected_history_id = Some(history.clone());
+                    #[cfg(target_os = "macos")]
                     s.reveal_command(history.clone());
                     s.navigate(Tab::History);
                     tx.scroll_into_view_in("history-list", history.clone());

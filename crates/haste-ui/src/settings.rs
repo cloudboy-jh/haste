@@ -40,9 +40,9 @@ pub const WINDOW_MIN_SIZE: (f32, f32) = (920.0, 560.0);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Home,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     Activity,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     Machines,
     History,
     Discover,
@@ -68,9 +68,9 @@ pub enum Tab {
 impl Tab {
     const SIDEBAR: &'static [Tab] = &[
         Self::Home,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         Self::Activity,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         Self::Machines,
         Self::History,
         Self::Discover,
@@ -112,9 +112,9 @@ impl Tab {
     fn presentation(self) -> (&'static str, &'static Icon) {
         match self {
             Self::Home => ("Home", &HOME),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Activity => ("Activity", &ACTIVITY),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Machines => ("Machines", &MONITOR),
             Self::Discover => ("Discover", &SPARKLES),
             Self::General => ("General", &SLIDERS),
@@ -174,21 +174,21 @@ pub enum UiAction {
     },
     #[cfg(any(target_os = "macos", windows))]
     Remote(haste_core::remote::Control),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     Machine(crate::activity::MachineRequest),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     WatchActivity {
         epoch: u64,
         closed: tokio::sync::oneshot::Receiver<()>,
     },
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     DismissActivity(Vec<[u8; 32]>),
     #[cfg(target_os = "macos")]
     HomeSpeech {
         ticket: Arc<()>,
         words: tokio::sync::oneshot::Receiver<Result<String, String>>,
     },
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     Respond {
         id: String,
         revision: String,
@@ -209,7 +209,6 @@ pub enum UiAction {
     RefreshHistory {
         traces: bool,
     },
-    #[cfg(target_os = "macos")]
     ResumePlayback {
         id: String,
         player: &'static str,
@@ -260,7 +259,7 @@ pub struct SettingsState {
     pub(crate) tasks: Vec<haste_core::overlay::TaskView>,
     pub(crate) paused: bool,
     pub(crate) activity: &'static str,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) workspace: crate::activity::Workspace,
     pub(crate) desktop: Option<crate::tray::DesktopLink>,
     pub selected_history_id: Option<String>,
@@ -340,7 +339,7 @@ impl SettingsState {
             tasks: Vec::new(),
             paused: false,
             activity: "",
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             workspace: Default::default(),
             desktop: None,
             shortcuts: Binding::recorders(&settings),
@@ -454,7 +453,7 @@ impl SettingsState {
             self.system.forget();
         }
         self.tab = tab;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         self.observe(self.workspace.visible);
         self.menu = None;
         #[cfg(not(target_os = "macos"))]
@@ -563,8 +562,10 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     if !s.settings.first_run_complete {
         return rune_kit::root(pages::onboarding(s, p, brand), layer);
     }
-    #[cfg(target_os = "macos")]
-    if matches!(s.tab, Tab::Activity | Tab::Machines | Tab::History) {
+    #[cfg(any(windows, target_os = "macos"))]
+    if matches!(s.tab, Tab::Activity | Tab::Machines)
+        || (cfg!(target_os = "macos") && s.tab == Tab::History)
+    {
         let panes = crate::activity::view(s, cx);
         let window = row()
             .w_full()
@@ -656,6 +657,8 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         Tab::Discover => home::discover(s, p),
         #[cfg(target_os = "macos")]
         Tab::Activity | Tab::Machines | Tab::History => unreachable!(),
+        #[cfg(windows)]
+        Tab::Activity | Tab::Machines => unreachable!(),
         Tab::General => pages::general(s, p),
         Tab::Voice => pages::dictation(s, p, &mut layer),
         Tab::Sound => pages::sound(s, p, &mut layer),
@@ -962,7 +965,7 @@ fn sidebar(s: &SettingsState, k: &Kit, cx: &Cx<SettingsState>, brand: El) -> El 
                     .font(TextStyle::new(15.0, if selected { 550.0 } else { 410.0 }))
                     .color(color),
             );
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             if tab == Tab::Activity && s.workspace.attention() > 0 {
                 item = item.child(spacer()).child(
                     row()

@@ -1,6 +1,7 @@
 //! Only Machines subscribes to the process inventory. Replies and selection
 //! outlive the window's subscriptions.
 mod cards;
+#[cfg(target_os = "macos")]
 mod history;
 mod machine;
 pub use machine::MachineRequest;
@@ -21,7 +22,16 @@ use std::collections::HashMap;
 use tokio::sync::{oneshot, watch};
 
 pub(crate) use panes::view;
+#[cfg(target_os = "macos")]
 pub(crate) use work::home::{current_task, home_decision, home_target};
+
+pub(crate) fn this_computer() -> &'static str {
+    if cfg!(windows) {
+        "This PC"
+    } else {
+        "This Mac"
+    }
+}
 
 #[derive(Default)]
 struct Subscription {
@@ -45,6 +55,7 @@ impl Subscription {
 #[derive(Default)]
 pub(crate) struct Workspace {
     pub(crate) visible: bool,
+    #[cfg(target_os = "macos")]
     history: history::History,
     work: work::Review,
     search: Option<TextEdit>,
@@ -356,6 +367,7 @@ fn local_results(feed: &Feed) -> impl Iterator<Item = (&str, &str)> {
 
 // App discovery belongs to Machines. Activity only looks up known local logos
 // named by the feed, once per visible subscription and off the UI thread.
+#[cfg(target_os = "macos")]
 fn load_icons(
     s: &mut SettingsState,
     feed: &Feed,
@@ -395,8 +407,8 @@ pub(crate) fn watch(app: AppHandle<SettingsState>, epoch: u64, mut closed: onesh
             _ = &mut closed => (),
             _ = async {
                 forward(feed::subscribe(), feed::desktop, move |result| {
-                    let runtime = tokio::runtime::Handle::current();
-                    let target = app.clone();
+                    #[cfg(target_os = "macos")]
+                    let (runtime, target) = (tokio::runtime::Handle::current(), app.clone());
                     app.update_if(move |s, _| {
                         if !s.workspace.activity.current(epoch) { return false; }
                         if let Ok(feed) = &result {
@@ -405,6 +417,7 @@ pub(crate) fn watch(app: AppHandle<SettingsState>, epoch: u64, mut closed: onesh
                             }) {
                                 s.refresh_history();
                             }
+                            #[cfg(target_os = "macos")]
                             load_icons(s, feed, epoch, target, runtime);
                         }
                         s.workspace.update(result);
@@ -509,6 +522,7 @@ impl Workspace {
         self.playback.insert(id, Some(note));
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn sample_history(state: &mut SettingsState, long: bool) {
         history::sample(state, long);
     }

@@ -723,9 +723,9 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         st.set_tasks(vec![
             TaskView {
                 choices: vec![],
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 can_follow_up: false,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 stopping: false,
                 id: 1,
                 title: "Check the checkout page".into(),
@@ -736,9 +736,9 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
             },
             TaskView {
                 choices: vec![],
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 can_follow_up: false,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 stopping: false,
                 id: 2,
                 title: "Register the GitHub app".into(),
@@ -751,9 +751,9 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
             },
             TaskView {
                 choices: vec![],
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 can_follow_up: false,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 stopping: false,
                 id: 3,
                 title: "Review the last deployment".into(),
@@ -862,7 +862,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         written.push(path);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     for (theme, dark) in [("obsidian", true), ("pearl", false)] {
         for (case, tab, selection) in [
             ("decision", Tab::Home, "haste:plan"),
@@ -909,10 +909,12 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                 let path = out_dir.join(format!("{page}-{case}-{theme}{suffix}.png"));
                 let mut state = demo_settings_state(tab, false);
                 state.speech_model.installed = true;
+                #[cfg(target_os = "macos")]
                 if tab == Tab::Home {
                     state.snapshot_voice_ready();
                 }
                 state.workspace.sample(tab == Tab::Machines, selection);
+                #[cfg(target_os = "macos")]
                 if tab == Tab::Home {
                     state.mercury.project = Some("Compi".into());
                     if case == "type" {
@@ -945,11 +947,17 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                 if tab == Tab::Activity && selection == "review" {
                     state.collapsed = true;
                 }
+                #[cfg(target_os = "macos")]
                 if tab == Tab::Home && !selection.is_empty() {
                     state.workspace.focus_home(Some(selection.into()), 1);
                 } else if !selection.is_empty() {
                     state.workspace.select(Some(selection.into()));
                 }
+                #[cfg(windows)]
+                if tab != Tab::Home && !selection.is_empty() {
+                    state.workspace.select(Some(selection.into()));
+                }
+                #[cfg(target_os = "macos")]
                 if tab == Tab::History {
                     crate::activity::Workspace::sample_history(&mut state, !suffix.is_empty());
                     sample_dictation_receipt(&mut state);
@@ -973,6 +981,20 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                     });
                     state.activity = "Recording";
                 } else if case == "task-files" {
+                    state.workspace.toggle_files();
+                } else if tab == Tab::Activity && case == "decision" {
+                    state.workspace.choose_answer(1);
+                } else if matches!(case, "command" | "ubuntu-voice") {
+                    state.mercury.recording = Some(crate::settings::home::Recording {
+                        locked: true,
+                        command: true,
+                    });
+                    state.mercury.level = example_level(0.72);
+                    state.mercury.pose = crate::hare::Pose::Command;
+                    state.activity = "Recording a command";
+                }
+                #[cfg(windows)]
+                if case == "task-files" {
                     state.workspace.toggle_files();
                 } else if tab == Tab::Activity && case == "decision" {
                     state.workspace.choose_answer(1);

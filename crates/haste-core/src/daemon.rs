@@ -3,6 +3,7 @@
 pub mod feed;
 pub mod inventory;
 mod journal;
+#[cfg(not(windows))]
 mod omp;
 
 use crate::agent::run::RunOutcome;
@@ -51,7 +52,14 @@ pub fn subscribe() -> watch::Receiver<Option<Result<Machine, String>>> {
         loop {
             let snapshot = tokio::task::spawn_blocking(Machine::capture)
                 .await
-                .unwrap_or_else(|_| Err("Could not read the Mac.".into()));
+                .unwrap_or_else(|_| {
+                    Err(if cfg!(windows) {
+                        "Could not read this PC."
+                    } else {
+                        "Could not read the Mac."
+                    }
+                    .into())
+                });
             let delay = Duration::from_secs(if snapshot.is_ok() { 2 } else { 10 });
             tx.send_if_modified(|last| {
                 if last.as_ref() == Some(&snapshot) {

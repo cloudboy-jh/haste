@@ -1,15 +1,24 @@
 //! NSWorkspace is also the cheap app-only source for voice and phone actions.
 
 use super::process::{self, Records};
-use crate::platform::{macos, workspace};
+use crate::platform::workspace;
 use crate::safety;
 use crate::storage::Settings;
+#[cfg(target_os = "macos")]
+use crate::platform::macos;
+#[cfg(target_os = "macos")]
 use objc2::{class, msg_send, rc::autoreleasepool, runtime::AnyObject};
+#[cfg(target_os = "macos")]
 use std::ffi::CStr;
 
 pub(crate) fn settings() -> Result<Settings, String> {
     if !workspace::interactive() {
-        return Err("Unlock your Mac to access the desktop.".into());
+        return Err(if cfg!(windows) {
+            "Unlock this PC to access the desktop."
+        } else {
+            "Unlock your Mac to access the desktop."
+        }
+        .into());
     }
     read_settings(std::fs::read(Settings::path()))
 }
@@ -17,7 +26,11 @@ pub(crate) fn settings() -> Result<Settings, String> {
 // A new installation has no settings file. A damaged or unreadable one must
 // not silently replace the user's exclusions or approval policy with defaults.
 pub(crate) fn read_settings(file: std::io::Result<Vec<u8>>) -> Result<Settings, String> {
-    const ERROR: &str = "Could not verify the Mac's privacy settings.";
+    const ERROR: &str = if cfg!(windows) {
+        "Could not verify this PC's privacy settings."
+    } else {
+        "Could not verify the Mac's privacy settings."
+    };
     match file {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| ERROR.into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
@@ -28,7 +41,12 @@ pub(crate) fn read_settings(file: std::io::Result<Vec<u8>>) -> Result<Settings, 
 // Discard the whole result on a lock, user switch or policy change mid-read.
 pub(crate) fn revalidate(excluded: &[String]) -> Result<(), String> {
     if settings()?.excluded_apps != excluded {
-        return Err("Mac app exclusions changed. Refresh to try again.".into());
+        return Err(if cfg!(windows) {
+            "App exclusions changed. Refresh to try again."
+        } else {
+            "Mac app exclusions changed. Refresh to try again."
+        }
+        .into());
     }
     Ok(())
 }
@@ -60,6 +78,7 @@ impl Running {
     }
 
     // The caller holds a live NSRunningApplication in an autorelease pool.
+    #[cfg(target_os = "macos")]
     pub(crate) unsafe fn from_application(
         app: *mut AnyObject,
         excluded: &[String],
@@ -67,6 +86,7 @@ impl Running {
         Self::read(app, excluded, None)
     }
 
+    #[cfg(target_os = "macos")]
     unsafe fn read(
         app: *mut AnyObject,
         excluded: &[String],
@@ -112,6 +132,7 @@ impl Running {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn enumerate(
     excluded: &[String],
     mut records: Option<&mut Records>,
@@ -144,6 +165,70 @@ pub(super) fn enumerate(
         }
         Ok(running)
     })
+}
+
+#[cfg(windows)]
+pub(super) fn enumerate(
+    excluded: &[String],
+    mut records: Option<&mut Records>,
+) -> Result<Vec<Running>, String> {
+    if !workspace::interactive() {
+        return Err("Unlock this PC to access the desktop.".into());
+    }
+    let windows = workspace::windows();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut running = Vec::new();
+    for window in &windows {
+        if window.pid == 0 || window.pid == std::process::id() || !seen.insert(window.pid) {
+            continue;
+        }
+        let Some(path) = process::image_path(window.pid) else {
+            if let Some(table) = records.as_mut() {
+                if let Some(record) = table.get_mut(&window.pid) {
+                    record.app_allowed = Some(false);
+                }
+            }
+            continue;
+        };
+        let name = window.process_name.clone();
+        let allowed = allowed_app(&name, None, excluded) && process::allowed_path(&path, excluded);
+        if let Some(table) = records.as_mut() {
+            let Some(record) = table.get_mut(&window.pid) else {
+                continue;
+            };
+            record.app_allowed = Some(false);
+            let stamp = process::stamp(window.pid);
+            record.app_allowed = Some(
+                allowed && stamp.is_some_and(|stamp| record.matches(Some(stamp), Some(&path))),
+            );
+        }
+        if allowed {
+            running.push(Running::new(window.pid, name, None, excluded));
+        }
+    }
+    Ok(running)
+}
+
+#[cfg(windows)]
+fn frontmost() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    (pid != 0).then_some(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn front_pid() -> Option<u32> {
+    macos::frontmost_pid()
+}
+
+#[cfg(windows)]
+fn front_pid() -> Option<u32> {
+    frontmost()
 }
 
 pub(crate) fn running_apps(excluded: &[String]) -> Result<Vec<Running>, String> {
@@ -183,7 +268,7 @@ impl Desktop {
         let windows = workspace::window_snapshot(None, Some(&mut screens));
         Ok(Self {
             apps,
-            frontmost: macos::frontmost_pid(),
+            frontmost: front_pid(),
             screens,
             windows,
         })

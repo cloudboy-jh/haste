@@ -1,6 +1,8 @@
 //! One latest-value stream for visible Activity views. Only live adapters can
 //! offer a reply. Receipts and process discovery are never reply targets.
-use super::{inventory, journal, omp, Message, Record, Request, State, OWNER};
+#[cfg(not(windows))]
+use super::omp;
+use super::{inventory, journal, Message, Record, Request, State, OWNER};
 use crate::integrations::compi::work;
 use crate::storage::ApprovalPolicy;
 use serde::Serialize;
@@ -215,6 +217,7 @@ impl From<Record> for Item {
         let title = match row.kind.as_str() {
             "open" => "Open app",
             "minimize" => "Minimize window",
+            "speakers" if cfg!(windows) => "PC volume",
             "speakers" => "Mac volume",
             "direct_work" => "Session request",
             "multiple" => "Multiple actions",
@@ -234,15 +237,36 @@ impl From<Record> for Item {
             _ => "Desktop task",
         };
         let (state, detail) = match row.state.as_str() {
-            "approval" => ("waiting", "Needs approval on your Mac"),
-            "paused" => ("waiting", "Paused on your Mac"),
+            "approval" => (
+                "waiting",
+                if cfg!(windows) {
+                    "Needs approval on your PC"
+                } else {
+                    "Needs approval on your Mac"
+                },
+            ),
+            "paused" => (
+                "waiting",
+                if cfg!(windows) {
+                    "Paused on your PC"
+                } else {
+                    "Paused on your Mac"
+                },
+            ),
             "question" => ("finished", "Request ended · More detail needed"),
             "requested" => ("working", "Requested"),
             "running" => ("working", "In progress"),
             "verified" if row.kind == "blank_tab" => ("finished", "Opened one inactive tab"),
             "verified" if row.kind == "paused_playback" => ("finished", "Playback paused"),
             "verified" => ("finished", "Verified"),
-            "completed" => ("finished", "Review the result on your Mac"),
+            "completed" => (
+                "finished",
+                if cfg!(windows) {
+                    "Review the result on your PC"
+                } else {
+                    "Review the result on your Mac"
+                },
+            ),
             "failed" => ("failed", "Failed"),
             "blocked" => ("failed", "Blocked"),
             "cancelled" => ("cancelled", "Cancelled"),
@@ -265,7 +289,11 @@ impl From<Record> for Item {
         let origin = if row.source == "iphone" {
             "iPhone"
         } else {
-            "Mac"
+            if cfg!(windows) {
+                "PC"
+            } else {
+                "Mac"
+            }
         };
         let target = row.target.map(|app| {
             let mut name = app.trim_end_matches(".exe").to_owned();
@@ -486,10 +514,17 @@ async fn capture() -> Result<Feed, String> {
         )
     };
     let omp = async {
-        if !policy("OMP", excluded) {
+        #[cfg(windows)]
+        {
             return None;
         }
-        Some(omp::snapshot().await)
+        #[cfg(not(windows))]
+        {
+            if !policy("OMP", excluded) {
+                return None;
+            }
+            Some(omp::snapshot().await)
+        }
     };
     let (compi, omp) = tokio::join!(compi, omp);
     tokio::task::spawn_blocking(move || {
@@ -516,7 +551,11 @@ async fn capture() -> Result<Feed, String> {
         if current.excluded_apps != settings.excluded_apps
             || current.retention_days != settings.retention_days
         {
-            return Err("Mac privacy settings changed. Refresh Activity.".into());
+            return Err(if cfg!(windows) {
+                "Privacy settings changed. Refresh Activity.".into()
+            } else {
+                "Mac privacy settings changed. Refresh Activity.".into()
+            });
         }
         let strict = current.approval_policy == ApprovalPolicy::Strict;
         journal::filter_claimed(&mut feed.items, strict || !activity.online)?;
@@ -551,7 +590,13 @@ pub fn task_id(id: u64) -> Option<String> {
 
 pub fn dismiss(keys: Vec<[u8; 32]>) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let offline = || "Open Haste on your Mac to update Activity.".to_owned();
+    let offline = || {
+        if cfg!(windows) {
+            "Open Haste on this PC to update Activity.".to_owned()
+        } else {
+            "Open Haste on your Mac to update Activity.".to_owned()
+        }
+    };
     OWNER
         .get()
         .ok_or_else(offline)?
@@ -648,7 +693,12 @@ pub(super) fn validate_access(source: &str) -> Result<(), String> {
     let current = inventory::settings()?;
     if !policy(source, &current.excluded_apps) || current.approval_policy == ApprovalPolicy::Strict
     {
-        return Err("Reply in the original app on your Mac.".into());
+        return Err(if cfg!(windows) {
+            "Reply in the original app on this PC."
+        } else {
+            "Reply in the original app on your Mac."
+        }
+        .into());
     }
     Ok(())
 }
@@ -705,7 +755,13 @@ async fn respond_inner(
         return Err("This session changed or already received a request. Refresh Activity.".into());
     }
     let (tx, rx) = oneshot::channel();
-    let offline = || "Open Haste on your Mac before replying.".to_string();
+    let offline = || {
+        if cfg!(windows) {
+            "Open Haste on this PC before replying.".to_string()
+        } else {
+            "Open Haste on your Mac before replying.".to_string()
+        }
+    };
     OWNER
         .get()
         .ok_or_else(offline)?
@@ -728,7 +784,19 @@ async fn respond_inner(
     let result = if source == "Compi" {
         work::respond(&id, &revision, &action, &text).await
     } else {
-        omp::respond(&id, &revision, &action, &text).await
+        {
+            #[cfg(windows)]
+            {
+                Err(
+                    "OMP replies need the Haste extension. A running process is not a session."
+                        .into(),
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                omp::respond(&id, &revision, &action, &text).await
+            }
+        }
     };
     if let Some(receipt) = local {
         receipt.finish(match &result {
@@ -770,9 +838,10 @@ mod tests {
         let paused = Item::from(result);
         assert_eq!(paused.title, "Pause playback · Spotify");
         assert_eq!(paused.project.as_deref(), Some("Spotify"));
-        assert_eq!(paused.detail, "Playback paused · Mac");
+        let host = if cfg!(windows) { "PC" } else { "Mac" };
+        assert_eq!(paused.detail, format!("Playback paused · {host}"));
         let unconfirmed = Item::from(receipt("paused_playback", "unknown"));
-        assert_eq!(unconfirmed.detail, "Outcome unknown · Mac");
+        assert_eq!(unconfirmed.detail, format!("Outcome unknown · {host}"));
     }
 
     #[test]

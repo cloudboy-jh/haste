@@ -2,7 +2,7 @@
 
 **Control your computer by voice. Keep work moving from your phone.**
 
-Dictate a message, arrange your windows or give an agent a job while you keep typing. With Activity in the Mac and iPhone preview, you can leave your desk, answer a question and send a follow-up to the same session.
+Dictate a message, arrange your windows or give an agent a job while you keep typing. Open Activity on Windows or Mac to answer a question or send a follow-up to the same session. The iPhone preview supports Activity on paired Macs.
 
 [Download for Mac or Windows](https://github.com/cloudboy-jh/haste/releases/latest) · [Get started](#get-started) · [Pair an iPhone](docs/haste-remote-ios.md) · [Build the preview](#development)
 

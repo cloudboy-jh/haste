@@ -2,10 +2,9 @@
 mod contents;
 use super::super::machine::Control;
 use super::*;
-use crate::settings::{
-    controls::{MONITOR, PHONE},
-    home,
-};
+use crate::settings::controls::{MONITOR, PHONE};
+#[cfg(target_os = "macos")]
+use crate::settings::home;
 use haste_core::machines::{ssh::Host, terminal::Pane};
 use rune::Pixels;
 use std::sync::LazyLock;
@@ -33,6 +32,7 @@ static ADD:Icon=Icon{name:"add-machine",view:24.,body:"<path fill='none' stroke=
 static DOWN:Icon=Icon{name:"machine-open",view:24.,body:"<path fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' d='m6 9 6 6 6-6'/>"};
 fn device(host: Option<&Host>, width: f32) -> El {
     let pixels = match host {
+        None if cfg!(windows) => &PC,
         None => &MAC,
         Some(h) if h.windows => &PC,
         Some(_) => &SERVER,
@@ -100,12 +100,12 @@ fn computer(s: &SettingsState, p: Paint, host: Option<Host>) -> El {
     let d = &w.machine;
     let active = host == d.target;
     let name = match &host {
-        None if d.local_name.is_empty() => "This Mac",
+        None if d.local_name.is_empty() => crate::activity::this_computer(),
         None => &d.local_name,
         Some(h) => d.names.get(&h.alias).unwrap_or(&h.alias),
     };
     let state = if host.is_none() {
-        "This Mac"
+        crate::activity::this_computer()
     } else if active {
         match d.data {
             Some(Ok(_)) => "Connected",
@@ -141,7 +141,7 @@ fn computer(s: &SettingsState, p: Paint, host: Option<Host>) -> El {
                 .center_y()
                 .gap(7.)
                 .child(el().size(7., 7.).radius(4.).fill(
-                    if matches!(state, "This Mac" | "Connected") {
+                    if state == crate::activity::this_computer() || state == "Connected" {
                         p.success()
                     } else {
                         p.k.c.text_muted
@@ -258,6 +258,7 @@ pub(super) fn list(s: &SettingsState, p: Paint) -> El {
         body = body.child(add(s, p));
     }
     body = body.child(hosts(s, p));
+    let column = col().h_full().child(header).child(body);
     let device = s.remote.device.as_ref();
     let name = device
         .map(|dev| {
@@ -300,15 +301,22 @@ pub(super) fn list(s: &SettingsState, p: Paint) -> El {
                 })),
         )
         .child(icon(&NEXT, 16.).color(p.k.c.icon_muted));
-    col().h_full().child(header).child(body).child(
+    column.child(
         col()
             .px(23.)
             .pb(20.)
             .child(rule(p))
             .child(
-                heading(p, "Sharing from this Mac")
-                    .color(p.k.c.text_muted)
-                    .pt(13.),
+                heading(
+                    p,
+                    if cfg!(windows) {
+                        "Sharing from this PC"
+                    } else {
+                        "Sharing from this Mac"
+                    },
+                )
+                .color(p.k.c.text_muted)
+                .pt(13.),
             )
             .child(phone),
     )
@@ -395,6 +403,7 @@ fn options(s: &SettingsState, p: Paint) -> El {
     } else {
         for (name, tab) in [
             ("Voice & microphone", Tab::Voice),
+            #[cfg(target_os = "macos")]
             ("Media playback", Tab::Media),
             ("Privacy & excluded apps", Tab::Privacy),
         ] {
@@ -517,7 +526,7 @@ pub(super) fn inventory(s: &SettingsState, p: Paint, width: f32, height: f32) ->
             let title = if d.target.is_some() {
                 format!("{} is offline", d.name())
             } else {
-                "This Mac is unavailable".into()
+                format!("{} is unavailable", crate::activity::this_computer())
             };
             body = body.child(rule(p)).child(
                 col()
@@ -567,10 +576,12 @@ pub(super) fn inventory(s: &SettingsState, p: Paint, width: f32, height: f32) ->
     }
     pane.child(body.child(contents::page(s, p, data, inner)))
 }
+
+#[cfg(target_os = "macos")]
 pub(super) fn voice(s: &SettingsState, p: Paint, cx: &Cx<SettingsState>) -> El {
     let d = &s.workspace.machine;
     let mut slot = col()
-        .h(mercury_height(cx.window_size().1))
+        .h(crate::settings::mercury_height(cx.window_size().1))
         .w_full()
         .center()
         .gap(4.);

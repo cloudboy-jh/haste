@@ -97,6 +97,76 @@ fn candidate(
     Ok(Some((session, player, id)))
 }
 
+pub(crate) struct Observed {
+    pub player: &'static str,
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+}
+
+/// One known player session. Several matches stay unreported rather than guessed.
+pub(crate) fn observe(settings: &Settings) -> Option<Observed> {
+    let _apartment = Apartment::enter().ok()?;
+    let manager = Manager::RequestAsync().and_then(|op| op.join()).ok()?;
+    let sessions = manager.GetSessions().ok()?;
+    let count = sessions.Size().ok()?;
+    let mut found = None;
+    for index in 0..count {
+        let session = sessions.GetAt(index).ok()?;
+        let id = session.SourceAppUserModelId().ok()?;
+        let name = id.to_string_lossy();
+        let player = PLAYERS.iter().find(|player| {
+            player
+                .ids
+                .iter()
+                .any(|value| name.eq_ignore_ascii_case(value))
+        })?;
+        if !player.allowed(settings) {
+            continue;
+        }
+        let playing = session
+            .GetPlaybackInfo()
+            .and_then(|info| info.PlaybackStatus())
+            .ok()?
+            == Status::Playing;
+        let props = session
+            .TryGetMediaPropertiesAsync()
+            .and_then(|op| op.join())
+            .ok()?;
+        let title = props.Title().ok()?.to_string();
+        let artist = props.Artist().ok()?.to_string();
+        if title.trim().is_empty() || title.chars().any(char::is_control) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(Observed {
+            player: player.label,
+            title,
+            artist: if artist.chars().any(char::is_control) {
+                String::new()
+            } else {
+                artist
+            },
+            playing,
+        });
+    }
+    found
+}
+
+pub(crate) fn volume_percent() -> Option<u8> {
+    let _apartment = Apartment::enter().ok()?;
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER).ok()?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+        let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+        let value = endpoint.GetMasterVolumeLevelScalar().ok()?;
+        Some((value * 100.0).round().clamp(0.0, 100.0) as u8)
+    }
+}
+
 pub(super) fn playback(
     command: Media,
     target: Option<&Player>,

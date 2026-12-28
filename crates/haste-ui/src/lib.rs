@@ -19,7 +19,7 @@ macro_rules! app_label {
     };
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod activity;
 pub mod cursor;
 mod dev_display;
@@ -178,6 +178,8 @@ impl Overlay for RuneOverlay {
             let refresh = s.tab == Tab::History;
             #[cfg(target_os = "macos")]
             let refresh = refresh || matches!(s.tab, Tab::Home | Tab::Activity);
+            #[cfg(windows)]
+            let refresh = refresh || s.tab == Tab::Activity;
             if refresh && s.desktop.as_ref().is_some_and(|d| d.app.is_visible()) {
                 s.refresh_history();
             }
@@ -288,7 +290,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
     let mut app = App::new_with(spec, move || {
         let mut state = SettingsState::new(initial_settings, Vec::new(), actions);
         state.mercury.commands = Some(home_commands);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             state.workspace.visible = show_window_now;
         }
@@ -309,10 +311,9 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
     })
     .on_visibility(|_s, _visible, _| {
         #[cfg(target_os = "macos")]
-        {
-            settings::home::sync_host(_s, _visible);
-            _s.observe(_visible);
-        }
+        settings::home::sync_host(_s, _visible);
+        #[cfg(any(windows, target_os = "macos"))]
+        _s.observe(_visible);
     })
     .on_close(|s, _| {
         s.cancel_recording();
@@ -322,8 +323,9 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         {
             s.mercury.leave_home();
             settings::home::sync_host(s, false);
-            s.observe(false);
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        s.observe(false);
         if let Some(link) = &s.desktop {
             link.app.set_dock_icon(false);
         }
@@ -437,7 +439,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         preview,
     };
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     if !preview {
         haste_core::daemon::start(runtime.settings.clone())?;
     }
@@ -776,7 +778,7 @@ impl Desktop {
                         s.sync_tray();
                     });
                 } else {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(windows, target_os = "macos"))]
                     if refresh {
                         haste_core::daemon::prune();
                     }
@@ -808,10 +810,10 @@ impl Desktop {
                 let fresh = history.list();
                 let dictated = self.dictations.list();
                 let traces = traces.then(haste_core::trace::list);
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 let links = haste_core::daemon::desktop_history().unwrap_or_default();
                 app.update(move |s, _| {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(windows, target_os = "macos"))]
                     {
                         s.workspace.links = links;
                     }
@@ -852,13 +854,13 @@ impl Desktop {
                     );
                 });
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             UiAction::Machine(request) => request.run(app.clone(), activity),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             UiAction::WatchActivity { epoch, closed } => {
                 activity::watch(app.clone(), epoch, closed);
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             UiAction::DismissActivity(keys) => activity::dismiss(app.clone(), keys),
             #[cfg(target_os = "macos")]
             UiAction::HomeSpeech { ticket, words } => {
@@ -868,7 +870,7 @@ impl Desktop {
                     app.update(move |s, tx| settings::home::review_speech(s, tx, ticket, words));
                 });
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             UiAction::Respond {
                 id,
                 revision,
@@ -899,11 +901,16 @@ impl Desktop {
                     }
                 }
             }
-            #[cfg(target_os = "macos")]
             UiAction::ResumePlayback { id, player } => settings::background(
                 app.clone(),
                 activity,
+                #[cfg(target_os = "macos")]
                 move || haste_core::actions::resume_playback(player),
+                #[cfg(windows)]
+                move || {
+                    haste_core::machines::win::media(player, "play")
+                        .map_err(haste_core::error::Error::new)
+                },
                 move |s, result| s.workspace.playback_result(id, result),
             ),
             #[cfg(target_os = "macos")]
@@ -1145,7 +1152,7 @@ impl Desktop {
             }
             UiAction::DeleteHistory(id) => {
                 let result = history.delete(&id);
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 let result = result.and_then(|_| haste_core::daemon::forget(Some(id)));
                 let fresh = history.list();
                 app.update(move |s, _| {
@@ -1182,7 +1189,7 @@ impl Desktop {
                     app.update(move |s, _| s.notice = Some(e.message));
                     return;
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 if let Err(e) = haste_core::daemon::forget(None) {
                     app.update(move |s, _| s.notice = Some(e.message));
                 }

@@ -2,7 +2,6 @@ use super::inventory;
 use super::{data_dir, now_unix_ms, Error, File, Result, Settings, State};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::RwLock;
 
@@ -68,13 +67,14 @@ fn has_changes(db: &Connection) -> Result<bool> {
 impl Journal {
     pub(super) fn open(dir: &Path, days: u32) -> Result<Self> {
         let path = dir.join(DB);
-        File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(error)?;
+        let mut options = File::options();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&path).map_err(error)?;
         let db = Connection::open(path).map_err(error)?;
         db.execute_batch(
             "PRAGMA secure_delete=ON;
@@ -332,7 +332,11 @@ pub(super) fn filter_claimed(
                 item.action = None;
                 item.choices.clear();
                 if item.state == "waiting" {
-                    item.detail = "Check the original session on your Mac.".into();
+                    item.detail = if cfg!(windows) {
+                        "Check the original session on this PC.".into()
+                    } else {
+                        "Check the original session on your Mac.".into()
+                    };
                 }
             }
         }
@@ -352,7 +356,16 @@ fn snapshot(live: bool) -> Result<Activity> {
     let settings = inventory::settings().map_err(Error::new)?;
     let dir = data_dir();
     let lock = File::open(dir.join("daemon.lock"))
-        .map_err(|_| Error::with_fix("No local Activity yet.", "start Haste on this Mac"))?;
+        .map_err(|_| {
+            Error::with_fix(
+                "No local Activity yet.",
+                if cfg!(windows) {
+                    "start Haste on this PC"
+                } else {
+                    "start Haste on this Mac"
+                },
+            )
+        })?;
     let online = match lock.try_lock_shared() {
         Ok(()) => {
             lock.unlock().map_err(error)?;
@@ -369,7 +382,11 @@ fn snapshot(live: bool) -> Result<Activity> {
         || current.retention_days != settings.retention_days
     {
         return Err(Error::new(
-            "Mac app exclusions changed. Refresh to try again.",
+            if cfg!(windows) {
+                "App exclusions changed. Refresh to try again."
+            } else {
+                "Mac app exclusions changed. Refresh to try again."
+            },
         ));
     }
     Ok(snapshot)

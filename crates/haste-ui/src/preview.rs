@@ -73,9 +73,9 @@ pub(crate) fn example_tasks(state: &PillState) -> Vec<TaskView> {
         choices: vec![],
         paused: false,
         selected: true,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         can_follow_up: false,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         stopping: false,
     }]
 }

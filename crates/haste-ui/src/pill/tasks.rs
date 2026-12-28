@@ -820,9 +820,9 @@ mod tests {
             choices: vec![],
             paused,
             selected: !paused,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             can_follow_up: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             stopping: false,
         }
     }
