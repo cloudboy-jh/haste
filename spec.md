@@ -18,7 +18,7 @@ tags:
 # Haste spec
 
 > [!info] Status
-> Haste 0.4.1 development build. Desktop builds run on Windows x64 and Apple silicon Macs. The separately installed iPhone app can pair with multiple Macs on the same network. Speech stays on the recording device. ChatGPT and OpenRouter are optional.
+> Haste 0.4.2 development build. Desktop builds run on Windows x64 and Apple silicon Macs. The separately installed iPhone app can pair with multiple Macs on the same network. Speech stays on the recording device. ChatGPT and OpenRouter are optional.
 
 ## Pitch
 

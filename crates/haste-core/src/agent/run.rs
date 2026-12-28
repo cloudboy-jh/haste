@@ -321,6 +321,27 @@ impl AgentRun {
             && self.model.is_some()
     }
 
+    /// Describe the plan already selected by the interpreter. Never reparse
+    /// the transcript for diagnostics or copy tool arguments into a trace.
+    pub(crate) fn describe_route(&self, request: &mut crate::trace::Request) {
+        use crate::trace::{Intent, Route};
+        if let Some(plan) = &self.direct {
+            request.trace.plan(plan);
+            request.route(request.trace.route);
+        } else if let Some(workflow) = self.workflow {
+            request.route(Route::Workflow);
+            request.trace.intents.push(match workflow {
+                workflow::Workflow::Account => Intent::Account,
+                workflow::Workflow::Repositories => Intent::Project,
+                workflow::Workflow::Software => Intent::Install,
+            });
+        } else if self.plan_error.is_some() {
+            request.route(Route::Clarify);
+        } else {
+            request.route(Route::Agent);
+        }
+    }
+
     pub(crate) fn model_id(&self) -> &str {
         if self.workflow.is_some() || self.direct.is_some() || self.plan_error.is_some() {
             "Haste Direct"

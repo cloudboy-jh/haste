@@ -18,7 +18,7 @@ async fn transcribe(engine: &LocalVoiceEngine, pcm: Arc<[f32]>, isolate: bool) -
     let mut plan = crate::voice::compute::Plan::resolve(None).unwrap();
     plan.isolate = isolate;
     let capture = engine
-        .capture(plan, updates, move |recorder, samples, _| {
+        .capture(plan, updates, None, move |recorder, samples, _| {
             recorder.record(
                 samples,
                 TARGET_SAMPLE_RATE,

@@ -99,7 +99,9 @@ impl Recall {
         if let Some(pending) = self.pending.take() {
             // An expired shortcut must not silently insert a different draft.
             if !pending.active() {
-                return Err(Error::new("Insert again expired. Select it again in History."));
+                return Err(Error::new(
+                    "Insert again expired. Select it again in History.",
+                ));
             }
             return Ok(Some(Words::Saved(pending.text)));
         }
@@ -175,6 +177,7 @@ impl Target {
         words: &Words,
         settings: &Settings,
         cancel: CancellationToken,
+        report: &mut crate::storage::events::Report,
     ) -> Result<String> {
         // The live list can change while recording. Native also validates the
         // exact field, selection and protection status at the point of edit.
@@ -190,7 +193,7 @@ impl Target {
             Words::Speech(raw) => tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(Error::new("Dictation cancelled")),
-                text = format::prepare(raw, self.0.adjacent(), settings) => text,
+                text = format::prepare(raw, self.0.adjacent(), settings, report) => text,
             },
         };
         if text.is_empty() {

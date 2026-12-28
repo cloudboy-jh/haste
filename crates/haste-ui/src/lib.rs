@@ -179,7 +179,7 @@ impl Overlay for RuneOverlay {
             #[cfg(target_os = "macos")]
             let refresh = refresh || matches!(s.tab, Tab::Home | Tab::Activity);
             if refresh && s.desktop.as_ref().is_some_and(|d| d.app.is_visible()) {
-                s.emit(UiAction::RefreshHistory);
+                s.refresh_history();
             }
             false
         });
@@ -510,7 +510,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
                     tokio::spawn(async move {
                         while let Some(command) = session_cmd_rx.recv().await {
                             overlay.set(match command {
-                                SessionCommand::StartListening { command } => {
+                                SessionCommand::StartListening { command, .. } => {
                                     PillState::Listening {
                                         locked: true,
                                         command,
@@ -519,7 +519,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
                                 }
                                 SessionCommand::StopListening => PillState::Idle,
                                 #[cfg(target_os = "macos")]
-                                SessionCommand::RecordTask => PillState::Listening {
+                                SessionCommand::RecordTask(_) => PillState::Listening {
                                     locked: true,
                                     command: true,
                                     partial: String::new(),
@@ -528,7 +528,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
                                 SessionCommand::Dispatch(text) => PillState::Reply {
                                     text: format!("Preview: {text}"),
                                 },
-                                SessionCommand::Example(phrase) => PillState::Reply {
+                                SessionCommand::Example(_, phrase) => PillState::Reply {
                                     text: format!("Preview: {phrase}"),
                                 },
                                 SessionCommand::Approve(true) | SessionCommand::Decide(_, true) => {
@@ -781,7 +781,7 @@ impl Desktop {
                     self.app.update_if(move |s, _| {
                         s.sync_tray();
                         if refresh {
-                            s.emit(UiAction::RefreshHistory);
+                            s.refresh_history();
                         }
                         false
                     });
@@ -802,15 +802,19 @@ impl Desktop {
                 s.settings.pill.custom_display = display;
                 s.save();
             }),
-            UiAction::RefreshHistory => {
+            UiAction::RefreshHistory { traces } => {
                 let fresh = history.list();
                 let dictated = self.dictations.list();
+                let traces = traces.then(haste_core::trace::list);
                 #[cfg(target_os = "macos")]
                 let links = haste_core::daemon::desktop_history().unwrap_or_default();
                 app.update(move |s, _| {
                     #[cfg(target_os = "macos")]
                     {
                         s.workspace.links = links;
+                    }
+                    if s.tab == Tab::History && traces.is_some() {
+                        s.traces = traces;
                     }
                     s.dictated = dictated;
                     if s.selected_history_id.is_none() {
@@ -873,6 +877,7 @@ impl Desktop {
                 tokio::spawn(async move {
                     let _activity = activity;
                     let result = haste_core::daemon::feed::respond(
+                        haste_core::trace::Source::Activity,
                         id.clone(),
                         revision.clone(),
                         action,

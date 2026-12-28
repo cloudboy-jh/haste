@@ -1,6 +1,6 @@
 use super::*;
 use haste_core::{
-    storage::events::{self, Report},
+    storage::events,
     storage::{data_dir, now_unix_ms},
 };
 use std::io::{self, BufWriter, Write};
@@ -26,6 +26,8 @@ impl Erase {
                 s.confirm = None;
                 let result = match self {
                     Self::Statistics => events::clear().map(|_| {
+                        s.traces = None;
+                        s.expanded_receipt = None;
                         if s.tab == Tab::Profile {
                             // Discard a pending refresh without scanning the PC again.
                             s.system.loading = false;
@@ -107,12 +109,7 @@ fn export_stats(s: &mut SettingsState) {
     });
 }
 
-fn diagnostics_json(
-    cfg: &Settings,
-    speech_installed: bool,
-    shortcut_error: bool,
-    report: Option<&Report>,
-) -> String {
+fn diagnostics_json(cfg: &Settings, speech_installed: bool, shortcut_error: bool) -> String {
     // Never copy the system inventory, accounts, tasks, paths, URLs or device names.
     serde_json::json!({
         "haste": env!("CARGO_PKG_VERSION"),
@@ -145,17 +142,15 @@ fn diagnostics_json(
         "browser_access": cfg.browser_access,
         "max_tasks": cfg.max_tasks,
         "approval_policy": cfg.approval_policy,
-        "report": report,
     })
     .to_string()
 }
 
-fn copy(s: &SettingsState, report: Option<&Report>) -> String {
+fn copy(s: &SettingsState) -> String {
     let text = diagnostics_json(
         &s.settings,
         s.speech_model.installed,
         s.hotkey_error.is_some(),
-        report,
     );
     match haste_core::clipboard::copy_text(&text) {
         Ok(()) => "Copied diagnostics without task text or account details.".into(),
@@ -164,7 +159,7 @@ fn copy(s: &SettingsState, report: Option<&Report>) -> String {
 }
 
 fn copy_button(p: Paint) -> El {
-    p.button("Copy diagnostics", |s| s.notice = Some(copy(s, None)))
+    p.button("Copy diagnostics", |s| s.notice = Some(copy(s)))
 }
 
 pub(super) fn diagnostics(p: Paint) -> El {
@@ -180,12 +175,6 @@ pub(super) fn diagnostics(p: Paint) -> El {
             )],
         ),
     )
-}
-
-pub(crate) fn copy_report(s: &mut SettingsState, id: &str) {
-    if let Some(entry) = s.history.iter().find(|e| e.id == id) {
-        s.notice = Some(copy(s, Some(&entry.artifacts.report)));
-    }
 }
 
 fn entry_parts(raw: &str) -> Option<(&str, &str)> {
@@ -318,7 +307,7 @@ pub(super) fn privacy(s: &SettingsState, p: Paint) -> El {
         p.switch(&BOOK, "Learn from successful tasks", "Suggest repeated commands as skills. With statistics on, prefer strategies that worked before.",
             cfg.learning, |cfg| cfg.learning ^= true),
         p.item(&HISTORY, "Retention in days", "Applies to statistics and suggestions, not history or saved skills.", retention),
-        p.item(&CHART, "Statistics", "Includes strategy records.", stats_actions(s,p)),
+        p.item(&CHART, "Statistics", "Includes strategy records and text-free execution traces.", stats_actions(s,p)),
         p.item(&BOOK, "Skill suggestions", "Saved skills stay in your library.", Erase::Suggestions.button(s,p,"Clear suggestions")),
         p.item(&HISTORY, "Task history", "Includes task text and artifact details.",
             row().gap(8.0).flex_wrap().child(p.button("Review", |s| s.open_history(false)))
@@ -347,7 +336,7 @@ fn success_count(successes: u64, total: u64) -> String {
     )
 }
 
-fn cost(amount: Option<f64>) -> String {
+pub(super) fn cost(amount: Option<f64>) -> String {
     match amount {
         Some(n) if n > 0.0 && n < 0.0001 => "< $0.0001".into(),
         Some(n) => format!("${n:.4}"),
@@ -606,44 +595,6 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
     page.child(system_details(s, p))
 }
 
-pub(crate) fn strategies(report: &Report, p: Paint) -> El {
-    let mut attempts = col().gap(8.0);
-    if report.attempts.is_empty() {
-        attempts = attempts.child(p.caption("No strategy attempts recorded."));
-    }
-    for (index, a) in report.attempts.iter().enumerate() {
-        let line = format!("{}. {} · {}", index + 1, a.action, a.strategy);
-        let outcome = format!(
-            "{} of {} completed · {} ms · {}",
-            a.completed,
-            a.requested,
-            a.ms,
-            a.explanation().unwrap_or(&a.code)
-        );
-        attempts = attempts.child(
-            col()
-                .gap(2.0)
-                .child(
-                    text(line)
-                        .font(p.k.ty.ui_medium)
-                        .color(p.k.c.text_base)
-                        .wrap(),
-                )
-                .child(p.caption(&outcome)),
-        );
-    }
-    if report.model_calls > 0 {
-        attempts = attempts.child(p.caption(&format!(
-            "Model calls: {} · Reported tokens: {} in, {} out · Estimated cost: {}",
-            report.model_calls,
-            report.input_tokens,
-            report.output_tokens,
-            cost(report.cost)
-        )));
-    }
-    p.section("Execution strategies", attempts)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,7 +608,7 @@ mod tests {
             "https://github.com/example/private".into(),
         );
         settings.microphone = Some("Sensitive microphone".into());
-        let json = diagnostics_json(&settings, true, false, None);
+        let json = diagnostics_json(&settings, true, false);
         assert!(!json.contains("Sensitive"));
         assert!(!json.contains("private"));
     }

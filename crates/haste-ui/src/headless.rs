@@ -14,6 +14,9 @@ use haste_core::auth::chatgpt::{ChatGptSession, MANAGE_USAGE_URL, PLAN_SCOPE};
 use haste_core::error::{Error, Result};
 use haste_core::overlay::{PillState, TaskView};
 use haste_core::storage::{DevArtifacts, HistoryEntry, ListeningStyle, Settings, Theme};
+use haste_core::trace::{
+    Activation, Input, Intent, Mode, Route, Source, Status, Timings, Trace, Verification,
+};
 use haste_core::voice::MicrophoneMode;
 use rune::render::{write_png, Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
 use rune::text::TextSystem;
@@ -241,6 +244,33 @@ fn sample_history() -> Vec<HistoryEntry> {
     ]
 }
 
+fn sample_dictation_receipt(state: &mut SettingsState) {
+    let entry = &state.dictated[0];
+    state.traces = Some(Ok(vec![Trace {
+        id: entry.id.clone(),
+        at_ms: entry.timestamp_unix_ms,
+        source: Source::Shortcut,
+        origin: Some(Source::Shortcut.origin(Activation::Hold, Input::Voice)),
+        mode: Mode::Auto,
+        route: Route::Dictation,
+        status: Status::Completed,
+        intents: vec![Intent::Insert],
+        verification: Verification::Inserted,
+        provider_cost: Some(0.0),
+        warm: Some(true),
+        timing: Timings {
+            mic_ready_ms: Some(47.2),
+            first_partial_ms: Some(731.5),
+            released_ms: Some(entry.duration_ms as f64),
+            final_text_ms: Some(entry.duration_ms as f64 + 83.0),
+            inserted_ms: Some(entry.duration_ms as f64 + 90.5),
+            total_ms: entry.duration_ms as f64 + 91.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }]));
+}
+
 fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
     let settings = Settings {
         first_run_complete: !first_run,
@@ -254,6 +284,7 @@ fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
         },
     );
     st.tab = tab;
+    st.traces = Some(Ok(Vec::new()));
     st.preview = false;
     st.speech_checking = false;
     st.snapshot_connections();
@@ -905,6 +936,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                 }
                 if tab == Tab::History {
                     crate::activity::Workspace::sample_history(&mut state, !suffix.is_empty());
+                    sample_dictation_receipt(&mut state);
                 } else if case == "dictation" {
                     state.mercury.recording = Some(crate::settings::home::Recording {
                         locked: false,
@@ -1008,6 +1040,57 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         written.push(path);
     }
 
+    let path = out_dir.join("settings-history-receipt.png");
+    let mut state = demo_settings_state(Tab::History, false);
+    let entry = &mut state.history[0];
+    entry.transcript = "What’s the uptime on my machine?".into();
+    entry.summary = "Uptime: 16 days, 10 hours, 56 minutes.".into();
+    entry.duration_ms = 2875;
+    entry.first_action_ms = Some(2874);
+    entry.steps = vec!["desktop_report".into()];
+    entry.target_window.clear();
+    entry.model = "Haste Direct".into();
+    entry.artifacts = DevArtifacts::default();
+    entry
+        .artifacts
+        .report
+        .attempts
+        .push(haste_core::storage::events::Attempt {
+            action: "desktop_report".into(),
+            strategy: "haste".into(),
+            code: "ok".into(),
+            completed: 1,
+            requested: 1,
+            ms: 1,
+        });
+    state.expanded_receipt = Some(entry.id.clone());
+    state.traces = Some(Ok(vec![Trace {
+        id: entry.id.clone(),
+        at_ms: entry.timestamp_unix_ms,
+        source: Source::Home,
+        origin: Some(Source::Home.origin(Activation::Click, Input::Voice)),
+        mode: Mode::Command,
+        route: Route::Native,
+        status: Status::Completed,
+        intents: vec![Intent::Uptime],
+        verification: Verification::Read,
+        report: entry.artifacts.report.clone(),
+        provider_cost: Some(0.0),
+        warm: Some(true),
+        timing: Timings {
+            mic_ready_ms: Some(56.8),
+            first_partial_ms: Some(1839.6),
+            released_ms: Some(2700.0),
+            final_text_ms: Some(2872.5),
+            first_action_ms: Some(2873.5),
+            total_ms: 2875.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }]));
+    render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
+    written.push(path);
+
     let path = out_dir.join("settings-history-failure.png");
     let mut state = demo_settings_state(Tab::History, false);
     let entry = &mut state.history[0];
@@ -1030,6 +1113,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
             ms: 12,
             ..Default::default()
         });
+    state.expanded_receipt = Some(entry.id.clone());
     #[cfg(target_os = "macos")]
     state.reveal_command("run-1".into());
     render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
@@ -1062,7 +1146,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
     .into_iter()
     .map(
         |(text, app, inserted, minutes)| haste_core::storage::DictationEntry {
-            id: text.into(),
+            id: format!("dictation-sample-{minutes}"),
             timestamp_unix_ms: now - minutes * 60_000,
             text: text.into(),
             app: app.into(),
@@ -1071,6 +1155,8 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         },
     )
     .collect();
+    sample_dictation_receipt(&mut state);
+    state.expanded_receipt = Some(state.dictated[0].id.clone());
     render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
     written.push(path);
 

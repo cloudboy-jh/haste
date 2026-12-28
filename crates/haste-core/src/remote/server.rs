@@ -161,7 +161,13 @@ impl Server {
             alerts: None,
             subscribe_activity: Box::new(daemon::feed::subscribe),
             respond: |work, revision, action, text| {
-                Box::pin(daemon::feed::respond(work, revision, action, text))
+                Box::pin(daemon::feed::respond(
+                    crate::trace::Source::Phone,
+                    work,
+                    revision,
+                    action,
+                    text,
+                ))
             },
             inventory: None,
             read_profile: profile::read,

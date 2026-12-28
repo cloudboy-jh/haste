@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 mod doctor;
+mod trace;
 
 #[derive(Parser)]
 #[command(
@@ -82,6 +83,11 @@ enum Cmd {
     Model {
         #[command(subcommand)]
         action: ModelCmd,
+    },
+    /// Inspect retained request diagnostics without transcripts or results
+    Trace {
+        #[command(subcommand)]
+        action: trace::Action,
     },
     /// Interpret quoted transcripts without a microphone or executing any action
     Replay {
@@ -210,6 +216,7 @@ fn main() {
         #[cfg(target_os = "macos")]
         Cmd::Activity => cmd_activity(cli.json),
         Cmd::Context => cmd_context(cli.json),
+        Cmd::Trace { action } => trace::run(cli.json, action),
         Cmd::Replay { text, failed } => cmd_replay(cli.json, text, failed),
         other => {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -238,6 +245,7 @@ fn main() {
                     | Cmd::App { .. }
                     | Cmd::Snap { .. }
                     | Cmd::Replay { .. }
+                    | Cmd::Trace { .. }
                     | Cmd::Context => unreachable!(),
                 }
             })

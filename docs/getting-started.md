@@ -42,6 +42,20 @@ Haste Dev also answers “What time is it?” and “What’s today’s date?”
 
 “Haste, pause Spotify” controls playback without switching apps. On Mac, start Spotify and choose **Settings → Devices → Media → Spotify → Request access** the first time. While the Mac microphone is listening, Haste lowers the volume on supported outputs instead of muting them. It restores the level afterward unless you changed the volume or switched outputs.
 
+## Request diagnostics in Haste Dev
+
+Open a task or dictation in **History** to see its execution details. **Copy diagnostic report** copies one request’s timings, route, outcome and usage without the transcript, result, window title, device name or tool arguments. Copy the task with results separately only when you want to share that content.
+
+Run `haste trace list` for retained requests, `haste trace last` for the latest completion, `haste trace show <id>` for one receipt or `haste trace stats` for timing distributions. Add `--json` before `trace` for structured output. Point `HASTE_DATA_DIR` at `target/haste-dev/data` to inspect a development instance instead of the installed app.
+
+`haste trace stats --group-by source` separates Home clicks, floating Mercury pill clicks and shortcut gestures. The source is where you started, even if you stopped another way. Older “Pill” entries may include Home clicks, so they appear separately as legacy and `--source pill` excludes them. History shows the source in the expanded receipt.
+
+Combine filters on `list` or `stats`, for example `haste trace stats --source shortcut --activation hold --mode dictation`, `haste trace stats --source home --route native` or `haste trace list --failed`. Failure rate is failures divided by all matching requests. Silence, cancellation and clarification aren't failures. Release-to-completion timing uses only completed requests with a recorded release.
+
+- Provider calls count text requests, including failed attempts, not on-device speech recognition. A successful dispatch alone doesn't prove that an app changed.
+- Speech detection is when the local speech gate confirms speech. Missing timings are excluded from the sample count. Warm and cold starts are reported separately.
+- Traces follow local statistics collection, retention and clearing. A request without a retained trace may still have a History entry. Silence and cancelled recordings can appear in diagnostics without creating a task or saving any words.
+
 ## Privacy
 
 ![Haste Remote keeps audio on iPhone and sends submitted text to your Mac. With App control on, opening Safari runs locally. Quitting Safari needs Mac approval. General questions go to your provider without desktop context.](../assets/haste-model-boundary.svg)

@@ -2,8 +2,10 @@ use super::*;
 use crate::dictation;
 use crate::storage::ListeningStyle;
 use crate::timing::{self, Metric};
+use crate::trace::{self, Activation, Intent, Route as TraceRoute};
 use futures_util::future::BoxFuture;
 use std::future::{pending, Future};
+use std::sync::OnceLock;
 use tokio::task::JoinHandle;
 
 pub(super) enum Probe<T> {
@@ -164,13 +166,14 @@ fn no_field() -> Error {
 
 fn keep(
     dictations: &DictationStore,
+    id: &str,
     text: &str,
     app: String,
     duration_ms: u64,
     inserted: bool,
 ) -> bool {
     let entry = DictationEntry {
-        id: HistoryEntry::new_id(),
+        id: id.to_owned(),
         timestamp_unix_ms: now_unix_ms(),
         text: text.trim().to_owned(),
         app,
@@ -331,7 +334,7 @@ fn origin(
 type CaptureResult<T = dictation::Target> = Result<Option<Spoken<T>>, Failure>;
 
 enum Destination {
-    Local(Option<mpsc::Sender<()>>),
+    Local(Source, Option<mpsc::Sender<()>>),
     #[cfg(target_os = "macos")]
     Machine(oneshot::Sender<Result<String, String>>),
 }
@@ -365,8 +368,19 @@ async fn machine_access(settings: Arc<RwLock<Settings>>) -> Result<(), Failure> 
     .map_err(|_| Failure::Access(Error::new("Could not check microphone access.")))?
 }
 
+// The capture future and the UI receiver run independently. Keep timestamps
+// with this gesture, including when the release wins the race with mic startup.
+#[derive(Default)]
+struct CaptureTiming {
+    audio: Arc<crate::voice::CaptureMarks>,
+    ready: OnceLock<Instant>,
+    final_text: OnceLock<Instant>,
+}
+
 struct Capture {
     reply: Option<tasks::Reply>,
+    request: Request,
+    marks: Arc<CaptureTiming>,
     machine: Machine,
     partial: String,
     preview: Preview,
@@ -384,6 +398,30 @@ struct Capture {
 }
 
 impl Capture {
+    fn into_request(mut self) -> Request {
+        let request = &mut self.request;
+        request.trace.mode = match self.route {
+            Route::Auto => trace::Mode::Auto,
+            Route::WakeWord => trace::Mode::WakeWord,
+            Route::Command | Route::Task => trace::Mode::Command,
+            Route::Reply => trace::Mode::Reply,
+        };
+        request.trace.warm = Some(self.warm);
+        request.trace.timing.mic_ready_ms = self.marks.ready.get().map(|t| request.offset(*t));
+        request.trace.timing.first_audio_ms = self
+            .marks
+            .audio
+            .first_audio
+            .get()
+            .map(|t| request.offset(*t));
+        request.trace.timing.speech_detected_ms =
+            self.marks.audio.speech.get().map(|t| request.offset(*t));
+        request.trace.timing.released_ms = self.sent_at.map(|t| request.offset(t));
+        request.trace.timing.final_text_ms =
+            self.marks.final_text.get().map(|t| request.offset(*t));
+        self.request
+    }
+
     fn listening(&self) -> PillState {
         let mut command = matches!(self.preview, Preview::Command);
         let mut words = "";
@@ -431,6 +469,7 @@ struct Delivery {
     job: JoinHandle<Result<(), Failure>>,
 }
 
+#[derive(Clone, Copy)]
 struct Speech {
     sent_at: Instant,
     duration_ms: u64,
@@ -566,20 +605,38 @@ impl Mic {
         let warm = voice.is_warm();
         let (tx, updates) = mpsc::unbounded_channel();
         let (submit, release) = oneshot::channel::<(Instant, Route)>();
+        let marks = Arc::new(CaptureTiming::default());
+        let timing_marks = marks.clone();
+        let source = match &destination {
+            Destination::Local(source, _) => *source,
+            #[cfg(target_os = "macos")]
+            Destination::Machine(_) => Source::Companion,
+        };
+        let activation = match source {
+            Source::Shortcut if tap_to_talk => Activation::Toggle,
+            Source::Shortcut => Activation::Hold,
+            _ => Activation::Click,
+        };
+        let request = Request::new(started_at, source).with_input(activation, trace::Input::Voice);
         let audio = async move {
-            voice.start(tx).await.map_err(Failure::Activation)?;
+            voice
+                .start_measured(tx, timing_marks.audio.clone())
+                .await
+                .map_err(Failure::Activation)?;
+            let _ = timing_marks.ready.set(Instant::now());
             timing::record_voice(Metric::Activation, started_at.elapsed(), warm);
             let (sent_at, route) = release
                 .await
                 .map_err(|_| Failure::Activation(Error::new("Voice gesture ended")))?;
             let result = voice.stop().await.map_err(Failure::Recognition)?;
             if matches!(&result, StopOutcome::Transcript(text) if !text.trim().is_empty()) {
+                let _ = timing_marks.final_text.set(Instant::now());
                 timing::record_voice(Metric::Recognition, sent_at.elapsed(), warm);
             }
             Ok::<_, Failure>((result, route))
         };
         let job = match destination {
-            Destination::Local(activity) => {
+            Destination::Local(_, activity) => {
                 let local = origin(deps.settings.clone(), reply.is_none(), activity, notify);
                 CaptureJob::Local(Box::pin(async move {
                     let routing = async {
@@ -616,6 +673,8 @@ impl Mic {
         );
         let capture = Capture {
             reply,
+            request,
+            marks,
             machine,
             route,
             solo_held: event == Ev::SoloDown,
@@ -668,11 +727,14 @@ impl Mic {
         let actions = capture.machine.on(event, now, false, false);
         if capture.machine.mode == Mode::TapPending && event == Ev::Up {
             capture.sent_at = Some(now);
+            capture.request.trace.origin.as_mut().unwrap().activation = Activation::Tap;
         }
         for action in actions {
             match action {
                 Act::LockNow => {
                     capture.sent_at = None;
+                    capture.request.trace.origin.as_mut().unwrap().activation =
+                        Activation::DoubleTap;
                     deps.overlay.set(capture.listening());
                 }
                 Act::Stop(_) => {
@@ -703,13 +765,20 @@ impl Mic {
 
     pub(super) fn discard(&mut self, deps: &SessionDeps) {
         if let Some(capture) = self.capture.take() {
-            #[cfg(target_os = "macos")]
-            if let CaptureJob::Machine { result, .. } = capture.job {
-                let _ = result.send(Err("Recording cancelled.".into()));
-            }
             deps.overlay.set_level(Default::default());
             if capture.provisional_failure.is_none() {
                 self.release(deps);
+            }
+            #[cfg(target_os = "macos")]
+            if let CaptureJob::Machine { result, .. } = capture.job {
+                let _ = result.send(Err("Recording cancelled.".into()));
+                return;
+            }
+            // An abandoned solo modifier (e.g. Alt+Tab) isn't a request.
+            if capture.provisional_until.is_none() {
+                capture
+                    .into_request()
+                    .finish(Status::Cancelled, Verification::NotRun);
             }
         }
     }
@@ -735,60 +804,95 @@ impl Mic {
         deps: &SessionDeps,
         destination: impl Future<Output = Result<dictation::Target, Failure>> + Send + 'static,
         edit: Edit,
-        speech: Option<Speech>,
+        mut request: Request,
+        voice: Option<Speech>,
     ) {
         let settings = deps.settings.read().unwrap().clone();
         let overlay = deps.overlay.clone();
         let dictations = deps.dictations.clone();
         let cancel = CancellationToken::new();
         let token = cancel.clone();
+        request.route(TraceRoute::Dictation);
+        request.trace.intents.push(Intent::Insert);
         let job = tokio::spawn(async move {
-            let target = tokio::select! {
-                biased;
-                _ = token.cancelled() => return Ok(()),
-                target = destination => target?,
-            };
-            let (words, dictated) = match edit {
-                Edit::Dictate(text) => (
-                    dictation::Words::Speech(
-                        dictation::remember(text).map_err(Failure::Recognition)?,
-                    ),
-                    true,
-                ),
-                Edit::Paste(words) => (words, false),
-            };
-            let app = context::process_name_for_pid(target.pid()).unwrap_or_default();
-            let result = target.insert(&words, &settings, token.clone()).await;
             let mut changed = false;
-            // Keep words that didn't land too, so they can be copied. Paste
-            // Last repeats an earlier entry, and a cancelled one isn't wanted.
-            if dictated && !token.is_cancelled() {
-                changed = keep(
-                    &dictations,
-                    result.as_deref().unwrap_or_else(|_| words.text()),
-                    app,
-                    speech.as_ref().map_or(0, |speech| speech.duration_ms),
-                    result.is_ok(),
-                );
-            }
-            if let (Some(speech), Ok(inserted)) = (&speech, &result) {
-                timing::record_voice(Metric::Insertion, speech.sent_at.elapsed(), speech.warm);
-                changed |= settings.statistics
-                    && crate::storage::events::dictation(
-                        inserted.split_whitespace().count(),
-                        speech.duration_ms,
+            let result: Result<(), Failure> = async {
+                let target = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Ok(()),
+                    target = destination => target?,
+                };
+                let (words, dictated) = match edit {
+                    Edit::Dictate(text) => (
+                        dictation::Words::Speech(
+                            dictation::remember(text).map_err(Failure::Recognition)?,
+                        ),
+                        true,
+                    ),
+                    Edit::Paste(words) => (words, false),
+                };
+                let app = context::process_name_for_pid(target.pid()).unwrap_or_default();
+                let result = target
+                    .insert(&words, &settings, token.clone(), &mut request.trace.report)
+                    .await;
+                if result.is_ok() {
+                    request.trace.timing.inserted_ms = Some(request.offset(Instant::now()));
+                }
+                // Keep words that didn't land too. Paste Last repeats an earlier
+                // entry, and a cancelled one isn't wanted.
+                if dictated && !token.is_cancelled() {
+                    changed = keep(
+                        &dictations,
+                        &request.trace.id,
+                        result.as_deref().unwrap_or_else(|_| words.text()),
+                        app,
+                        voice.map_or(0, |s| s.duration_ms),
+                        result.is_ok(),
                     );
+                }
+                if let (
+                    Some(Speech {
+                        sent_at,
+                        duration_ms,
+                        warm,
+                    }),
+                    Ok(inserted),
+                ) = (voice, &result)
+                {
+                    timing::record_voice(Metric::Insertion, sent_at.elapsed(), warm);
+                    changed |= settings.statistics
+                        && crate::storage::events::dictation(
+                            inserted.split_whitespace().count(),
+                            duration_ms,
+                        );
+                }
+                result.map(drop).map_err(|e| {
+                    Failure::Delivery(if voice.is_some() {
+                        dictation::retry(e, &settings)
+                    } else {
+                        e
+                    })
+                })
             }
+            .await;
+            let status = if token.is_cancelled() {
+                Status::Cancelled
+            } else {
+                result
+                    .as_ref()
+                    .err()
+                    .map_or(Status::Completed, Failure::status)
+            };
+            let verification = if request.trace.timing.inserted_ms.is_some() {
+                Verification::Inserted
+            } else {
+                Verification::Unconfirmed
+            };
+            request.finish(status, verification);
             if changed {
                 overlay.history_changed();
             }
-            result.map(drop).map_err(|e| {
-                Failure::Delivery(if speech.is_some() {
-                    dictation::retry(e, &settings)
-                } else {
-                    e
-                })
-            })
+            result
         });
         self.delivery = Some(Delivery { cancel, job });
     }
@@ -805,7 +909,7 @@ impl Session {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn record_task(&mut self, activity: Option<mpsc::Sender<()>>) {
+    pub(super) fn record_task(&mut self, source: Source, activity: Option<mpsc::Sender<()>>) {
         if self.machine_target || self.voice_paused || self.mic.busy() || self.answers.busy() {
             return;
         }
@@ -816,14 +920,19 @@ impl Session {
             true,
             &self.deps,
             None,
-            Destination::Local(activity),
+            Destination::Local(source, activity),
         );
         if let Some(capture) = &mut self.mic.capture {
             capture.route = Route::Task;
         }
     }
 
-    pub(super) fn start_from_pill(&mut self, command: bool, activity: Option<mpsc::Sender<()>>) {
+    pub(super) fn start_from_surface(
+        &mut self,
+        source: Source,
+        command: bool,
+        activity: Option<mpsc::Sender<()>>,
+    ) {
         #[cfg(target_os = "macos")]
         if self.machine_target {
             return;
@@ -839,7 +948,7 @@ impl Session {
             true,
             &self.deps,
             None,
-            Destination::Local(activity),
+            Destination::Local(source, activity),
         );
     }
 
@@ -865,11 +974,16 @@ impl Session {
         );
     }
 
-    pub(super) fn dictate_now(&mut self, body: &str) {
-        self.edit_now(dictation_text(body).map(Edit::Dictate), None);
+    pub(super) fn dictate_now(&mut self, body: &str, request: Request) {
+        self.edit_now(dictation_text(body).map(Edit::Dictate), None, request);
     }
 
-    fn edit_now(&mut self, edit: Result<Edit, Failure>, activity: Option<mpsc::Sender<()>>) {
+    fn edit_now(
+        &mut self,
+        edit: Result<Edit, Failure>,
+        activity: Option<mpsc::Sender<()>>,
+        mut request: Request,
+    ) {
         if self.mic.owns_pill() {
             return;
         }
@@ -877,12 +991,14 @@ impl Session {
             Ok(edit) => edit,
             Err(error) => return self.error(error),
         };
+        request.trace.mode = trace::Mode::Dictate;
         let destination = origin(self.deps.settings.clone(), false, activity, None);
         self.deps.overlay.set(PillState::Thinking);
         self.mic.deliver(
             &self.deps,
             async move { destination.await?.target().await },
             edit,
+            request,
             None,
         );
     }
@@ -908,7 +1024,9 @@ impl Session {
                 let edit = dictation::take_for_paste()
                     .map_err(Failure::Delivery)
                     .and_then(|words| words.map(Edit::Paste).ok_or(Failure::NothingToPaste));
-                return self.edit_now(edit, activity);
+                let request = Request::new(Instant::now(), Source::Shortcut)
+                    .with_input(Activation::Press, trace::Input::Paste);
+                return self.edit_now(edit, activity, request);
             }
             HotkeyEvent::Down(talk) => (Ev::Down, talk),
             HotkeyEvent::SoloDown(talk) => (Ev::SoloDown, talk),
@@ -942,7 +1060,7 @@ impl Session {
                 tap,
                 &self.deps,
                 reply,
-                Destination::Local(activity),
+                Destination::Local(Source::Shortcut, activity),
             );
             if reply.is_some() {
                 self.refresh(None);
@@ -973,6 +1091,8 @@ impl Session {
                     return;
                 }
                 if capture.partial.is_empty() {
+                    capture.request.trace.timing.first_partial_ms =
+                        Some(capture.request.offset(Instant::now()));
                     timing::record_voice(
                         Metric::FirstWord,
                         capture.started_at.elapsed(),
@@ -1003,8 +1123,12 @@ impl Session {
                 }
             }
             Input::ConfirmedFailure => {
-                let capture = self.mic.capture.take().unwrap();
-                self.error(capture.provisional_failure.unwrap());
+                let mut capture = self.mic.capture.take().unwrap();
+                let failure = capture.provisional_failure.take().unwrap();
+                capture
+                    .into_request()
+                    .finish(failure.status(), Verification::NotRun);
+                self.error(failure);
             }
             #[cfg(target_os = "macos")]
             Input::MachineFinal(outcome) => {
@@ -1029,8 +1153,18 @@ impl Session {
                 self.deps.overlay.set_level(Default::default());
                 let spoken = match result {
                     Ok(Some(spoken)) => spoken,
-                    Ok(None) => return self.project(None),
-                    Err(error @ Failure::Field(_)) => return self.error(error),
+                    Ok(None) => {
+                        capture
+                            .into_request()
+                            .finish(Status::Silent, Verification::NotRun);
+                        return self.project(None);
+                    }
+                    Err(error @ Failure::Field(_)) => {
+                        capture
+                            .into_request()
+                            .finish(error.status(), Verification::NotRun);
+                        return self.error(error);
+                    }
                     Err(error) => {
                         self.mic.release(&self.deps);
                         // A fast privacy denial can beat the Tab in Alt+Tab.
@@ -1041,6 +1175,9 @@ impl Session {
                             self.mic.capture = Some(capture);
                             return;
                         }
+                        capture
+                            .into_request()
+                            .finish(error.status(), Verification::NotRun);
                         return self.error(error);
                     }
                 };
@@ -1048,12 +1185,25 @@ impl Session {
                 let duration_ms = sent_at
                     .saturating_duration_since(capture.started_at)
                     .as_millis() as u64;
+                let reply = capture.reply;
+                let warm = capture.warm;
+                let mut request = capture.into_request();
                 match spoken {
                     Spoken::Unplaced { text, app, failure } => {
+                        request.route(TraceRoute::Dictation);
+                        request.trace.intents.push(Intent::Insert);
                         // Paste Last can still put these words where they belong.
                         let kept = dictation::remember(text).is_ok_and(|text| {
-                            keep(&self.deps.dictations, &text, app, duration_ms, false)
+                            keep(
+                                &self.deps.dictations,
+                                &request.trace.id,
+                                &text,
+                                app,
+                                duration_ms,
+                                false,
+                            )
                         });
+                        request.finish(Status::Unplaced, Verification::NotRun);
                         if kept {
                             self.deps.overlay.history_changed();
                         }
@@ -1069,20 +1219,22 @@ impl Session {
                         let speech = Speech {
                             sent_at,
                             duration_ms,
-                            warm: capture.warm,
+                            warm,
                         };
                         self.mic.deliver(
                             &self.deps,
                             std::future::ready(Ok(target)),
                             Edit::Dictate(text),
+                            request,
                             Some(speech),
                         );
                     }
                     Spoken::Request(text, window) => {
-                        if let Some(reply) = capture.reply {
-                            self.direct(reply, text);
+                        if let Some(reply) = reply {
+                            request.route(TraceRoute::Reply);
+                            self.direct(reply, text, request);
                         } else {
-                            self.start(text, window.unwrap(), sent_at, Some(capture.warm));
+                            self.start(text, window.unwrap(), sent_at, Some(request));
                         }
                     }
                 }

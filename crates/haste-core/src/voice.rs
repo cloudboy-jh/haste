@@ -25,9 +25,9 @@ use capture::{Recorder, Samples};
 use futures_util::future::BoxFuture;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::{mpsc as std_mpsc, Mutex};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use transcribe_cpp::CancelToken;
 
@@ -78,6 +78,22 @@ pub struct ModelStatus {
     pub source: String,
 }
 
+/// Per-hold observations independent of the live preview channel. A short
+/// utterance can first pass the speech gate while stop drains the final audio.
+#[derive(Default)]
+pub struct CaptureMarks {
+    pub first_audio: OnceLock<Instant>,
+    pub speech: OnceLock<Instant>,
+}
+
+impl CaptureMarks {
+    fn detected(pending: &mut Option<&Self>) {
+        if let Some(marks) = pending.take() {
+            let _ = marks.speech.set(Instant::now());
+        }
+    }
+}
+
 /// Abstract voice engine so the session loop stays unit-testable without a
 /// physical microphone.
 pub trait VoiceEngine: Send + Sync {
@@ -86,6 +102,13 @@ pub trait VoiceEngine: Send + Sync {
     }
 
     fn start(&self, updates: mpsc::UnboundedSender<VoiceUpdate>) -> BoxFuture<'_, Result<()>>;
+    fn start_measured(
+        &self,
+        updates: mpsc::UnboundedSender<VoiceUpdate>,
+        _marks: Arc<CaptureMarks>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.start(updates)
+    }
     fn stop(&self) -> BoxFuture<'_, Result<StopOutcome>>;
     fn cancel(&self) -> BoxFuture<'_, Result<()>>;
 }
@@ -127,6 +150,7 @@ impl ActiveCapture {
         let cancel = CancelToken::new();
         let recorder = Recorder {
             isolate: false,
+            marks: None,
             ready,
             stop: stop_rx,
             cancel: cancel.clone(),
@@ -214,9 +238,25 @@ impl LocalVoiceEngine {
             .map_err(|e| Error::new(format!("speech model loader failed: {e}")))?
     }
 
+    fn start_microphone(
+        &self,
+        updates: mpsc::UnboundedSender<VoiceUpdate>,
+        marks: Option<Arc<CaptureMarks>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let preferred = self.preferred_mic.lock().unwrap().clone();
+        Box::pin(
+            self.start_with(updates, marks, move |recorder, samples, avoid_bluetooth| {
+                recorder
+                    .microphone(preferred.as_deref(), avoid_bluetooth, samples)
+                    .map(|_| ())
+            }),
+        )
+    }
+
     async fn start_with(
         &self,
         updates: mpsc::UnboundedSender<VoiceUpdate>,
+        marks: Option<Arc<CaptureMarks>>,
         source: impl FnOnce(Recorder, &Samples, bool) -> Result<()> + Send + 'static,
     ) -> Result<()> {
         let mut active = self.active.lock().await;
@@ -227,7 +267,7 @@ impl LocalVoiceEngine {
         let plan = tokio::task::spawn_blocking(move || compute::Plan::resolve(path))
             .await
             .map_err(|e| Error::new(format!("speech model check failed: {e}")))??;
-        let capture = self.capture(plan, updates, source).await?;
+        let capture = self.capture(plan, updates, marks, source).await?;
         // Only a live talk session should touch the system's output device.
         #[cfg(target_os = "macos")]
         let capture = {
@@ -243,6 +283,7 @@ impl LocalVoiceEngine {
         &self,
         plan: compute::Plan,
         updates: mpsc::UnboundedSender<VoiceUpdate>,
+        marks: Option<Arc<CaptureMarks>>,
         source: impl FnOnce(Recorder, &Samples, bool) -> Result<()> + Send + 'static,
     ) -> Result<ActiveCapture> {
         let model = self.model.clone();
@@ -250,6 +291,7 @@ impl LocalVoiceEngine {
             let avoid_bluetooth = plan.avoid_bluetooth;
             let isolate = plan.isolate;
             recorder.isolate = isolate;
+            recorder.marks = marks.clone();
             let updates = recorder.updates.clone();
             let cancel = recorder.cancel.clone();
             // The mic can deliver its first packet and buffer the onset
@@ -261,7 +303,14 @@ impl LocalVoiceEngine {
                 recording.join()?;
                 return Ok(StopOutcome::NoSpeech);
             }
-            stt_worker(&decoder, recording, updates, cancel, isolate)
+            stt_worker(
+                &decoder,
+                recording,
+                updates,
+                cancel,
+                isolate,
+                marks.as_deref(),
+            )
         })
         .await
     }
@@ -273,14 +322,15 @@ impl VoiceEngine for LocalVoiceEngine {
     }
 
     fn start(&self, updates: mpsc::UnboundedSender<VoiceUpdate>) -> BoxFuture<'_, Result<()>> {
-        let preferred = self.preferred_mic.lock().unwrap().clone();
-        Box::pin(
-            self.start_with(updates, move |recorder, samples, avoid_bluetooth| {
-                recorder
-                    .microphone(preferred.as_deref(), avoid_bluetooth, samples)
-                    .map(|_| ())
-            }),
-        )
+        self.start_microphone(updates, None)
+    }
+
+    fn start_measured(
+        &self,
+        updates: mpsc::UnboundedSender<VoiceUpdate>,
+        marks: Arc<CaptureMarks>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.start_microphone(updates, Some(marks))
     }
 
     fn stop(&self) -> BoxFuture<'_, Result<StopOutcome>> {
@@ -322,6 +372,7 @@ fn stt_worker(
     updates: mpsc::UnboundedSender<VoiceUpdate>,
     cancel: CancelToken,
     isolate: bool,
+    marks: Option<&CaptureMarks>,
 ) -> Result<StopOutcome> {
     let options = transcribe_cpp::SessionOptions {
         n_threads: decoder.threads,
@@ -351,7 +402,7 @@ fn stt_worker(
     };
     // Isolation only forwards confirmed speech (including its buffered onset).
     // The pitch-only detector is for unprocessed input; it rejects whispers.
-    let mut activity = capture::SpeechActivity::default();
+    let mut activity = capture::SpeechActivity::new(marks);
     // The first streaming window often commits no tokens. Decode one short
     // preview on the same session, then give the untouched audio to the stream.
     // Only the stream's final result can lead to insertion or an action.

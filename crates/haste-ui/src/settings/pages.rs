@@ -1061,6 +1061,41 @@ pub(crate) fn history_title(e: &HistoryEntry) -> &str {
     }
 }
 
+pub(crate) fn task_actions(p: Paint, e: &HistoryEntry) -> El {
+    let transfer = |send: bool| {
+        let id = e.id.clone();
+        move |s: &mut SettingsState| {
+            let Some(e) = s.history.iter().find(|e| e.id == id) else {
+                return;
+            };
+            let md = if e.transcript.is_empty() && e.artifacts.is_empty() {
+                e.summary.clone()
+            } else {
+                e.artifacts.to_markdown(&e.transcript, &e.summary)
+            };
+            if send {
+                s.emit(UiAction::SendArtifactToCompi(md));
+            } else {
+                s.notice = Some(match haste_core::clipboard::copy_text(&md) {
+                    Ok(()) => "Copied task and artifacts.".into(),
+                    Err(error) => error.message,
+                });
+            }
+        }
+    };
+    let mut buttons = row()
+        .gap(8.0)
+        .flex_wrap()
+        .child(p.button("Copy task with results", transfer(false)))
+        .child(p.button("Send to Compi", transfer(true)));
+    if e.status == "done" {
+        let id = e.id.clone();
+        buttons =
+            buttons.child(p.button("Create skill from task", move |s| skills::promote(s, &id)));
+    }
+    buttons
+}
+
 #[cfg(not(target_os = "macos"))]
 fn history_list(key: &'static str) -> El {
     col()
@@ -1230,6 +1265,7 @@ fn dictated(s: &SettingsState, p: Paint) -> El {
                     .wrap(),
             )
             .child(p.caption(&caption(e)))
+            .child(receipt::view(s, p, &e.id, None))
     } else {
         detail.center().child(p.caption(if s.dictated.is_empty() {
             "Your dictated words will appear here."
@@ -1299,46 +1335,14 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
     let mut detail = col().grow(1.0).min_w(0.0).gap(14.0).padding(12.0);
     if let Some(e) = selected {
         let id = e.id.clone();
-        let diagnostics_id = e.id.clone();
-        let act = |send: bool| {
-            let id = e.id.clone();
-            move |s: &mut SettingsState| {
-                let Some(e) = s.history.iter().find(|e| e.id == id) else {
-                    return;
-                };
-                let md = if e.transcript.is_empty() && e.artifacts.is_empty() {
-                    e.summary.clone()
-                } else {
-                    e.artifacts.to_markdown(&e.transcript, &e.summary)
-                };
-                if send {
-                    s.emit(UiAction::SendArtifactToCompi(md));
-                } else {
-                    s.notice = Some(match haste_core::clipboard::copy_text(&md) {
-                        Ok(()) => "Copied task and artifacts.".into(),
-                        Err(e) => e.message,
-                    });
-                }
-            }
-        };
         detail = detail
             .key(e.id.as_str())
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .child(
-                row()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .child(p.button("Copy", act(false)))
-                    .child(p.button("Send to Compi", act(true)))
-                    .child(p.button("Copy diagnostics", move |s| {
-                        data::copy_report(s, &diagnostics_id)
-                    }))
-                    .child(p.button("Delete", move |s| {
-                        s.emit(UiAction::DeleteHistory(id.clone()))
-                    })),
-            )
+            .child(task_actions(p, e).child(p.button("Delete", move |s| {
+                s.emit(UiAction::DeleteHistory(id.clone()))
+            })))
             .child(
                 text(history_title(e))
                     .font(k.ty.body_medium)
@@ -1348,15 +1352,8 @@ pub(super) fn history(s: &SettingsState, p: Paint) -> El {
         if !e.transcript.is_empty() {
             detail = detail.child(p.caption(&e.summary));
         }
-        if e.status == "done" {
-            let task = e.id.clone();
-            detail = detail
-                .child(p.button("Create skill from task", move |s| skills::promote(s, &task)));
-        }
-        if !e.transcript.is_empty() || !e.artifacts.is_empty() {
-            detail = detail.child(data::strategies(&e.artifacts.report, p));
-        }
         let artifacts = &e.artifacts;
+        detail = detail.child(receipt::view(s, p, &e.id, Some(&artifacts.report)));
         for (name, value) in [
             ("Target", e.target_window.clone()),
             ("Model", e.model.clone()),

@@ -161,7 +161,7 @@ async fn replacing_the_provider_before_dispatch_or_completion_drops_old_context(
     phone.ask(question, &model).await.unwrap();
     assert_eq!(replacement.0.lock().unwrap()[0].len(), 2);
 
-    let request = phone.memory.request("Why?".into(), &model).unwrap();
+    let request = phone.memory.request("Why?".into(), &model, None).unwrap();
     let turn = request.await;
     *model.write().unwrap() = Some(Arc::new(Recorder::default()));
     assert!(phone.memory.finish(turn, &model).is_err());

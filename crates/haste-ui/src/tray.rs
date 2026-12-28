@@ -376,7 +376,10 @@ mod tests {
         });
         desktop.tray_action(actions.try_recv().unwrap());
         assert_eq!(desktop.tab, Tab::History);
-        assert!(matches!(events.try_recv(), Ok(UiAction::RefreshHistory)));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(UiAction::RefreshHistory { traces: true })
+        ));
         rt.click("Settings");
         desktop.tray_action(actions.try_recv().unwrap());
         assert_eq!(desktop.tab, Tab::General);

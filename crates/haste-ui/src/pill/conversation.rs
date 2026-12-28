@@ -182,7 +182,10 @@ fn discover(c: &PillColors) -> El {
                         && s.panel == Panel::Reading
                         && matches!(s.state, PillState::Discover)
                     {
-                        (s.callbacks.on_command)(SessionCommand::Example(phrase));
+                        (s.callbacks.on_command)(SessionCommand::Example(
+                            haste_core::trace::Source::Pill,
+                            phrase,
+                        ));
                     }
                 })
                 .child(glyph(icon, c.violet))
@@ -220,7 +223,10 @@ mod tests {
         rt.click("example-question");
         assert!(matches!(
             commands.try_recv(),
-            Ok(SessionCommand::Example("What does HTTP 429 mean?"))
+            Ok(SessionCommand::Example(
+                haste_core::trace::Source::Pill,
+                "What does HTTP 429 mean?"
+            ))
         ));
 
         let (x, y) = rt.find("example-app").unwrap();

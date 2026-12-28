@@ -280,6 +280,42 @@ fn retention_repairs_interrupted_tail_and_clear_removes_spare_copy() {
 }
 
 #[test]
+fn trace_storage_redacts_attempts_and_honors_retention_without_counting_an_extra_task() {
+    use crate::trace::{Request, Source, Status, Verification};
+    let dir = TestDir::new();
+    let mut request = Request::new(std::time::Instant::now(), Source::Pill);
+    request.trace.report.attempts.push(Attempt {
+        action: "private page".into(),
+        strategy: "private tool".into(),
+        code: "private error".into(),
+        ..Default::default()
+    });
+    let trace = request.complete(Status::Failed, Verification::Unconfirmed);
+    let mut settings = Settings {
+        statistics: false,
+        ..Settings::default()
+    };
+    dir.store()
+        .append(&settings, Event::Trace(trace.clone()))
+        .unwrap();
+    assert!(dir.store().load(&settings).unwrap().is_empty());
+    settings.statistics = true;
+    dir.store()
+        .append(&settings, Event::Dictation { words: 2, ms: 3 })
+        .unwrap();
+    dir.store().append(&settings, Event::Trace(trace)).unwrap();
+    let entries = dir.store().load(&settings).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(!fs::read_to_string(dir.0.join("events.jsonl"))
+        .unwrap()
+        .contains("private"));
+    let stats = aggregate(&entries);
+    assert_eq!((stats.tasks, stats.words, stats.dictations), (0, 2, 1));
+    settings.retention_days = 0;
+    assert!(dir.store().load(&settings).unwrap().is_empty());
+}
+
+#[test]
 fn concurrent_writers_and_readers_keep_every_complete_record() {
     let dir = TestDir::new();
     let settings = Settings {

@@ -282,10 +282,10 @@ impl SettingsState {
             let epoch = w.activity.epoch;
             self.emit(UiAction::WatchActivity { epoch, closed });
             if self.tab != Tab::History {
-                self.emit(UiAction::RefreshHistory);
+                self.refresh_history();
             }
         } else if matches!(self.tab, Tab::Home | Tab::Activity) {
-            self.emit(UiAction::RefreshHistory);
+            self.refresh_history();
         }
         if self.workspace.machines && self.workspace.inventory.stop.is_none() {
             self.watch_machine();
@@ -403,7 +403,7 @@ pub(crate) fn watch(app: AppHandle<SettingsState>, epoch: u64, mut closed: onesh
                             if s.workspace.snapshot().is_some_and(|previous| {
                                 local_results(previous).ne(local_results(feed))
                             }) {
-                                s.emit(UiAction::RefreshHistory);
+                                s.refresh_history();
                             }
                             load_icons(s, feed, epoch, target, runtime);
                         }

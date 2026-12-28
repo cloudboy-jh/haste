@@ -296,6 +296,63 @@ async fn consecutive_captures_drain_on_stop_and_discard_on_cancel() {
 }
 
 #[tokio::test]
+async fn short_hold_marks_the_first_packet_and_speech_even_after_preview_closes() {
+    let marks = Arc::new(CaptureMarks::default());
+    let observed = marks.clone();
+    let (ready, started) = oneshot::channel();
+    let (stop, stop_rx) = std_mpsc::channel();
+    let recorder = Recorder {
+        isolate: false,
+        marks: Some(marks.clone()),
+        ready,
+        stop: stop_rx,
+        cancel: CancelToken::new(),
+        updates: mpsc::unbounded_channel().0,
+    };
+    let recording = recorder
+        .start(move |recorder, samples| {
+            recorder.record(
+                samples,
+                TARGET_SAMPLE_RATE,
+                1,
+                SampleFormat::F32,
+                |mut input, _, _| {
+                    input.push(&[], f32::to_bits);
+                    assert!(observed.first_audio.get().is_none());
+                    input.push(&[0.0; 320], f32::to_bits);
+                    assert!(observed.first_audio.get().is_some());
+                    let syllable = std::array::from_fn::<_, 640, _>(|i| {
+                        let gain = if i < 320 { 0.01 } else { 0.03 };
+                        gain * (std::f32::consts::TAU * i as f32 / 80.0).sin()
+                    });
+                    input.push(&syllable, f32::to_bits);
+                    Ok(input)
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    tokio::time::timeout(START_TIMEOUT, started)
+        .await
+        .unwrap()
+        .unwrap();
+    let released = Instant::now();
+    stop.send(()).unwrap();
+    assert!(*marks.first_audio.get().unwrap() <= released);
+    assert!(marks.speech.get().is_none());
+
+    // A cold decoder can start consuming the buffered audio after release.
+    let mut activity = SpeechActivity::new(Some(&marks));
+    recording
+        .feed(|pcm| {
+            activity.observe(pcm);
+            Ok(())
+        })
+        .unwrap();
+    assert!(*marks.speech.get().unwrap() >= released);
+}
+
+#[tokio::test]
 async fn release_and_decoder_failure_both_close_the_mic_during_decoder_setup() {
     for failed in [false, true] {
         let (ready, started) = oneshot::channel();
@@ -303,6 +360,7 @@ async fn release_and_decoder_failure_both_close_the_mic_during_decoder_setup() {
         let (closed, done) = oneshot::channel();
         let recorder = Recorder {
             isolate: false,
+            marks: None,
             ready,
             stop: stop_rx,
             cancel: CancelToken::new(),
@@ -409,13 +467,17 @@ async fn repeated_pcm_transcription() {
         let pcm = pcm.clone();
         let start = Instant::now();
         engine
-            .start_with(mpsc::unbounded_channel().0, move |recorder, samples, _| {
-                recorder.record(samples, 16_000, 1, SampleFormat::I16, |mut input, _, _| {
-                    input.push(&pcm, |v| v as u32);
-                    Ok(input)
-                })?;
-                Ok(())
-            })
+            .start_with(
+                mpsc::unbounded_channel().0,
+                None,
+                move |recorder, samples, _| {
+                    recorder.record(samples, 16_000, 1, SampleFormat::I16, |mut input, _, _| {
+                        input.push(&pcm, |v| v as u32);
+                        Ok(input)
+                    })?;
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
         let ready = start.elapsed();

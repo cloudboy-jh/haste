@@ -34,6 +34,7 @@ use crate::sound::Cue;
 use crate::storage::{
     now_unix_ms, DevArtifacts, DictationEntry, DictationStore, HistoryEntry, HistoryStore, Settings,
 };
+use crate::trace::{Request, Source, Status, Verification};
 use crate::voice::{MicrophoneMode, StopOutcome, VoiceEngine, VoiceUpdate};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -117,6 +118,7 @@ pub enum Act {
 pub enum SessionCommand {
     Cancel,
     StartListening {
+        source: Source,
         command: bool,
     },
     StopListening,
@@ -150,9 +152,9 @@ pub enum SessionCommand {
     #[cfg(target_os = "macos")]
     Dispatch(String),
     #[cfg(target_os = "macos")]
-    RecordTask,
+    RecordTask(Source),
     /// An explicit Discover selection starts new work, never a steering reply.
-    Example(&'static str),
+    Example(Source, &'static str),
     #[cfg(target_os = "macos")]
     Remote(RemoteTask),
     SimulateUtterance(String),
@@ -408,6 +410,18 @@ enum Failure {
 }
 
 impl Failure {
+    fn status(&self) -> Status {
+        match self {
+            Self::Activation(_) => Status::Microphone,
+            Self::Recognition(_) => Status::Recognition,
+            Self::Access(_) => Status::Access,
+            Self::Field(_) => Status::Field,
+            Self::Delivery(_) | Self::NothingToPaste => Status::Failed,
+            Self::TaskLimit => Status::Busy,
+            Self::ReplyChanged => Status::Stale,
+        }
+    }
+
     fn delivery_summary(error: &Error) -> &'static str {
         #[cfg(target_os = "macos")]
         if error.message == crate::clipboard::UNREAD {
@@ -546,9 +560,9 @@ pub async fn run(
                     if !acquire(&mut activity) { break; }
                     match cmd {
                         #[cfg(target_os = "macos")]
-                        SessionCommand::RecordTask => session.record_task(activity.clone()),
-                        SessionCommand::StartListening { command } => {
-                            session.start_from_pill(command, activity.clone())
+                        SessionCommand::RecordTask(source) => session.record_task(source, activity.clone()),
+                        SessionCommand::StartListening { source, command } => {
+                            session.start_from_surface(source, command, activity.clone())
                         }
                         other => session.command(other),
                     }
@@ -699,6 +713,7 @@ impl Session {
     }
 
     fn control(&mut self, command: SessionCommand) {
+        use crate::trace::{Activation, Input};
         match command {
             SessionCommand::Cancel => self.kill(),
             #[cfg(target_os = "macos")]
@@ -721,40 +736,53 @@ impl Session {
                 let origin =
                     context::capture_allowed(&self.deps.settings.read().unwrap().excluded_apps);
                 match origin {
-                    Ok(context) => self.start(text, context, Instant::now(), None),
+                    Ok(context) => {
+                        let now = Instant::now();
+                        let request = Request::new(now, Source::Home)
+                            .with_input(Activation::Submit, Input::Text);
+                        self.start(text, context, now, Some(request));
+                    }
                     Err(error) => self.error(Failure::Access(error)),
                 }
             }
-            SessionCommand::Example(phrase) => {
+            SessionCommand::Example(source, phrase) => {
                 if self.mic.busy() || self.answers.busy() {
                     return;
                 }
-                if let Some(body) = dictated(phrase) {
-                    return self.dictate_now(body);
-                }
                 let now = Instant::now();
+                let request =
+                    Request::new(now, source).with_input(Activation::Click, Input::Preset);
+                if let Some(body) = dictated(phrase) {
+                    return self.dictate_now(body, request);
+                }
                 let origin =
                     context::capture_allowed(&self.deps.settings.read().unwrap().excluded_apps);
                 match origin {
-                    Ok(context) => self.start(phrase.into(), context, now, None),
-                    Err(error) => self.error(Failure::Access(error)),
+                    Ok(context) => self.start(phrase.into(), context, now, Some(request)),
+                    Err(error) => {
+                        request.finish(Status::Access, Verification::NotRun);
+                        self.error(Failure::Access(error));
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
-            SessionCommand::FollowUp { id, text } => match self.tasks.follow_up(id, text) {
-                Ok(()) => self.refresh(None),
-                Err(error) => self.error(error),
-            },
+            SessionCommand::FollowUp { id, text } => {
+                let request = Request::follow_up(Source::Companion);
+                let result = self.tasks.follow_up(id, text);
+                self.finish_reply(request, result);
+            }
             SessionCommand::SimulateUtterance(text) => {
                 if text.trim().is_empty() {
                     return;
                 }
                 self.interrupt_answer();
                 if let Some(body) = dictated(&text) {
-                    return self.dictate_now(body);
+                    return self.dictate_now(body, Request::new(Instant::now(), Source::Desktop));
                 }
                 if let Some(reply) = self.tasks.take_reply() {
-                    self.direct(reply, text);
+                    let mut request = Request::new(Instant::now(), Source::Desktop);
+                    request.route(crate::trace::Route::Reply);
+                    self.direct(reply, text, request);
                 } else {
                     let context = context::capture_filtered(
                         &self.deps.settings.read().unwrap().excluded_apps,
@@ -775,11 +803,11 @@ impl Session {
         text: String,
         context: WindowContext,
         sent_at: Instant,
-        voice_warm: Option<bool>,
+        request: Option<Request>,
     ) {
-        let text = match self.route_speech(text) {
-            Some(command) => command,
-            None => return,
+        let request = request.unwrap_or_else(|| Request::new(sent_at, Source::Desktop));
+        let Some((text, request)) = self.route_speech(text, request) else {
+            return;
         };
         match self.tasks.start(
             &self.deps,
@@ -787,7 +815,7 @@ impl Session {
             text,
             context,
             sent_at,
-            voice_warm,
+            request,
         ) {
             Ok(()) => {
                 self.cue(Cue::Accepted);
@@ -797,10 +825,21 @@ impl Session {
         }
     }
 
-    fn direct(&mut self, reply: tasks::Reply, text: String) {
-        match self.tasks.direct(reply, text) {
-            Ok(()) => self.refresh(None),
-            Err(error) => self.error(error),
+    fn direct(&mut self, reply: tasks::Reply, text: String, request: Request) {
+        let result = self.tasks.direct(reply, text);
+        self.finish_reply(request, result);
+    }
+
+    fn finish_reply(&mut self, request: Request, result: std::result::Result<(), Failure>) {
+        match result {
+            Ok(()) => {
+                request.finish(Status::Completed, Verification::NotApplicable);
+                self.refresh(None);
+            }
+            Err(error) => {
+                request.finish(error.status(), Verification::NotRun);
+                self.error(error);
+            }
         }
     }
 

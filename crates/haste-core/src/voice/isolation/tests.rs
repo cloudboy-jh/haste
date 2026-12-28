@@ -21,7 +21,7 @@ fn adapts_to_background_without_a_calibration_pause() {
 
 #[test]
 fn silence_and_impulses_do_not_reach_the_meter_or_decoder_even_at_release() {
-    let mut stream = Stream::new().unwrap();
+    let mut stream = Stream::new(None).unwrap();
     let mut input = [0.0; BLOCK];
     let mut emit = |_: usize, _: &[f32]| panic!("unconfirmed audio reached recognition");
     for i in 0..12 {
@@ -38,7 +38,8 @@ fn silence_and_impulses_do_not_reach_the_meter_or_decoder_even_at_release() {
 fn a_quiet_whisper_can_straddle_two_blocks_but_a_short_rustle_cannot() {
     const FRAMES: usize = BLOCK / HOP;
     for duration in [4, 5] {
-        let mut stream = Stream::new().unwrap();
+        let marks = CaptureMarks::default();
+        let mut stream = Stream::new(Some(&marks)).unwrap();
         let mut sent = Vec::new();
         for block in 0..2 {
             // Three vowel hops before the boundary, the rest after it.
@@ -66,6 +67,7 @@ fn a_quiet_whisper_can_straddle_two_blocks_but_a_short_rustle_cannot() {
                 )
                 .unwrap();
             assert_eq!(!sent.is_empty(), duration == 5 && block == 1);
+            assert_eq!(marks.speech.get().is_some(), duration == 5 && block == 1);
         }
         if duration == 5 {
             assert!(energy(&sent[..BLOCK - HOP]) > 0.0, "lost first syllable");
@@ -76,7 +78,8 @@ fn a_quiet_whisper_can_straddle_two_blocks_but_a_short_rustle_cannot() {
 #[test]
 fn preroll_cannot_mask_quiet_speech_or_turn_a_hum_into_speech() {
     for speech in [true, false] {
-        let mut stream = Stream::new().unwrap();
+        let marks = CaptureMarks::default();
+        let mut stream = Stream::new(Some(&marks)).unwrap();
         let tone = |frequency: f32, level: f32| {
             std::array::from_fn(|i| level * (frequency * i as f32).sin())
         };
@@ -101,12 +104,13 @@ fn preroll_cannot_mask_quiet_speech_or_turn_a_hum_into_speech() {
                 .unwrap();
         }
         assert_eq!(sent, speech);
+        assert_eq!(marks.speech.get().is_some(), speech);
     }
 }
 
 #[test]
 fn confident_speech_reaches_meter_and_decoder_on_the_same_block() {
-    let mut stream = Stream::new().unwrap();
+    let mut stream = Stream::new(None).unwrap();
     let clean = std::array::from_fn(|i| 0.01 * (i as f32 * 0.4).sin());
     let mut sent = Vec::new();
     for i in 0..3 {

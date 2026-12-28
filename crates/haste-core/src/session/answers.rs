@@ -2,6 +2,8 @@
 use super::conversation::{classify, Intent, Local};
 use super::*;
 use crate::agent::model::{ChatMessage, StreamEvent};
+use crate::storage::events::Report;
+use crate::trace::Route;
 use futures_util::{future::BoxFuture, StreamExt};
 use std::future::Future;
 use std::sync::Weak;
@@ -54,6 +56,7 @@ impl AnswerMemory {
         &mut self,
         question: String,
         model: &Provider,
+        usage: Option<Arc<Mutex<Report>>>,
     ) -> Option<impl Future<Output = Option<Turn>> + Send + 'static> {
         let model = model.read().unwrap().clone();
         // Authorization can separate classification from dispatch. Check against
@@ -71,9 +74,10 @@ impl AnswerMemory {
         // The caller owns the future. Interrupting either microphone drops the
         // provider stream, and only a completed turn can reach memory.
         Some(async move {
-            let text = tokio::time::timeout(Duration::from_secs(45), answer(&*model, messages))
-                .await
-                .ok()??;
+            let text =
+                tokio::time::timeout(Duration::from_secs(45), answer(&*model, messages, usage))
+                    .await
+                    .ok()??;
             Some((question, text))
         })
     }
@@ -98,9 +102,15 @@ impl AnswerMemory {
     }
 }
 
+struct Pending {
+    future: BoxFuture<'static, Option<Turn>>,
+    request: Request,
+    usage: Arc<Mutex<Report>>,
+}
+
 #[derive(Default)]
 pub(super) struct Answers {
-    pending: Option<BoxFuture<'static, Option<Turn>>>,
+    pending: Option<Pending>,
     memory: AnswerMemory,
 }
 
@@ -111,7 +121,7 @@ impl Answers {
 
     pub(super) async fn next(&mut self) -> Option<Turn> {
         if let Some(request) = &mut self.pending {
-            return request.await;
+            return request.future.as_mut().await;
         }
         if let Some(deadline) = self.memory.expires {
             tokio::time::sleep_until(deadline.into()).await;
@@ -120,9 +130,22 @@ impl Answers {
         std::future::pending().await
     }
 
+    fn end(&mut self, status: Status) {
+        if let Some(mut pending) = self.pending.take() {
+            drop(pending.future);
+            pending.request.trace.report = std::mem::take(&mut *pending.usage.lock().unwrap());
+            pending.request.finish(status, Verification::NotApplicable);
+        }
+    }
+
     pub(super) fn finish(&mut self, turn: Option<Turn>, deps: &SessionDeps) -> PillState {
-        self.pending = None;
-        match self.memory.finish(turn, &deps.model) {
+        let result = self.memory.finish(turn, &deps.model);
+        self.end(if result.is_ok() {
+            Status::Completed
+        } else {
+            Status::Failed
+        });
+        match result {
             Ok(text) => PillState::Answer { text },
             Err(message) => reply(message),
         }
@@ -174,7 +197,7 @@ impl PhoneConversation {
         question: String,
         model: &Provider,
     ) -> std::result::Result<String, String> {
-        let request = self.memory.request(question, model).ok_or(
+        let request = self.memory.request(question, model, None).ok_or(
             "Sign in to a provider on your Mac in Haste Settings → Intelligence to ask questions.",
         )?;
         self.memory
@@ -183,13 +206,29 @@ impl PhoneConversation {
     }
 }
 
-async fn answer(model: &dyn ModelClient, messages: Vec<ChatMessage>) -> Option<String> {
+async fn answer(
+    model: &dyn ModelClient,
+    messages: Vec<ChatMessage>,
+    usage: Option<Arc<Mutex<Report>>>,
+) -> Option<String> {
+    let mut call = usage
+        .as_ref()
+        .map(|report| report.lock().unwrap().start_call());
+    let settings = std::cell::OnceCell::new();
     let mut stream = model.chat_stream(messages, Vec::new()).await.ok()?;
     let mut text = String::new();
     while let Some(event) = stream.next().await {
         match event.ok()? {
             StreamEvent::Text(delta) if text.len() + delta.len() <= 16_384 => text.push_str(&delta),
-            StreamEvent::Usage(_) => {}
+            StreamEvent::Usage(snapshot) => {
+                if let (Some(call), Some(report)) = (&mut call, &usage) {
+                    call.update(
+                        &mut report.lock().unwrap(),
+                        snapshot,
+                        settings.get_or_init(Settings::load),
+                    );
+                }
+            }
             StreamEvent::Finish(reason) if matches!(reason.as_str(), "stop" | "completed") => {
                 let trimmed = text.trim();
                 return (!trimmed.is_empty()).then_some(text);
@@ -207,7 +246,7 @@ fn reply(text: &str) -> PillState {
 impl Session {
     pub(super) fn interrupt_answer(&mut self) {
         self.notice = None;
-        self.answers.pending = None;
+        self.answers.end(Status::Cancelled);
     }
 
     pub(super) fn respond(&mut self, state: PillState) {
@@ -222,10 +261,16 @@ impl Session {
     }
 
     // Only reached after dictation, armed steering and approvals have branched off.
-    pub(super) fn route_speech(&mut self, mut text: String) -> Option<String> {
+    pub(super) fn route_speech(
+        &mut self,
+        mut text: String,
+        mut request: Request,
+    ) -> Option<(String, Request)> {
         let (intent, spoken) = self.answers.memory.classify(&text, &self.deps.model);
         if let Some(text) = crate::brain::local_answer(spoken) {
             self.respond(PillState::Reply { text });
+            request.route(Route::Conversation);
+            request.finish(Status::Completed, Verification::NotApplicable);
             return None;
         }
         if spoken.len() != text.len() {
@@ -250,19 +295,36 @@ impl Session {
                 }
             }
             Intent::Question => {
-                if let Some(request) = self.answers.memory.request(text, &self.deps.model) {
-                    self.answers.pending = Some(Box::pin(request));
-                    PillState::Thinking
+                request.route(Route::Question);
+                let usage = Arc::new(Mutex::new(Report::default()));
+                if let Some(future) =
+                    self.answers
+                        .memory
+                        .request(text, &self.deps.model, Some(usage.clone()))
+                {
+                    self.answers.end(Status::Cancelled);
+                    self.answers.pending = Some(Pending {
+                        future: Box::pin(future),
+                        request,
+                        usage,
+                    });
+                    self.respond(PillState::Thinking);
                 } else {
-                    reply("Connect a provider in Settings → Intelligence to ask questions.")
+                    request.finish(Status::Blocked, Verification::NotRun);
+                    self.respond(reply(
+                        "Connect a provider in Settings → Intelligence to ask questions.",
+                    ));
                 }
+                return None;
             }
             Intent::Command => {
-                self.answers.pending = None;
-                return Some(text);
+                self.answers.end(Status::Cancelled);
+                return Some((text, request));
             }
         };
+        request.route(Route::Conversation);
         self.respond(state);
+        request.finish(Status::Completed, Verification::NotApplicable);
         None
     }
 }

@@ -1,7 +1,7 @@
 //! CPAL only publishes raw packets. The mic thread converts them independently
 //! of both native workers: optional isolation and speech recognition.
 
-use super::{isolation, VoiceLevel, VoiceUpdate, START_TIMEOUT, TARGET_SAMPLE_RATE};
+use super::{isolation, CaptureMarks, VoiceLevel, VoiceUpdate, START_TIMEOUT, TARGET_SAMPLE_RATE};
 use crate::error::{Error, Result};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{ErrorKind, SampleFormat};
@@ -126,6 +126,7 @@ pub(super) type Samples = std_mpsc::SyncSender<Vec<f32>>;
 
 pub(super) struct Recorder {
     pub isolate: bool,
+    pub marks: Option<Arc<CaptureMarks>>,
     pub ready: oneshot::Sender<()>,
     pub stop: std_mpsc::Receiver<()>,
     pub cancel: CancelToken,
@@ -189,8 +190,9 @@ impl Recorder {
         if self.cancel.is_cancelled() {
             return Ok(0);
         }
-        let (input, errors, mut audio) =
+        let (mut input, errors, mut audio) =
             Audio::new(channels, format, (!self.isolate).then_some(rate));
+        input.marks = self.marks.clone();
         let stream = open(input, errors, &mut audio)?;
         audio.last_packet = Instant::now();
         // Starting a stream doesn't mean the headset is delivering audio yet.
@@ -242,7 +244,13 @@ impl Recorder {
             return capture(samples);
         }
         with_isolation(&self.cancel, capture, |blocks, cancel| {
-            isolate(blocks, samples, &self.updates, cancel)
+            isolate(
+                blocks,
+                samples,
+                &self.updates,
+                cancel,
+                self.marks.as_deref(),
+            )
         })
     }
 }
@@ -334,12 +342,20 @@ struct Queue {
 
 struct Input {
     queue: Arc<Queue>,
+    marks: Option<Arc<CaptureMarks>>,
     cursor: usize,
     packet_len: usize,
 }
 
 impl Input {
     fn push<T: Copy>(&mut self, data: &[T], bits: impl Fn(T) -> u32) {
+        // The callback can run before open returns. Silence counts; an empty
+        // callback does not. Only the producer writes the first packet mark.
+        if !data.is_empty() {
+            if let Some(marks) = self.marks.take() {
+                let _ = marks.first_audio.set(Instant::now());
+            }
+        }
         let generation = self.queue.gaps.load(Ordering::Relaxed);
         for (index, part) in data.chunks(self.packet_len).enumerate() {
             let slot = &self.queue.packets[self.cursor];
@@ -420,6 +436,7 @@ impl Audio {
         let frames = PACKET_SAMPLES / channels;
         let input = Input {
             queue: queue.clone(),
+            marks: None,
             cursor: 0,
             packet_len: frames * channels,
         };
@@ -598,11 +615,12 @@ fn isolate(
     samples: &Samples,
     updates: &mpsc::UnboundedSender<VoiceUpdate>,
     cancel: &CancelToken,
+    marks: Option<&CaptureMarks>,
 ) -> Result<()> {
     if cancel.is_cancelled() {
         return Ok(());
     }
-    let mut stream = isolation::Stream::new()?;
+    let mut stream = isolation::Stream::new(marks)?;
     let mut meter = spectrum::Spectrum::new(TARGET_SAMPLE_RATE);
     let mut emit = |_, pcm: &[f32]| send_samples(samples, pcm.to_vec());
     for block in blocks {

@@ -28,6 +28,7 @@ pub mod skills;
 pub mod sound;
 pub mod storage;
 pub mod timing;
+pub mod trace;
 pub mod voice;
 pub mod which;
 

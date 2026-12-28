@@ -2,6 +2,7 @@ use super::*;
 use crate::holo_painter::HoloUniforms;
 use haste_core::hotkey::shortcut_label;
 use haste_core::session::SessionCommand;
+use haste_core::trace::Source;
 use haste_core::voice::{VoiceLevel, VOICE_BANDS};
 use rune::Live;
 #[cfg(target_os = "macos")]
@@ -372,8 +373,10 @@ fn home_pill(s: &SettingsState, p: Paint) -> (El, &'static str) {
                     s.mercury.send(SessionCommand::StopListening);
                 } else if s.voice_ready() && s.tasks.is_empty() && s.activity.is_empty() {
                     // Home has focus, not a text field. Never paste into the app behind it.
-                    s.mercury
-                        .send(SessionCommand::StartListening { command: true });
+                    s.mercury.send(SessionCommand::StartListening {
+                        source: Source::Home,
+                        command: true,
+                    });
                 }
             });
     }
@@ -571,7 +574,7 @@ fn start_task(s: &mut SettingsState) {
         m.dispatching = m
             .commands
             .as_ref()
-            .is_some_and(|tx| tx.send(SessionCommand::RecordTask).is_ok());
+            .is_some_and(|tx| tx.send(SessionCommand::RecordTask(Source::Home)).is_ok());
         if !m.dispatching {
             s.notice = Some("Voice is unavailable. Type the task instead.".into());
         }
@@ -1001,8 +1004,10 @@ pub(crate) fn mercury(s: &SettingsState, p: Paint, reduced: bool) -> El {
                     s.machine_speech();
                 } else if s.voice_ready() {
                     // A companion click never targets an editor behind it.
-                    s.mercury
-                        .send(SessionCommand::StartListening { command: true });
+                    s.mercury.send(SessionCommand::StartListening {
+                        source: Source::Companion,
+                        command: true,
+                    });
                 } else if s.activity.is_empty() {
                     s.navigate(Tab::Voice);
                 }
@@ -1511,7 +1516,8 @@ pub(super) fn discover(s: &SettingsState, p: Paint) -> El {
                         .hover(p.k.c.hover)
                         .press(p.k.c.pressed)
                         .on_press(move |s: &mut SettingsState, _: &mut Tx| {
-                            s.mercury.send(SessionCommand::Example(phrase))
+                            s.mercury
+                                .send(SessionCommand::Example(Source::Discover, phrase))
                         })
                         .child(icon(&SPEECH, 18.0).color(p.k.c.text_accent))
                         .child(p.value(phrase))
@@ -1566,9 +1572,8 @@ mod tests {
         assert!(actions.try_recv().is_err());
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn home_starts_a_command_and_activity_keeps_one_themed_pill() {
+    fn home_starts_a_command_and_stops_the_recording() {
         let (tx, mut commands) = mpsc::unbounded_channel();
         let mut state = SettingsState::new(
             Settings {
@@ -1584,6 +1589,7 @@ mod tests {
         state.preview = false;
         state.speech_checking = false;
         state.speech_model.installed = true;
+        #[cfg(target_os = "macos")]
         state.snapshot_voice_ready();
         state.mercury.commands = Some(tx);
         let mut rt = rune::Runtime::with_text(
@@ -1595,15 +1601,27 @@ mod tests {
         );
         rt.frame(0.0);
         assert_eq!(rt.state.tab, Tab::Home);
-        assert!(rt.state.mercury.appearance.get().0);
-        assert_eq!(
-            rt.find_all_by_role("button", "Click to start a task").len(),
-            1
-        );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(rt.state.mercury.appearance.get().0);
+            assert_eq!(
+                rt.find_all_by_role("button", "Click to start a task").len(),
+                1
+            );
+        }
         rt.click("home-talk");
+        #[cfg(target_os = "macos")]
         assert!(matches!(
             commands.try_recv(),
-            Ok(SessionCommand::RecordTask)
+            Ok(SessionCommand::RecordTask(Source::Home))
+        ));
+        #[cfg(not(target_os = "macos"))]
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::StartListening {
+                source: Source::Home,
+                command: true
+            })
         ));
         rt.update(|s, _| {
             s.mercury.recording = Some(Recording {
@@ -1617,20 +1635,23 @@ mod tests {
             commands.try_recv(),
             Ok(SessionCommand::StopListening)
         ));
-        rt.update(|s, _| {
-            s.mercury.recording = None;
-            s.settings.theme = Theme::Dark;
-        });
-        rt.frame(0.0);
-        rt.click("Activity");
-        assert_eq!(rt.state.tab, Tab::Activity);
-        assert_eq!(rt.find_all_by_role("button", "Click to speak").len(), 1);
-        rt.click("Home");
-        assert!(!rt.state.mercury.appearance.get().0);
-        assert_eq!(
-            rt.find_all_by_role("button", "Click to start a task").len(),
-            1
-        );
+        #[cfg(target_os = "macos")]
+        {
+            rt.update(|s, _| {
+                s.mercury.recording = None;
+                s.settings.theme = Theme::Dark;
+            });
+            rt.frame(0.0);
+            rt.click("Activity");
+            assert_eq!(rt.state.tab, Tab::Activity);
+            assert_eq!(rt.find_all_by_role("button", "Click to speak").len(), 1);
+            rt.click("Home");
+            assert!(!rt.state.mercury.appearance.get().0);
+            assert_eq!(
+                rt.find_all_by_role("button", "Click to start a task").len(),
+                1
+            );
+        }
         assert!(commands.try_recv().is_err());
     }
 

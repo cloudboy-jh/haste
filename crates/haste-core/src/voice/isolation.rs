@@ -4,12 +4,13 @@ mod model;
 #[cfg(test)]
 mod tests;
 
+use super::CaptureMarks;
 use crate::error::Result;
 pub(super) use model::{warm_up, BLOCK};
 use model::{Separator, HOP};
 
 pub(super) fn compare(samples: &[f32]) -> Result<Vec<f32>> {
-    let mut stream = Stream::new()?;
+    let mut stream = Stream::new(None)?;
     let mut output = vec![0.0; samples.len()];
     let mut emit = |start: usize, pcm: &[f32]| {
         output[start..start + pcm.len()].copy_from_slice(pcm);
@@ -63,7 +64,8 @@ impl Activity {
     }
 }
 
-pub(super) struct Stream {
+pub(super) struct Stream<'a> {
+    marks: Option<&'a CaptureMarks>,
     separator: Separator,
     activity: Activity,
     // Keep a short history while idle so confirming speech doesn't clip the
@@ -78,9 +80,10 @@ pub(super) struct Stream {
 // consonant and the original timeline for the first live transcript.
 const PREROLL: usize = 4 * BLOCK;
 
-impl Stream {
-    pub(super) fn new() -> Result<Self> {
+impl<'a> Stream<'a> {
+    pub(super) fn new(marks: Option<&'a CaptureMarks>) -> Result<Self> {
         Ok(Self {
+            marks,
             separator: Separator::new()?,
             activity: Activity::default(),
             onset: Vec::with_capacity(PREROLL + BLOCK),
@@ -166,6 +169,7 @@ impl Stream {
                     continue;
                 }
             }
+            CaptureMarks::detected(&mut self.marks);
             heard = true;
         }
         meter(if heard { clean } else { &[0.0; BLOCK][..len] });

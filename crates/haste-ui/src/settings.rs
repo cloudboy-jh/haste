@@ -8,6 +8,7 @@ pub(crate) mod home;
 pub(crate) mod microphone;
 pub(crate) mod pages;
 mod projects;
+pub(crate) mod receipt;
 pub(crate) mod skills;
 mod updates;
 
@@ -205,7 +206,9 @@ pub enum UiAction {
     SaveOpenRouterKey(String),
     ClearOpenRouterKey,
     SendArtifactToCompi(String),
-    RefreshHistory,
+    RefreshHistory {
+        traces: bool,
+    },
     #[cfg(target_os = "macos")]
     ResumePlayback {
         id: String,
@@ -245,6 +248,8 @@ pub struct SettingsState {
     pub chatgpt_models: Vec<(String, String)>,
     pub openrouter_configured: bool,
     pub history: Vec<HistoryEntry>,
+    pub(crate) traces: Option<haste_core::error::Result<Vec<haste_core::trace::Trace>>>,
+    pub(crate) expanded_receipt: Option<String>,
     pub(crate) mercury: home::Mercury,
     pub(crate) dictated: Vec<DictationEntry>,
     #[cfg(not(target_os = "macos"))]
@@ -326,6 +331,8 @@ impl SettingsState {
             collapsed: false,
             mercury: Default::default(),
             dictated: Vec::new(),
+            traces: None,
+            expanded_receipt: None,
             #[cfg(not(target_os = "macos"))]
             show_dictated: false,
             #[cfg(not(target_os = "macos"))]
@@ -437,9 +444,11 @@ impl SettingsState {
                 self.mercury.leave_home();
             }
         }
-        #[cfg(target_os = "macos")]
         if self.tab == Tab::History && tab != Tab::History {
+            #[cfg(target_os = "macos")]
             self.close_history();
+            self.traces = None;
+            self.expanded_receipt = None;
         }
         if self.tab == Tab::Profile && tab != Tab::Profile {
             self.system.forget();
@@ -468,11 +477,18 @@ impl SettingsState {
             Tab::Connections => self.check_extension(),
             #[cfg(not(target_os = "macos"))]
             Tab::Browser if self.browser_status.is_none() => self.check_extension(),
-            Tab::History => self.emit(UiAction::RefreshHistory),
+            Tab::History => self.refresh_history(),
             Tab::Profile => self.request_system(),
             Tab::Skills => self.library.refresh(),
             _ => {}
         }
+    }
+
+    pub(crate) fn refresh_history(&self) {
+        // Home and Activity on Mac only need the original history stores.
+        self.emit(UiAction::RefreshHistory {
+            traces: self.tab == Tab::History,
+        });
     }
 
     fn open_history(&mut self, dictated: bool) {
@@ -1032,7 +1048,10 @@ mod tests {
         show_page(&handle, SettingsPage::History).unwrap();
         rt.frame(0.0);
         assert!(rt.find("Search history").is_some());
-        assert!(matches!(received.try_recv(), Ok(UiAction::RefreshHistory)));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(UiAction::RefreshHistory { traces: true })
+        ));
 
         show_page(&handle, SettingsPage::General).unwrap();
         rt.frame(0.0);

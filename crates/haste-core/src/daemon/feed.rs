@@ -654,6 +654,25 @@ pub(super) fn validate_access(source: &str) -> Result<(), String> {
 }
 
 pub async fn respond(
+    source: crate::trace::Source,
+    id: String,
+    revision: String,
+    action: String,
+    text: String,
+) -> Result<String, String> {
+    use crate::trace::{Request, Status, Verification};
+    let request = (action == "follow_up").then(|| Request::follow_up(source));
+    let result = respond_inner(id, revision, action, text).await;
+    if let Some(request) = request {
+        match &result {
+            Ok(_) => request.finish(Status::Completed, Verification::NotApplicable),
+            Err(_) => request.finish(Status::Failed, Verification::Unconfirmed),
+        }
+    }
+    result
+}
+
+async fn respond_inner(
     id: String,
     revision: String,
     action: String,

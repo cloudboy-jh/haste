@@ -110,7 +110,7 @@ struct Task {
     target_window: String,
     model: String,
     started_at: Instant,
-    voice_warm: Option<bool>,
+    request: Request,
     artifacts: Arc<Mutex<DevArtifacts>>,
     steer: mpsc::UnboundedSender<SteerMsg>,
     #[cfg(target_os = "macos")]
@@ -130,6 +130,7 @@ impl Task {
     #[cfg(target_os = "macos")]
     fn launch_chat(&mut self, deps: &SessionDeps, launch: Launch, command: chat::Command) {
         self.chat = true;
+        self.request.route(crate::trace::Route::Website);
         self.transcript = Some("Browser chat".into());
         let settings = deps.settings.read().unwrap();
         let browser = crate::integrations::browser::check_access(&settings.browser, &settings)
@@ -187,6 +188,7 @@ impl Task {
                 phone.workflow_receipt = launch.remote_review && run.has_workflow_receipt();
             }
         }
+        run.describe_route(&mut self.request);
         self.model = run.model_id().to_owned();
         let work = run.run();
         #[cfg(target_os = "macos")]
@@ -342,13 +344,23 @@ impl Task {
         steps: Vec<String>,
         first: Option<Instant>,
     ) -> HistoryEntry {
-        let id = format!("{}-{}", HistoryEntry::new_id(), self.run);
+        let mut request = self.request;
+        let id = request.trace.id.clone();
         #[cfg(target_os = "macos")]
         self.receipt.finish_task(&outcome, Some(&id));
         #[cfg(target_os = "macos")]
         if let Some(phone) = self.phone {
             phone.finish(&outcome, first.is_some());
         }
+        let result = match &outcome {
+            RunOutcome::Done { .. } => Status::Completed,
+            RunOutcome::Cancelled => Status::Cancelled,
+            RunOutcome::Question { .. } => Status::Clarification,
+            RunOutcome::Limit { .. } => Status::Limit,
+            _ if request.trace.route == crate::trace::Route::Clarify => Status::Clarification,
+            RunOutcome::Stuck { .. } => Status::Blocked,
+            RunOutcome::Error { .. } => Status::Failed,
+        };
         let status = outcome.status_label().to_owned();
         let summary = outcome.summary_text();
         let artifacts = match outcome {
@@ -367,7 +379,7 @@ impl Task {
                 .iter()
                 .any(|a| mentions_clipboard(&a.action));
         let first_action = first.map(|t| t.saturating_duration_since(self.started_at));
-        if let (Some(elapsed), Some(warm)) = (first_action, self.voice_warm) {
+        if let (Some(elapsed), Some(warm)) = (first_action, request.trace.warm) {
             crate::timing::record_voice(crate::timing::Metric::FirstAction, elapsed, warm);
         }
         let mut entry = HistoryEntry {
@@ -389,6 +401,10 @@ impl Task {
             steps,
             artifacts,
         };
+        request.trace.timing.first_action_ms = first.map(|at| request.offset(at));
+        request.trace.report = entry.artifacts.report.clone();
+        let evidence = request.trace.evidence(result);
+        request.finish(result, evidence);
         if sensitive {
             entry.transcript = "Clipboard action".into();
             entry.summary = "Clipboard contents not saved".into();
@@ -436,14 +452,14 @@ impl Tasks {
         transcript: String,
         context: WindowContext,
         started_at: Instant,
-        voice_warm: Option<bool>,
+        request: Request,
     ) -> Result<(), Failure> {
         let (task, launch) = self.reserve(
             deps,
             updates,
             transcript,
             started_at,
-            voice_warm,
+            request,
             CancellationToken::new(),
         )?;
         #[cfg(target_os = "macos")]
@@ -466,12 +482,14 @@ impl Tasks {
         updates: mpsc::UnboundedSender<Update>,
         transcript: String,
         started_at: Instant,
-        voice_warm: Option<bool>,
+        request: Request,
         cancel: CancellationToken,
     ) -> Result<(&mut Task, Launch), Failure> {
         let config = {
             let settings = deps.settings.read().unwrap();
             if !self.has_room(&settings) {
+                drop(settings);
+                request.finish(Status::Busy, Verification::NotRun);
                 return Err(Failure::TaskLimit);
             }
             settings.limits.to_run_config()
@@ -496,7 +514,7 @@ impl Tasks {
             target_window: String::new(),
             model: String::new(),
             started_at,
-            voice_warm,
+            request,
             artifacts: Arc::new(Mutex::new(DevArtifacts::default())),
             steer,
             #[cfg(target_os = "macos")]
@@ -549,14 +567,20 @@ impl Tasks {
         }
         let armed_selection = self.armed.and(self.selected);
         let now = Instant::now();
-        let (task, mut launch) =
-            match self.reserve(deps, updates.clone(), text, now, None, cancel.child_token()) {
-                Ok(slot) => slot,
-                Err(error) => {
-                    let _ = result.send(Err(error.summary().into()));
-                    return false;
-                }
-            };
+        let (task, mut launch) = match self.reserve(
+            deps,
+            updates.clone(),
+            text,
+            now,
+            Request::new(now, Source::Phone),
+            cancel.child_token(),
+        ) {
+            Ok(slot) => slot,
+            Err(error) => {
+                let _ = result.send(Err(error.summary().into()));
+                return false;
+            }
+        };
         task.receipt = crate::daemon::Request::borrowed(activity);
         if let Some(command) = chat::parse(&launch.transcript) {
             task.phone = Some(remote_task::Phone {
@@ -728,6 +752,12 @@ impl Tasks {
                 #[cfg(target_os = "macos")]
                 if task.chat {
                     task.receipt.finish_task(&outcome, None);
+                    let status = match &outcome {
+                        RunOutcome::Done { .. } => Status::Completed,
+                        RunOutcome::Cancelled => Status::Cancelled,
+                        _ => Status::Failed,
+                    };
+                    task.request.finish(status, Verification::Unconfirmed);
                     // Only this fixed, approved command can share a site response.
                     // Never put prompts, drafts or replies into task history.
                     if let Some(phone) = task.phone {

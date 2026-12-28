@@ -26,7 +26,7 @@ fn attach(tasks: &mut Tasks, transcript: &str) -> Worker {
         target_window: format!("{transcript} window"),
         model: "Local command".into(),
         started_at: Instant::now(),
-        voice_warm: None,
+        request: Request::new(Instant::now(), Source::Desktop),
         artifacts: Arc::new(Mutex::new(DevArtifacts::default())),
         steer: tx,
         #[cfg(target_os = "macos")]
@@ -112,7 +112,7 @@ mod iphone {
             "Who are you?",
             "What can you do?",
         ] {
-            assert!(s.route_speech(spoken.into()).is_none());
+            assert!(s.route_speech(spoken.into(), desktop_request()).is_none());
             let intent = phone.classify(spoken, &s.deps.model);
             let states = overlay.states.lock().unwrap();
             match (states.last(), intent) {
@@ -615,6 +615,175 @@ impl Overlay for Display {
     }
 }
 
+struct TraceDir(std::path::PathBuf);
+
+impl TraceDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(HistoryEntry::new_id());
+        crate::storage::events::TRACE_DIR.set(Some(dir.clone()));
+        Self(dir)
+    }
+}
+
+impl Drop for TraceDir {
+    fn drop(&mut self) {
+        crate::storage::events::TRACE_DIR.set(None);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn request_traces_follow_their_own_history_rows_after_reopening() {
+    use crate::trace::{self, Intent, Route};
+    let dir = TraceDir::new();
+    let file = dir.0.join("history.jsonl");
+    let mut s = session(Arc::new(Display::default()), HistoryStore::at(&file));
+    let cases = [
+        (
+            "What's the uptime on my machine",
+            Route::Native,
+            Status::Completed,
+        ),
+        (
+            "Check CPU usage and memory usage",
+            Route::Native,
+            Status::Completed,
+        ),
+        (
+            "Open Notepad and check my fan speed",
+            Route::Clarify,
+            Status::Clarification,
+        ),
+        ("Split this window left", Route::Native, Status::Blocked),
+    ];
+    for (text, _, _) in cases {
+        s.start(text.into(), WindowContext::unknown(), Instant::now(), None);
+    }
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !s.tasks.is_empty() {
+            let (run, event) = s.tasks.next(&s.deps).await;
+            s.tasks.event(run, event, &s.deps);
+        }
+    })
+    .await
+    .unwrap();
+    drop(s);
+    let rows = HistoryStore::<HistoryEntry>::at(file).list();
+    let traces = trace::list().unwrap();
+    assert_eq!((rows.len(), traces.len()), (cases.len(), cases.len()));
+    for (text, route, status) in cases {
+        let row = rows.iter().find(|h| h.transcript == text).unwrap();
+        let receipt = traces.iter().find(|t| t.id == row.id).unwrap();
+        assert_eq!(
+            (receipt.route, receipt.status),
+            (route, status),
+            "{text}: {receipt:?}"
+        );
+        assert_eq!(
+            (receipt.provider_calls, receipt.provider_cost),
+            (0, Some(0.0))
+        );
+        if status == Status::Completed {
+            assert_eq!(receipt.verification, Verification::Read);
+            assert!(receipt.timing.first_action_ms.is_some());
+            if text.starts_with("Check") {
+                assert_eq!(receipt.intents, [Intent::Cpu, Intent::Memory]);
+            } else {
+                assert_eq!(receipt.intents, [Intent::Uptime]);
+                assert!(row.summary.contains("Uptime:"));
+            }
+        } else if route == Route::Clarify {
+            assert_eq!(receipt.verification, Verification::NotRun);
+            assert!(receipt.report.attempts.is_empty());
+        } else {
+            assert_ne!(receipt.verification, Verification::Read);
+        }
+    }
+}
+
+#[test]
+fn activation_belongs_to_the_start_not_the_stop() {
+    use crate::trace::{Activation, Input, Surface};
+    let dir = TraceDir::new();
+    let mut s = session(
+        Arc::new(Display::default()),
+        HistoryStore::at(dir.0.join("history.jsonl")),
+    );
+    s.deps.settings.write().unwrap().tap_to_talk = false;
+    for source in [Source::Home, Source::Pill] {
+        s.start_from_surface(source, true, None);
+        s.hotkey(HotkeyEvent::Down(Talk::Command), None);
+        s.input(mic::Input::Final(Ok(None)));
+    }
+    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    s.command(StopListening);
+    s.input(mic::Input::Final(Ok(None)));
+    s.deps.settings.write().unwrap().tap_to_talk = true;
+    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    s.command(StopListening);
+    s.input(mic::Input::Final(Ok(None)));
+    let traces = crate::trace::list().unwrap();
+    let origins: Vec<_> = traces
+        .iter()
+        .map(|t| {
+            let o = t.origin.unwrap();
+            assert_eq!(o.input, Input::Voice);
+            (o.surface, o.activation)
+        })
+        .collect();
+    assert_eq!(
+        origins,
+        [
+            (Surface::Shortcut, Activation::Toggle),
+            (Surface::Shortcut, Activation::DoubleTap),
+            (Surface::MercuryPill, Activation::Click),
+            (Surface::Home, Activation::Click),
+        ]
+    );
+}
+
+#[test]
+fn silence_and_cancel_have_diagnostics_but_no_history_or_words() {
+    let dir = TraceDir::new();
+    let mut s = session(
+        Arc::new(Display::default()),
+        HistoryStore::at(dir.0.join("history.jsonl")),
+    );
+    s.start_from_surface(Source::Pill, false, None);
+    s.command(StopListening);
+    s.input(mic::Input::Final(Ok(None)));
+    s.hotkey(HotkeyEvent::Down(Talk::Command), None);
+    s.input(mic::Input::Update(VoiceUpdate::Partial(
+        "private words".into(),
+    )));
+    s.hotkey(HotkeyEvent::Cancel, None);
+    let traces = crate::trace::list().unwrap();
+    assert_eq!(traces.len(), 2);
+    assert_eq!(
+        (traces[0].source, traces[0].status),
+        (Source::Shortcut, Status::Cancelled)
+    );
+    assert_eq!(
+        (traces[1].source, traces[1].status),
+        (Source::Pill, Status::Silent)
+    );
+    assert_eq!(
+        traces[0].origin.unwrap().activation,
+        crate::trace::Activation::Hold
+    );
+    assert!(traces[0].timing.first_partial_ms.is_some());
+    assert!(traces[1].timing.first_partial_ms.is_none());
+    assert!(!serde_json::to_string(&traces).unwrap().contains("private"));
+    assert!(s.deps.history.list().is_empty() && s.deps.dictations.list().is_empty());
+}
+
+fn desktop_request() -> Request {
+    Request::new(Instant::now(), Source::Desktop)
+}
+
 fn session(overlay: Arc<Display>, history: HistoryStore) -> Session {
     let settings = Settings::default();
     let deps = SessionDeps {
@@ -651,7 +820,7 @@ fn machines_review_keeps_explicit_dictation_verbatim_and_blocks_local_shortcuts(
     let mut s = session(overlay.clone(), HistoryStore::default_store());
     s.command(MachineTarget(true));
     s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
-    s.start_from_pill(true, None);
+    s.start_from_surface(Source::Pill, true, None);
     assert!(!s.mic.busy());
     let (result, mut review) = oneshot::channel();
     s.command(MachineSpeech { result });
@@ -861,11 +1030,11 @@ fn pill_clicks_lock_and_submit_without_changing_the_shortcut_gesture() {
         let mut s = session(overlay.clone(), HistoryStore::default_store());
         s.deps.settings.write().unwrap().tap_to_talk = tap;
         s.command(PauseVoice(true));
-        s.start_from_pill(false, None);
+        s.start_from_surface(Source::Pill, false, None);
         assert!(!s.mic.owns_pill());
         s.command(PauseVoice(false));
-        s.start_from_pill(false, None);
-        s.start_from_pill(false, None);
+        s.start_from_surface(Source::Pill, false, None);
+        s.start_from_surface(Source::Pill, false, None);
         s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
         assert!(s.mic.listening() && s.mic.deadline().is_none());
         assert!(matches!(
@@ -886,7 +1055,7 @@ fn pill_clicks_lock_and_submit_without_changing_the_shortcut_gesture() {
 #[test]
 fn shortcut_can_submit_a_pill_recording_but_click_cannot_submit_a_hold() {
     let mut s = session(Arc::new(Display::default()), HistoryStore::default_store());
-    s.start_from_pill(false, None);
+    s.start_from_surface(Source::Pill, false, None);
     s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
     assert!(!s.mic.listening());
 
@@ -1000,6 +1169,7 @@ async fn an_unresponsive_editor_does_not_delay_addressed_questions_or_steering()
 
 #[tokio::test]
 async fn unresolved_editor_saves_one_draft_without_starting_work_or_answering_an_approval() {
+    let _dir = TraceDir::new();
     let path = std::env::temp_dir().join(format!("{}.jsonl", HistoryEntry::new_id()));
     let mut s = session(Arc::new(Display::default()), HistoryStore::at(&path));
     let mut worker = attach(&mut s.tasks, "Review");
@@ -1022,6 +1192,13 @@ async fn unresolved_editor_saves_one_draft_without_starting_work_or_answering_an
     s.deps.dictations.clear().unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].text, "Review the changes");
+    let traces = crate::trace::list().unwrap();
+    assert_eq!(traces[0].id, saved[0].id);
+    assert_eq!(traces[0].status, Status::Unplaced);
+    assert_eq!(traces[0].provider_calls, 0);
+    assert!(!serde_json::to_string(&traces)
+        .unwrap()
+        .contains(&saved[0].text));
     assert!(!saved[0].inserted);
     assert!(!path.exists() && !s.answers.busy());
     assert_eq!(s.tasks.live.len(), 1);
@@ -1107,7 +1284,7 @@ fn casual_speech_needs_neither_provider_nor_task_slot() {
 
     let worker = attach(&mut s.tasks, "Review page");
     let (_, mut decision) = prompt(&mut s.tasks, 1, "Send?");
-    s.route_speech("What are you doing?".into());
+    s.route_speech("What are you doing?".into(), desktop_request());
     assert!(matches!(
         overlay.states.lock().unwrap().last(),
         Some(PillState::Answer { text }) if text.contains("Review page") && text.contains("approval")
@@ -1118,13 +1295,16 @@ fn casual_speech_needs_neither_provider_nor_task_slot() {
     ));
     assert!(!worker.cancel.is_cancelled());
     assert_eq!(
-        s.route_speech("Hi, open Spotify".into()).as_deref(),
+        s.route_speech("Hi, open Spotify".into(), desktop_request())
+            .map(|(s, _)| s)
+            .as_deref(),
         Some("open Spotify")
     );
 }
 
 #[tokio::test]
 async fn follow_ups_share_answers_but_not_tools_window_context_or_other_providers() {
+    let _dir = TraceDir::new();
     use crate::agent::model::{ChatMessage, ChatStream, StreamEvent, ToolSpec};
     use futures_util::future::BoxFuture;
 
@@ -1178,12 +1358,26 @@ async fn follow_ups_share_answers_but_not_tools_window_context_or_other_provider
     }
     let second = Arc::new(Provider::default());
     *s.deps.model.write().unwrap() = Some(second.clone());
-    s.route_speech("What is a mutex?".into());
+    s.route_speech("What is a mutex?".into(), desktop_request());
     assert!(s.answers.busy());
     let turn = s.answers.next().await;
     s.answers.finish(turn, &s.deps);
     assert_eq!(second.0.lock().unwrap()[0].len(), 2);
-    s.route_speech("Explain that further".into());
+    let traces = crate::trace::list().unwrap();
+    assert_eq!(traces.len(), 3);
+    for trace in traces {
+        assert_eq!(trace.route, crate::trace::Route::Question);
+        assert_eq!(
+            (
+                trace.agent_calls(),
+                trace.provider_calls,
+                trace.provider_cost
+            ),
+            (0, 1, None)
+        );
+        assert!(!serde_json::to_string(&trace).unwrap().contains("Rust"));
+    }
+    s.route_speech("Explain that further".into(), desktop_request());
     assert!(s.answers.busy());
     s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
     assert!(!s.answers.busy());

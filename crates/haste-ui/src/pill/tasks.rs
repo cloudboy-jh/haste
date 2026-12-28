@@ -553,7 +553,9 @@ fn menu_contents(panel: El, c: &PillColors) -> El {
             |s, _| {
                 if s.idle_capsule() && s.permission.is_none() {
                     s.expand(false);
-                    (s.callbacks.on_command)(SessionCommand::RecordTask);
+                    (s.callbacks.on_command)(SessionCommand::RecordTask(
+                        haste_core::trace::Source::Pill,
+                    ));
                 }
             },
         ))
@@ -882,7 +884,10 @@ mod tests {
         rt.click("pill-command");
         assert!(matches!(
             commands.try_recv(),
-            Ok(SessionCommand::StartListening { command: true })
+            Ok(SessionCommand::StartListening {
+                source: haste_core::trace::Source::Pill,
+                command: true
+            })
         ));
         rt.state.set_pill_state(PillState::Listening {
             locked: true,

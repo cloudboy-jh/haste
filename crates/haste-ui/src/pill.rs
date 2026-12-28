@@ -1268,7 +1268,10 @@ impl PillOverlayState {
                 if let Some(start) = voice {
                     if self.voice_click() == Some(start) {
                         (self.callbacks.on_command)(if start {
-                            SessionCommand::StartListening { command: false }
+                            SessionCommand::StartListening {
+                                source: haste_core::trace::Source::Pill,
+                                command: false,
+                            }
                         } else {
                             SessionCommand::StopListening
                         });
@@ -1532,7 +1535,10 @@ fn permission_repair(s: &PillOverlayState, permission: Permission) -> El {
     if permission == Permission::Accessibility {
         row = row.child(action("pill-command", "Command", c.neutral, |s, _| {
             if s.repair() == Some(Permission::Accessibility) {
-                (s.callbacks.on_command)(SessionCommand::StartListening { command: true });
+                (s.callbacks.on_command)(SessionCommand::StartListening {
+                    source: haste_core::trace::Source::Pill,
+                    command: true,
+                });
             }
         }));
     }
@@ -2243,7 +2249,10 @@ mod tests {
         rt.click("hare");
         assert!(matches!(
             commands.try_recv(),
-            Ok(SessionCommand::StartListening { command: false })
+            Ok(SessionCommand::StartListening {
+                source: haste_core::trace::Source::Pill,
+                command: false
+            })
         ));
         assert!(!rt.state.expanded);
         rt.state.set_pill_state(PillState::Listening {
