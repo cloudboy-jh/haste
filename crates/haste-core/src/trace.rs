@@ -53,19 +53,43 @@ pub struct Origin {
     pub input: Input,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Destination {
+    pub device: Device,
+    pub platform: Platform,
+}
+
+impl Destination {
+    pub fn local() -> Self {
+        let platform = if cfg!(windows) {
+            Platform::Windows
+        } else if cfg!(target_os = "macos") {
+            Platform::Macos
+        } else {
+            Platform::Linux
+        };
+        Self {
+            device: Device::Desktop,
+            platform,
+        }
+    }
+}
+
+impl fmt::Display for Destination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} · {}", self.platform, self.device)
+    }
+}
+
 impl Source {
     pub fn origin(self, activation: Activation, input: Input) -> Origin {
-        let (device, platform) = if self == Self::Phone {
-            (Device::Iphone, Platform::Ios)
+        let Destination { device, platform } = if self == Self::Phone {
+            Destination {
+                device: Device::Iphone,
+                platform: Platform::Ios,
+            }
         } else {
-            let platform = if cfg!(windows) {
-                Platform::Windows
-            } else if cfg!(target_os = "macos") {
-                Platform::Macos
-            } else {
-                Platform::Linux
-            };
-            (Device::Desktop, platform)
+            Destination::local()
         };
         let surface = match self {
             Self::Desktop | Self::Phone => Surface::Unknown,
@@ -180,6 +204,10 @@ pub struct Trace {
     // Old "pill" rows included Home. Never infer their surface from source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<Destination>,
+    #[serde(default)]
+    pub retries: u8,
     pub mode: Mode,
     pub route: Route,
     pub status: Status,
@@ -330,6 +358,7 @@ impl Request {
                 id: HistoryEntry::new_id(),
                 source,
                 origin: Some(source.origin(Activation::Unknown, Input::Unknown)),
+                destination: Some(Destination::local()),
                 ..Default::default()
             }),
         }
@@ -452,6 +481,16 @@ mod tests {
     }
 
     #[test]
+    fn phone_input_runs_on_the_local_desktop() {
+        let request = Request::new(Instant::now(), Source::Phone)
+            .with_input(Activation::Submit, Input::Voice);
+        let row = serde_json::to_value(&request.trace).unwrap();
+        assert_eq!(row["origin"]["platform"], "ios");
+        assert_eq!(row["destination"]["device"], "desktop");
+        assert_eq!(row["destination"]["platform"], std::env::consts::OS);
+    }
+
+    #[test]
     fn old_pill_rows_have_no_inferred_origin_and_do_not_contaminate_completion_times() {
         let mut trace = Trace {
             source: Source::Pill,
@@ -461,6 +500,7 @@ mod tests {
         trace.timing.total_ms = 134.0;
         let old: Trace = serde_json::from_value(serde_json::to_value(&trace).unwrap()).unwrap();
         assert_eq!(old.origin_label(), "Pill (legacy)");
+        assert_eq!(old.destination, None);
         trace.status = Status::Failed;
         trace.timing.total_ms = 500.0;
         let rows = stats(&[old, trace]);

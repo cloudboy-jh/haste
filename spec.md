@@ -81,17 +81,17 @@ The goal is very low friction: install once, sign in once, then hold and talk.
 
 1. **Start Haste.** Unzip the desktop release. On Mac, move the signed and notarized app to Applications. For an isolated development profile, run `cargo dev --settings` from source. Grant Accessibility for the chosen Mac app (`Haste` or `Haste Dev`); screen recording is optional.
 2. **First run.** Haste Voice verifies and reuses a compatible local NVIDIA Parakeet model. If none is available, locate one or explicitly download it. ChatGPT and OpenRouter are optional for tasks requiring reasoning. Credentials stay in the OS keychain.
-3. **Use it.** Hold Left Option on Mac or Left Alt on Windows. Speak to type in a field or give commands and ask questions elsewhere. To give a command anywhere, hold Option+Command on Mac or Ctrl+Shift+Space on Windows. On Mac, adding Command while holding Option keeps the same recording and switches the hare and dot matrix to purple with silver-white highlights. Release either key to finish. The dot matrix responds to the microphone. Live words are optional.
+3. **Use it.** Hold Left Alt on Windows or Left Option on Mac to dictate. Select a text field before releasing. For commands, click Mercury on the desktop or Home, or hold Left Alt+Win on Windows or Option+Command on Mac. Adding Win or Command while dictating keeps the recording and switches to command mode. Release either key to finish.
 4. **Long instructions.** Double-tap the hotkey to lock recording on. Press it once more to stop and send.
-5. **Steer.** Choose Steer on a task and use the Talk shortcut shown in General.
-6. **Approvals.** Approve or deny the displayed action, or use the talk shortcut after choosing Steer. Normal dictation never answers an approval.
+5. **Steer.** Choose Steer on a task and use the Command shortcut shown in General.
+6. **Approvals.** Approve or deny the displayed action, or use the Command shortcut after choosing Steer. Dictation never answers an approval.
 7. **Stop.** Escape discards unsent speech without stopping tasks. Ctrl+Alt+K stops everything. Option+Command+Escape remains macOS Force Quit.
 
 ## Task complexity
 
 Use the simplest execution path that can deliver the requested outcome. These are product rules, not modes the user selects. A long sentence can still describe one local action. Ask about an unclear target instead of escalating to an agent.
 
-1. **Dictation** — “Dictate: open Discord.” Insert those words in the original field. Never execute them, even if insertion fails.
+1. **Dictation** — “Open Discord.” Insert those words in the field selected when recording finishes. Never execute them, even if insertion fails.
 2. **Machine action** — “What’s running?” or “Pause Spotify.” Read or control the named machine directly. Return the answer or a short confirmation.
 3. **Compound command** — “Pause Spotify, then open Discord.” Check the whole request before acting. Use native controls in order. Report what ran and where execution stopped; don't send failed actions to an agent.
 4. **Guided workflow** — “Sign in to GitHub” or “Install Blender.” Use the provider or installer, ask for a missing choice such as the destination, then verify the outcome.
@@ -107,11 +107,11 @@ Permission depends on the action, not its complexity. Answer a shared decision o
 3. Haste:
    - Uses window context when available and permitted. A global command does not require a focused app.
    - Shows the non-activating pill on the monitor under the pointer, unless you have saved a position.
-   - Starts local microphone capture and streaming recognition. Each column lights up with a band of speech frequencies. Show provisional words only after verifying a writable field. Commands and task replies never show words. Switching to Command hides the preview without restarting the recording.
+   - Starts local microphone capture and streaming recognition. Show optional provisional words only during dictation in an allowed app. Commands and task replies never show words. Switching to Command hides the preview without restarting the recording.
    - On Mac, lower supported speaker output during recording without muting it. Restore the level when recording ends unless the output or volume changed.
 4. You let go (or, after a double-tap lock, press again).
-5. Talk inserts speech in an editable field, including questions and command phrases. Outside a field it requests a command or answer. Command requests a command or answer anywhere. Both shortcuts are configurable in General. Explicit steering and approval replies take precedence over automatic dictation. “Dictate” reserves the rest for the original verified field, even if it starts with “Haste”. Protected, failed or changed targets block insertion without falling back to commands. If a browser reports no text box, only a complete local command may run; other words stay in Dictation history. Silence takes no action.
-   - **Wake word** is off by default. When enabled, starting with “Haste” during a recording asks a question or gives a command even while editing. A sound-alike such as “Paste” counts only before a complete local command. This never starts the microphone.
+5. Dictation treats questions, commands and leading “Haste” or “Dictate” as text. Verify the field selected at release and recheck it before insertion. No field means a recoverable local draft, never a command. Protected fields and excluded apps block dictation. Silence takes no action. Commands and armed task replies use the Command shortcut regardless of focus.
+   - Busy microphone or app: at most three attempts total before a write. Never automatically repeat an uncertain edit or retry denied permissions.
    - Questions about local time, date, weekday, time zone, battery and OS version need no AI provider, task slot or active window.
    - Uptime since boot, CPU usage, memory, startup disk space, battery level, network status, running apps and displays use local readings. A paired iPhone needs Remote controls to check these on the Mac. Unsupported hardware measurements stop locally, without an AI call.
 6. Haste handles app requests, window placement, explicit playback and speaker controls, its own Settings, navigation and tab lookup locally. Familiar commands run directly. Running apps, displays and, on Mac, the current track are read from the system without a model. Haste interprets paraphrases on-device without a sign-in. “This window” and “that app” refer to the window at shortcut press. If Haste is in front, they refer to the last app you were in, except closing or quitting, which needs a name. “Other monitor” is relative to the window being moved. Ambiguous commands ask for clarification. Complex tasks can use the model with the transcript and available context. “Open Spotify” launches, restores or brings Spotify forward. “Split Spotify left” arranges its window even if active or minimized. “Pause Spotify” controls playback without bringing it forward. Confirm before closing a window or quitting an app.
@@ -153,13 +153,13 @@ Some loop ideas below are borrowed from [Freefall](https://github.com/walidboula
 ```mermaid
 flowchart TD
     U([Hold shortcut and speak]) --> V[Parakeet on your PC]
-    U --> X[Check exclusions and capture field at press]
+    U --> X[Check exclusions and capture command context]
     X --> R{Speech route}
     V -->|Transcript| R
-    R -->|Dictate or speech in a field| F{Verify field}
+    R -->|Dictation shortcut| F{Verify field at release}
     R -->|Explicit task reply| S[Respond to selected task]
     F -->|Writable| D[Recheck field and insert text]
-    R -->|Command shortcut, enabled wake word or no field| P{Local command match?}
+    R -->|Command shortcut or Mercury click| P{Local command match?}
     F -->|Protected, changed or uncertain| E1[Stop without running a command]
     P -->|Yes| G[Check permissions and approvals]
     P -->|No| A[Haste agent]
@@ -275,13 +275,13 @@ The main Rune window opens with the same hare and Haste wordmark as Settings.
 
 - **Autonomous (default):** routine actions on identified targets run without interruption. Sensitive actions such as sending, deleting, submitting or purchasing require confirmation.
 - **Balanced:** also ask before controlling an unfamiliar app for the current task. **Strict:** confirm each input.
-- **Voice answers:** explicitly arm the task with Steer, then answer with the talk shortcut. A normal dictation gesture never supplies consent.
+- **Voice answers:** explicitly arm the task with Steer, then answer with the Command shortcut. A normal dictation gesture never supplies consent.
 - **Excluded apps:** windows of excluded apps (e.g., 1Password, Bitwarden, KeePass) are never captured and never targeted.
 - **Kill switch:** dedicated kill chord stops dictation and the running agent immediately and calls cleanup.
 
 ## Steering (mid-task)
 
-- Use Steer on the intended task, then the Talk shortcut to change direction.
+- Use Steer on the intended task, then the Command shortcut to change direction.
 - Saying `"stop"`, `"cancel"`, or `"never mind"` cancels the task.
 - Double-tap lock applies to the initial recording; kill cancels from any state.
 

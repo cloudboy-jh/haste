@@ -59,17 +59,6 @@ fn addressed(text: &str) -> Option<&str> {
     after_word(text, "haste").filter(|body| !body.is_empty())
 }
 
-/// Speech recognition often hears "Haste" as another word. Only accept one of
-/// those when a complete local command follows, so "Paste this here" is text.
-fn misheard(text: &str) -> Option<&str> {
-    [
-        "paste", "taste", "baste", "chaste", "hast", "haist", "hased", "hayes", "haze",
-    ]
-    .iter()
-    .find_map(|word| after_word(text, word))
-    .filter(|body| !body.is_empty() && crate::brain::known(body))
-}
-
 /// Reserve explicit dictation before any conversation or command parsing.
 /// An empty payload must never reach a provider.
 pub(crate) fn dictated(text: &str) -> Option<&str> {
@@ -119,8 +108,8 @@ pub enum SessionCommand {
     Cancel,
     StartListening {
         source: Source,
-        command: bool,
     },
+    DismissError,
     StopListening,
     /// Transcribe for review only. Never route these words as a local request.
     #[cfg(target_os = "macos")]
@@ -561,8 +550,8 @@ pub async fn run(
                     match cmd {
                         #[cfg(target_os = "macos")]
                         SessionCommand::RecordTask(source) => session.record_task(source, activity.clone()),
-                        SessionCommand::StartListening { source, command } => {
-                            session.start_from_surface(source, command, activity.clone())
+                        SessionCommand::StartListening { source } => {
+                            session.start_from_surface(source, activity.clone())
                         }
                         other => session.command(other),
                     }
@@ -627,6 +616,9 @@ pub async fn run(
             }
             _ = tokio::signal::ctrl_c() => break,
         }
+        if session.mic.owns_pill() {
+            session.notice = None;
+        }
         crate::hotkey::set_listening(session.mic.recording());
         match (listening, session.mic.listening()) {
             (false, true) => session.cue(Cue::Listen),
@@ -670,6 +662,11 @@ impl Session {
             SessionCommand::TestMicrophone(mode, done) => mic_test::start(self, mode, done),
             SessionCommand::StopMicrophoneTest => self.stop_preview(),
             SessionCommand::StopListening => self.mic.stop_from_pill(&self.deps),
+            SessionCommand::DismissError => {
+                if self.notice.take().is_some() {
+                    self.project(None);
+                }
+            }
             #[cfg(target_os = "macos")]
             SessionCommand::MachineSpeech { result } => self.machine_speech(result),
             #[cfg(target_os = "macos")]
@@ -729,7 +726,7 @@ impl Session {
                 }
                 if dictated(&text).is_some() {
                     self.respond(PillState::Reply {
-                        text: "Use Talk in a text field to dictate.".into(),
+                        text: "Use the dictation shortcut to type those words.".into(),
                     });
                     return;
                 }
@@ -867,7 +864,12 @@ impl Session {
         }
         if !self.mic.owns_pill() {
             self.cue(Cue::Error);
-            self.notice = Some(Instant::now() + Duration::from_secs(3));
+            let seconds = if matches!(failure, Failure::Field(_) | Failure::Delivery(_)) {
+                8
+            } else {
+                5
+            };
+            self.notice = Some(Instant::now() + Duration::from_secs(seconds));
             self.deps.overlay.set(PillState::Error {
                 message: failure.message(),
             });

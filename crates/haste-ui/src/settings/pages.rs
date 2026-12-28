@@ -12,19 +12,14 @@ fn shortcut_hint(cfg: &Settings) -> String {
     let talk = shortcut_label(&cfg.talk_hotkey);
     let command = shortcut_label(&cfg.command_hotkey);
     let gesture = if cfg.tap_to_talk { "Tap" } else { "Hold" };
-    format!("{gesture} {talk} to dictate in a text field or give a command elsewhere. Use {command} for commands anywhere.")
+    format!("{gesture} {talk} to dictate or {command} to give a command. Choose where to type before you finish dictating.")
 }
 
 fn gesture_hint(cfg: &Settings) -> &'static str {
     if cfg.tap_to_talk {
         "Tap to start and again to finish. Escape cancels without submitting."
-    } else if cfg!(target_os = "macos")
-        && cfg.talk_hotkey.eq_ignore_ascii_case("leftalt")
-        && cfg.command_hotkey.eq_ignore_ascii_case("alt+cmd")
-    {
-        "Add Command while holding Left Option to switch to a command mid-recording. Release to finish, double-tap for hands-free, or press Escape to cancel."
     } else {
-        "Release to finish. Double-tap for hands-free recording. Escape cancels without submitting."
+        "Release to finish. Double-tap either shortcut for hands-free recording, then tap once to finish. Escape cancels."
     }
 }
 
@@ -224,13 +219,11 @@ pub(super) fn general(s: &SettingsState, p: Paint) -> El {
         [
             p.shortcut(s, Binding::Talk),
             p.shortcut(s, Binding::Command),
-            p.item(&HAND, "Shortcut gesture", gesture_hint(&s.settings), gesture),
-            p.switch(
-                &SPEECH,
-                "Wake word",
-                "Start with “Haste” to give a command in a text field. Haste only listens during a recording.",
-                s.settings.wake_word,
-                |cfg| cfg.wake_word ^= true,
+            p.item(
+                &HAND,
+                "Shortcut gesture",
+                gesture_hint(&s.settings),
+                gesture,
             ),
             p.shortcut(s, Binding::Paste),
             p.shortcut(s, Binding::Stop),
@@ -356,11 +349,7 @@ pub(super) fn dictation(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El 
             "Text insertion",
             col().gap(10.0)
                 .child(p.caption(&shortcut_hint(&s.settings)))
-                .child(p.caption(if s.settings.wake_word {
-                    "Dictation doesn’t press Send. Start with “Haste” for a command, or say “Dictate Haste” to type the wake word."
-                } else {
-                    "Dictation types your words without pressing Send."
-                }))
+                .child(p.caption("Dictation never runs commands or presses Send. If no text box is selected, look in History → Dictation."))
                 .child(p.group(
                     "insert",
                     [
@@ -1239,6 +1228,8 @@ fn dictated(s: &SettingsState, p: Paint) -> El {
     let detail = col().grow(1.0).min_w(0.0).gap(14.0).padding(12.0);
     let detail = if let Some(e) = selected {
         let (words, id) = (e.text.clone(), e.id.clone());
+        let insert = id.clone();
+        let pending = haste_core::dictation::insert_pending(&insert);
         detail
             .key(e.id.as_str())
             .scroll(ScrollSpec {
@@ -1254,6 +1245,29 @@ fn dictated(s: &SettingsState, p: Paint) -> El {
                             Err(e) => e.message,
                         });
                     }))
+                    .child(p.button(
+                        if pending {
+                            "Cancel paste"
+                        } else {
+                            "Paste again"
+                        },
+                        move |s| {
+                            if haste_core::dictation::insert_pending(&insert) {
+                                haste_core::dictation::cancel_insert();
+                                s.notice = None;
+                            } else if let Some(entry) = s.dictated.iter().find(|e| e.id == insert) {
+                                s.notice =
+                                    Some(match haste_core::dictation::prepare_insert(entry) {
+                                        Ok(()) => format!(
+                                            "Select a text box and press {} within {} seconds.",
+                                            shortcut_label(&s.settings.paste_hotkey),
+                                            haste_core::dictation::INSERT_WINDOW.as_secs()
+                                        ),
+                                        Err(e) => e.message,
+                                    });
+                            }
+                        },
+                    ))
                     .child(p.button("Delete", move |s| {
                         s.emit(UiAction::DeleteDictation(id.clone()))
                     })),

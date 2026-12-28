@@ -170,6 +170,12 @@ fn render(
 fn details(out: &mut impl Write, t: &Trace) -> io::Result<()> {
     writeln!(out, "{} · {} (Unix ms) · {}", t.id, t.at_ms, t.status)?;
     writeln!(out, "{} · {} · {}", t.origin_label(), t.mode, t.route)?;
+    if let Some(destination) = t.destination {
+        writeln!(out, "Destination: {destination}")?;
+    }
+    if t.retries > 0 {
+        writeln!(out, "Retries: {}", t.retries)?;
+    }
     for intent in &t.intents {
         writeln!(out, "Intent: {intent}")?;
     }

@@ -886,7 +886,6 @@ mod tests {
             commands.try_recv(),
             Ok(SessionCommand::StartListening {
                 source: haste_core::trace::Source::Pill,
-                command: true
             })
         ));
         rt.state.set_pill_state(PillState::Listening {
@@ -1313,6 +1312,19 @@ mod tests {
             s.expand(true);
             assert!(s.expanded && s.panel == Panel::Tasks);
         }
+    }
+
+    #[test]
+    fn dismissing_an_error_does_not_wait_for_the_reading_deadline() {
+        let mut s = PillOverlayState::new(false, PillCallbacks::default());
+        s.set_pill_state(PillState::Error {
+            message: "Dictation saved\nSelect a text box and paste.".into(),
+        });
+        s.sync_visibility();
+        let mut rt = runtime(s);
+        rt.click("dismiss-error");
+        assert!(matches!(rt.state.state, PillState::Idle));
+        assert!(!rt.state.is_visible());
     }
 
     #[test]

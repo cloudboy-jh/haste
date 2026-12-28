@@ -1055,7 +1055,7 @@ mod tests {
 
         show_page(&handle, SettingsPage::General).unwrap();
         rt.frame(0.0);
-        assert!(rt.find("Talk shortcut").is_some());
+        assert!(rt.find("Dictation shortcut").is_some());
 
         show_page(&handle, SettingsPage::Intelligence).unwrap();
         rt.frame(0.0);
@@ -1241,7 +1241,7 @@ mod tests {
     }
 
     #[test]
-    fn command_recorder_rejects_conflicts_and_saves_independently_of_wake_word() {
+    fn command_recorder_rejects_conflicts_and_saves_chords_and_modifier_pairs() {
         let (send, actions) = std::sync::mpsc::channel();
         let mut state = SettingsState::new(
             Settings {
@@ -1291,11 +1291,17 @@ mod tests {
         let cfg = saved();
         assert_eq!(cfg.command_hotkey, "ctrl+shift+j");
         assert_eq!(cfg.talk_hotkey, "leftalt");
-        assert!(!cfg.wake_word);
-        rt.click("Wake word");
-        let cfg = saved();
-        assert!(cfg.wake_word);
-        assert_eq!(cfg.command_hotkey, "ctrl+shift+j");
+        #[cfg(windows)]
+        {
+            use PhysicalKeyCode::{AltLeft, SuperLeft};
+            rt.click("Command shortcut");
+            rt.physical_input(key(AltLeft, Mods::ALT, true));
+            rt.physical_input(key(SuperLeft, Mods::ALT | Mods::LOGO, true));
+            rt.physical_input(key(AltLeft, Mods::LOGO, false));
+            rt.physical_input(key(SuperLeft, Mods::NONE, false));
+            rt.frame(0.0);
+            assert_eq!(saved().command_hotkey, "alt+win");
+        }
 
         #[cfg(target_os = "macos")]
         {
@@ -1363,7 +1369,7 @@ mod tests {
         );
         rt.frame(0.0);
         rt.click("Settings");
-        rt.click("Talk shortcut");
+        rt.click("Dictation shortcut");
         let chord = |key| PhysicalInput::Key {
             key,
             mods: Mods {
@@ -1401,14 +1407,14 @@ mod tests {
             panic!()
         };
         assert_eq!(cfg.talk_hotkey, "rightctrl");
-        rt.click("Talk shortcut");
+        rt.click("Dictation shortcut");
         rt.physical_input(chord(PhysicalKeyCode::KeyJ));
         rt.frame(0.0);
         let UiAction::SaveSettings(cfg) = rx.try_recv().unwrap() else {
             panic!()
         };
         assert_eq!(cfg.talk_hotkey, "ctrl+alt+j");
-        rt.click("Talk shortcut");
+        rt.click("Dictation shortcut");
         for pressed in [true, false] {
             rt.physical_input(PhysicalInput::Key {
                 key: PhysicalKeyCode::AltLeft,

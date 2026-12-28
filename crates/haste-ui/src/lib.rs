@@ -510,13 +510,11 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
                     tokio::spawn(async move {
                         while let Some(command) = session_cmd_rx.recv().await {
                             overlay.set(match command {
-                                SessionCommand::StartListening { command, .. } => {
-                                    PillState::Listening {
-                                        locked: true,
-                                        command,
-                                        partial: String::new(),
-                                    }
-                                }
+                                SessionCommand::StartListening { .. } => PillState::Listening {
+                                    locked: true,
+                                    command: true,
+                                    partial: String::new(),
+                                },
                                 SessionCommand::StopListening => PillState::Idle,
                                 #[cfg(target_os = "macos")]
                                 SessionCommand::RecordTask(_) => PillState::Listening {
@@ -1155,6 +1153,9 @@ impl Desktop {
                 });
             }
             UiAction::DeleteDictation(id) => {
+                if haste_core::dictation::insert_pending(&id) {
+                    haste_core::dictation::cancel_insert();
+                }
                 let result = self.dictations.delete(&id);
                 let dictated = self.dictations.list();
                 app.update(move |s, _| {

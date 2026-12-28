@@ -33,3 +33,11 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+// One initial attempt plus at most two retries across a voice request.
+// Only consume this budget for confirmed contention before any side effect.
+pub(crate) fn retry_delay(retries: &mut u8) -> Option<std::time::Duration> {
+    let ms = *[40, 100].get(usize::from(*retries))?;
+    *retries += 1;
+    Some(std::time::Duration::from_millis(ms))
+}

@@ -1270,7 +1270,6 @@ impl PillOverlayState {
                         (self.callbacks.on_command)(if start {
                             SessionCommand::StartListening {
                                 source: haste_core::trace::Source::Pill,
-                                command: false,
                             }
                         } else {
                             SessionCommand::StopListening
@@ -1516,13 +1515,30 @@ fn details(c: &PillColors) -> El {
 }
 
 fn alert(s: &PillOverlayState, label: &str) -> El {
-    line()
+    let bar = line()
         .child(s.hare(22.0))
         .child(status(
             label.lines().next().unwrap_or(label),
             s.colors().text,
         ))
-        .child(details(s.colors()))
+        .child(details(s.colors()));
+    if matches!(s.display_state(), PillState::Error { .. }) {
+        bar.child(icon_button(
+            "dismiss-error",
+            "Dismiss",
+            Glyph::Close,
+            s.colors().muted,
+            |s, _| {
+                s.expand(false);
+                s.auto_hide_at = None;
+                s.set_pill_state(PillState::Idle);
+                s.sync_visibility();
+                (s.callbacks.on_command)(SessionCommand::DismissError);
+            },
+        ))
+    } else {
+        bar
+    }
 }
 
 fn permission_repair(s: &PillOverlayState, permission: Permission) -> El {
@@ -1537,7 +1553,6 @@ fn permission_repair(s: &PillOverlayState, permission: Permission) -> El {
             if s.repair() == Some(Permission::Accessibility) {
                 (s.callbacks.on_command)(SessionCommand::StartListening {
                     source: haste_core::trace::Source::Pill,
-                    command: true,
                 });
             }
         }));
@@ -1569,7 +1584,7 @@ fn listening(s: &PillOverlayState, locked: bool) -> El {
                 .label(if s.command_mode() {
                     "Command"
                 } else if speaking {
-                    "Listening"
+                    "Dictation"
                 } else {
                     "Thinking"
                 })
@@ -1584,7 +1599,7 @@ fn listening(s: &PillOverlayState, locked: bool) -> El {
             if s.command_mode() {
                 "Command"
             } else {
-                "Listening…"
+                "Dictating…"
             },
             c.text,
         ));
@@ -1730,7 +1745,7 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
             None => row()
                 .center()
                 .label(app_label!(
-                    "Click to talk. Click the chevron or right-click for the ",
+                    "Click to give a command. Click the chevron or right-click for the ",
                     " menu."
                 ))
                 .child(el().key("hare").size(37.0, 37.0)),
@@ -1741,7 +1756,7 @@ pub fn pill_view(s: &PillOverlayState, cx: &mut Cx<PillOverlayState>) -> El {
                     .label(if s.command_mode() {
                         "Command"
                     } else {
-                        "Listening"
+                        "Dictation"
                     })
                     .w_full()
                     .h_full(),
@@ -2251,7 +2266,6 @@ mod tests {
             commands.try_recv(),
             Ok(SessionCommand::StartListening {
                 source: haste_core::trace::Source::Pill,
-                command: false
             })
         ));
         assert!(!rt.state.expanded);

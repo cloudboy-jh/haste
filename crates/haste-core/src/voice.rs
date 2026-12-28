@@ -82,6 +82,7 @@ pub struct ModelStatus {
 /// utterance can first pass the speech gate while stop drains the final audio.
 #[derive(Default)]
 pub struct CaptureMarks {
+    pub(crate) retries: std::sync::atomic::AtomicU8,
     pub first_audio: OnceLock<Instant>,
     pub speech: OnceLock<Instant>,
 }

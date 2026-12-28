@@ -1,4 +1,4 @@
-//! Dictation edits the original editor, never a command or a message submission.
+//! Dictation edits a verified destination, never a command or a message submission.
 
 mod format;
 
@@ -12,28 +12,23 @@ use tokio_util::sync::CancellationToken;
 // is an explicit new edit and must capture and reserve its own destination.
 static LAST: Mutex<Recall> = Mutex::new(Recall {
     speech: None,
-    #[cfg(target_os = "macos")]
     pending: None,
 });
 
 #[derive(Default)]
 struct Recall {
     speech: Option<Arc<str>>,
-    #[cfg(target_os = "macos")]
     pending: Option<Pending>,
 }
 
-#[cfg(target_os = "macos")]
 struct Pending {
     id: String,
     text: Arc<str>,
     started: std::time::SystemTime,
 }
 
-#[cfg(target_os = "macos")]
 pub const INSERT_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
-#[cfg(target_os = "macos")]
 impl Pending {
     fn active(&self) -> bool {
         self.started.elapsed().is_ok_and(|age| age < INSERT_WINDOW)
@@ -42,7 +37,6 @@ impl Pending {
 
 pub(crate) enum Words {
     Speech(Arc<str>),
-    #[cfg(target_os = "macos")]
     Saved(Arc<str>),
 }
 
@@ -50,7 +44,6 @@ impl Words {
     pub(crate) fn text(&self) -> &str {
         match self {
             Self::Speech(text) => text,
-            #[cfg(target_os = "macos")]
             Self::Saved(text) => text,
         }
     }
@@ -72,10 +65,7 @@ impl Recall {
     fn remember(&mut self, raw: Arc<str>) -> Result<Arc<str>> {
         validate(&raw)?;
         self.speech = Some(Arc::clone(&raw));
-        #[cfg(target_os = "macos")]
-        {
-            self.pending = None;
-        }
+        self.pending = None;
         Ok(raw)
     }
 
@@ -83,7 +73,6 @@ impl Recall {
         *self = Self::default();
     }
 
-    #[cfg(target_os = "macos")]
     fn prepare(&mut self, id: &str, text: &str) -> Result<()> {
         validate(text)?;
         self.pending = Some(Pending {
@@ -95,7 +84,6 @@ impl Recall {
     }
 
     fn take(&mut self) -> Result<Option<Words>> {
-        #[cfg(target_os = "macos")]
         if let Some(pending) = self.pending.take() {
             // An expired shortcut must not silently insert a different draft.
             if !pending.active() {
@@ -111,12 +99,10 @@ impl Recall {
 
 /// One explicit Paste Last press can use this selection instead of the latest
 /// speech. This neither touches the clipboard nor captures or edits a field.
-#[cfg(target_os = "macos")]
 pub fn prepare_insert(entry: &crate::storage::DictationEntry) -> Result<()> {
     LAST.lock().unwrap().prepare(&entry.id, &entry.text)
 }
 
-#[cfg(target_os = "macos")]
 pub fn insert_pending(id: &str) -> bool {
     LAST.lock()
         .unwrap()
@@ -125,7 +111,6 @@ pub fn insert_pending(id: &str) -> bool {
         .is_some_and(|pending| pending.id == id && pending.active())
 }
 
-#[cfg(target_os = "macos")]
 pub fn cancel_insert() {
     LAST.lock().unwrap().pending = None;
 }
@@ -155,6 +140,29 @@ pub(crate) fn retry(mut error: Error, settings: &Settings) -> Error {
     error
 }
 
+async fn reserve(
+    pid: u32,
+    cancel: &CancellationToken,
+    retries: &mut u8,
+) -> Result<crate::control::Reservation> {
+    loop {
+        // reserve is a non-blocking per-app lock. Never retry native::insert.
+        match crate::control::reserve(pid) {
+            Ok(lock) => return Ok(lock),
+            Err(busy) => {
+                let Some(delay) = crate::error::retry_delay(retries) else {
+                    return Err(busy);
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(Error::new("Dictation cancelled")),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
+    }
+}
+
 pub struct Target(Field);
 
 /// `None` means the foreground isn't editable. Protected fields are errors.
@@ -177,23 +185,22 @@ impl Target {
         words: &Words,
         settings: &Settings,
         cancel: CancellationToken,
-        report: &mut crate::storage::events::Report,
+        trace: &mut crate::trace::Trace,
     ) -> Result<String> {
         // The live list can change while recording. Native also validates the
         // exact field, selection and protection status at the point of edit.
-        let reservation = crate::control::reserve(self.pid())?;
+        let reservation = reserve(self.pid(), &cancel, &mut trace.retries).await?;
         let app = crate::context::process_name_for_pid(self.pid());
         let app = check_destination(app.as_deref(), settings)?;
         let text = match words {
             _ if native::terminal(app) => terminal_text(words.text())?,
             // History already contains the user's text. Do not polish it a
             // second time or reinterpret it against a changed vocabulary.
-            #[cfg(target_os = "macos")]
             Words::Saved(text) => text.to_string(),
             Words::Speech(raw) => tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(Error::new("Dictation cancelled")),
-                text = format::prepare(raw, self.0.adjacent(), settings, report) => text,
+                text = format::prepare(raw, self.0.adjacent(), settings, &mut trace.report) => text,
             },
         };
         if text.is_empty() {
@@ -240,6 +247,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn busy_mic_and_busy_editor_share_one_budget() {
+        let mut retries = 0;
+        assert!(crate::error::retry_delay(&mut retries).is_some());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let pid = u32::MAX - 7;
+        let held = crate::control::reserve(pid).unwrap();
+        let cancel = CancellationToken::new();
+        assert!(runtime
+            .block_on(reserve(pid, &cancel, &mut retries))
+            .is_err());
+        assert_eq!(retries, 2);
+        drop(held);
+        assert!(runtime
+            .block_on(reserve(pid, &cancel, &mut retries))
+            .is_ok());
+    }
+
+    #[test]
     fn retry_survives_undelivered_speech_but_not_an_explicit_clear() {
         let mut recall = Recall::default();
         recall.remember("previous".into()).unwrap();
@@ -251,7 +279,6 @@ mod tests {
         assert!(recall.take().unwrap().is_none());
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn history_is_verbatim_once_and_never_replaces_later_speech() {
         let mut recall = Recall::default();

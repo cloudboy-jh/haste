@@ -62,18 +62,18 @@ Your Mac’s dictation history stays on the Mac. Choose what the phone can see a
 
 1. [Download and unzip Haste](https://github.com/cloudboy-jh/haste/releases/latest). On Mac, move `Haste.app` to Applications. On Windows, open `haste.exe`.
 2. Allow microphone access and, on Mac, Accessibility. Download the English Parakeet speech model during setup (about 731 MB).
-3. Hold **Left Option** on Mac or **Left Alt** on Windows, say **“Haste, what can you do?”** and release. You can also click the floating **Mercury** pill to start and stop. **Ctrl+Alt+K** cancels.
+3. Click the floating **Mercury** pill, ask **“What can you do?”** and click again to finish. **Ctrl+Alt+K** stops all work.
 
-### Try the same words in two places
+### Try the same words in two modes in Haste Dev
 
-Click in a draft and say **“Open Spotify.”** Haste types the words without sending the message. Say it outside a text field and Spotify opens. In 0.2.1, start with **“Haste”** to give a command while typing.
+Hold **Left Alt** (**Left Option** on Mac), say **“Open Spotify”** and select a draft before releasing. Haste types the words without sending the message. Hold **Left Alt+Win** (**Option+Command** on Mac) and say the same words to open Spotify.
 
 - **Arrange a window:** “Split Calendar left.”
 - **Control playback:** “Pause Spotify.” On Mac, allow Automation for the player when prompted.
 - **Browse:** “List my tabs in Brave.” [Connect Brave or Chrome](docs/browser-setup.md) for tab commands. Dictating into a website needs no extension.
 - **Check your desktop:** “What’s running?” or “How many displays?”
 
-**Using Haste Dev?** The wake word is off by default. Hold **Option+Command** on Mac or **Ctrl+Shift+Space** on Windows to give a command in a field. [Voice shortcuts and live dictation](docs/getting-started.md#voice-and-the-pill)
+Double-tap either shortcut for hands-free recording. [Voice shortcuts and live dictation](docs/getting-started.md#voice-and-the-pill)
 
 ### Pair your iPhone
 

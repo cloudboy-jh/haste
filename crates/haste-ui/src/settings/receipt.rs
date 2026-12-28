@@ -92,7 +92,14 @@ fn details(p: Paint, t: &Trace) -> El {
         .px(14.0)
         .pb(14.0)
         .child(field(p, "Request ID", &t.id))
-        .child(field(p, "Source", &t.origin_label()))
+        .child(field(p, "Source", &t.origin_label()));
+    if let Some(destination) = t.destination {
+        body = body.child(field(p, "Destination", &destination.to_string()));
+    }
+    if t.retries > 0 {
+        body = body.child(field(p, "Retries", &t.retries.to_string()));
+    }
+    body = body
         .child(field(p, "Mode", &t.mode.to_string()))
         .child(field(p, "Route", &t.route.to_string()));
     for (i, intent) in t.intents.iter().enumerate() {

@@ -193,7 +193,6 @@ pub struct Settings {
     pub version: u32,
     pub talk_hotkey: String,
     pub command_hotkey: String,
-    pub wake_word: bool,
     pub kill_hotkey: String,
     pub tap_to_talk: bool,
     pub launch_at_startup: bool,
@@ -241,15 +240,16 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            version: 3,
+            version: 4,
             talk_hotkey: "leftalt".to_string(),
             command_hotkey: if cfg!(target_os = "macos") {
                 "alt+cmd"
+            } else if cfg!(windows) {
+                "alt+win"
             } else {
                 "ctrl+shift+space"
             }
             .into(),
-            wake_word: false,
             kill_hotkey: "ctrl+alt+k".to_string(),
             tap_to_talk: false,
             launch_at_startup: false,
@@ -301,7 +301,7 @@ fn migrate_command_shortcut(settings: &mut Settings) {
     ]
     .map(|key| parse_chord(key).ok());
     let available = |key: &str| {
-        parse_chord(key)
+        crate::hotkey::parse_command_chord(key)
             .is_ok_and(|key| !existing.iter().flatten().any(|other| key.same_key(other)))
     };
     if !available(&settings.command_hotkey) {
@@ -337,7 +337,15 @@ impl Settings {
         if !cfg!(target_os = "macos") && settings.version < 3 {
             migrate_command_shortcut(&mut settings);
         }
-        settings.version = settings.version.max(3);
+        #[cfg(windows)]
+        if settings.version < 4
+            && settings
+                .command_hotkey
+                .eq_ignore_ascii_case("ctrl+shift+space")
+        {
+            settings.command_hotkey = "alt+win".into();
+        }
+        settings.version = settings.version.max(4);
         settings
     }
 
@@ -687,6 +695,27 @@ mod tests {
         assert_eq!(settings.paste_hotkey, "ctrl+shift+alt+space");
         assert_eq!(settings.kill_hotkey, "ctrl+shift+f8");
         crate::hotkey::validate_configured(&settings).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn upgrade_replaces_only_the_old_default_once() {
+        let path = std::env::temp_dir().join(format!("haste-keys-{}.json", HistoryEntry::new_id()));
+        for (version, key, expected) in [
+            (3, "ctrl+shift+space", "alt+win"),
+            (3, "f9", "f9"),
+            (4, "ctrl+shift+space", "ctrl+shift+space"),
+        ] {
+            std::fs::write(
+                &path,
+                serde_json::json!({"version":version,"command_hotkey":key}).to_string(),
+            )
+            .unwrap();
+            let settings = Settings::load_from(&path);
+            assert_eq!(settings.command_hotkey, expected);
+            crate::hotkey::validate_configured(&settings).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

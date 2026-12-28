@@ -712,17 +712,17 @@ fn activation_belongs_to_the_start_not_the_stop() {
     );
     s.deps.settings.write().unwrap().tap_to_talk = false;
     for source in [Source::Home, Source::Pill] {
-        s.start_from_surface(source, true, None);
+        s.start_from_surface(source, None);
         s.hotkey(HotkeyEvent::Down(Talk::Command), None);
         s.input(mic::Input::Final(Ok(None)));
     }
-    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
-    s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
-    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::Down(Talk::Dictation), None);
+    s.hotkey(HotkeyEvent::Up(Talk::Dictation), None);
+    s.hotkey(HotkeyEvent::Down(Talk::Dictation), None);
     s.command(StopListening);
     s.input(mic::Input::Final(Ok(None)));
     s.deps.settings.write().unwrap().tap_to_talk = true;
-    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::Down(Talk::Dictation), None);
     s.command(StopListening);
     s.input(mic::Input::Final(Ok(None)));
     let traces = crate::trace::list().unwrap();
@@ -752,7 +752,7 @@ fn silence_and_cancel_have_diagnostics_but_no_history_or_words() {
         Arc::new(Display::default()),
         HistoryStore::at(dir.0.join("history.jsonl")),
     );
-    s.start_from_surface(Source::Pill, false, None);
+    s.start_from_surface(Source::Pill, None);
     s.command(StopListening);
     s.input(mic::Input::Final(Ok(None)));
     s.hotkey(HotkeyEvent::Down(Talk::Command), None);
@@ -819,8 +819,8 @@ fn machines_review_keeps_explicit_dictation_verbatim_and_blocks_local_shortcuts(
     let overlay = Arc::new(Display::default());
     let mut s = session(overlay.clone(), HistoryStore::default_store());
     s.command(MachineTarget(true));
-    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
-    s.start_from_surface(Source::Pill, true, None);
+    s.hotkey(HotkeyEvent::Down(Talk::Dictation), None);
+    s.start_from_surface(Source::Pill, None);
     assert!(!s.mic.busy());
     let (result, mut review) = oneshot::channel();
     s.command(MachineSpeech { result });
@@ -909,11 +909,8 @@ fn command_promotion_hides_live_words_and_escape_only_cancels_recording() {
     let overlay = Arc::new(Display::default());
     let mut s = session(overlay.clone(), HistoryStore::default_store());
     let worker = attach(&mut s.tasks, "Review");
-    s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::SoloDown(Talk::Dictation), None);
     s.input(mic::Input::Update(VoiceUpdate::Partial("open".into())));
-    assert!(matches!(overlay.states.lock().unwrap().last(),
-        Some(PillState::Listening { partial, .. }) if partial.is_empty()));
-    s.input(mic::Input::Preview(mic::Preview::Dictation));
     assert!(matches!(overlay.states.lock().unwrap().last(),
         Some(PillState::Listening { command: false, partial, .. }) if partial == "open"));
     s.hotkey(HotkeyEvent::SoloDown(Talk::Command), None);
@@ -925,7 +922,7 @@ fn command_promotion_hides_live_words_and_escape_only_cancels_recording() {
     s.hotkey(HotkeyEvent::Cancel, None);
     s.hotkey(HotkeyEvent::Up(Talk::Command), None);
     assert!(!s.mic.owns_pill() && !worker.cancel.is_cancelled());
-    s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::SoloDown(Talk::Dictation), None);
     assert!(matches!(
         overlay.states.lock().unwrap().last(),
         Some(PillState::Listening { command: false, .. })
@@ -936,44 +933,26 @@ fn command_promotion_hides_live_words_and_escape_only_cancels_recording() {
 }
 
 #[test]
-fn live_words_follow_the_verified_field_and_never_preview_commands_or_hidden_text() {
-    for (preview, hide, speech, expected, command) in [
+fn live_words_are_literal_and_never_preview_commands_or_hidden_text() {
+    for (talk, hide, speech, expected) in [
         (
-            mic::Preview::Dictation,
-            false,
-            "Open Spotify",
-            "Open Spotify",
-            false,
-        ),
-        (
-            mic::Preview::Dictation,
+            Talk::Dictation,
             false,
             "Haste, open Spotify",
-            "",
-            true,
+            "Haste, open Spotify",
         ),
-        (
-            mic::Preview::Dictation,
-            false,
-            "Haste, dictate yes",
-            "yes",
-            false,
-        ),
-        (mic::Preview::Dictation, true, "private words", "", false),
-        (mic::Preview::Hidden, false, "private words", "", false),
-        (mic::Preview::Command, false, "What time is it?", "", true),
+        (Talk::Dictation, false, "Dictate yes", "Dictate yes"),
+        (Talk::Dictation, true, "private words", ""),
+        (Talk::Command, false, "What time is it?", ""),
     ] {
+        let command = talk == Talk::Command;
         let overlay = Arc::new(Display::default());
         let mut s = session(overlay.clone(), HistoryStore::default_store());
-        {
-            let mut settings = s.deps.settings.write().unwrap();
-            settings.wake_word = true;
-            if hide {
-                settings.pill.listening = crate::storage::ListeningStyle::Matrix;
-            }
+        if hide {
+            s.deps.settings.write().unwrap().pill.listening =
+                crate::storage::ListeningStyle::Matrix;
         }
-        s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
-        s.input(mic::Input::Preview(preview));
+        s.hotkey(HotkeyEvent::Down(talk), None);
         s.input(mic::Input::Update(VoiceUpdate::Partial(speech.into())));
         assert!(
             matches!(overlay.states.lock().unwrap().last(),
@@ -985,14 +964,37 @@ fn live_words_follow_the_verified_field_and_never_preview_commands_or_hidden_tex
 }
 
 #[test]
+fn double_tap_locks_the_selected_mode_and_alt_finishes_it() {
+    for talk in [Talk::Dictation, Talk::Command] {
+        let overlay = Arc::new(Display::default());
+        let mut s = session(overlay.clone(), HistoryStore::default_store());
+        for _ in 0..2 {
+            s.hotkey(HotkeyEvent::SoloDown(Talk::Dictation), None);
+            if talk == Talk::Command {
+                s.hotkey(HotkeyEvent::SoloDown(talk), None);
+            }
+            s.hotkey(HotkeyEvent::Up(talk), None);
+        }
+        assert!(matches!(overlay.states.lock().unwrap().last(),
+            Some(PillState::Listening { locked: true, command, .. }) if *command == (talk == Talk::Command)));
+        s.hotkey(HotkeyEvent::SoloDown(Talk::Dictation), None);
+        s.hotkey(HotkeyEvent::Up(Talk::Dictation), None);
+        assert!(matches!(
+            overlay.states.lock().unwrap().last(),
+            Some(PillState::Thinking)
+        ));
+    }
+}
+
+#[test]
 fn locked_speech_survives_a_native_option_command_chord_and_escape_discards_it() {
     let overlay = Arc::new(Display::default());
     let mut s = session(overlay.clone(), HistoryStore::default_store());
     for _ in 0..2 {
-        s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
-        s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+        s.hotkey(HotkeyEvent::SoloDown(Talk::Dictation), None);
+        s.hotkey(HotkeyEvent::Up(Talk::Dictation), None);
     }
-    s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::SoloDown(Talk::Dictation), None);
     s.hotkey(HotkeyEvent::SoloDown(Talk::Command), None);
     s.hotkey(HotkeyEvent::Discard(Talk::Command), None);
     assert!(s.mic.listening());
@@ -1030,12 +1032,12 @@ fn pill_clicks_lock_and_submit_without_changing_the_shortcut_gesture() {
         let mut s = session(overlay.clone(), HistoryStore::default_store());
         s.deps.settings.write().unwrap().tap_to_talk = tap;
         s.command(PauseVoice(true));
-        s.start_from_surface(Source::Pill, false, None);
+        s.start_from_surface(Source::Pill, None);
         assert!(!s.mic.owns_pill());
         s.command(PauseVoice(false));
-        s.start_from_surface(Source::Pill, false, None);
-        s.start_from_surface(Source::Pill, false, None);
-        s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+        s.start_from_surface(Source::Pill, None);
+        s.start_from_surface(Source::Pill, None);
+        s.hotkey(HotkeyEvent::Up(Talk::Dictation), None);
         assert!(s.mic.listening() && s.mic.deadline().is_none());
         assert!(matches!(
             overlay.states.lock().unwrap().last(),
@@ -1055,12 +1057,12 @@ fn pill_clicks_lock_and_submit_without_changing_the_shortcut_gesture() {
 #[test]
 fn shortcut_can_submit_a_pill_recording_but_click_cannot_submit_a_hold() {
     let mut s = session(Arc::new(Display::default()), HistoryStore::default_store());
-    s.start_from_surface(Source::Pill, false, None);
-    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    s.start_from_surface(Source::Pill, None);
+    s.hotkey(HotkeyEvent::Down(Talk::Dictation), None);
     assert!(!s.mic.listening());
 
     let mut held = session(Arc::new(Display::default()), HistoryStore::default_store());
-    held.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    held.hotkey(HotkeyEvent::Down(Talk::Dictation), None);
     held.command(StopListening);
     assert!(held.mic.listening());
 }
@@ -1074,10 +1076,10 @@ fn pause_drops_hands_free_speech_but_keeps_approvals_controls_and_kill() {
     let worker = attach(&mut s.tasks, "Review");
     let (id, mut decision) = prompt(&mut s.tasks, 1, "Post?");
     s.command(SteerTask(id));
-    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
-    s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::Down(Talk::Command), None);
+    s.hotkey(HotkeyEvent::Up(Talk::Command), None);
     // A normal chord discard here would keep the hands-free recording alive.
-    s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::SoloDown(Talk::Dictation), None);
     assert!(s.mic.listening());
     s.command(PauseVoice(true));
     assert!(!s.mic.owns_pill());
@@ -1086,9 +1088,9 @@ fn pause_drops_hands_free_speech_but_keeps_approvals_controls_and_kill() {
         overlay.states.lock().unwrap().last(),
         Some(PillState::NeedsApproval { .. })
     ));
-    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
-    s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
-    s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::Down(Talk::Dictation), None);
+    s.hotkey(HotkeyEvent::Up(Talk::Dictation), None);
+    s.hotkey(HotkeyEvent::SoloDown(Talk::Dictation), None);
     assert!(!s.mic.owns_pill());
     s.hotkey(HotkeyEvent::PasteLast, None);
     assert!(!s.mic.owns_pill() && !path.exists());
@@ -1108,8 +1110,8 @@ fn pause_preserves_submitted_voice_and_resume_accepts_a_fresh_press() {
     let _worker = attach(&mut s.tasks, "Review");
     let (id, mut decision) = prompt(&mut s.tasks, 1, "Post?");
     s.command(SteerTask(id));
-    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
-    s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::Down(Talk::Command), None);
+    s.hotkey(HotkeyEvent::Up(Talk::Command), None);
     s.command(PauseVoice(true));
     assert!(s.mic.owns_pill() && !s.mic.listening());
     s.input(mic::Input::Final(Ok(Some(mic::Spoken::Request(
@@ -1118,11 +1120,11 @@ fn pause_preserves_submitted_voice_and_resume_accepts_a_fresh_press() {
     )))));
     assert_eq!(decision.try_recv(), Ok(true));
     s.command(SteerTask(id));
-    s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::SoloDown(Talk::Dictation), None);
     s.command(PauseVoice(false));
-    s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::Up(Talk::Dictation), None);
     assert!(!s.mic.busy());
-    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::Down(Talk::Dictation), None);
     assert!(s.mic.listening());
 }
 
@@ -1138,7 +1140,7 @@ async fn an_unresponsive_editor_does_not_delay_addressed_questions_or_steering()
         if steer {
             s.command(SteerTask(1));
         }
-        s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+        s.hotkey(HotkeyEvent::Down(Talk::Command), None);
         let origin = mic::Origin {
             window: (!steer).then(WindowContext::unknown),
             field: mic::Probe::Checking(tokio::spawn(std::future::pending())),
@@ -1149,7 +1151,7 @@ async fn an_unresponsive_editor_does_not_delay_addressed_questions_or_steering()
                 if steer {
                     mic::Route::Reply
                 } else {
-                    mic::Route::WakeWord
+                    mic::Route::Command
                 },
             )
             .await;
@@ -1174,7 +1176,7 @@ async fn unresolved_editor_saves_one_draft_without_starting_work_or_answering_an
     let mut s = session(Arc::new(Display::default()), HistoryStore::at(&path));
     let mut worker = attach(&mut s.tasks, "Review");
     let (_, mut decision) = prompt(&mut s.tasks, 1, "Send?");
-    s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::Down(Talk::Dictation), None);
     let origin = mic::Origin {
         window: Some(WindowContext::unknown()),
         field: mic::Probe::Checking(tokio::spawn(async {
@@ -1184,7 +1186,7 @@ async fn unresolved_editor_saves_one_draft_without_starting_work_or_answering_an
     let result = origin
         .resolve(
             StopOutcome::Transcript("Review the changes".into()),
-            mic::Route::Auto,
+            mic::Route::Dictation,
         )
         .await;
     s.input(mic::Input::Final(result));
@@ -1200,6 +1202,9 @@ async fn unresolved_editor_saves_one_draft_without_starting_work_or_answering_an
         .unwrap()
         .contains(&saved[0].text));
     assert!(!saved[0].inserted);
+    assert!(s.notice.is_some());
+    s.command(DismissError);
+    assert!(s.notice.is_none());
     assert!(!path.exists() && !s.answers.busy());
     assert_eq!(s.tasks.live.len(), 1);
     assert!(worker.steer.try_recv().is_err());
@@ -1227,28 +1232,19 @@ async fn failed_dictation_is_never_a_task_steering_message_or_approval() {
         if steer {
             s.command(SteerTask(id));
         }
-        s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+        s.hotkey(HotkeyEvent::Down(Talk::Dictation), None);
         let origin = mic::Origin {
             window: (!steer).then(WindowContext::unknown),
             field: mic::Probe::Checking(tokio::spawn(async { Err(Error::new("Protected field")) })),
         };
         s.input(mic::Input::Final(
             origin
-                .resolve(
-                    StopOutcome::Transcript(text.into()),
-                    if steer {
-                        mic::Route::Reply
-                    } else {
-                        mic::Route::WakeWord
-                    },
-                )
+                .resolve(StopOutcome::Transcript(text.into()), mic::Route::Dictation)
                 .await,
         ));
         assert!(matches!(
             overlay.states.lock().unwrap().last(),
-            Some(PillState::Error { message }) if message.contains(
-                if text == "Dictate" { "followed by" } else { "Protected field" }
-            )
+            Some(PillState::Error { message }) if message.contains("Protected field")
         ));
         assert!(matches!(
             decision.try_recv(),
@@ -1379,7 +1375,7 @@ async fn follow_ups_share_answers_but_not_tools_window_context_or_other_provider
     }
     s.route_speech("Explain that further".into(), desktop_request());
     assert!(s.answers.busy());
-    s.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    s.hotkey(HotkeyEvent::SoloDown(Talk::Dictation), None);
     assert!(!s.answers.busy());
 }
 
@@ -1390,7 +1386,7 @@ fn an_active_mic_owns_the_pill_across_selection_task_end_and_new_approval() {
     let _one = attach(&mut session.tasks, "one");
     let _two = attach(&mut session.tasks, "two");
     session.command(SteerTask(1));
-    session.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    session.hotkey(HotkeyEvent::SoloDown(Talk::Command), None);
     session.input(mic::Input::Update(VoiceUpdate::Partial(
         "still talking".into(),
     )));
@@ -1401,7 +1397,7 @@ fn an_active_mic_owns_the_pill_across_selection_task_end_and_new_approval() {
     assert!(
         matches!(overlay.states.lock().unwrap().last(), Some(PillState::Listening { command: true, partial, .. }) if partial.is_empty())
     );
-    session.hotkey(HotkeyEvent::Discard(Talk::Agent), None);
+    session.hotkey(HotkeyEvent::Discard(Talk::Command), None);
     assert!(
         matches!(overlay.states.lock().unwrap().last(), Some(PillState::NeedsApproval { action }) if action == "Post?")
     );
@@ -1411,7 +1407,7 @@ fn an_active_mic_owns_the_pill_across_selection_task_end_and_new_approval() {
     ));
 
     session.command(SteerTask(id));
-    session.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    session.hotkey(HotkeyEvent::Down(Talk::Command), None);
     assert!(session.tasks.armed.is_none());
     session.kill();
     assert_eq!(decision.try_recv(), Ok(false));
@@ -1427,9 +1423,9 @@ fn listener_loss_discards_pending_speech_but_not_work_or_submitted_speech() {
         let worker = attach(&mut s.tasks, "Review");
         let (id, mut answer) = prompt(&mut s.tasks, 1, "Post?");
         s.command(SteerTask(id));
-        s.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+        s.hotkey(HotkeyEvent::Down(Talk::Command), None);
         if released {
-            s.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+            s.hotkey(HotkeyEvent::Up(Talk::Command), None);
         }
         s.hotkey(HotkeyEvent::Unavailable, None);
         assert!(!worker.cancel.is_cancelled());
@@ -1468,14 +1464,14 @@ fn voice_failures_stay_out_of_history_even_after_recognition() {
     ] {
         assert!(!failure.summary().contains("secret"));
         session.command(SteerTask(1));
-        session.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+        session.hotkey(HotkeyEvent::Down(Talk::Command), None);
         session.input(mic::Input::Update(VoiceUpdate::Partial(
             "secret words".into(),
         )));
         session.input(mic::Input::Final(Err(failure)));
     }
 
-    session.hotkey(HotkeyEvent::Down(Talk::Agent), None);
+    session.hotkey(HotkeyEvent::Down(Talk::Command), None);
     session.input(mic::Input::Final(Ok(Some(mic::Spoken::Request(
         "secret speech".into(),
         Some(WindowContext {
@@ -1520,16 +1516,16 @@ async fn a_fast_denial_waits_for_a_confirmed_modifier_not_a_discarded_chord() {
     let mut session = session(overlay.clone(), HistoryStore::default_store());
     let _worker = attach(&mut session.tasks, "one");
     session.command(SteerTask(1));
-    session.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    session.hotkey(HotkeyEvent::SoloDown(Talk::Command), None);
     let denial = || mic::Input::Final(Err(Failure::Access(Error::new("protected"))));
     session.input(denial());
-    session.hotkey(HotkeyEvent::Discard(Talk::Agent), None);
+    session.hotkey(HotkeyEvent::Discard(Talk::Command), None);
     assert!(session.notice.is_none());
 
     session.command(SteerTask(1));
-    session.hotkey(HotkeyEvent::SoloDown(Talk::Agent), None);
+    session.hotkey(HotkeyEvent::SoloDown(Talk::Command), None);
     session.input(denial());
-    session.hotkey(HotkeyEvent::Up(Talk::Agent), None);
+    session.hotkey(HotkeyEvent::Up(Talk::Command), None);
     while session.mic.busy() {
         let event = session.mic.next().await;
         session.input(event);

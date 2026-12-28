@@ -194,7 +194,6 @@ mod tests {
 
     #[test]
     fn task_status_does_not_swallow_launches_payloads_or_other_actions() {
-        assert!(crate::brain::known("Show my tasks"));
         for text in ["Open Tasks", "Launch my Tasks app", "Show the Tasks app"] {
             assert_eq!(one(text, "launch_app")["name"], "tasks", "{text}");
         }

@@ -5,6 +5,23 @@ mod room;
 #[cfg(windows)]
 mod synthetic;
 
+#[test]
+fn only_busy_open_can_retry_and_never_a_fourth_attempt() {
+    let mut retries = 0;
+    for kind in [
+        ErrorKind::PermissionDenied,
+        ErrorKind::DeviceChanged,
+        ErrorKind::StreamInvalidated,
+    ] {
+        assert_eq!(open_retry(kind, &mut retries), None);
+    }
+    assert_eq!(retries, 0);
+    let first = open_retry(ErrorKind::DeviceBusy, &mut retries).unwrap();
+    assert!(open_retry(ErrorKind::DeviceBusy, &mut retries).unwrap() > first);
+    assert_eq!(open_retry(ErrorKind::DeviceBusy, &mut retries), None);
+    assert_eq!(retries, 2);
+}
+
 fn resample(rate: u32, data: &[f32], packet: usize) -> Vec<Vec<f32>> {
     let (tx, rx) = std_mpsc::sync_channel(16);
     let mut resampler = Resampler::new(rate, &tx);

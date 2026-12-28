@@ -67,39 +67,70 @@ impl Microphone {
         mut errors: StreamErrors,
         audio: &mut Audio,
     ) -> Result<cpal::Stream> {
-        let on_error = move |e| errors.report(e);
-        macro_rules! stream {
-            ($sample:ty, $bits:expr) => {
-                self.device.build_input_stream(
-                    self.config,
-                    move |data: &[$sample], _| input.push(data, $bits),
-                    on_error,
-                    Some(START_TIMEOUT),
-                )
-            };
-        }
-        let stream = match self.format {
-            SampleFormat::F32 => stream!(f32, f32::to_bits),
-            SampleFormat::I16 => stream!(i16, |v| v as u32),
-            SampleFormat::U16 => stream!(u16, u32::from),
-            SampleFormat::I32 => stream!(i32, |v| v as u32),
-            SampleFormat::U8 => stream!(u8, u32::from),
-            other => {
-                return Err(Error::with_fix(
-                    format!(
-                        "unsupported microphone format on “{}”: {other:?}",
-                        self.name
-                    ),
-                    "select a microphone with a standard PCM format in Settings",
-                ))
+        let marks = input.marks.clone();
+        let mut retries = 0;
+        let stream = loop {
+            let on_error = move |e| errors.report(e);
+            macro_rules! stream {
+                ($sample:ty, $bits:expr) => {
+                    self.device.build_input_stream(
+                        self.config,
+                        move |data: &[$sample], _| input.push(data, $bits),
+                        on_error,
+                        Some(START_TIMEOUT),
+                    )
+                };
             }
-        }
-        .map_err(|e| mic_error(&format!("could not open microphone “{}”", self.name), e))?;
+            let built = match self.format {
+                SampleFormat::F32 => stream!(f32, f32::to_bits),
+                SampleFormat::I16 => stream!(i16, |v| v as u32),
+                SampleFormat::U16 => stream!(u16, u32::from),
+                SampleFormat::I32 => stream!(i32, |v| v as u32),
+                SampleFormat::U8 => stream!(u8, u32::from),
+                other => {
+                    return Err(Error::with_fix(
+                        format!(
+                            "unsupported microphone format on “{}”: {other:?}",
+                            self.name
+                        ),
+                        "select a microphone with a standard PCM format in Settings",
+                    ))
+                }
+            };
+            let error = match built {
+                Ok(stream) => break stream,
+                Err(error) => error,
+            };
+            let Some(delay) = open_retry(error.kind(), &mut retries) else {
+                return Err(mic_error(
+                    &format!("could not open microphone “{}”", self.name),
+                    error,
+                ));
+            };
+            thread::sleep(delay);
+            // Never reuse packets or an error channel from a failed stream.
+            (input, errors, *audio) = Audio::new(
+                audio.channels,
+                audio.format,
+                audio.spectrum.as_ref().map(|_| self.config.sample_rate),
+            );
+            if let Some(marks) = &marks {
+                marks.retries.store(retries, Ordering::Relaxed);
+                input.marks = Some(marks.clone());
+            }
+        };
         stream
             .play()
             .map_err(|e| mic_error(&format!("could not start microphone “{}”", self.name), e))?;
         audio.name = self.name;
         Ok(stream)
+    }
+}
+
+fn open_retry(kind: ErrorKind, retries: &mut u8) -> Option<Duration> {
+    match kind {
+        ErrorKind::DeviceBusy => crate::error::retry_delay(retries),
+        _ => None,
     }
 }
 
@@ -112,7 +143,10 @@ fn mic_error(action: &str, error: cpal::Error) -> Error {
     let fix = match error.kind() {
         ErrorKind::PermissionDenied => permission,
         ErrorKind::DeviceBusy => {
-            "wait for exclusive microphone use to end or choose another microphone in Settings"
+            return Error::with_fix(
+                "Microphone busy",
+                "Close the app using your microphone or choose another input in Settings.",
+            )
         }
         ErrorKind::DeviceChanged | ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => {
             "reconnect the microphone or select another input in Settings, then try again"

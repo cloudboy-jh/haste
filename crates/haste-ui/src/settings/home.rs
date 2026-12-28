@@ -340,7 +340,7 @@ fn home_pill(s: &SettingsState, p: Paint) -> (El, &'static str) {
         Some(_) => "Release to finish",
         None if !s.tasks.is_empty() || !s.activity.is_empty() => "Check the floating pill",
         None if !s.voice_ready() => "Voice setup",
-        None => "Click to speak",
+        None => "Click to give a command",
     };
     let mut pill = rune::effect(crate::pill::HOLO_EFFECT_MARK)
         .key(if recording.is_some() {
@@ -375,7 +375,6 @@ fn home_pill(s: &SettingsState, p: Paint) -> (El, &'static str) {
                     // Home has focus, not a text field. Never paste into the app behind it.
                     s.mercury.send(SessionCommand::StartListening {
                         source: Source::Home,
-                        command: true,
                     });
                 }
             });
@@ -426,10 +425,24 @@ pub(super) fn page(s: &SettingsState, p: Paint, _reduced: bool, _size: (f32, f32
         || (s.voice_ready() && s.hotkey_error.is_none() && s.permission_needed().is_none())
     {
         let hint = match recording {
-            Some(_) => "Escape to cancel".to_string(),
-            None => shortcuts(s),
+            Some(r) => {
+                let mode = if r.command { "Command" } else { "Dictation" };
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .child(p.value(mode))
+                    .child(p.keycap("Esc"))
+                    .child(p.caption("Cancel"))
+            }
+            None => shortcuts(s, p),
         };
-        content = content.child(text(hint).pt(9.0).font(k.ty.ui).color(k.c.text_muted));
+        content = content.child(hint.pt(12.0));
+        if recording.is_none() && !s.settings.tap_to_talk {
+            content = content.child(
+                p.caption("Double-tap either shortcut for hands-free recording.")
+                    .pt(10.0),
+            );
+        }
     } else if s.activity.is_empty() {
         content = content
             .child(el().h(12.0))
@@ -439,12 +452,20 @@ pub(super) fn page(s: &SettingsState, p: Paint, _reduced: bool, _size: (f32, f32
 }
 
 #[cfg(not(target_os = "macos"))]
-fn shortcuts(s: &SettingsState) -> String {
-    format!(
-        "{} to dictate in a text field   ·   {} for commands",
-        shortcut_label(&s.settings.talk_hotkey),
-        shortcut_label(&s.settings.command_hotkey)
-    )
+fn shortcuts(s: &SettingsState, p: Paint) -> El {
+    let shortcut = |binding: &str, label: &str| {
+        let mut keys = row().center_y().gap(4.0);
+        for key in shortcut_label(binding).split('+') {
+            keys = keys.child(p.keycap(key));
+        }
+        keys.child(text(label).pl(4.0).font(p.k.ty.ui).color(p.k.c.text_muted))
+    };
+    row()
+        .center()
+        .gap(22.0)
+        .flex_wrap()
+        .child(shortcut(&s.settings.talk_hotkey, "Dictate"))
+        .child(shortcut(&s.settings.command_hotkey, "Command"))
 }
 
 #[cfg(target_os = "macos")]
@@ -1006,7 +1027,6 @@ pub(crate) fn mercury(s: &SettingsState, p: Paint, reduced: bool) -> El {
                     // A companion click never targets an editor behind it.
                     s.mercury.send(SessionCommand::StartListening {
                         source: Source::Companion,
-                        command: true,
                     });
                 } else if s.activity.is_empty() {
                     s.navigate(Tab::Voice);
@@ -1020,7 +1040,7 @@ pub(crate) fn mercury(s: &SettingsState, p: Paint, reduced: bool) -> El {
                 .as_ref()
                 .filter(|f| f.partial)
                 .map(|f| f.body.as_str());
-            let label = words.unwrap_or(if r.command { "Command" } else { "Listening…" });
+            let label = words.unwrap_or(if r.command { "Command" } else { "Dictating…" });
             pill = pill.child(
                 row()
                     .h_full()
@@ -1348,7 +1368,7 @@ fn controls(s: &SettingsState, p: Paint) -> El {
         content = content
             .child(p.value(s.voice_status()))
             .child(p.caption(&format!(
-                "{} to dictate in a text field · {} for commands",
+                "{} to dictate · {} for commands",
                 shortcut_label(&s.settings.talk_hotkey),
                 shortcut_label(&s.settings.command_hotkey),
             )))
@@ -1620,7 +1640,6 @@ mod tests {
             commands.try_recv(),
             Ok(SessionCommand::StartListening {
                 source: Source::Home,
-                command: true
             })
         ));
         rt.update(|s, _| {

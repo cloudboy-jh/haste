@@ -65,13 +65,6 @@ pub(crate) fn understand(text: &str, isolated: Option<&str>) -> Result<Option<Pl
     Ok(Some(Plan::Steps(steps)))
 }
 
-/// The whole request is something Haste can run without a planner.
-pub(crate) fn known(text: &str) -> bool {
-    local_question(text)
-        || speech::task_request(text)
-        || matches!(understand(text, None), Ok(Some(_)))
-}
-
 impl Direct {
     pub fn plan(text: &str) -> Option<Vec<Self>> {
         grammar::plan(text)

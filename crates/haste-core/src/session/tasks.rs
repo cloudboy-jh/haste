@@ -920,7 +920,7 @@ impl Tasks {
             });
         }
         if self.armed == Some(task.reply()) {
-            let key = crate::hotkey::shortcut_label(&settings.talk_hotkey);
+            let key = crate::hotkey::shortcut_label(&settings.command_hotkey);
             let gesture = if settings.tap_to_talk { "Tap" } else { "Hold" };
             return Some(PillState::ToolRunning {
                 tool: "steer".into(),
