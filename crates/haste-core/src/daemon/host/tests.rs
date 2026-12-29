@@ -93,7 +93,7 @@ async fn desktop_exit_keeps_the_owner_and_replay_claim() {
                     .items
                     .iter()
                     .any(|item| item.id == "haste:unfinished" && item.action.is_none())),
-                Err(_) => assert!(!crate::platform::workspace::interactive()),
+                Err(error) => assert!(!crate::platform::workspace::interactive(), "{error}"),
             }
         }
         Ok("stop") => shutdown().await.unwrap(),

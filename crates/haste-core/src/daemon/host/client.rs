@@ -77,6 +77,9 @@ async fn reconnect(client: &Client, status: watch::Sender<Status>) {
         let error = match connect().await {
             Ok(pipe) => {
                 delay = Duration::from_millis(200);
+                // A new subscriber must not see the previous connection's error
+                // while the authenticated host prepares its first snapshot.
+                client.feed.send_replace(None);
                 let (tx, rx) = mpsc::channel(256);
                 *client.connection.lock().unwrap() = Some(tx);
                 let result = tokio::select! {
