@@ -1217,6 +1217,62 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn field_failure_is_visible_without_exposing_an_older_dictation() {
+        use haste_core::trace::{Mode, Source, Status, Trace};
+        let mut state = SettingsState::new(
+            Settings {
+                first_run_complete: true,
+                ..Default::default()
+            },
+            vec![],
+            UiActions {
+                dispatch: Arc::new(|_| unreachable!()),
+            },
+        );
+        state.tab = Tab::History;
+        state.show_dictated = true;
+        state.dictated.push(DictationEntry {
+            id: "older".into(),
+            timestamp_unix_ms: 10,
+            text: "Older draft".into(),
+            app: String::new(),
+            duration_ms: 500,
+            inserted: false,
+        });
+        state.traces = Some(Ok(vec![
+            Trace {
+                id: "field".into(),
+                at_ms: 20,
+                mode: Mode::Dictate,
+                source: Source::Shortcut,
+                status: Status::Field,
+                ..Default::default()
+            },
+            Trace {
+                id: "ignored".into(),
+                mode: Mode::Dictate,
+                status: Status::Silent,
+                ..Default::default()
+            },
+        ]));
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            WINDOW_MIN_SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.);
+        assert!(rt.find("ignored").is_none());
+        assert!(rt.find_all_by_role("button", "Paste again").is_empty());
+        rt.click("receipt-toggle");
+        assert_eq!(rt.state.expanded_receipt.as_deref(), Some("field"));
+        rt.click("older");
+        rt.frame(0.);
+        assert_eq!(rt.find_all_by_role("button", "Paste again").len(), 1);
+    }
+
+    #[test]
     fn history_search_keeps_focus_when_a_notice_appears() {
         let settings = Settings {
             first_run_complete: true,

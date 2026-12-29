@@ -1177,12 +1177,29 @@ fn dictated(s: &SettingsState, p: Paint) -> El {
             || e.text.to_lowercase().contains(&query)
             || e.app.to_lowercase().contains(&query)
     };
-    let selected = s
-        .dictated
-        .iter()
-        .filter(matches)
-        .find(|e| Some(&e.id) == s.selected_dictation.as_ref())
-        .or_else(|| s.dictated.iter().find(matches));
+    use haste_core::trace::{Input, Mode, Source, Status};
+    // These requests never created a dictation. Don't resurrect a deleted
+    // transcript as an empty row or expose Copy/Paste for a private failure.
+    let mut failures = s
+        .traces
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .into_iter()
+        .flatten()
+        .filter(|t| {
+            t.mode == Mode::Dictate
+                && t.source != Source::Phone
+                && t.failed()
+                && (matches!(
+                    t.status,
+                    Status::Field | Status::Access | Status::Microphone | Status::Recognition
+                ) || t.origin.is_some_and(|o| o.input == Input::Paste))
+                && (query.is_empty() || t.status.to_string().to_lowercase().contains(&query))
+        })
+        .peekable();
+    let mut entries = s.dictated.iter().filter(matches).peekable();
+    let mut selected = None;
+    let mut diagnostic = None;
     let now = haste_core::storage::now_unix_ms();
     let caption = |e: &haste_core::storage::DictationEntry| {
         let mut label = home::age_label(now, e.timestamp_unix_ms);
@@ -1195,16 +1212,48 @@ fn dictated(s: &SettingsState, p: Paint) -> El {
         label
     };
     let mut list = history_list("dictated");
-    for e in s.dictated.iter().filter(matches) {
-        let id = e.id.clone();
-        list = list.child(history_item(
-            p,
-            &e.id,
-            &e.text,
-            &caption(e),
-            selected.is_some_and(|current| current.id == e.id),
-            move |s| s.selected_dictation = Some(id.clone()),
-        ));
+    let selected_id = s.selected_dictation.as_deref().filter(|id| {
+        s.dictated.iter().filter(matches).any(|e| e.id == *id)
+            || failures.clone().any(|t| t.id == *id)
+    });
+    while entries.peek().is_some() || failures.peek().is_some() {
+        let first = selected.is_none() && diagnostic.is_none();
+        let choose = |id: &str| selected_id.map_or(first, |current| current == id);
+        if failures.peek().is_some_and(|t| {
+            entries
+                .peek()
+                .is_none_or(|e| t.at_ms >= e.timestamp_unix_ms)
+        }) {
+            let t = failures.next().unwrap();
+            let id = t.id.clone();
+            let active = choose(&id);
+            if active {
+                diagnostic = Some(t);
+            }
+            list = list.child(history_item(
+                p,
+                &t.id,
+                &t.status.to_string(),
+                &format!("{} · No text saved", home::age_label(now, t.at_ms)),
+                active,
+                move |s| s.selected_dictation = Some(id.clone()),
+            ));
+        } else {
+            let e = entries.next().unwrap();
+            let id = e.id.clone();
+            let active = choose(&id);
+            if active {
+                selected = Some(e);
+            }
+            list = list.child(history_item(
+                p,
+                &e.id,
+                &e.text,
+                &caption(e),
+                active,
+                move |s| s.selected_dictation = Some(id.clone()),
+            ));
+        }
     }
     let mut nav = history_nav(s, p, list);
     if !s.dictated.is_empty() {
@@ -1280,12 +1329,28 @@ fn dictated(s: &SettingsState, p: Paint) -> El {
             )
             .child(p.caption(&caption(e)))
             .child(receipt::view(s, p, &e.id, None))
+    } else if let Some(t) = diagnostic {
+        detail
+            .key(t.id.as_str())
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(p.value(&t.status.to_string()))
+            .child(
+                p.caption(
+                    "No text was saved for this attempt. The receipt contains diagnostics only.",
+                )
+                .wrap_anywhere(),
+            )
+            .child(receipt::view(s, p, &t.id, None))
     } else {
-        detail.center().child(p.caption(if s.dictated.is_empty() {
-            "Your dictated words will appear here."
-        } else {
-            "No matching dictation."
-        }))
+        detail
+            .center()
+            .child(p.caption(if s.dictated.is_empty() && query.is_empty() {
+                "Your dictated words will appear here."
+            } else {
+                "No matching dictation."
+            }))
     };
     history_page(p, nav, detail)
 }

@@ -388,6 +388,25 @@ impl Capture {
         request.trace.timing.released_ms = self.sent_at.map(|t| request.offset(t));
         request.trace.timing.final_text_ms =
             self.marks.final_text.get().map(|t| request.offset(*t));
+        if let Some(&(elapsed, code)) = self.marks.field_failure.get() {
+            request
+                .trace
+                .report
+                .attempts
+                .push(crate::storage::events::Attempt {
+                    action: "check_field".into(),
+                    strategy: if cfg!(windows) {
+                        "uia"
+                    } else {
+                        "accessibility"
+                    }
+                    .into(),
+                    requested: 1,
+                    completed: 0,
+                    ms: elapsed.as_millis() as u64,
+                    code: code.into(),
+                });
+        }
         self.request
     }
 
@@ -593,9 +612,15 @@ impl Mic {
             };
             let target = async {
                 match destination {
-                    Some(press) => origin(settings, true, activity, Some(press))
-                        .await
-                        .map(Some),
+                    Some(press) => origin(
+                        settings,
+                        true,
+                        activity,
+                        Some(press),
+                        Some(timing_marks.clone()),
+                    )
+                    .await
+                    .map(Some),
                     None => Ok(None),
                 }
             };
@@ -847,7 +872,12 @@ impl Mic {
                         );
                 }
                 result.map(drop).map_err(|e| {
-                    Failure::Delivery(if voice.is_some() {
+                    Failure::Delivery(if voice.is_some() && changed {
+                        Error::with_fix(
+                            e.message,
+                            "If the words are missing, choose Copy in History → Dictation.",
+                        )
+                    } else if voice.is_some() {
                         dictation::retry(e, &settings)
                     } else {
                         e
@@ -1422,7 +1452,9 @@ mod tests {
         let mut samples = [Duration::ZERO; 21];
         for elapsed in &mut samples {
             let start = Instant::now();
-            let route = origin(settings.clone(), true, None, None).await.unwrap();
+            let route = origin(settings.clone(), true, None, None, None)
+                .await
+                .unwrap();
             *elapsed = start.elapsed();
             assert!(route.window.is_some());
         }

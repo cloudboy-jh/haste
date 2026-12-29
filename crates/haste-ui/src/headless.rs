@@ -1198,6 +1198,22 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
     )
     .collect();
     sample_dictation_receipt(&mut state);
+    #[cfg(windows)]
+    state
+        .traces
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .push(Trace {
+            id: "dictation-no-field".into(),
+            at_ms: now - 15 * 60_000,
+            mode: Mode::Dictate,
+            source: Source::Shortcut,
+            status: Status::Field,
+            verification: Verification::NotRun,
+            ..Default::default()
+        });
     state.expanded_receipt = Some(state.dictated[0].id.clone());
     render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
     written.push(path);

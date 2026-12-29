@@ -213,7 +213,25 @@ impl Target {
             Ok(text)
         })
         .await
-        .map_err(|_| Error::new("Dictation ended unexpectedly. Check the field before retrying"))?
+        .unwrap_or_else(|_| Err(Error::new("uncertain: dictation ended unexpectedly")));
+        trace.report.attempts.push(crate::storage::events::Attempt {
+            action: "type_text".into(),
+            strategy: if cfg!(windows) {
+                "win32"
+            } else {
+                "accessibility"
+            }
+            .into(),
+            requested: 1,
+            completed: u32::from(result.is_ok()),
+            ms: start.elapsed().as_millis() as u64,
+            code: result
+                .as_ref()
+                .err()
+                .map_or("ok", |e| crate::control::code(&e.message))
+                .into(),
+        });
+        result
     }
 }
 

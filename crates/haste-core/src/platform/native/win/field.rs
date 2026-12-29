@@ -17,13 +17,13 @@ use windows::Win32::System::Variant::{VARIANT, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
     IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
     IUIAutomationValuePattern, SupportedTextSelection_None, TextPatternRangeEndpoint_End as END,
-    TextPatternRangeEndpoint_Start as START, TextUnit_Character, TreeScope_Descendants,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
-    UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId, UIA_IsTextPatternAvailablePropertyId,
-    UIA_IsValuePatternAvailablePropertyId, UIA_PaneControlTypeId, UIA_TextControlTypeId,
-    UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
-    UIA_CONTROLTYPE_ID,
+    TextPatternRangeEndpoint_Start as START, TextUnit_Character, TextUnit_Line,
+    TreeScope_Descendants, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId,
+    UIA_IsTextPatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
+    UIA_PaneControlTypeId, UIA_TextControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId,
+    UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, SendMessageTimeoutW, GUITHREADINFO,
@@ -45,6 +45,16 @@ pub fn focused_with(settings: &Settings) -> Result<Option<Field>> {
         };
         let snapshot = live.read();
         live.validate(uia)?;
+        let snapshot = snapshot.map_err(|error| {
+            // Only an already validated, unprotected editor can keep a draft.
+            if matches!(live.editor, Editor::Plain(_))
+                && error.message == invalid_selection().message
+            {
+                Error::new(crate::context::UNCERTAIN_EDITOR)
+            } else {
+                error
+            }
+        })?;
         Ok(Some(live.capture(&snapshot)))
     })
 }
@@ -137,6 +147,143 @@ pub fn insert(field: &Field, text: &str, cancel: &CancellationToken) -> Result<(
         }
         live.validate(uia).map_err(|_| uncertain())
     })
+}
+
+// Only send printable Unicode to the already verified renderer, never a
+// global key, accelerator, clipboard shortcut, Tab or Enter. No retry once
+// any part may have reached the editor.
+fn send_text(hwnd: HWND, text: &str, check: impl Fn() -> Result<()>) -> Result<()> {
+    if !crate::dictation::single_line(text) {
+        return Err(Error::new(
+            "This editor needs a single line. Copy the full text from History → Dictation.",
+        ));
+    }
+    let mut started = false;
+    for ch in text.chars() {
+        check().map_err(|error| if started { uncertain() } else { error })?;
+        for unit in ch.encode_utf16(&mut [0; 2]) {
+            let sent = unsafe {
+                SendMessageTimeoutW(
+                    hwnd,
+                    WM_CHAR,
+                    WPARAM(*unit as usize),
+                    LPARAM(1),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                    300,
+                    None,
+                )
+            };
+            if sent.0 == 0 {
+                return Err(uncertain());
+            }
+            started = true;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::w;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    #[test]
+    fn chromium_blank_line_is_not_the_end_of_the_previous_line() {
+        // ValuePattern, caret and resulting text from Electron / CodeMirror.
+        for (value, pos, result, caret) in [
+            ("\n", 0, "word", 4),
+            ("first\n", 5, "first\nword", 10),
+            ("first\nlast", 5, "first\nword\nlast", 10),
+            ("first\n\n", 5, "first\nword\n", 10),
+            ("first\n\n", 6, "first\nword", 10),
+            ("\nlast", 0, "word\nlast", 4),
+        ] {
+            let mut line = Snapshot::uia(value.into(), &value[..pos], "", &value[pos..]).unwrap();
+            let end = line.capture(1, 2, 3, 4, vec![5], false);
+            project_blank_line(&mut line);
+            let blank = line.capture(1, 2, 3, 4, vec![5], false);
+            if pos == 5 {
+                assert_ne!(end, blank);
+                assert_eq!(blank.adjacent().0, Some('\n'));
+            }
+            let written = line.replace("word").unwrap();
+            assert_eq!(written.value, result);
+            assert_eq!(written.selection, caret..caret);
+        }
+    }
+
+    #[test]
+    fn targeted_text_replaces_selection_without_shortcuts_or_replay() {
+        unsafe {
+            let hwnd = wm::CreateWindowExW(
+                wm::WS_EX_NOACTIVATE,
+                w!("EDIT"),
+                w!("left OLD right"),
+                wm::WS_POPUP,
+                0,
+                0,
+                250,
+                40,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let edit = Edit::from_handle(HWND(hwnd)).unwrap();
+            wm::SendMessageW(hwnd, windows::Win32::UI::Controls::EM_SETSEL, 5, 8);
+            for input in ["submit\r", "new\nline", "tab\t", "\u{1b}"] {
+                assert!(send_text(HWND(hwnd), input, || Ok(())).is_err());
+            }
+            assert_eq!(edit.read().unwrap().value, "left OLD right");
+            send_text(HWND(hwnd), "café 𐐀", || Ok(())).unwrap();
+            assert_eq!(edit.read().unwrap().value, "left café 𐐀 right");
+            let sent = std::cell::Cell::new(false);
+            let err = send_text(HWND(hwnd), "xy", || {
+                if sent.replace(true) {
+                    Err(changed())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(crate::control::code(&err.message), "uncertain");
+            assert_eq!(edit.read().unwrap().value, "left café 𐐀x right");
+            wm::DestroyWindow(hwnd);
+        }
+    }
+}
+
+// Chromium and AccessKit can publish the value and the selection in
+// separate updates. Wait for both without ever writing a second time.
+fn verify_text(
+    plain: &Plain,
+    before: &Snapshot,
+    expected: &Snapshot,
+    validate: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        validate().map_err(|_| uncertain())?;
+        let current = plain.read();
+        if current.as_ref().is_ok_and(|snapshot| snapshot == expected) {
+            return validate().map_err(|_| uncertain());
+        }
+        if Instant::now() >= deadline {
+            validate().map_err(|_| uncertain())?;
+            return Err(match current {
+                Ok(snapshot) if snapshot == *before => {
+                    Error::new("no_effect: the editor reported no change")
+                }
+                Ok(_) => {
+                    Error::new("unverified: the edit or caret differed from the expected result")
+                }
+                Err(_) => uncertain(),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn gui_focus(window: Window) -> Result<HWND> {
@@ -602,8 +749,19 @@ impl Plain {
                     tp.SupportedTextSelection()
                         .is_ok_and(|sel| sel != SupportedTextSelection_None)
                 })
-                .ok_or_else(invalid_selection)?;
-            Ok(Self { value, text })
+                .ok_or_else(|| Error::new(crate::context::UNCERTAIN_EDITOR))?;
+            let codemirror = element.CurrentFrameworkId().is_ok_and(|id| id == "Chrome")
+                && element.CurrentClassName().is_ok_and(|class| {
+                    class
+                        .to_string()
+                        .split_ascii_whitespace()
+                        .any(|c| c == "cm-content")
+                });
+            Ok(Self {
+                value,
+                text,
+                codemirror,
+            })
         }
     }
 
@@ -643,7 +801,26 @@ impl Plain {
                 &range_text(&before)?,
                 &range_text(&selected)?,
                 &range_text(&after)?,
-            )
+            )?;
+            // The same exposed byte offset can mean either side of a line
+            // boundary. Only the actual line range distinguishes them.
+            if self.codemirror
+                && snapshot.selection.is_empty()
+                && snapshot.value[snapshot.selection.start..].starts_with('\n')
+            {
+                let line = selected.Clone().map_err(|_| invalid_selection())?;
+                line.ExpandToEnclosingUnit(TextUnit_Line)
+                    .map_err(|_| invalid_selection())?;
+                if selected
+                    .CompareEndpoints(START, &line, START)
+                    .map_err(|_| invalid_selection())?
+                    == 0
+                    && range_text(&line)? == "\n"
+                {
+                    project_blank_line(&mut snapshot);
+                }
+            }
+            Ok(snapshot)
         }
     }
 
