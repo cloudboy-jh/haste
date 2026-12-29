@@ -518,8 +518,11 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
     );
     if s.system.loading && s.system.profile.is_none() {
         return page
-            .child(p.caption("Loading local profile statistics…"))
-            .child(system_details(s, p));
+            .child(
+                p.caption("Loading local profile statistics…")
+                    .key("profile-loading"),
+            )
+            .child(system_details(s, p).key("profile-system"));
     }
     match &s.system.profile {
         Some(Ok(profile)) if profile.tasks == 0 && profile.dictations == 0 => {
@@ -560,7 +563,10 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
                     p.value(&cost(profile.cost)),
                 ));
             }
-            page = page.child(p.section("Model usage", p.group("usage", model)));
+            page = page.child(
+                p.section("Model usage", p.group("usage", model))
+                    .key("profile-model"),
+            );
             if !profile.apps.is_empty() {
                 let apps = profile.apps.iter().map(|(app, total, ok)| {
                     p.item(
@@ -597,7 +603,10 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
                 .child(stats_actions(s, p).key("profile-actions"));
         }
         None => {
-            page = page.child(p.caption("Refresh to load local statistics."));
+            page = page.child(
+                p.caption("Refresh to load local statistics.")
+                    .key("profile-idle"),
+            );
         }
     }
     page.child(system_details(s, p).key("profile-system"))

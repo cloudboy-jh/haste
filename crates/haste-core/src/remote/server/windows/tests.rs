@@ -160,6 +160,13 @@ async fn pairing_reconnect_uptime_and_revocation() {
     ] {
         assert_eq!(ready[flag], false);
     }
+    // Uptime grant alone must not unlock other system readings or media controls.
+    let cpu_denied =
+        json!({"type":"command","id":Uuid::from_u128(10).to_string(),"text":"Check CPU usage"});
+    assert_eq!(phone.ask(cpu_denied).await["status"], "blocked");
+    let vol_denied =
+        json!({"type":"command","id":Uuid::from_u128(11).to_string(),"text":"Mute speakers"});
+    assert_eq!(phone.ask(vol_denied).await["status"], "blocked");
     assert_eq!(phone.ask(denied).await["status"], "unknown");
     let result = phone.ask(command.clone()).await;
     assert_eq!(result["status"], "verified");
@@ -179,7 +186,10 @@ async fn pairing_reconnect_uptime_and_revocation() {
     assert_eq!(origin.platform, trace::Platform::Ios);
     assert_eq!(origin.activation, trace::Activation::Submit);
     assert_eq!(origin.input, trace::Input::Unknown);
-    assert_eq!(trace.destination.unwrap().platform, trace::Platform::Windows);
+    assert_eq!(
+        trace.destination.unwrap().platform,
+        trace::Platform::Windows
+    );
     assert_eq!(trace.intents, [Intent::Uptime]);
     assert_eq!(trace.route, Route::Native);
     assert_eq!(trace.verification, Verification::Read);
@@ -205,6 +215,49 @@ async fn pairing_reconnect_uptime_and_revocation() {
         .all(|t| t.verification == Verification::NotRun
             && t.report.attempts.is_empty()
             && t.report.model_calls == 0));
+    // Granting System readings unlocks CPU, memory, storage, network, displays, apps, and uptime at zero model calls.
+    control.send(Control::SetSystemInfo(true)).unwrap();
+    phone.disconnected().await;
+    let mut phone = connect().await;
+    let ready = phone.ask(auth.clone()).await;
+    assert_eq!(ready["systemInfo"], true);
+    assert_eq!(ready["media"], false);
+    let mem_id = Uuid::from_u128(20).to_string();
+    let mem = phone
+        .ask(json!({"type":"command","id":mem_id,"text":"How much RAM am I using?"}))
+        .await;
+    assert_eq!(mem["status"], "verified");
+    assert!(mem["message"].as_str().unwrap().starts_with("RAM: "));
+    let mem_trace = &trace::list().unwrap()[0];
+    assert_eq!(mem_trace.intents, [Intent::Memory]);
+    assert_eq!(mem_trace.verification, Verification::Read);
+    assert_eq!(mem_trace.report.model_calls, 0);
+    assert_eq!(mem_trace.provider_calls, 0);
+    assert_eq!(mem_trace.report.attempts[0].strategy, "win32");
+    let net_id = Uuid::from_u128(21).to_string();
+    let net = phone
+        .ask(json!({"type":"command","id":net_id,"text":"Check network status"}))
+        .await;
+    assert_eq!(net["status"], "verified");
+    assert_eq!(trace::list().unwrap()[0].intents, [Intent::Network]);
+    let displays_id = Uuid::from_u128(22).to_string();
+    let displays = phone
+        .ask(json!({"type":"command","id":displays_id,"text":"List displays"}))
+        .await;
+    assert_eq!(displays["status"], "verified");
+    assert_eq!(trace::list().unwrap()[0].intents, [Intent::Displays]);
+    // Media still blocked without explicit Media grant.
+    let media_still_blocked =
+        json!({"type":"command","id":Uuid::from_u128(23).to_string(),"text":"Pause Spotify"});
+    assert_eq!(phone.ask(media_still_blocked).await["status"], "blocked");
+    control.send(Control::SetMedia(true)).unwrap();
+    phone.disconnected().await;
+    let mut phone = connect().await;
+    assert_eq!(phone.ask(auth.clone()).await["media"], true);
+    control.send(Control::SetMedia(false)).unwrap();
+    phone.disconnected().await;
+    let mut phone = connect().await;
+    assert_eq!(phone.ask(auth.clone()).await["media"], false);
     assert_eq!(
         phone.ask(json!({"type":"forget"})).await["type"],
         "forgotten"
@@ -275,12 +328,49 @@ async fn restore_requires_credentials_and_never_replays_an_interrupted_id() {
 }
 
 #[test]
-fn uptime_only_accepts_whole_local_requests() {
-    for text in [
-        "uptime",
-        "Haste, check uptime!",
-        "How long has this PC been running?",
-        "What's the uptime on my machine?",
+fn windows_remote_only_accepts_whole_local_requests() {
+    for (text, expected) in [
+        ("uptime", WindowsCommand::Report(Report::Uptime)),
+        (
+            "Haste, check uptime!",
+            WindowsCommand::Report(Report::Uptime),
+        ),
+        (
+            "How long has this PC been running?",
+            WindowsCommand::Report(Report::Uptime),
+        ),
+        (
+            "What's the uptime on my machine?",
+            WindowsCommand::Report(Report::Uptime),
+        ),
+        ("Check CPU usage", WindowsCommand::Report(Report::Cpu)),
+        (
+            "How much RAM am I using?",
+            WindowsCommand::Report(Report::Memory),
+        ),
+        (
+            "How much storage is left?",
+            WindowsCommand::Report(Report::Storage),
+        ),
+        (
+            "Check network status",
+            WindowsCommand::Report(Report::Network),
+        ),
+        ("List displays", WindowsCommand::Report(Report::Displays)),
+        (
+            "What apps are running?",
+            WindowsCommand::Report(Report::Apps),
+        ),
+        ("What's playing?", WindowsCommand::Report(Report::Playing)),
+        (
+            "Set volume to 35 percent",
+            WindowsCommand::Playback(Media::Volume(35), None),
+        ),
+        ("Mute speakers", WindowsCommand::Playback(Media::Mute, None)),
+        (
+            "Pause Spotify",
+            WindowsCommand::Playback(Media::Pause, Some("spotify".into())),
+        ),
     ] {
         assert_eq!(parse_request(text), Some(expected), "{text}");
     }
