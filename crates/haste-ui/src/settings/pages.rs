@@ -1641,57 +1641,181 @@ fn mac_permissions(s: &SettingsState, p: Paint) -> El {
     )
 }
 
-pub(super) fn onboarding(s: &SettingsState, p: Paint, brand: El) -> El {
+fn onboarding_keys(p: Paint, binding: &str) -> El {
+    let mut keys = row().center_y().gap(4.0);
+    for part in shortcut_label(binding).split('+') {
+        keys = keys.child(p.keycap(part));
+    }
+    keys
+}
+
+pub(super) fn onboarding(
+    s: &SettingsState,
+    p: Paint,
+    brand: El,
+    height: f32,
+    layer: &mut Vec<El>,
+) -> El {
     let k = p.k;
     let ready = matches!(s.voice(), Voice::Ready);
-    let open = Button::new("Open Haste")
-        .variant(ButtonVariant::Contrast)
-        .on_press(|s: &mut SettingsState| {
-            s.settings.first_run_complete = true;
-            s.save();
-            s.navigate(Tab::Home);
-        })
-        .build(k)
-        .key("finish-setup");
-    let content = col().w_full().max_w(680.0).px(24.0).gap(24.0).py(32.0)
-        .child(row().center_y().child(brand).child(spacer()).child(open))
-        .child(
-            col().gap(6.0)
-                .child(text(if ready { "Your voice is ready" } else { "Start with or without voice" }).role("heading")
-                    .font(TextStyle::new(24.0, 620.0).tracking(-0.7)).color(k.c.text_base))
-                .child(text("Open Haste now or set up voice here. Audio stays on this device. Dictation and local commands don’t need an account.")
-                    .font(k.ty.ui).color(k.c.text_muted).wrap()),
-        )
-        .child(col().gap(10.0)
-            .child(speech(s, p))
-            .child(text(shortcut_hint(&s.settings)).font(k.ty.ui).color(k.c.text_accent).wrap())
-            .child(p.caption(gesture_hint(&s.settings))));
+    let mics = std::iter::once(SelectOption::new("", "Automatic")).chain(
+        s.microphones
+            .iter()
+            .map(|name| SelectOption::new(name, name)),
+    );
+    let mic = p.select(
+        s,
+        layer,
+        "Microphone",
+        Select::options("onboarding-mic", mics),
+        s.settings.microphone.as_deref().unwrap_or(""),
+        |cfg, v| cfg.microphone = (!v.is_empty()).then(|| v.to_owned()),
+    );
+    let voice = col().gap(10.0).child(speech(s, p)).child(p.group(
+        "onboarding-audio",
+        [
+            p.item(
+                &MIC,
+                "Microphone",
+                "Choose which microphone Haste listens to.",
+                mic,
+            ),
+            microphone::level(s, p),
+        ],
+    ));
+    let gesture = if s.settings.tap_to_talk {
+        "Tap"
+    } else {
+        "Hold"
+    };
+    let shortcuts = p.group(
+        "onboarding-shortcuts",
+        [
+            p.item(
+                &KEYS,
+                "Dictate",
+                &format!("{gesture} and speak. Select any text box before finishing."),
+                onboarding_keys(p, &s.settings.talk_hotkey),
+            ),
+            p.item(
+                &ROUTE,
+                "Command",
+                &format!(
+                    "{gesture} anywhere to control apps, windows, or check your {}.",
+                    if cfg!(windows) { "PC" } else { "Mac" }
+                ),
+                onboarding_keys(p, &s.settings.command_hotkey),
+            ),
+            p.item(
+                &STOP,
+                "Hands-free & cancel",
+                if s.settings.tap_to_talk {
+                    "Tap again to finish. Press Esc to discard without submitting."
+                } else {
+                    "Double-tap either shortcut to lock recording. Press Esc to discard."
+                },
+                p.keycap("Esc"),
+            ),
+        ],
+    );
+    let open = Button::new(if ready {
+        "Open Haste"
+    } else {
+        "Continue without voice"
+    })
+    .variant(ButtonVariant::Submit)
+    .on_press(|s: &mut SettingsState| {
+        s.settings.first_run_complete = true;
+        s.save();
+        s.navigate(Tab::Home);
+    })
+    .build(k)
+    .key("finish-setup");
+    let header = col().gap(12.0).child(brand).child(
+        col()
+            .gap(4.0)
+            .child(
+                text(if ready {
+                    "Your voice is ready"
+                } else {
+                    "Set up Haste Voice"
+                })
+                .role("heading")
+                .font(TextStyle::new(26.0, 620.0).tracking(-0.7))
+                .color(k.c.text_base),
+            )
+            .child(
+                text("Audio stays on this device. Dictation and local commands need no account.")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            ),
+    );
+    let mut content = col()
+        .w_full()
+        .max_w(640.0)
+        .px(28.0)
+        .py(28.0)
+        .gap(18.0)
+        .child(header)
+        .child(p.section("Voice", voice))
+        .child(p.section("Shortcuts", shortcuts));
     #[cfg(target_os = "macos")]
-    let content = if s.preview {
-        content
-    } else {
-        content.child(mac_permissions(s, p))
-    };
+    if !s.preview {
+        content = content.child(mac_permissions(s, p));
+    }
     #[cfg(windows)]
-    let content = if matches!(s.voice(), Voice::Access(_)) {
-        content.child(voice_card(s, p))
-    } else {
-        content
-    };
-    let mut content = content;
+    if matches!(s.voice(), Voice::Access(_)) {
+        content = content.child(voice_card(s, p));
+    }
+    content = content.child(p.section(
+        "Intelligence · Optional",
+        col()
+            .gap(8.0)
+            .child(accounts(s, p))
+            .child(p.caption(
+                "Only needed for multi-step agent tasks. You can connect or change providers anytime in Settings.",
+            )),
+    ));
     if let Some(note) = &s.notice {
         content = content.child(p.notice(note));
     }
-    content = content.child(p.caption(
-        "Choose a model in Settings → Voice or connect a provider in Settings → Intelligence.",
-    ));
+    let footer = col()
+        .w_full()
+        .items_center()
+        .fill(k.c.bg_base)
+        .child(el().w_full().h(p.hair).fill(k.c.border_muted))
+        .child(
+            row()
+                .w_full()
+                .max_w(640.0)
+                .px(28.0)
+                .py(16.0)
+                .center_y()
+                .child(p.caption("You can change any of these later in Settings."))
+                .child(spacer())
+                .child(open),
+        );
     col()
         .w_full()
         .h_full()
         .fill(k.c.bg_base)
-        .center_y()
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(content)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .w_full()
+                        .min_h((height - 68.0).max(0.0))
+                        .items_center()
+                        .justify_center()
+                        .child(content),
+                ),
+        )
+        .child(footer)
 }

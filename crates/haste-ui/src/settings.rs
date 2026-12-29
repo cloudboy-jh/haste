@@ -560,7 +560,10 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     let mut layer = Vec::new();
     let brand = wordmark(s, k, cx.is_reduced_motion());
     if !s.settings.first_run_complete {
-        return rune_kit::root(pages::onboarding(s, p, brand), layer);
+        return rune_kit::root(
+            pages::onboarding(s, p, brand, cx.window_size().1, &mut layer),
+            layer,
+        );
     }
     #[cfg(any(windows, target_os = "macos"))]
     if matches!(s.tab, Tab::Activity | Tab::Machines)

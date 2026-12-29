@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use clap::{Parser, Subcommand};
 use haste_core::agent::model::{ModelClient, OpenRouterClient, DEFAULT_OPENROUTER_MODEL};
 use haste_core::agent::tools::ToolRegistry;
@@ -171,6 +173,38 @@ enum ModelCmd {
     Licenses,
 }
 
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn SetStdHandle(n_std_handle: u32, h_handle: isize) -> i32;
+    }
+
+    let valid = |h: isize| h != 0 && h != INVALID_HANDLE_VALUE;
+    unsafe {
+        let handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .map(|kind| (kind, GetStdHandle(kind)));
+        if valid(handles[1].1) {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            for (kind, handle) in handles {
+                if valid(handle) {
+                    let _ = SetStdHandle(kind, handle);
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     // Launching with no arguments opens the desktop companion on Windows and
     // macOS; subcommands and flags still route through clap.
@@ -195,6 +229,8 @@ fn main() {
         }
         return;
     }
+    #[cfg(windows)]
+    attach_parent_console();
     let cli = Cli::parse();
     let result = match cli.cmd {
         Cmd::ExtensionInstall { id, browser } => {
