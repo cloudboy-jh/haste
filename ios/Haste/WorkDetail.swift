@@ -88,7 +88,7 @@ struct WorkDetail: View {
                 }
             }
             #if HASTE_PUSH
-            if !locked, current, item.canWatchWorkers {
+            if !remote.isPC, !locked, current, item.canWatchWorkers {
                 if remote.supportsPush, push.enabled {
                     Button("Notify when these workers finish", systemImage: "bell") { remote.watchWorkers(ref) }
                         .buttonStyle(.glass).disabled(remote.busy || remote.pendingWatch != nil)
@@ -250,8 +250,20 @@ struct WorkDetail: View {
     }
 
     private var unavailable: String? {
+        if remote.isPC {
+            if waiting {
+                return item.source == "Compi" ? "Continue in Compi on your PC." : "Review this request on your PC."
+            }
+            let chat = item.source == "Compi" && item.harness != "Terminal" && (item.state == "idle" || item.state == "finished")
+            if !remote.direct && (live || chat) {
+                return "View only. Allow Direct work in Haste → Settings → Devices → iPhone access on your PC."
+            }
+            if chat && item.operation == nil {
+                return "This session isn’t accepting follow-ups here. Continue in Compi on your PC."
+            }
+        }
         guard waiting || live else { return nil }
-        if !remote.connected { return "Reconnect to check this task on your Mac." }
+        if !remote.connected { return "Reconnect to check this task on your \(remote.hostKind)." }
         if !remote.direct {
             return "View only. To respond, allow Direct work in Haste → Settings → Devices → Advanced access on your Mac."
         }
@@ -261,14 +273,14 @@ struct WorkDetail: View {
         if waiting && item.operation == nil { return "Continue on your Mac. This request can’t be answered here." }
         guard item.operation != nil, !remote.canRespond(ref), !remote.sendingWork else { return nil }
         if remote.commandBusy && remote.feed?.cleanup != true {
-            return "Continue on your Mac. Update Haste on your Mac to respond while a task is running."
+            return "Continue on your \(remote.hostKind). Update Haste on your \(remote.hostKind) to respond while a task is running."
         }
-        return "Check the latest status on your Mac before responding again."
+        return "Check the latest status on your \(remote.hostKind) before responding again."
     }
 
     @ViewBuilder private var controls: some View {
         if let unavailable {
-            Label(unavailable, systemImage: "laptopcomputer")
+            Label(unavailable, systemImage: remote.hostSymbol)
                 .font(.subheadline).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("workUnavailable")

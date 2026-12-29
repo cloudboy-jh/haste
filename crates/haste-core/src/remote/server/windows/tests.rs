@@ -57,6 +57,31 @@ impl Phone {
     }
 }
 
+fn connect_to(pc: &Server, cert: Vec<u8>) -> impl AsyncFn() -> Phone + use<> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.into()).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(config));
+    let address = pc.endpoint.as_ref().unwrap().local_addr().unwrap();
+    async move || {
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let stream = timeout(
+            WAIT,
+            connector.connect("localhost".try_into().unwrap(), tcp),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        Phone(BufReader::new(stream))
+    }
+}
+
 #[tokio::test]
 async fn pairing_reconnect_uptime_and_revocation() {
     let traces = tempfile::tempdir().unwrap();
@@ -77,28 +102,8 @@ async fn pairing_reconnect_uptime_and_revocation() {
         .map(|b| format!("{:02x}{:02x}", b[0], b[1]))
         .collect::<Vec<_>>()
         .join("-");
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert.into()).unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::aws_lc_rs::default_provider().into(),
-    )
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(config));
     let address = pc.endpoint.as_ref().unwrap().local_addr().unwrap();
-    let connect = || async {
-        let tcp = TcpStream::connect(address).await.unwrap();
-        let stream = timeout(
-            WAIT,
-            connector.connect("localhost".try_into().unwrap(), tcp),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        Phone(BufReader::new(stream))
-    };
+    let connect = connect_to(&pc, cert);
     let (control, rx) = mpsc::unbounded_channel();
     let (state, mut status) = watch::channel(Status::default());
     let task = tokio::spawn(pc.serve(rx, state));
@@ -132,6 +137,10 @@ async fn pairing_reconnect_uptime_and_revocation() {
     control.send(Control::Confirm(code)).unwrap();
     let paired = phone.ask(json!({"type":"confirm"})).await;
     assert_eq!(paired["type"], "paired");
+    assert_eq!(paired["platform"], "windows");
+    assert_eq!(paired["activityVersion"], 1);
+    assert_eq!(paired["activity"], false);
+    assert_eq!(paired["direct"], false);
     assert_eq!(paired["uptime"], false);
     let auth = json!({"type":"auth", "token":paired["token"]});
     assert_eq!(
@@ -275,6 +284,173 @@ async fn pairing_reconnect_uptime_and_revocation() {
 }
 
 #[tokio::test]
+async fn activity_is_scoped_to_the_grant_connection_and_visible_turn() {
+    use daemon::feed::{Evidence, Feed, FileActivity, Item};
+    let mut pc = server(Store::ephemeral());
+    let cert = pc.store.identity(false).await.unwrap().cert;
+    let token = "paired-test-phone";
+    pc.store
+        .pair(&Sha256::digest(token).into(), &Device::default())
+        .await
+        .unwrap();
+    pc.enable(false).await.unwrap();
+    assert!(pc.control(Control::SetDirect(true)).await.is_err());
+    assert!(pc.control(Control::SetFileNames(true)).await.is_err());
+
+    let session = Item {
+        id: "compi:session".into(),
+        revision: "turn-1".into(),
+        title: "Check the layout".into(),
+        source: "Compi".into(),
+        harness: "OMP".into(),
+        model: None,
+        project: None,
+        state: "finished".into(),
+        detail: "Turn ended".into(),
+        updated_ms: 42,
+        workers: vec![],
+        evidence: Some(Evidence {
+            steps: vec!["Edited".into()],
+            changes: None,
+            passed: None,
+            failed: None,
+            artifact: None,
+            files: vec![FileActivity {
+                name: "Layout.rs".into(),
+                edited: true,
+                added: None,
+                removed: None,
+            }],
+            more_files: false,
+        }),
+        action: Some("follow_up".into()),
+        choices: vec![],
+    };
+    let plan = Item {
+        id: "haste:plan".into(),
+        source: "Haste".into(),
+        harness: "Haste".into(),
+        state: "waiting".into(),
+        detail: "Private plan".into(),
+        evidence: None,
+        action: Some("answer".into()),
+        choices: vec!["No, cancel".into(), "Yes, run plan".into()],
+        ..session.clone()
+    };
+    let mut feed = Feed {
+        machine: "PC".into(),
+        items: vec![session, plan],
+        history: vec![],
+        sources: vec!["Haste".into(), "Compi".into()],
+        unavailable: vec![],
+    };
+    let (source, _) = watch::channel(Some(Ok(feed.clone())));
+    let publisher = source.clone();
+    pc.subscribe_activity = Box::new(move || publisher.subscribe());
+    pc.respond = |work, revision, action, text| {
+        Box::pin(async move {
+            assert_eq!(work, "compi:session");
+            assert_eq!(revision, "turn-2");
+            assert_eq!(action, "follow_up");
+            assert_eq!(text, "Check again");
+            Ok("Private source reply".into())
+        })
+    };
+
+    let connect = connect_to(&pc, cert);
+    let (control, rx) = mpsc::unbounded_channel();
+    let (state, _) = watch::channel(Status::default());
+    let task = tokio::spawn(pc.serve(rx, state));
+    let auth = json!({"type":"auth","token":token});
+    let watch = json!({"type":"watch_activity","activityVersion":1});
+    let follow = |id: u128, revision: &str| {
+        json!({
+            "type":"direct_work", "id":Uuid::from_u128(id).to_string(), "work":"compi:session",
+            "revision":revision, "action":"follow_up", "text":"Check again"
+        })
+    };
+    let mut phone = connect().await;
+    let ready = phone.ask(auth.clone()).await;
+    assert_eq!(ready["platform"], "windows");
+    assert_eq!(ready["activity"], false);
+    assert!(phone.ask(watch.clone()).await.get("feed").is_none());
+    assert_eq!(source.receiver_count(), 0);
+
+    control.send(Control::SetActivity(true)).unwrap();
+    phone.disconnected().await;
+    let mut phone = connect().await;
+    assert_eq!(phone.ask(auth.clone()).await["activity"], true);
+    let bad_version = json!({"type":"watch_activity","activityVersion":2});
+    assert!(phone.ask(bad_version).await.get("feed").is_none());
+    let view = phone.ask(watch.clone()).await;
+    assert_eq!(view["feed"]["items"][0]["revision"], "turn-1");
+    assert!(view["feed"]["items"][0]["action"].is_null());
+    assert!(!view.to_string().contains("Layout.rs"));
+    assert_eq!(phone.ask(follow(1, "turn-1")).await["status"], "blocked");
+
+    control.send(Control::SetFileNames(true)).unwrap();
+    phone.disconnected().await;
+    let mut phone = connect().await;
+    assert_eq!(phone.ask(auth.clone()).await["direct"], false);
+    let files = phone.ask(watch.clone()).await;
+    assert_eq!(
+        files["feed"]["items"][0]["evidence"]["files"][0]["name"],
+        "Layout.rs"
+    );
+
+    control.send(Control::SetDirect(true)).unwrap();
+    phone.disconnected().await;
+    let mut phone = connect().await;
+    let ready = phone.ask(auth.clone()).await;
+    assert_eq!(ready["direct"], true);
+    assert_eq!(ready["reviewPlans"], false);
+    assert_eq!(phone.ask(follow(2, "turn-1")).await["status"], "blocked");
+    let view = phone.ask(watch.clone()).await;
+    assert_eq!(view["feed"]["items"][0]["action"], "follow_up");
+    assert!(!view.to_string().contains("Private plan"));
+    assert!(view["feed"]["items"][1]["action"].is_null());
+    assert_eq!(phone.ask(follow(1, "turn-1")).await["status"], "unknown");
+    feed.items[0].revision = "turn-2".into();
+    source.send_replace(Some(Ok(feed)));
+    assert_eq!(phone.read().await["feed"]["items"][0]["revision"], "turn-2");
+    assert_eq!(phone.ask(follow(3, "turn-1")).await["status"], "blocked");
+    let mut automatic = follow(4, "turn-2");
+    automatic["automatic"] = true.into();
+    assert_eq!(phone.ask(automatic).await["status"], "blocked");
+    let send = follow(5, "turn-2");
+    assert_eq!(phone.ask(send.clone()).await["status"], "pending");
+
+    let mut replacement = connect().await;
+    assert_eq!(replacement.ask(auth.clone()).await["type"], "ready");
+    phone.disconnected().await;
+    assert_eq!(source.receiver_count(), 0);
+    let receipt = replacement
+        .ask(json!({"type":"lookup","id":send["id"]}))
+        .await;
+    assert_eq!(receipt["status"], "verified");
+    assert!(!receipt.to_string().contains("Private source reply"));
+    assert_eq!(replacement.ask(send).await, receipt);
+    assert_eq!(
+        replacement.ask(follow(6, "turn-2")).await["status"],
+        "blocked"
+    );
+    replacement.ask(watch.clone()).await;
+    control.send(Control::SetActivity(false)).unwrap();
+    replacement.disconnected().await;
+    let mut phone = connect().await;
+    let ready = phone.ask(auth.clone()).await;
+    assert_eq!(ready["activity"], false);
+    assert_eq!(ready["direct"], false);
+    control.send(Control::SetActivity(true)).unwrap();
+    phone.disconnected().await;
+    let mut phone = connect().await;
+    assert_eq!(phone.ask(auth).await["direct"], false);
+    assert!(!phone.ask(watch).await.to_string().contains("Layout.rs"));
+    drop(control);
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn restore_requires_credentials_and_never_replays_an_interrupted_id() {
     let mut pc = server(Store::ephemeral());
     assert!(pc.enable(true).await.is_err());
@@ -298,19 +474,24 @@ async fn restore_requires_credentials_and_never_replays_an_interrupted_id() {
     assert!(pc.enable(false).await.is_err());
     assert!(pc.endpoint.is_none());
     phone.uptime = true;
+    phone.activity = true;
+    phone.file_names = true;
+    phone.direct = true;
     pc.store.pair(&[42; 32], &phone).await.unwrap();
     pc.enable(false).await.unwrap();
     assert!(pc.store.reserve(Uuid::parse_str(ID).unwrap()).unwrap());
     let mut restarted = server(pc.store);
     restarted.enable(true).await.unwrap();
     assert_eq!(restarted.trust, Some([42; 32]));
-    assert!(restarted.status.device.as_ref().unwrap().uptime);
-    let duplicate = Request::Command {
-        id: ID.to_ascii_lowercase(),
+    assert_eq!(restarted.status.device.as_ref(), Some(&phone));
+    let duplicate = Input::Command {
         text: "uptime".into(),
         automatic: false,
     };
-    assert_eq!(restarted.answer(duplicate).unwrap()["status"], "unknown");
+    let reply = restarted
+        .answer(&ID.to_ascii_lowercase(), Some(duplicate))
+        .unwrap();
+    assert_eq!(reply["status"], "unknown");
     restarted.control(Control::Revoke).await.unwrap();
     assert!(restarted.trust.is_none());
     assert!(restarted.store.trust(true).await.is_err());

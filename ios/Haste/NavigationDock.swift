@@ -26,7 +26,7 @@ struct NavigationDock: View {
             tab(.home)
             tab(.activity)
             // A swipe must not also toggle the compact remote on release.
-            icon("Machines", symbol: Destination.machines.symbol, active: expanded || destination == .machines)
+            icon("Machines", symbol: remote.hostSymbol, active: expanded || destination == .machines)
                 .gesture(DragGesture(minimumDistance: 18).exclusively(before: TapGesture()).onEnded { gesture in
                     switch gesture {
                     case .first(let drag):
@@ -58,8 +58,10 @@ struct NavigationDock: View {
                 Button("Discover", systemImage: Destination.discover.symbol) { navigate(.discover) }
                     .accessibilityIdentifier("discover")
                 Divider()
-                Button("Profile", systemImage: "person.crop.circle", action: profile)
-                    .accessibilityIdentifier("profile")
+                if !remote.isPC {
+                    Button("Profile", systemImage: "person.crop.circle", action: profile)
+                        .accessibilityIdentifier("profile")
+                }
                 Button("Settings", systemImage: "gearshape", action: settings)
                     .accessibilityIdentifier("voiceSettings")
             } label: {

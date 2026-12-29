@@ -299,6 +299,7 @@ fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
                 connected: true,
                 last_seen: 1_800_000_000,
                 uptime: true,
+                activity: true,
                 ..Default::default()
             }),
             ..Default::default()

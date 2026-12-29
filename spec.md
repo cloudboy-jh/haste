@@ -18,13 +18,15 @@ tags:
 # Haste spec
 
 > [!info] Status
-> Haste 0.4.2 development build. Desktop builds run on Windows x64 and Apple silicon Macs. The separately installed iPhone app can pair with multiple Macs on the same network. Speech stays on the recording device. ChatGPT and OpenRouter are optional.
+> Haste 0.4.2 development build. Desktop builds run on Windows x64 and Apple silicon Macs. The separately installed iPhone app can pair with multiple Macs and Windows PCs on the same network. Speech stays on the recording device. ChatGPT and OpenRouter are optional.
 
 ## Pitch
 
 **Haste** is a voice remote for your computers. It transcribes speech on the recording device. Dictation goes to the field you’re editing, and built-in commands run without a remote model. For tasks that need reasoning, Haste’s agent uses your chosen provider and background tools while you keep working.
 
 **In development: [Activity and Machines](docs/activity.md).** See work already running in Compi and connected OMP terminals. Send a follow-up to the original session without moving the project or starting another chat. Keep active work separate from idle sessions. A finished turn alone doesn't verify a result.
++
++**Proposed: [Layer 2, dictation and an agent remote](docs/layer-2.md).** Ask an agent a question, start a session or continue one from desktop or iPhone. The harness owns the conversation. Local dictation works independently.
 
 - **Built for dev surfaces.** The browser (including devtools and dev dashboards), Compi, the editor, terminals and the file explorer. Disappears when idle unless pinned.
 - **Its own agent.** Haste runs a small, tight agent loop of its own, with a system prompt built around dev tasks. There is no bundled general-purpose coding agent.
@@ -55,11 +57,11 @@ Coding agents work in your repository and terminal. Haste handles the work aroun
 
 ## Haste for iPhone (development)
 
-An iPhone can select a Windows PC alongside a Mac. Windows sharing is off by default. Pair with matching codes, then enable **System uptime** separately. Only explicit uptime requests run, using the Windows system reading without a provider. Reconnecting or looking up a request must not repeat it. Record the phone source and Windows destination without the submitted words or result.
+An iPhone can select a Windows PC alongside a Mac. Windows sharing and each permission start off. Pair with matching codes. **System uptime**, **System readings** and **Media and volume** run locally without a provider. **View Activity** streams Windows Haste and Compi status. **File names** and **Direct work** require View Activity and turn off with it. Direct work permits explicit voice or typed follow-ups to ready Compi sessions, stopping supported Haste work and dismissing results. Questions and approvals stay on the PC. Reconnecting or looking up a request must not repeat it. Record the phone source and Windows destination without the submitted words or result.
 
 The phone is another way to use Haste across apps, not a Compi client or a switch for the desktop microphone. The user chooses a computer, speaks or types and sees the response. The desktop owns execution, permissions and approvals.
 
-[Haste for iPhone](docs/haste-remote-ios.md) remembers each paired Mac separately. Select the destination for new tasks on Home. Swipe through active work on all connected Macs without changing that destination. Decisions come first. Open a task on Home or in Activity; replies and notification taps stay with the original Mac and task. When idle, suggest available shortcuts using local counts per Mac and time of day, never saved speech or task text.
+[Haste for iPhone](docs/haste-remote-ios.md) remembers each paired computer separately. Select the destination for new tasks on Home. Swipe through active work on all connected computers without changing that destination. Decisions come first. Open a task on Home or in Activity; replies and notification taps stay with the original computer and task. When idle, suggest available shortcuts using local counts per computer and time of day, never saved speech or task text.
 
 Test the microphone before pairing. Tap or hold Mercury on Home to give the Mac a task, or choose Type instead. Open More → Dictate on Mac to insert words literally in the original Mac field. If the field is unavailable, dictation stays on the phone for review and never becomes a command. Show live words only for confirmed dictation, unless hidden in Settings. Command recording uses purple and silver without live words. Stopping sends the final transcript unless review is enabled, a draft is open or the field is uncertain. Typed drafts require Send and remain commands unless prefixed with “Dictate”. Unfold Duo to see the Activity list beside the selected task.
 

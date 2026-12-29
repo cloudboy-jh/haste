@@ -4,10 +4,8 @@ import SwiftUI
 
 extension MachineFleet {
     func displayName(_ remote: Remote) -> String {
-        let label = remote.computer ?? remote.feed?.machine ?? "Mac"
-        guard machines.contains(where: {
-            $0 !== remote && ($0.computer ?? $0.feed?.machine ?? "Mac") == label
-        }) else { return label }
+        let label = remote.hostName
+        guard machines.contains(where: { $0 !== remote && $0.hostName == label }) else { return label }
         return "\(label) · \(remote.pairingID.uuidString.prefix(4))"
     }
 }
@@ -30,12 +28,12 @@ struct DeviceHeader<Actions: View>: View {
                 Menu {
                     if fleet.machines.count > 1 {
                         Section("Send new tasks to") {
-                            ForEach(fleet.machines, id: \.pairingID) { mac in
+                            ForEach(fleet.machines, id: \.pairingID) { host in
                                 Button {
-                                    select(mac)
+                                    select(host)
                                 } label: {
-                                    Label(fleet.displayName(mac) + (mac.connected ? "" : " · Offline"),
-                                          systemImage: mac === remote ? "checkmark" : "desktopcomputer")
+                                    Label(fleet.displayName(host) + (host.connected ? "" : " · Offline"),
+                                          systemImage: host === remote ? "checkmark" : host.hostSymbol)
                                 }
                             }
                         }
@@ -46,7 +44,7 @@ struct DeviceHeader<Actions: View>: View {
                     #else
                     Button("Pair another computer", systemImage: "plus", action: add)
                     #endif
-                    Button("Machines", systemImage: "laptopcomputer", action: machine)
+                    Button("Machines", systemImage: remote.hostSymbol, action: machine)
                     Button("Settings", systemImage: "gearshape", action: settings)
                 } label: {
                     HStack(spacing: 7) {
@@ -61,6 +59,7 @@ struct DeviceHeader<Actions: View>: View {
                 .accessibilityIdentifier("computer")
                 HStack(spacing: 5) {
                     Circle().fill(remote.connected ? Color.mint : .orange).frame(width: 6, height: 6)
+                    if remote.isPC { Text("PC ·").font(.caption.weight(.medium)).foregroundStyle(.secondary) }
                     Text(remote.connected ? "Connected" : "Disconnected")
                         .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                         .lineLimit(1).minimumScaleFactor(0.7)
@@ -202,7 +201,9 @@ struct VoiceSettings: View {
                     }
                     Menu {
                         ForEach(Category.allCases, id: \.self) { entry in
-                            Button(entry.rawValue, systemImage: entry.icon) { category = entry }
+                            if entry != .intelligence || (remote.paired && !remote.isPC) {
+                                Button(entry.rawValue, systemImage: entry.icon) { category = entry }
+                            }
                         }
                     } label: {
                         HStack(spacing: 8) {
@@ -245,6 +246,8 @@ struct VoiceSettings: View {
         if remote.paired {
             Divider()
             alerts
+        }
+        if remote.paired && !remote.isPC {
             Divider()
             NavigationLink {
                 ProfileView()
@@ -272,7 +275,15 @@ struct VoiceSettings: View {
             hint("Show questions, failures and finished work while Haste is open.")
         }
         #if HASTE_PUSH
-        Divider()
+        if !remote.isPC {
+            Divider()
+            notifications
+        }
+        #endif
+    }
+
+    #if HASTE_PUSH
+    private var notifications: some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle("Lock Screen notifications", isOn: Binding(get: { push.optedIn }, set: push.setOptIn))
                 .disabled(!push.optedIn && !remote.supportsPush)
@@ -295,8 +306,8 @@ struct VoiceSettings: View {
                 hint(status).accessibilityIdentifier("activityPushStatus")
             }
         }
-        #endif
     }
+    #endif
 
     @ViewBuilder private var voice: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -310,9 +321,11 @@ struct VoiceSettings: View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle("Show live words", isOn: $showLiveWords)
                 .accessibilityIdentifier("showLiveWords")
-            hint("Preview your task while speaking. Dictation appears only after your Mac confirms a text field. Words never appear on the Lock Screen or Dynamic Island.")
+            hint(remote.isPC || !remote.paired
+                 ? "Preview your words while speaking. Follow-ups always wait for you to tap Send."
+                 : "Preview your task while speaking. Dictation appears only after your Mac confirms a text field. Words never appear on the Lock Screen or Dynamic Island.")
         }
-        if remote.connected {
+        if remote.connected && !remote.isPC {
             Divider()
             access("Dictation", on: remote.dictation, id: "dictationAccess")
             if !remote.dictation {
@@ -328,7 +341,7 @@ struct VoiceSettings: View {
                 hint("On your Mac, open Haste → Settings → Devices → Advanced access and allow Desktop intelligence.")
             }
         } else {
-            macConnection
+            hostConnection
         }
         Divider()
         Text("AI provider").font(.headline)
@@ -338,8 +351,11 @@ struct VoiceSettings: View {
     }
 
     @ViewBuilder private var devices: some View {
-        macConnection
-        if remote.connected {
+        hostConnection
+        if remote.connected && remote.isPC {
+            Divider()
+            pcAccess
+        } else if remote.connected {
             Divider()
             VStack(alignment: .leading, spacing: 6) {
                 if let allowed = remote.reviewPlans {
@@ -385,12 +401,29 @@ struct VoiceSettings: View {
         }
     }
 
-    @ViewBuilder private var macConnection: some View {
+    @ViewBuilder private var pcAccess: some View {
+        if let allowed = remote.activityAccess {
+            access("View Activity", on: allowed, id: "activityAccess")
+            hint("Shares task titles, projects, workers, progress and results. File names are optional. Transcripts and logs stay on your PC.")
+            access("Direct work", on: remote.direct, id: "directAccess")
+            hint("Send follow-ups to Compi, stop Haste tasks and dismiss or clear results. Approvals and decisions stay on your PC.")
+        } else {
+            hint(remote.activityHelp)
+        }
+        Divider()
+        access("System uptime", on: remote.pcControls.uptime, id: "uptimeAccess")
+        access("System readings", on: remote.pcControls.systemInfo, id: "systemInfoAccess")
+        access("Media and volume", on: remote.pcControls.media, id: "mediaAccess")
+        hint("Change permissions in Haste → Settings → Devices → iPhone access on your PC.")
+    }
+
+    @ViewBuilder private var hostConnection: some View {
         HStack(spacing: 12) {
-            Image(systemName: "laptopcomputer").font(.title2).accessibilityHidden(true)
+            Image(systemName: remote.hostSymbol).font(.title2).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(remote.computer ?? (remote.paired ? "Paired Mac" : "No Mac paired")).font(.headline)
-                hint(remote.connected ? "Connected" : remote.paired ? "Disconnected" : "Not paired")
+                Text(remote.paired ? remote.hostName : "No computer paired").font(.headline)
+                let status = remote.connected ? "Connected" : remote.paired ? "Disconnected" : "Not paired"
+                hint(remote.isPC ? "Windows PC · \(status)" : status)
             }
             Spacer(minLength: 0)
             if remote.paired && !remote.connected {
@@ -426,16 +459,16 @@ struct VoiceSettings: View {
             }
             #endif
         }
-        hint("Haste asks for voice access when you use the microphone. Audio stays on this iPhone. Your Mac receives the text you send.")
-        hint("Allow Local Network to find your Mac over Wi-Fi.")
+        hint("Haste asks for voice access when you use the microphone. Audio stays on this iPhone. Your \(remote.hostKind) receives the text you send.")
+        hint("Allow Local Network to find your \(remote.hostKind) over Wi-Fi.")
         Button("Open iPhone Settings", systemImage: "arrow.up.right.square") {
             if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
         }
         .foregroundStyle(Color.lilac)
         .frame(minHeight: 44)
         Divider()
-        Text("Mac permissions").font(.headline)
-        hint("Your Mac decides what this iPhone can see and control. Change access in Haste → Settings → Devices on your Mac.")
+        Text("Device permissions").font(.headline)
+        hint("Your \(remote.hostKind) decides what this iPhone can see and control. Change access in Haste → Settings → Devices on your \(remote.hostKind).")
         devicesLink
     }
 
@@ -468,7 +501,7 @@ struct VoiceSettings: View {
         Button(role: .destructive) {
             confirmingForget = true
         } label: {
-            Label("Forget Mac", systemImage: "trash")
+            Label("Forget \(remote.hostKind)", systemImage: "trash")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Color.red)
                 .frame(maxWidth: .infinity)
@@ -480,15 +513,15 @@ struct VoiceSettings: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("forget")
-        .confirmationDialog("Forget \(remote.computer ?? "this Mac")?", isPresented: $confirmingForget,
+        .confirmationDialog("Forget \(remote.hostName)?", isPresented: $confirmingForget,
                             titleVisibility: .visible) {
-            Button("Forget Mac", role: .destructive) {
+            Button("Forget \(remote.hostKind)", role: .destructive) {
                 dismiss()
                 remote.forget()
             }
         } message: {
-            Text(remote.connected ? "You’ll need to pair again to use this Mac." :
-                 "Also remove this iPhone in Haste → Settings → Devices on your Mac.")
+            Text(remote.connected ? "You’ll need to pair again to use this \(remote.hostKind)." :
+                 "Also remove this iPhone in Haste → Settings → Devices on your \(remote.hostKind).")
         }
     }
 }

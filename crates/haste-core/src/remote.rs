@@ -79,11 +79,8 @@ pub enum Control {
     SetDictation(bool),
     #[cfg(target_os = "macos")]
     SetProfile(bool),
-    #[cfg(target_os = "macos")]
     SetActivity(bool),
-    #[cfg(target_os = "macos")]
     SetFileNames(bool),
-    #[cfg(target_os = "macos")]
     SetDirect(bool),
     #[cfg(target_os = "macos")]
     SetReviewPlans(bool),
@@ -92,13 +89,20 @@ pub enum Control {
     Revoke,
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Outcome {
+    #[cfg(target_os = "macos")]
     Reply(String),
+    #[cfg(target_os = "macos")]
     Answer(String),
-    Chat { text: String, aloud: bool },
+    #[cfg(target_os = "macos")]
+    Chat {
+        text: String,
+        aloud: bool,
+    },
+    #[cfg(target_os = "macos")]
     Discover(Vec<Example>),
+    #[cfg(target_os = "macos")]
     Card(String, Card),
     Verified(String),
     Blocked(String),

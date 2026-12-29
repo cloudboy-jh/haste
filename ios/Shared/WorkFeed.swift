@@ -305,6 +305,15 @@ struct WorkItem: Codable, Equatable, Identifiable {
         source != "Haste" && state == "working" && workers.contains { $0.state == "working" }
     }
 
+    // Windows v1 decisions stay on the PC, including Compi prompts.
+    var supportsPCAction: Bool {
+        switch operation {
+        case .followUp: source == "Compi"
+        case .stop: source == "Haste"
+        default: false
+        }
+    }
+
     var operation: WorkAction? {
         guard let action, let operation = WorkAction(rawValue: action) else { return nil }
         switch operation {

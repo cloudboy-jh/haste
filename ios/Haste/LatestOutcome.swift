@@ -70,7 +70,7 @@ struct LatestOutcome: View {
         VStack(alignment: .leading, spacing: compact ? 12 : 16) {
             heading(command?.item)
             if let command, detailed {
-                WorkDetail(item: command.item, machine: remote.computer ?? "Mac",
+                WorkDetail(item: command.item, machine: remote.hostName,
                            ref: pendingDecision == nil ? command.ref : decision ?? command.ref,
                            locked: false, compact: compact, select: { decision = $0 }, surface: .home,
                            stop: { stopping = command.ref }, newTask: dismiss, runCommand: runCommand)
@@ -186,7 +186,7 @@ struct LatestOutcome: View {
             } else {
                 HStack(spacing: 8) {
                     MercuryMorph(size: 20).accessibilityHidden(true)
-                    Text(remote.result ?? "Waiting for your Mac…").accessibilityIdentifier("status")
+                    Text(remote.result ?? "Waiting for your \(remote.hostKind)…").accessibilityIdentifier("status")
                 }
                 .foregroundStyle(Color.workRunning)
             }
@@ -195,7 +195,7 @@ struct LatestOutcome: View {
                 if item?.state == "cancelled" {
                     WorkState(state: "cancelled")
                 } else {
-                    Label(remote.status == "unknown" ? "Check your Mac" : "Blocked", systemImage: "exclamationmark.circle")
+                    Label(remote.status == "unknown" ? "Check your \(remote.hostKind)" : "Blocked", systemImage: "exclamationmark.circle")
                         .foregroundStyle(Color.workFailed).accessibilityIdentifier("status")
                 }
                 if let result = remote.result ?? item?.detail { resultText(result) }
@@ -241,6 +241,7 @@ struct LatestOutcome: View {
     }
 
     private var approvalHelp: String {
+        if remote.isPC { return "Review this request on your PC." }
         if !remote.connected { return "Reconnect to check the request, or continue on your Mac." }
         if remote.activityAccess == nil { return "Continue on your Mac. Update Haste on your Mac to review requests here." }
         if remote.activityAccess != true || !remote.direct {

@@ -27,6 +27,26 @@ final class PhoneRequestTests: XCTestCase {
         XCTAssertEqual(second.ranked(expanded: true, brave: false, hour: 9).first, .tasks)
     }
 
+    func testPCSuggestionsRespectGrantsEvenWhenUsageFavorsMacCommands() {
+        let suite = UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { return XCTFail("No preferences suite") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let usage = TaskUsage(pairing: UUID(), defaults: defaults)
+        usage.record(.brave, hour: 9)
+        usage.record(.cpu, hour: 9)
+        func suggestions(_ pc: PCControls?) -> [TaskSuggestion] {
+            usage.ranked(expanded: true, brave: true, pc: pc, hour: 9)
+        }
+        XCTAssertTrue(suggestions(PCControls()).isEmpty)
+        XCTAssertEqual(suggestions(PCControls(uptime: true)), [.uptime])
+        XCTAssertEqual(suggestions(PCControls(media: true)), [.pauseSpotify])
+        let readings = suggestions(PCControls(systemInfo: true))
+        XCTAssertEqual(readings.first, .cpu)
+        XCTAssertFalse(readings.contains(.brave))
+        XCTAssertFalse(readings.contains(.pauseSpotify))
+        XCTAssertFalse(suggestions(nil).contains(.cpu))
+    }
+
     func testDictationKeepsEveryWordLiteralEvenWithoutAnEditor() {
         let recording = VoiceRecording(intent: .dictation, field: field)
         for words in ["Open Spotify", "Haste, open Spotify", "Dictate", "Dictate hello"] {

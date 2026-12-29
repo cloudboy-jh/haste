@@ -1,5 +1,5 @@
-//! A paired phone can request local Windows readings or media controls, not start
-//! a desktop session. No model, daemon, foreground context or input driver runs here.
+//! Commands stay local to Windows readings and media. Activity uses the shared
+//! subscription and checked reply path, never the command parser or input driver.
 use super::*;
 use crate::brain::{self, Command, Media, Report};
 use crate::storage::{events::Attempt, Settings};
@@ -25,6 +25,11 @@ impl Server {
             candidate: None,
             trust: None,
             settings,
+            activity: None,
+            subscribe_activity: Box::new(daemon::feed::subscribe),
+            respond,
+            directing: None,
+            last_direction: None,
             latest: None,
         })
     }
@@ -54,11 +59,18 @@ impl Server {
                     self.cancel_pairing();
                     Err("Pairing expired. Start pairing again on this PC.")
                 }
+                outcome = async { self.directing.as_mut().unwrap().execution.as_mut().await }, if self.directing.is_some() => {
+                    self.finish_direction(outcome);
+                    Ok(())
+                }
                 request = async { self.peer.as_mut().unwrap().read().await }, if self.peer.is_some() => {
                     match request {
                         Some(request) => self.request(request).await,
                         None => self.disconnect(),
                     }
+                }
+                open = async { self.activity.as_mut().unwrap().next().await }, if self.activity.is_some() => {
+                    self.send_activity(open, &mut controls).await
                 }
                 hello = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
                     if let Some(Ok(Some((peer, request)))) = hello {
@@ -76,55 +88,16 @@ impl Server {
         }
     }
 
-    pub(super) fn clear_requests(&mut self) {
-        self.latest = None;
+    pub(super) fn drop_peer_state(&mut self) {
+        self.activity = None;
     }
 
-    pub(super) fn answer(&mut self, request: Request) -> Option<Value> {
-        let (raw, input) = match request {
-            Request::Command {
-                id,
-                text,
-                automatic,
-            } => (id, Some((text, automatic))),
-            Request::Lookup { id } => (id, None),
-            _ => return None,
-        };
-        let id = Uuid::parse_str(&raw).ok()?;
-        let result = |status: &str, message: &str| {
-            Some(json!({"type":"result", "id":raw, "status":status, "message":message}))
-        };
-        if let Some((text, automatic)) = input {
-            // Reserve even denied IDs. A grant, reconnect or crash must never
-            // turn a retry into a new execution. Lookups cannot reserve an ID.
-            match self.store.reserve(id) {
-                Ok(true) => {
-                    let (verified, message) = self.execute(id, &text, automatic);
-                    if let Err(error) = self.store.save_receipt(id, verified) {
-                        self.status.error = Some(error.into());
-                    }
-                    self.latest = Some((id, verified, message));
-                }
-                Ok(false) => (),
-                Err(error) => return result("blocked", error),
-            }
-        }
-        if let Some((_, verified, message)) = self.latest.as_ref().filter(|(key, ..)| *key == id) {
-            return result(if *verified { "verified" } else { "blocked" }, message);
-        }
-        match self.store.receipt(id) {
-            Ok(Some(true)) => return result("verified", "This PC completed the request."),
-            Ok(Some(false)) => return result("blocked", "This PC blocked the request."),
-            Ok(None) => (),
-            Err(error) => self.status.error = Some(error.into()),
-        }
-        result(
-            "unknown",
-            "The result is unavailable. Check the PC before trying again.",
-        )
+    pub(super) fn review_plans(&self) -> bool {
+        // Windows approvals stay on the desktop, including in Direct work.
+        false
     }
 
-    fn execute(&self, id: Uuid, text: &str, automatic: bool) -> (bool, String) {
+    pub(super) fn execute(&self, id: Uuid, text: &str, automatic: bool) -> (bool, String) {
         // The v1 client submits text for typed, spoken and preset commands alike.
         let mut request = trace::Request::new(std::time::Instant::now(), Source::Phone)
             .with_input(trace::Activation::Submit, trace::Input::Unknown);

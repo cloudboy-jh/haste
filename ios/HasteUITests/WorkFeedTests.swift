@@ -45,6 +45,41 @@ final class WorkFeedTests: XCTestCase {
         XCTAssertFalse(feed.valid)
     }
 
+    func testPCActivityUsesOnlyLiveCompiFollowUpsAndHasteStops() throws {
+        let json = """
+        {"machine":"workstation","sources":["Haste","Compi"],"unavailable":[],"cleanup":true,"items":[
+          {"id":"compi:0123456789abcdef:chat","revision":"r1","title":"Build","source":"Compi","harness":"OMP",
+           "state":"finished","detail":"Turn ended","updated_ms":123,"workers":[],"action":"follow_up","choices":[],
+           "evidence":{"steps":["Finished"],"files":[{"name":"main.rs","edited":true,"added":1,"removed":0}]}},
+          {"id":"haste:job","revision":"1","title":"Compile","source":"Haste","harness":"Haste",
+           "state":"working","detail":"Running","updated_ms":124,"workers":[],"action":"stop","choices":[]}
+        ],"history":[
+          {"id":"compi:0123456789abcdef:chat","revision":"r1","title":"Build","source":"Compi","harness":"OMP",
+           "state":"finished","detail":"Turn ended","updated_ms":123,"workers":[],"action":null,"choices":[]}
+        ]}
+        """
+        var feed = try JSONDecoder().decode(WorkFeed.self, from: Data(json.utf8))
+        feed.pairingID = UUID()
+        XCTAssertTrue(feed.valid)
+        let chat = feed.ref(feed.items[0])
+        XCTAssertTrue(feed.items[0].supportsPCAction)
+        XCTAssertTrue(feed.permits(chat, action: .followUp, text: "Dictate: check it again", direct: true))
+        XCTAssertFalse(feed.permits(chat, action: .followUp, text: "Retry", direct: false))
+        XCTAssertTrue(feed.items[1].supportsPCAction)
+        XCTAssertTrue(feed.permits(feed.ref(feed.items[1]), action: .stop, text: "stop", direct: true))
+        XCTAssertFalse(try XCTUnwrap(feed.history?.first).supportsPCAction)
+        feed.items[0].revision = "r2"
+        XCTAssertFalse(feed.permits(chat, action: .followUp, text: "Retry", direct: true))
+        feed.items[0].state = "waiting"
+        feed.items[0].action = "answer"
+        feed.items[0].choices = ["Deny", "Approve"]
+        XCTAssertFalse(feed.items[0].supportsPCAction)
+        feed.items[1].state = "waiting"
+        feed.items[1].action = "answer"
+        feed.items[1].choices = ["Deny", "Approve"]
+        XCTAssertFalse(feed.items[1].supportsPCAction)
+    }
+
     func testStopIsBoundToAnOptedInRunningTerminalTurn() {
         let item = WorkItem(id: "one", revision: "turn", title: "Build", source: "OMP", harness: "OMP",
                             model: nil, project: nil, state: "working", detail: "", updated_ms: 0,

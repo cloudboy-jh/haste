@@ -178,7 +178,7 @@ struct HomeShelf: View {
                     if !item.isApp, let project = item.project { Text("· \(project)").foregroundStyle(.secondary).layoutPriority(-1) }
                 }
                 if !large { Spacer(minLength: 0) }
-                Label(fleet.displayName(task.remote), systemImage: "desktopcomputer")
+                Label(fleet.displayName(task.remote), systemImage: task.remote.hostSymbol)
                     .foregroundStyle(.secondary).truncationMode(.middle)
             }.font(.footnote).lineLimit(large ? nil : 1)
             Text(verbatim: item.title).font(.title3.weight(.semibold)).lineLimit(large ? nil : 2)
@@ -210,9 +210,15 @@ private struct SuggestedTasks: View {
     let compose: (String) -> Void
 
     var body: some View {
-        let actions = TaskUsage(pairing: remote.pairingID).ranked(expanded: remote.expanded, brave: remote.canOpenBraveTab)
+        let actions = TaskUsage(pairing: remote.pairingID).ranked(expanded: remote.expanded, brave: remote.canOpenBraveTab,
+                                                                 pc: remote.isPC ? remote.pcControls : nil)
         VStack(alignment: .leading, spacing: 0) {
-            Text("Suggested").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).padding(.bottom, 10)
+            if actions.isEmpty {
+                Text(PCControls.help)
+                    .font(.subheadline).foregroundStyle(.secondary)
+            } else {
+                Text("Suggested").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).padding(.bottom, 10)
+            }
             ForEach(actions.prefix(3), id: \.self) { action in
                 if action != actions.first { Divider() }
                 Button { compose(action.command) } label: {

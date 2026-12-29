@@ -60,6 +60,10 @@ struct Track: Codable, Equatable {
     let artworkURL: String?
 }
 
+private enum HostPlatform: String, Codable {
+    case windows, macos
+}
+
 @MainActor
 final class Remote: ObservableObject {
     static let sharingHelp = "On your computer, open the copy of Haste you paired with. Go to Settings → Devices and turn on sharing."
@@ -71,6 +75,23 @@ final class Remote: ObservableObject {
 
     @Published private(set) var computers: [String] = []
     @Published private(set) var computer: String?
+    @Published private var platform: HostPlatform?
+    @Published private(set) var pcControls = PCControls()
+    var isPC: Bool { platform == .windows }
+    var hostKind: String {
+        switch platform {
+        case .windows: "PC"
+        case .macos: "Mac"
+        case nil: "computer"
+        }
+    }
+    var hostName: String { computer ?? feed?.machine ?? hostKind }
+    var hostSymbol: String { isPC ? "desktopcomputer" : "laptopcomputer" }
+    var activityHelp: String {
+        if activityAccess == nil { return "Update Haste on your \(hostKind) to share Activity." }
+        let section = isPC ? "iPhone access" : "Advanced access"
+        return "On your \(hostKind), open Haste → Settings → Devices → \(section) and allow View Activity."
+    }
     @Published private(set) var discovering = false
     @Published private(set) var paired = false
     @Published private(set) var connected = false
@@ -231,6 +252,7 @@ final class Remote: ObservableObject {
         self.credential = credential
         privateRoute = credential.privateAddress.flatMap(PrivateRoute.init)
         computer = credential.name
+        platform = credential.platform
         paired = true
     }
 
@@ -268,6 +290,7 @@ final class Remote: ObservableObject {
     #if DEBUG
     private func loadPreview(_ name: String) {
         previewMode = true
+        platform = .macos
         paired = true
         connected = true
         computer = name
@@ -616,7 +639,7 @@ final class Remote: ObservableObject {
         guard var next, next.valid, direct || !next.items.contains(where: { $0.action != nil || !$0.choices.isEmpty }) else {
             feed = nil
             workAlert = nil
-            feedError = "Activity unavailable. Check Haste on your Mac."
+            feedError = "Activity unavailable. Check Haste on your \(hostKind)."
             return
         }
         next.pairingID = pairingID
@@ -788,6 +811,7 @@ final class Remote: ObservableObject {
     func canRespond(_ ref: WorkRef) -> Bool {
         guard ref.pairingID == pairingID, canDirect, submittedWork[ref.id] != ref, let item = feed?.item(ref),
               item.revision == ref.revision, item.operation != nil else { return false }
+        if isPC && !item.supportsPCAction { return false }
         if item.source == "Haste" && item.operation == .answer && reviewPlans == false { return false }
         // Older Macs serialize all requests behind the current command.
         return !commandBusy || feed?.cleanup == true
@@ -926,9 +950,9 @@ final class Remote: ObservableObject {
             }
         case "blocked":
             switch action {
-            case .stop: workReceipt = "Stop blocked. Check the session on your Mac."
+            case .stop: workReceipt = "Stop blocked. Check the session on your \(hostKind)."
             case .dismiss, .clear: workReceipt = "Activity changed or cleanup was blocked. Review the latest update."
-            default: workReceipt = "Reply blocked. Check the original session on your Mac."
+            default: workReceipt = "Reply blocked. Check the original session on your \(hostKind)."
             }
         default: workReceipt = "Outcome unknown. Check the original session before sending again."
         }
@@ -1171,7 +1195,7 @@ final class Remote: ObservableObject {
         guard let fleet, connection == nil, browser == nil else { return }
         #if DEBUG
         if fleet.previewing {
-            if !previewMode { notice = "Leave preview mode to pair a Mac." }
+            if !previewMode { notice = "Leave preview mode to pair a computer." }
             return
         }
         #endif
@@ -1199,7 +1223,7 @@ final class Remote: ObservableObject {
                     if self.privateRoute == nil {
                         self.notice = self.paired ? Self.sharingHelp : nil
                     } else if self.reconnectDelay == 1 {
-                        self.notice = "Looking for your Mac on the local network…"
+                        self.notice = "Looking for your \(self.hostKind) on the local network…"
                     }
                 default: break
                 }
@@ -1309,7 +1333,7 @@ final class Remote: ObservableObject {
         if connected {
             requestRemoval()
         } else {
-            removePairing("Forgot this Mac on iPhone. Also remove the phone in Haste → Settings → Devices on your Mac.")
+            removePairing("Forgot this \(hostKind) on iPhone. Also remove the phone in Haste → Settings → Devices on your \(hostKind).")
         }
     }
 
@@ -1319,7 +1343,7 @@ final class Remote: ObservableObject {
         stopSnapshots()
         connected = false
         commandBusy = true
-        notice = "Removing this iPhone from the Mac…"
+        notice = "Removing this iPhone from the \(hostKind)…"
         write(Frame(type: "forget"), timeout: 5)
     }
 
@@ -1350,7 +1374,8 @@ final class Remote: ObservableObject {
         status = nil
         paired = false
         computer = nil
-        notice = interrupted ? "\(message) The last request’s outcome is unknown. Check your Mac before sending again." : message
+        notice = interrupted ? "\(message) The last request’s outcome is unknown. Check your \(hostKind) before sending again." : message
+        platform = nil
         fleet?.didForget(self)
     }
 
@@ -1448,7 +1473,7 @@ final class Remote: ObservableObject {
         lastCommandID = target == .command ? "haste:\(id.uuidString.lowercased())" : nil
         lookupDecision = nil
         status = "pending"
-        result = "Waiting for the Mac…"
+        result = "Waiting for the \(hostKind)…"
         commandBusy = true
         polls = 0
         sendLine(line, timeout: 15)
@@ -1461,7 +1486,7 @@ final class Remote: ObservableObject {
         commandBusy = true
         if !adjustingSpeakers && status != "pending" && status != "approval" {
             status = "pending"
-            result = "Checking the outcome on the Mac…"
+            result = "Checking the outcome on the \(hostKind)…"
         }
         write(Frame(type: "lookup", id: pendingID))
     }
@@ -1502,8 +1527,8 @@ final class Remote: ObservableObject {
                     self.disconnected()
                 case .waiting:
                     self.notice = self.usingPrivateRoute
-                        ? "Waiting for your Mac. Check that both devices are connected to Tailscale."
-                        : "Waiting for the Mac. \(Self.networkHelp)"
+                        ? "Waiting for your \(self.hostKind). Check that both devices are connected to Tailscale."
+                        : "Waiting for the \(self.hostKind). \(Self.networkHelp)"
                 default: break
                 }
             }
@@ -1514,7 +1539,7 @@ final class Remote: ObservableObject {
 
     private func handshake() {
         guard peer?.pin != nil else {
-            fail("Couldn’t verify the Mac’s identity. No credentials were sent.")
+            fail("Couldn’t verify the \(hostKind)’s identity. No credentials were sent.")
             return
         }
         if let credential {
@@ -1562,7 +1587,7 @@ final class Remote: ObservableObject {
                         guard self.connection === connection else { return }
                     }
                     guard self.input.count <= Frame.replyLimit else {
-                        self.fail("The Mac sent a response that was too long.")
+                        self.fail("The \(self.hostKind) sent a response that was too long.")
                         return
                     }
                 }
@@ -1576,9 +1601,9 @@ final class Remote: ObservableObject {
         if connected { lastContact = .now }
         if frame.type == "error" {
             if frame.code == "unauthorized", paired {
-                removePairing("This Mac no longer authorizes this iPhone. Pair again to reconnect.")
+                removePairing("This \(hostKind) no longer authorizes this iPhone. Pair again to reconnect.")
             } else {
-                fail(frame.message ?? "The Mac couldn’t complete the request.")
+                fail(frame.message ?? "The \(hostKind) couldn’t complete the request.")
             }
             return
         }
@@ -1600,12 +1625,12 @@ final class Remote: ObservableObject {
             armTimeout(120)
         case "paired" where confirming:
             guard let name = computer, let pin = peer?.pin, let token = frame.token, !token.isEmpty else {
-                fail("The Mac didn’t return a valid pairing. Pair again.")
+                fail("The computer didn’t return a valid pairing. Pair again.")
                 return
             }
-            let credential = Credential(name: name, pin: pin, token: token)
+            let credential = Credential(name: name, pin: pin, token: token, platform: frame.hostPlatform)
             guard credential.save(id: pairingID) else {
-                // The Mac has already authorized us. Don't strand a credential we can't use.
+                // The host already authorized us. Don't strand a credential we can't use.
                 pairingCode = nil
                 confirming = false
                 requestRemoval()
@@ -1674,7 +1699,7 @@ final class Remote: ObservableObject {
         case "result" where connected:
             guard let id = frame.id, id == pendingID || id == workID, let status = frame.status, let message = frame.message,
                   ["verified", "blocked", "unknown", "pending"].contains(status) else {
-                fail("The Mac returned an unexpected result. Reconnect to check the outcome.")
+                fail("The \(hostKind) returned an unexpected result. Reconnect to check the outcome.")
                 return
             }
             if id == workID {
@@ -1713,7 +1738,7 @@ final class Remote: ObservableObject {
             } else {
                 if status == "pending" {
                     self.status = "unknown"
-                    result = "The Mac hasn’t confirmed the outcome. Check your Mac before sending again."
+                    result = "The \(hostKind) hasn’t confirmed the outcome. Check your \(hostKind) before sending again."
                 }
                 pendingID = nil
                 commandBusy = false
@@ -1729,27 +1754,37 @@ final class Remote: ObservableObject {
         reconnectDelay = 1
         pairingCode = nil
         confirming = false
-        expanded = frame.expanded == true
-        apps = frame.apps == true
-        dictation = frame.dictation == true
-        intelligence = frame.intelligence == true
-        profileAccess = frame.profileAccess
+        // A legacy pairing learns its platform only after authenticating. Keep
+        // the last known identity if an older host omits it on reconnect.
+        if let learned = frame.hostPlatform, var saved = credential, saved.platform != learned {
+            saved.platform = learned
+            if saved.update(id: pairingID) { credential = saved }
+        }
+        platform = frame.hostPlatform ?? platform ?? .macos
+        if isPC {
+            pcControls = PCControls(uptime: frame.uptime == true, systemInfo: frame.systemInfo == true, media: frame.media == true)
+        }
+        expanded = !isPC && frame.expanded == true
+        apps = !isPC && frame.apps == true
+        dictation = !isPC && frame.dictation == true
+        intelligence = !isPC && frame.intelligence == true
+        profileAccess = isPC ? nil : frame.profileAccess
         connected = true
         notice = nil
         lastContact = .now
         activityAccess = frame.activityVersion == WorkFeed.version ? frame.activity == true : nil
         direct = activityAccess == true && frame.direct == true
-        reviewPlans = frame.reviewPlans.map { direct && $0 }
+        reviewPlans = isPC ? false : frame.reviewPlans.map { direct && $0 }
         watchActivity()
         #if HASTE_PUSH
-        pushVersion = frame.pushVersion
-        liveVersion = frame.liveVersion
+        pushVersion = isPC ? nil : frame.pushVersion
+        liveVersion = isPC ? nil : frame.liveVersion
         if !supportsWorkLive { push?.live.endAll() }
         push?.synchronize()
         push?.checkTap()
         #endif
         // Old Macs reject unknown requests. Only subscribe when advertised.
-        if frame.braveTabs == "checking" {
+        if !isPC, frame.braveTabs == "checking" {
             updateTabs(.checking)
             write(Frame(type: "watchtabs"), timeout: nil)
         }
@@ -1777,7 +1812,7 @@ final class Remote: ObservableObject {
 
     private func write(_ frame: Frame, timeout: Int? = 12) {
         guard let line = frame.line else {
-            fail("Couldn’t prepare the request for the Mac.")
+            fail("Couldn’t prepare the request for the \(hostKind).")
             return
         }
         sendLine(line, timeout: timeout)
@@ -1811,21 +1846,21 @@ final class Remote: ObservableObject {
     private func disconnected() {
         if peer?.rejected == true {
             fail(usingPrivateRoute
-                 ? "The private address didn’t match your paired Mac. Check the address and port in Away access. No credentials were sent."
-                 : "The Mac’s identity changed. Check the Mac before forgetting it and pairing again.")
+                 ? "The private address didn’t match your paired \(hostKind). Check the address and port in Away access. No credentials were sent."
+                 : "The \(hostKind)’s identity changed. Check the \(hostKind) before forgetting it and pairing again.")
         } else if paired && !forgetting {
             let wasPrivate = usingPrivateRoute
             let failedLocalAttempt = !connected && !wasPrivate
             close()
             if failedLocalAttempt && connectPrivately() { return }
             notice = wasPrivate
-                ? "Mac unreachable. Check Tailscale on both devices, the address and port in Away access, and Share this Mac. Retrying…"
-                : "Reconnecting to your Mac…"
+                ? "Can’t reach your \(hostKind). Check Tailscale on both devices, the address and port in Away access, and sharing in Haste. Retrying…"
+                : "Reconnecting to your \(hostKind)…"
             scheduleReconnect()
         } else if !paired && confirming {
-            fail("Pairing was interrupted. Check Haste → Settings → Devices on your Mac before pairing again.")
+            fail("Pairing was interrupted. Check Haste → Settings → Devices on your computer before pairing again.")
         } else if !paired {
-            fail("Couldn’t pair. Choose Pair iPhone in Haste → Settings → Devices on your Mac. \(Self.networkHelp)")
+            fail("Couldn’t pair. Choose Pair iPhone in Haste → Settings → Devices on your computer. \(Self.networkHelp)")
         } else {
             fail("Couldn’t connect. \(Self.sharingHelp) \(Self.networkHelp)")
         }
@@ -1834,10 +1869,10 @@ final class Remote: ObservableObject {
     private func fail(_ message: String) {
         if forgetting {
             if paired {
-                removePairing("Forgot this Mac on iPhone. Check Haste → Settings → Devices on your Mac to finish removing the phone.")
+                removePairing("Forgot this \(hostKind) on iPhone. Check Haste → Settings → Devices on your \(hostKind) to finish removing the phone.")
             } else {
                 close()
-                notice = "Couldn’t save this pairing in Keychain. Remove the phone in Haste → Settings → Devices on your Mac, then pair again."
+                notice = "Couldn’t save this pairing in Keychain. Remove the phone in Haste → Settings → Devices on your computer, then pair again."
             }
             return
         }
@@ -1850,6 +1885,7 @@ final class Remote: ObservableObject {
         refreshTimer = nil
         refreshing = false
         clearPreparation()
+        if isPC { pcControls = PCControls() }
         expanded = false
         apps = false
         dictation = false
@@ -1925,6 +1961,8 @@ private struct Frame: Codable {
     var status: String?
     var message: String?
     var code: String?
+    var platform: String?
+    var uptime, systemInfo, media: Bool?
     var expanded: Bool?
     var apps: Bool?
     var dictation: Bool?
@@ -1960,6 +1998,12 @@ private struct Frame: Codable {
     var image: Data?
     var track: Track?
     var snapshot: MacSnapshot?
+
+    var hostPlatform: HostPlatform? {
+        if let platform { return HostPlatform(rawValue: platform) }
+        // Pre-platform Windows hosts advertised these three flags even when off.
+        return uptime != nil && systemInfo != nil && media != nil ? .windows : nil
+    }
 
     var line: Data? {
         guard var data = try? JSONEncoder().encode(self), data.count <= Self.limit else { return nil }
@@ -2025,6 +2069,7 @@ private struct Credential: Codable {
     let name: String
     let pin: Data
     let token: String
+    var platform: HostPlatform?
     var privateAddress: String?
 
     // New accounts are UUIDs. The original item keeps its account and access

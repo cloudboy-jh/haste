@@ -197,7 +197,7 @@ struct ActivityBoard<Tools: View>: View {
                 .foregroundStyle(.secondary).multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
         } else if remote.activityAccess != true {
-            emptyState("View Activity is off", message: remote.activityAccess == nil ? "Update Haste on your Mac to share Activity." : "On your Mac, open Haste → Settings → Devices → Advanced access and allow View Activity.")
+            emptyState(remote.activityAccess == nil ? "Activity unavailable" : "View Activity is off", message: remote.activityHelp)
         } else if let feed = remote.feed {
             if !feed.unavailable.isEmpty {
                 Label("Unavailable: \(feed.unavailable.joined(separator: ", "))", systemImage: "exclamationmark.circle")
@@ -238,7 +238,7 @@ struct ActivityBoard<Tools: View>: View {
             }
             .font(.subheadline).foregroundStyle(.secondary).buttonStyle(.plain)
             .accessibilityIdentifier("clearResults")
-            .accessibilityHint("Dismiss only the results shown here for one Mac")
+            .accessibilityHint("Dismiss only the results shown here for one computer")
         }
     }
 
@@ -307,6 +307,7 @@ private func emptyState(_ title: String, message: String) -> some View {
 
 struct ActivityReview<Tools: View>: View {
     @EnvironmentObject private var remote: Remote
+    @EnvironmentObject private var fleet: MachineFleet
     @Environment(\.accessibilityReduceMotion) private var reduced
     let ref: WorkRef
     let locked: Bool
@@ -372,14 +373,14 @@ struct ActivityReview<Tools: View>: View {
             .padding(.leading, 21).padding(.trailing, 12).frame(minHeight: 48)
             ScrollView {
                 if let item {
-                    WorkDetail(item: item, machine: remote.computer ?? "Mac", ref: ref, locked: locked,
+                    WorkDetail(item: item, machine: fleet.displayName(remote), ref: ref, locked: locked,
                                compact: compact, select: { selected = $0 },
                                surface: .review(start: { followUp = WorkDraft(ref: ref) }, dismiss: dismiss),
                                stop: { stopping = ref }, newTask: newTask, runCommand: runCommand)
                         .frame(maxWidth: 610)
                         .padding(.horizontal, 21).padding(.vertical, compact ? 8 : 17)
                 } else {
-                    emptyState("Work unavailable", message: remote.connected ? "This item is no longer shared. Check the original session on your Mac." : "Reconnect to check the original session.")
+                    emptyState("Work unavailable", message: remote.connected ? "This item is no longer shared. Check the original session on your \(remote.hostKind)." : "Reconnect to check the original session.")
                         .padding()
                 }
             }
@@ -414,7 +415,7 @@ struct StopConfirmation: ViewModifier {
             }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("\(item?.title ?? "This task") on \(remote.computer ?? "Mac") will stop. Changes already made will stay.")
+            Text("\(item?.title ?? "This task") on \(remote.hostName) will stop. Changes already made will stay.")
         }
     }
 }

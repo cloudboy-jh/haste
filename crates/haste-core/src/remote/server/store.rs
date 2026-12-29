@@ -163,7 +163,9 @@ impl Store {
         let device = self
             .db
             .query_row(
-                "SELECT name, model, last_seen, uptime = 1, system_info = 1, media = 1 FROM phone WHERE id=1",
+                "SELECT name, model, last_seen, uptime = 1, system_info = 1, media = 1,
+                        activity = 1, activity = 1 AND direct = 1,
+                        activity = 1 AND file_names = 1 FROM phone WHERE id=1",
                 [],
                 |r| {
                     Ok(Device {
@@ -173,6 +175,9 @@ impl Store {
                         uptime: r.get(3)?,
                         system_info: r.get(4)?,
                         media: r.get(5)?,
+                        activity: r.get(6)?,
+                        direct: r.get(7)?,
+                        file_names: r.get(8)?,
                         ..Device::default()
                     })
                 },
@@ -228,7 +233,8 @@ impl Store {
     pub fn remember(&self, device: &Device) -> Result<()> {
         #[cfg(windows)]
         let result = self.db.execute(
-            "INSERT OR REPLACE INTO phone (id,name,model,last_seen,uptime,system_info,media) VALUES (1,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO phone (id,name,model,last_seen,uptime,system_info,media,activity,direct,file_names)
+             VALUES (1,?,?,?,?,?,?,?,?,?)",
             (
                 &device.name,
                 &device.model,
@@ -236,6 +242,9 @@ impl Store {
                 device.uptime,
                 device.system_info,
                 device.media,
+                device.activity,
+                device.activity && device.direct,
+                device.activity && device.file_names,
             ),
         );
         #[cfg(target_os = "macos")]

@@ -77,9 +77,9 @@ Double-tap either shortcut for hands-free recording. [Voice shortcuts and live d
 
 ### Pair your iPhone
 
-**Windows development builds:** Turn on **Settings → Devices → Share this PC**, then choose **Pair iPhone**. [Add the PC alongside your Mac](docs/haste-remote-ios.md#add-a-windows-pc). Windows currently supports an optional, local uptime check only.
+**Windows development builds:** Turn on **Settings → Devices → Share this PC**, then choose **Pair iPhone**. [Add the PC alongside your Mac](docs/haste-remote-ios.md#add-a-windows-pc). Enable **View Activity** to see Windows work, then **Direct work** to send a voice or typed follow-up to a ready Compi session. System readings and media controls have separate permissions.
 
-Install the [matching iPhone app from Xcode](docs/haste-remote-ios.md#try-haste-for-iphone-development) separately. On the same Wi-Fi, choose **iPhone → Share this Mac → Pair iPhone** on Mac, tap **Pair a Mac** on the phone and confirm the matching codes. Enable only the controls you want, such as playback, volume or window layout. Desktop action approvals stay on the Mac.
+Install the [matching iPhone app from Xcode](docs/haste-remote-ios.md#try-haste-for-iphone-development) separately. On the same Wi-Fi, choose **iPhone → Share this Mac → Pair iPhone** on Mac, select the Mac on the phone and confirm the matching codes. Enable only the controls you want, such as playback, volume or window layout. Desktop action approvals stay on the Mac.
 
 ## What stays private
 

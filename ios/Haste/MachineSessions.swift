@@ -56,6 +56,8 @@ struct CompiIcon: View {
         if remote.connected, remote.expanded, remote.snapshotError == nil,
            let app = remote.snapshot?.apps.first(where: { $0.name == "Compi" }), remote.icons[app.pid] != nil {
             AppIcon(app: app, size: size)
+        } else if remote.isPC {
+            Image(systemName: "terminal.fill").font(.title).frame(width: size, height: size).accessibilityHidden(true)
         }
     }
 }

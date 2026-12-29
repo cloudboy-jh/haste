@@ -10,8 +10,8 @@ use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant};
 
 pub(super) const VERSION: u32 = 1;
-pub(super) const UNAVAILABLE: &str = "Activity is unavailable. Check your Mac.";
-const STALE: &str = "This item changed or is no longer available. Review Activity on your Mac.";
+pub(super) const UNAVAILABLE: &str = "Activity is unavailable. Check the connected computer.";
+const STALE: &str = "This item changed or is no longer available. Review Activity again.";
 const HEARTBEAT: Duration = Duration::from_secs(8);
 
 pub(super) type Updates = watch::Receiver<Option<Result<Feed, String>>>;
@@ -39,7 +39,7 @@ impl Direction {
         if !keys.is_empty() {
             return match tokio::task::spawn_blocking(move || feed::dismiss(keys)).await {
                 Ok(Ok(())) => Outcome::Verified("Activity updated. History kept.".into()),
-                _ => Outcome::Unknown("Check Activity on your Mac.".into()),
+                _ => Outcome::Unknown("Check Activity on the connected computer.".into()),
             };
         }
         let stop = self.action == "stop";
@@ -57,9 +57,9 @@ impl Direction {
                 "The source didn’t confirm. Check the original session before sending again."
                     .into(),
             ),
-            Err(_) => {
-                Outcome::Blocked("The source couldn’t accept this request. Check your Mac.".into())
-            }
+            Err(_) => Outcome::Blocked(
+                "The source couldn’t accept this request. Check the original session.".into(),
+            ),
         }
     }
 }
@@ -106,7 +106,7 @@ fn project(item: &Item, direct: bool, plans: bool) -> Value {
     } else if item.action.as_deref() == Some("answer")
         || (!direct && item.source != "Haste" && item.state == "waiting")
     {
-        ("Check the original session on your Mac.", &[])
+        ("Check the original session on the computer.", &[])
     } else {
         (&item.detail, &[])
     };
@@ -222,18 +222,20 @@ impl Subscription {
         if self.file_names {
             attach_files(&mut frame, &feed.items);
         }
-        let bytes =
-            Peer::encode(frame).ok_or("Activity is too large to display. Check your Mac.")?;
+        let bytes = Peer::encode(frame)
+            .ok_or("Activity is too large to display. Check the connected computer.")?;
         self.visible = true;
         self.direct = direct;
         self.plans = plans;
         Ok(bytes)
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn updates(&self) -> Updates {
         self.updates.clone()
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn worker_watch(&self, id: &str, revision: &str) -> Result<super::alerts::Workers> {
         self.current(id, revision, |_, item| super::alerts::Workers::new(item))
     }

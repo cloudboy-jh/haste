@@ -115,6 +115,7 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
 
 #[cfg(windows)]
 fn permissions(_: &SettingsState, p: Paint, device: &Device) -> El {
+    let [activity, file_names, direct] = activity_access(p, device);
     p.section(
         "iPhone access",
         p.group(
@@ -153,6 +154,9 @@ fn permissions(_: &SettingsState, p: Paint, device: &Device) -> El {
                         }
                     },
                 ),
+                activity,
+                file_names,
+                direct,
             ],
         ),
     )
@@ -238,13 +242,16 @@ fn permissions(s: &SettingsState, p: Paint, device: &Device) -> El {
     access
 }
 
-#[cfg(target_os = "macos")]
-fn advanced_access(p: Paint, device: &Device) -> El {
-    p.group("advanced-access", [
+fn activity_access(p: Paint, device: &Device) -> [El; 3] {
+    [
         p.action_switch(
             &ACTIVITY,
             "View Activity",
-            "Share titles, projects, models, workers, progress and test counts. Turning this off also turns off File names, Direct work and Review plans.",
+            if cfg!(windows) {
+                "Share task titles, projects, models, workers, progress and results. Turning this off also turns off File names and Direct work."
+            } else {
+                "Share titles, projects, models, workers, progress and test counts. Turning this off also turns off File names, Direct work and Review plans."
+            },
             device.activity,
             |s| {
                 if let Some(phone) = &s.remote.device {
@@ -260,7 +267,9 @@ fn advanced_access(p: Paint, device: &Device) -> El {
                 device.file_names,
                 |s| {
                     if let Some(phone) = &s.remote.device {
-                        s.emit(UiAction::Remote(Control::SetFileNames(!phone.file_names)));
+                        if phone.activity {
+                            s.emit(UiAction::Remote(Control::SetFileNames(!phone.file_names)));
+                        }
                     }
                 },
             )
@@ -271,7 +280,11 @@ fn advanced_access(p: Paint, device: &Device) -> El {
             p.action_switch(
                 &CURSOR,
                 "Direct work",
-                "Reply, dismiss items, clear results and stop supported tasks. Turning this off also turns off Review plans.",
+                if cfg!(windows) {
+                    "Send follow-ups to Compi, stop Haste tasks, and dismiss or clear results. Approvals and decisions stay on this PC."
+                } else {
+                    "Reply, dismiss items, clear results and stop supported tasks. Turning this off also turns off Review plans."
+                },
                 device.direct,
                 |s| {
                     if let Some(phone) = &s.remote.device {
@@ -282,8 +295,27 @@ fn advanced_access(p: Paint, device: &Device) -> El {
                 },
             )
         } else {
-            p.item(&CURSOR, "Direct work", "Turn on View Activity first to allow follow-ups, answers and supported stop requests. Approvals stay on this Mac.", p.value("Off"))
+            p.item(
+                &CURSOR,
+                "Direct work",
+                if cfg!(windows) {
+                    "Turn on View Activity first to send Compi follow-ups, stop Haste tasks or clear results."
+                } else {
+                    "Turn on View Activity first to allow follow-ups, answers and supported stop requests. Approvals stay on this Mac."
+                },
+                p.value("Off"),
+            )
         },
+    ]
+}
+
+#[cfg(target_os = "macos")]
+fn advanced_access(p: Paint, device: &Device) -> El {
+    let [activity, file_names, direct] = activity_access(p, device);
+    p.group("advanced-access", [
+        activity,
+        file_names,
+        direct,
         p.action_switch(
             &MONITOR,
             "App control",
@@ -347,7 +379,7 @@ fn pairing(s: &SettingsState, p: Paint) -> El {
             &PHONE,
             "Waiting for iPhone…",
             if cfg!(windows) {
-                "On iPhone, choose “Pair a Mac” and select this PC. Already paired with a Mac? Tap its name on Home and choose “Pair another Mac”."
+                "On iPhone, choose “Pair a computer” and select this PC. Already paired? Tap the computer name on Home and choose “Pair another computer”."
             } else {
                 "Open Haste on iPhone, tap Pair a Mac and select this Mac."
             },
@@ -593,29 +625,35 @@ mod tests {
                 Ok(UiAction::Remote(Control::SetAccess(true)))
             ));
             rt.click_by_role("button", "Show advanced access");
-            rt.update(|_, tx| tx.scroll_into_view("View Activity"));
-            rt.frame(0.0);
-            rt.click_by_role("switch", "View Activity");
-            assert!(matches!(
-                rx.try_recv(),
-                Ok(UiAction::Remote(Control::SetActivity(true)))
-            ));
-            rt.update(|s, _| s.remote.device.as_mut().unwrap().activity = true);
-            rt.frame(0.0);
-            rt.update(|_, tx| tx.scroll_into_view("File names"));
-            rt.frame(0.0);
-            rt.click_by_role("switch", "File names");
-            assert!(matches!(
-                rx.try_recv(),
-                Ok(UiAction::Remote(Control::SetFileNames(true)))
-            ));
-            rt.update(|_, tx| tx.scroll_into_view("Direct work"));
-            rt.frame(0.0);
-            rt.click_by_role("switch", "Direct work");
-            assert!(matches!(
-                rx.try_recv(),
-                Ok(UiAction::Remote(Control::SetDirect(true)))
-            ));
+        }
+        rt.update(|_, tx| tx.scroll_into_view("View Activity"));
+        rt.frame(0.0);
+        rt.click_by_role("switch", "View Activity");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(Control::SetActivity(true)))
+        ));
+        // Wait for the host to confirm access before exposing either grant.
+        assert!(rt.find_all_by_role("switch", "File names").is_empty());
+        assert!(rt.find_all_by_role("switch", "Direct work").is_empty());
+        rt.update(|s, _| s.remote.device.as_mut().unwrap().activity = true);
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_into_view("File names"));
+        rt.frame(0.0);
+        rt.click_by_role("switch", "File names");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(Control::SetFileNames(true)))
+        ));
+        rt.update(|_, tx| tx.scroll_into_view("Direct work"));
+        rt.frame(0.0);
+        rt.click_by_role("switch", "Direct work");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(Control::SetDirect(true)))
+        ));
+        #[cfg(target_os = "macos")]
+        {
             rt.update(|_, tx| tx.scroll_into_view("App control"));
             rt.frame(0.0);
             rt.click("App control");

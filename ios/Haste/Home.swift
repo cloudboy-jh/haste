@@ -97,7 +97,7 @@ struct Home: View {
                                     .transition(reduced ? .opacity : .opacity.combined(with: .offset(x: side ? 22 : 0, y: side ? 0 : 22)))
                             }
                         }
-                    // The command belongs to the selected Mac, not the detail column.
+                    // The command belongs to the selected computer, not the detail column.
                     // Reserve its actual height alongside navigation or above it.
                     if destination != .home && !remoteOpen {
                         VStack(spacing: 6) {
@@ -531,8 +531,11 @@ struct Home: View {
         let target = followUp == nil ? remote : owner
         let name = fleet.displayName(remote)
         let offline = followUp == nil && !remote.connected
+        let canFollowUp = followUp.map { draft in
+            target?.canRespond(draft.ref) == true && target?.feed?.item(draft.ref)?.operation == .followUp
+        } ?? false
         return VStack(spacing: 7) {
-            if let followUp, scenePhase == .active { workComposer(followUp, compact: compact) }
+            if let followUp, scenePhase == .active { workComposer(followUp, available: canFollowUp, compact: compact) }
             HStack(alignment: .top, spacing: 8) {
                 if capturing || followUp != nil {
                     Button("Cancel", systemImage: "xmark") {
@@ -564,8 +567,7 @@ struct Home: View {
                           machineTarget: followUp == nil ? name : nil,
                           prepare: followUp == nil ? prepareCapture : prepareFollowUpCapture,
                           commandOnly: true, addressed: followUp != nil,
-                          micDisabled: !capturing && (target?.busy != false || offline ||
-                              (followUp.map { target?.canRespond($0.ref) != true } ?? false)), detailMic: true)
+                          micDisabled: !capturing && (target?.busy != false || offline || (followUp != nil && !canFollowUp)), detailMic: true)
                 if let followUp {
                     Button("Send follow-up", systemImage: "arrow.up") {
                         guard !capturing, fleet.owner(of: followUp.ref)?.respond(followUp.ref, action: .followUp, text: followUp.text) == true else { return }
@@ -575,7 +577,7 @@ struct Home: View {
                     }
                     .foregroundStyle(Color.obsidian)
                     .buttonStyle(.glassProminent)
-                    .disabled(capturing || target?.canRespond(followUp.ref) != true || !WorkFeed.validText(followUp.text))
+                    .disabled(capturing || !canFollowUp || !WorkFeed.validText(followUp.text))
                     .accessibilityIdentifier("sendFollowUp")
                 }
             }
@@ -585,12 +587,9 @@ struct Home: View {
         .frame(maxWidth: locked ? 550 : nil)
     }
 
-    private func workComposer(_ draft: WorkDraft, compact: Bool) -> some View {
-        let remote = fleet.owner(of: draft.ref)
-        let item = remote?.feed?.item(draft.ref)
-        let available = remote?.canRespond(draft.ref) == true && item?.operation == .followUp
-        return VStack(alignment: .leading, spacing: 6) {
-            if available, let item, let remote {
+    private func workComposer(_ draft: WorkDraft, available: Bool, compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if available, let remote = owner, let item = remote.feed?.item(draft.ref) {
                 Text("Follow up with \(item.identity) · \(fleet.displayName(remote))")
                     .foregroundStyle(Color.lilac).font(.subheadline.weight(.medium))
                     .accessibilityIdentifier("followUpTarget")
@@ -924,7 +923,7 @@ struct Home: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
-                    Label(ready ? "Review dictation" : "Not inserted on Mac",
+                    Label(ready ? "Review dictation" : "Not inserted on \(remote.hostKind)",
                           systemImage: ready ? "text.badge.plus" : "exclamationmark.circle")
                         .font(.headline)
                     Spacer()
@@ -990,7 +989,9 @@ struct Home: View {
 
     private func dictationHint(for request: PhoneRequest) -> some View {
         Group {
-            if request.source == .voice(.dictation) && request.text.isEmpty {
+            if remote.isPC {
+                Text("Dictation into a PC text field isn’t available. To reply in Compi, open the session and choose Follow up.")
+            } else if request.source == .voice(.dictation) && request.text.isEmpty {
                 Text("Add the words you want to insert.")
             } else if request.intent == .dictation && request.text.isEmpty {
                 Text("Add the words you want to insert after “Dictate”.")
@@ -1081,13 +1082,15 @@ struct Home: View {
                 Button("Cancel", action: clearDraft)
                     .buttonStyle(ShortcutStyle()).foregroundStyle(.secondary).accessibilityIdentifier("cancel")
                 Spacer()
-                Button(request.intent == .dictation ? "Insert on Mac" : "Send task", systemImage: "paperplane.fill") {
-                    if let draft { submit(draft) }
+                if request.intent != .dictation || !remote.isPC {
+                    Button(request.intent == .dictation ? "Insert on Mac" : "Send task", systemImage: "paperplane.fill") {
+                        if let draft { submit(draft) }
+                    }
+                    .buttonStyle(TaskButtonStyle(primary: true))
+                    .disabled(remote.target(for: request) == nil)
+                    .accessibilityHint(request.intent == .dictation ? "Insert this text in the captured Mac field" : "Send this task to the \(remote.hostKind)")
+                    .accessibilityIdentifier("send")
                 }
-                .buttonStyle(TaskButtonStyle(primary: true))
-                .disabled(remote.target(for: request) == nil)
-                .accessibilityHint(request.intent == .dictation ? "Insert this text in the captured Mac field" : "Send this task to the Mac")
-                .accessibilityIdentifier("send")
             }
         }
         .frame(maxWidth: 510)

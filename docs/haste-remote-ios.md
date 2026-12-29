@@ -1,21 +1,23 @@
 # Haste for iPhone
 
-[Set up Haste on iPhone](#try-haste-for-iphone-development) as a microphone and remote for a Mac on the same network. Open it to speak or check the computer, not to choose an agent or start a chat. No provider account, Compi installation or desktop microphone required.
+[Set up Haste on iPhone](#try-haste-for-iphone-development) as a microphone and remote for a Mac or Windows PC on the same network. No provider account, Compi installation or desktop microphone is required for local controls.
 
-**0.4.1 development builds:** Use matching Mac and iPhone apps, including the Live Activity extension. Updating the Mac does not update the phone. Updating an existing pairing grants no new permissions.
+**Development builds:** Use matching desktop and iPhone apps, including the Live Activity extension. Updating the desktop does not update the phone. Updating an existing pairing grants no new permissions.
 
 [Product spec](../spec.md) · [Getting started](getting-started.md) · [Desktop control rules](control-layer-plan.md) · [Roadmap](next-steps.md#iphone-remote)
 
 ## Add a Windows PC
 
-Windows development builds support a local uptime check. Sharing and the **System uptime** permission are both off by default. The iPhone app still labels the pairing buttons “Mac”.
+Sharing and all phone permissions start off. You can view work without granting control or sharing file names.
 
 1. On the PC, open **Settings → Devices**, turn on **Share this PC** and choose **Pair iPhone**. Use the same private network as the iPhone. Allow Haste on private networks if Windows prompts.
-2. On iPhone Home, tap the current Mac name and choose **Pair another Mac**. For the first computer, choose **Pair a Mac**. Select the PC by name and confirm only if the codes match on both screens.
-3. On the PC, enable **System uptime** for the paired phone. On iPhone Home, select the PC and ask “How long has this PC been running?”
-4. Run `haste trace list --source phone` against the same desktop profile. Use `haste trace show <id>` to check the iOS source, Windows destination, native reading and zero model calls.
+2. On iPhone Home, start pairing. If you already have a computer, tap its name to add another. Select the PC by name and confirm only if the codes match on both screens.
+3. On the PC, enable **View Activity**. Start work in Haste or Compi. Check **Activity** on iPhone for live updates and **Machines** for idle sessions. **File names** optionally adds reported file names, not folders or contents.
+4. Enable **Direct work** to follow up in a ready Compi session. Type or record a reply, check the PC, session and words, then tap **Send**. Folding Duo, changing the Home destination or reconnecting must not redirect or repeat a reply. If confirmation is lost, check Compi before sending again.
 
-Turn off **System uptime** to deny new readings. **Forget iPhone** ends the pairing. Neither action changes the phone’s pairing with a Mac. Mac controls, dictation and agent work are not available through the PC connection.
+Direct work also allows stopping supported Haste work and dismissing results without deleting History. Answer questions and approvals on the PC. Turning off **View Activity** clears both dependent permissions and disconnects the stream. **Forget iPhone** ends only this pairing.
+
+**System uptime**, **System readings** (including uptime) and **Media and volume** work independently of Activity. Try “How long has this PC been running?” with uptime enabled. Check `haste trace list --source phone` and `haste trace show <id>` in the same desktop profile for the Windows destination and zero model calls. Remote dictation into PC fields is not available.
 
 ## Try Haste for iPhone (development)
 
@@ -23,15 +25,15 @@ The iPhone app is a separate Xcode install, not part of the desktop download. Us
 
 1. In Haste on Mac, choose **Settings → Devices → Share this Mac → Pair iPhone**. If you’re already paired, leave sharing on. Haste and Haste Dev have separate pairings.
 2. Open `ios/Haste.xcodeproj` in Xcode with the iOS 27.1 SDK or later and the Metal Toolchain. Run the **Haste** scheme:
-   - **Physical iPhone:** Choose a signing team and enable Developer Mode on the phone. Use the same Wi-Fi as the Mac, allow incoming connections to Haste through the Mac firewall and grant Local Network access on iPhone. Tap **Pair a Mac** and select the Mac by name.
-   - **Simulator:** Run `cargo dev --settings` and enable pairing in Haste Dev instead. Choose **Pair a Mac → Haste Dev (Simulator)**. For sample data without a Mac connection, run the **Haste Preview** scheme.
+   - **Physical iPhone:** Choose a signing team and enable Developer Mode on the phone. Use the same Wi-Fi as the Mac, allow incoming connections to Haste through the Mac firewall and grant Local Network access on iPhone. Start pairing and select the Mac by name.
+   - **Simulator:** Run `cargo dev --settings` and enable pairing in Haste Dev instead. Choose **Haste Dev (Simulator)**. For sample data without a Mac connection, run the **Haste Preview** scheme.
 3. Confirm the matching codes on both devices. Hold Mercury on Home, ask “What can you do?” and release to send. To check speech first, open **More → Settings → Voice** and turn on **Review before sending**. Typed drafts still need **Send**.
 
-Tap the Mac name on Home to **Pair another Mac** or change where new tasks go. Each Mac controls its own permissions. Swiping through tasks, opening a notification or replying to another Mac doesn’t switch the destination.
+Tap the computer name on Home to pair another computer or change where new tasks go. Each computer controls its own permissions. Swiping through tasks, opening a notification or replying to another computer doesn’t switch the destination.
 
 With no active work, Home suggests shortcuts based on what you use on that Mac at this time of day. Tap one to edit it before sending. Only counts for built-in shortcuts are saved on the phone, not the words you said. Forgetting the Mac clears its counts.
 
-When work is active, swipe below Mercury. Decisions come first. Tap a task to review it without leaving Home, or choose **View in Activity**. Filter Activity by Mac to focus on one computer. **Clear results** asks which Mac when needed and leaves History intact.
+When work is active, swipe below Mercury. Decisions come first. Tap a task to review it without leaving Home, or choose **View in Activity**. Filter Activity by machine to focus on one computer. **Clear results** asks which computer when needed and leaves History intact.
 
 Tap the pill to start a recording that can continue outside Haste. Long-press the Dynamic Island or use the Lock Screen to stop or cancel. You’ll see microphone levels and status there, not your words or the reply.
 

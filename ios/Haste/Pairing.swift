@@ -185,7 +185,7 @@ private struct PrivateRouteEditor: View {
 
     var body: some View {
         Form {
-            Section(remote.computer ?? "Paired Mac") {
+            Section(remote.hostName) {
                 if remote.connected {
                     Label("Connected via \(remote.routeName)", systemImage: "lock.fill")
                         .accessibilityIdentifier("connectedRoute")
@@ -205,7 +205,7 @@ private struct PrivateRouteEditor: View {
                     .focused($editing)
                     .privacySensitive()
                     .redacted(reason: scenePhase == .active ? [] : .privacy)
-                    .accessibilityLabel("Mac’s Tailscale IP address")
+                    .accessibilityLabel("Your \(remote.hostKind)’s Tailscale IP address")
                     .accessibilityIdentifier("privateAddress")
                 let route = PrivateRoute(address)
                 if !address.isEmpty && route == nil {
@@ -222,9 +222,9 @@ private struct PrivateRouteEditor: View {
                         .accessibilityIdentifier("removePrivateAddress")
                 }
             } header: {
-                Text("Mac’s Tailscale IP address")
+                Text("Your \(remote.hostKind)’s Tailscale IP address")
             } footer: {
-                Text("Haste tries Bonjour first, then this address for the same paired Mac. Connect both devices to Tailscale and allow TCP port 48978. For a different port, enter 100.64.0.1:48979 or [fd7a:115c:a1e0::1]:48979 using your Mac’s address and port.")
+                Text("Haste tries Bonjour first, then this address for the same paired \(remote.hostKind). Connect both devices to Tailscale and allow TCP port 48978. For a different port, enter 100.64.0.1:48979 or [fd7a:115c:a1e0::1]:48979 using your \(remote.hostKind)’s address and port.")
             }
         }
         .scrollContentBackground(.hidden)

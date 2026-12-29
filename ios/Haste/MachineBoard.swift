@@ -35,7 +35,7 @@ struct MachineBoard<Tools: View>: View {
     let runCommand: (String) -> Void
     @ViewBuilder let tools: () -> Tools
 
-    private var name: String { remote.computer ?? "Mac" }
+    private var name: String { remote.hostName }
     private var feed: WorkFeed? { remote.connected && remote.activityAccess == true ? remote.feed : nil }
     private var tabs: [MachinePage] {
         var pages: [MachinePage] = [.overview]
@@ -88,7 +88,7 @@ struct MachineBoard<Tools: View>: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            MachineArtwork(kind: .mac).frame(width: compact ? 54 : 78)
+            MachineArtwork(kind: remote.isPC ? .pc : .mac).frame(width: compact ? 54 : 78)
             VStack(alignment: .leading, spacing: 4) {
                 Text(name).font(compact ? .headline : .title2.bold()).lineLimit(1).truncationMode(.middle)
                     .accessibilityAddTraits(.isHeader).accessibilityIdentifier("computer")
@@ -96,6 +96,7 @@ struct MachineBoard<Tools: View>: View {
                 status {
                     HStack(spacing: 5) {
                         Circle().fill(Color.workFinished).frame(width: 7, height: 7)
+                        if remote.isPC { Text("Windows PC ·") }
                         Text("Connected").accessibilityIdentifier("connection")
                     }
                     if feed != nil, !counts.isEmpty {
@@ -159,7 +160,7 @@ struct MachineBoard<Tools: View>: View {
             VStack(alignment: .leading, spacing: 10) {
                 if let feed {
                     let active = remote.activeWork
-                    if !active.isEmpty {
+                    if !active.isEmpty || remote.isPC {
                         Button(action: openActivity) {
                             HStack {
                                 Text("Activity").font(.headline)
@@ -171,11 +172,22 @@ struct MachineBoard<Tools: View>: View {
                         ForEach(active) { item in
                             SessionButton(item: item) { select(feed.ref(item)) }
                         }
+                        if active.isEmpty {
+                            Text("No active tasks").font(.subheadline).foregroundStyle(.secondary)
+                        }
                     }
                     if !feed.unavailable.isEmpty {
                         Text("Unavailable: \(feed.unavailable.joined(separator: ", "))").font(.footnote).foregroundStyle(.secondary)
                     }
-                } else if let error = remote.feedError { Notice(message: error) }
+                } else if let error = remote.feedError {
+                    Notice(message: error)
+                } else if remote.isPC {
+                    if remote.activityAccess == true {
+                        ProgressView("Checking Activity…")
+                    } else {
+                        Notice(message: remote.activityHelp)
+                    }
+                }
                 if remote.expanded, remote.snapshotError == nil, let snapshot = remote.snapshot {
                     ComputerOverview(snapshot: snapshot) { page = .inventory($0) }
                 }
@@ -215,7 +227,7 @@ struct MachineBoard<Tools: View>: View {
     private var offline: some View {
         ScrollView {
             VStack(spacing: 14) {
-                MachineArtwork(kind: .mac).frame(width: 134).saturation(0)
+                MachineArtwork(kind: remote.isPC ? .pc : .mac).frame(width: 134).saturation(0)
                 Text("\(name) is offline").font(.title2.bold())
                 Text(remote.notice ?? "Work may still be running. Reconnect to check progress.").foregroundStyle(.secondary)
                 if let last = remote.lastContact { Text("Last contact: \(Text(last, style: .relative)) ago").font(.footnote) }

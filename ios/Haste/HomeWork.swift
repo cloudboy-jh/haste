@@ -14,7 +14,7 @@ struct WorkHistory: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        Text("Recent results on \(remote.computer ?? "Mac")")
+                        Text("Recent results on \(remote.hostName)")
                             .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                             .padding(.bottom, 10)
                         ForEach(results) { item in
@@ -34,7 +34,7 @@ struct WorkHistory: View {
                             Divider().padding(.leading, 46)
                         }
                         if feed.history == nil {
-                            Text("This Mac shares only visible results. Update Haste on your Mac to see cleared results here.")
+                            Text("This \(remote.hostKind) shares only visible results. Update Haste on your \(remote.hostKind) to see cleared results here.")
                                 .font(.footnote).foregroundStyle(.secondary).padding(.top, 16)
                         }
                     }
@@ -99,10 +99,10 @@ struct WorkHistory: View {
     private var emptyMessage: String {
         if !remote.connected { return "Reconnect to see recently finished work." }
         if let error = remote.feedError { return error }
-        if remote.activityAccess == nil { return "Update Haste on your Mac to share Activity." }
-        if remote.activityAccess == false { return "Allow View Activity in Haste → Settings → Devices on your Mac." }
-        if remote.feed?.history == nil { return "Update Haste on your Mac to see results after you clear Activity." }
-        return "Finished tasks appear here while your Mac keeps them. Dictation stays private."
+        if remote.activityAccess != true { return remote.activityHelp }
+        if remote.feed?.history == nil { return "Update Haste on your \(remote.hostKind) to see results after you clear Activity." }
+        return remote.isPC ? "Finished tasks appear here while your PC keeps them." :
+            "Finished tasks appear here while your Mac keeps them. Dictation stays private."
     }
 }
 
@@ -113,25 +113,36 @@ struct DiscoverCommands: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                Text("Tap to run on your Mac").font(.headline)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 248), spacing: 10)], spacing: 10) {
-                    example("Can you hear me?", icon: "mic")
-                    example("Who are you?", icon: "bubble.left")
-                    if remote.expanded {
-                        example("What’s running?", icon: "macwindow")
-                        example("How many displays?", icon: "display")
-                        example("What’s playing?", icon: "music.note")
+                let commands = remote.pcControls.suggestions
+                if remote.isPC && commands.isEmpty {
+                    if remote.connected { Notice(message: PCControls.help) }
+                } else {
+                    Text("Tap to run on your \(remote.hostKind)").font(.headline)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 248), spacing: 10)], spacing: 10) {
+                        if remote.isPC {
+                            ForEach(commands, id: \.self) { example($0.command, icon: $0.symbol) }
+                        } else {
+                            example("Can you hear me?", icon: "mic")
+                            example("Who are you?", icon: "bubble.left")
+                            if remote.expanded {
+                                example("What’s running?", icon: "macwindow")
+                                example("How many displays?", icon: "display")
+                                example("What’s playing?", icon: "music.note")
+                            }
+                            if remote.canOpenBraveTab { example(braveCommand, icon: "plus.rectangle.on.rectangle") }
+                        }
                     }
-                    if remote.canOpenBraveTab { example(braveCommand, icon: "plus.rectangle.on.rectangle") }
+                    if !remote.isPC {
+                        Button("What can you do?", systemImage: "sparkles") { runCommand("What can you do?") }
+                            .buttonStyle(.glass).controlSize(.large).foregroundStyle(Color.lilac)
+                            .accessibilityHint("Ask your Mac for all available examples")
+                            .accessibilityIdentifier("shortcut-discover")
+                    }
                 }
-                Button("What can you do?", systemImage: "sparkles") { runCommand("What can you do?") }
-                    .buttonStyle(.glass).controlSize(.large).foregroundStyle(Color.lilac)
-                    .accessibilityHint("Ask your Mac for all available examples")
-                    .accessibilityIdentifier("shortcut-discover")
             }
             .disabled(!remote.connected || remote.busy)
             .frame(maxWidth: 610, alignment: .leading).padding(16)
-            if !remote.connected { Notice(message: "Reconnect to your Mac to try these examples.") }
+            if !remote.connected { Notice(message: "Reconnect to your \(remote.hostKind) to try these examples.") }
         }
         .scrollBounceBehavior(.basedOnSize)
     }
@@ -148,6 +159,6 @@ struct DiscoverCommands: View {
             .background(Color.porcelain.opacity(0.06), in: .rect(cornerRadius: 18))
             .contentShape(.rect)
         }
-        .buttonStyle(.plain).accessibilityLabel(phrase).accessibilityHint("Run on your Mac")
+        .buttonStyle(.plain).accessibilityLabel(phrase).accessibilityHint("Run on your \(remote.hostKind)")
     }
 }

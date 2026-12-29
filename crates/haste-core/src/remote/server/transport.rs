@@ -91,20 +91,17 @@ pub(super) enum Request {
         work: String,
         revision: String,
     },
-    #[cfg(target_os = "macos")]
     #[serde(rename = "watch_activity")]
     WatchActivity {
         #[serde(rename = "activityVersion")]
         version: u32,
     },
-    #[cfg(target_os = "macos")]
     #[serde(rename = "unwatch_activity")]
     UnwatchActivity {
         #[serde(rename = "activityVersion")]
         version: u32,
         id: Option<String>,
     },
-    #[cfg(target_os = "macos")]
     #[serde(rename = "direct_work")]
     DirectWork {
         id: String,
@@ -322,7 +319,7 @@ impl Peer {
                 return None;
             }
             bytes = json!({"version":VERSION, "type":"result", "id":frame["id"],
-                "status":"unknown", "message":"The response is too long to display. Check your Mac."})
+                "status":"unknown", "message":"The response is too long to display. Check your computer."})
                 .to_string().into_bytes();
         }
         Some(bytes)
