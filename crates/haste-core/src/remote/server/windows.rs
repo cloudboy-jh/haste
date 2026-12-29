@@ -111,6 +111,14 @@ impl Server {
                     .into(),
             );
         };
+        // The desktop may have changed exclusions or locked since the last
+        // settings notification. Never execute with an older allow list.
+        if let Err(message) =
+            daemon::inventory::revalidate(&self.settings.read().unwrap().excluded_apps)
+        {
+            request.finish(trace::Status::Access, Verification::NotRun);
+            return (false, message);
+        }
         let device = self.status.device.as_ref();
         match command {
             WindowsCommand::Report(about) => {

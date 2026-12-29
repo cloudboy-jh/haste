@@ -11,7 +11,7 @@ mod macos;
 #[cfg(windows)]
 mod registration;
 #[cfg(windows)]
-mod security;
+pub(crate) mod security;
 #[cfg(windows)]
 mod windows;
 

@@ -1,10 +1,14 @@
-//! Per-user owner in the desktop runtime. Discovery is demand driven; only
+//! Per-user Activity owner. Discovery is demand driven; only
 //! operational receipts survive a restart. No audio, prompts or window titles.
 pub mod feed;
+#[cfg(windows)]
+pub mod host;
 pub mod inventory;
 mod journal;
 #[cfg(not(windows))]
 mod omp;
+#[cfg(windows)]
+mod pipe;
 
 use crate::agent::run::RunOutcome;
 use crate::error::{Error, Result};
@@ -77,7 +81,31 @@ pub fn subscribe() -> watch::Receiver<Option<Result<Machine, String>>> {
     rx
 }
 
-static OWNER: OnceLock<mpsc::SyncSender<Message>> = OnceLock::new();
+static OWNER: OnceLock<Owner> = OnceLock::new();
+
+enum Owner {
+    Local(mpsc::SyncSender<Message>),
+    #[cfg(windows)]
+    Desktop(host::Client),
+}
+
+impl Owner {
+    fn send(&self, message: Message) -> Result<()> {
+        match self {
+            Self::Local(tx) => tx.send(message).map_err(journal::error),
+            #[cfg(windows)]
+            Self::Desktop(client) => client.send(message),
+        }
+    }
+
+    fn try_send(&self, message: Message) -> Result<()> {
+        match self {
+            Self::Local(tx) => tx.try_send(message).map_err(journal::error),
+            #[cfg(windows)]
+            Self::Desktop(client) => client.send(message),
+        }
+    }
+}
 
 enum Message {
     Update(Ticket, u64, Change),
@@ -85,6 +113,8 @@ enum Message {
     Dismiss(Vec<[u8; 32]>, mpsc::Sender<Result<()>>),
     Forget(Option<String>, mpsc::Sender<Result<()>>),
     Prune,
+    #[cfg(windows)]
+    Detached(tokio::sync::oneshot::Sender<()>),
 }
 
 /// Called once, before starting the phone listener or accepting commands.
@@ -141,6 +171,15 @@ pub fn start(settings: Arc<RwLock<Settings>>) -> Result<()> {
                         let Ok(db) = &journal else { continue };
                         db.apply(&ticket.0, at, change, &settings)
                     }
+                    #[cfg(windows)]
+                    Message::Detached(done) => {
+                        let result = journal
+                            .as_ref()
+                            .map_err(Clone::clone)
+                            .and_then(|db| db.detach(settings.read().unwrap().retention_days));
+                        let _ = done.send(());
+                        result
+                    }
                     Message::Prune => {
                         let Ok(db) = &journal else { continue };
                         let days = settings.read().unwrap().retention_days;
@@ -154,7 +193,7 @@ pub fn start(settings: Arc<RwLock<Settings>>) -> Result<()> {
         })
         .map_err(journal::error)?;
     OWNER
-        .set(tx)
+        .set(Owner::Local(tx))
         .map_err(|_| Error::new("Activity is already running."))
 }
 
@@ -169,13 +208,12 @@ pub fn forget(history_id: Option<String>) -> Result<()> {
         return Ok(());
     };
     let (tx, rx) = mpsc::channel();
-    owner
-        .send(Message::Forget(history_id, tx))
-        .map_err(journal::error)?;
+    owner.send(Message::Forget(history_id, tx))?;
     rx.recv().map_err(journal::error)?
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum State {
     Verified,
     Completed,
@@ -226,11 +264,11 @@ impl Ticket {
     }
 
     pub(crate) fn dispatched(&self, op: &'static str, exe: &str) {
-        self.send(Change::Dispatch(op, exe.to_owned()));
+        self.send(Change::Dispatch(op.into(), exe.to_owned()));
     }
 
     pub(crate) fn kind(&self, kind: &'static str) {
-        self.send(Change::Kind(kind));
+        self.send(Change::Kind(kind.into()));
     }
 
     pub(crate) fn changes(&self, counts: feed::Changes) {
@@ -254,7 +292,7 @@ impl Request {
     fn begin(id: &str, source: &'static str, kind: &'static str) -> Self {
         let ticket = OWNER.get().map(|_| Ticket(id.into()));
         if let Some(ticket) = &ticket {
-            ticket.send(Change::Begin(source, kind));
+            ticket.send(Change::Begin(source.into(), kind.into()));
         }
         Self {
             ticket,
@@ -283,7 +321,7 @@ impl Request {
 
     pub(crate) fn progress(&self, state: &'static str) {
         if let Some(ticket) = &self.ticket {
-            ticket.send(Change::Progress(state));
+            ticket.send(Change::Progress(state.into()));
         }
     }
 
@@ -297,7 +335,7 @@ impl Request {
             "Opened one inactive tab in Brave." => ("blank_tab", "Brave"),
             _ => return,
         };
-        ticket.send(Change::AppResult(kind, app));
+        ticket.send(Change::AppResult(kind.into(), app.into()));
     }
 
     pub(crate) fn finish_task(&self, result: &RunOutcome, history: Option<&str>) {

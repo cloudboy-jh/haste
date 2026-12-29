@@ -92,6 +92,23 @@ impl Tasks {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn host_tasks() -> Vec<crate::daemon::host::Task> {
+    REGISTRY
+        .lock()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| crate::daemon::host::Task {
+            id: row.id.clone(),
+            revision: row.revision.clone(),
+            waiting: row.view.approval.is_some() && !row.view.stopping,
+            stopping: row.view.stopping,
+            paused: row.view.paused,
+        })
+        .collect()
+}
+
 pub(crate) fn task_id(id: u64) -> Option<String> {
     REGISTRY
         .lock()

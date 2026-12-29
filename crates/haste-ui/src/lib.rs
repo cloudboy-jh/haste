@@ -439,7 +439,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         preview,
     };
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     if !preview {
         haste_core::daemon::start(runtime.settings.clone())?;
     }
@@ -458,8 +458,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
                     #[cfg(any(target_os = "macos", windows))]
                     {
                         #[cfg(windows)]
-                        let (controls, mut updates) =
-                            haste_core::remote::start(runtime.settings.clone());
+                        let (controls, mut updates) = haste_core::daemon::host::attach();
                         #[cfg(target_os = "macos")]
                         let (controls, mut updates) = haste_core::remote::start(
                             task_state,
@@ -568,8 +567,10 @@ struct Desktop {
     dictations: Arc<DictationStore>,
     voice: Arc<LocalVoiceEngine>,
     hotkeys: Arc<Mutex<Option<Hotkeys>>>,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     remote: Option<mpsc::UnboundedSender<haste_core::remote::Control>>,
+    #[cfg(windows)]
+    remote: Option<haste_core::daemon::host::Controls>,
     commands: mpsc::UnboundedSender<SessionCommand>,
     preview: bool,
 }
@@ -755,6 +756,10 @@ impl Desktop {
         }
         self.gate.sync_from_settings(&next);
         *current = next;
+        #[cfg(windows)]
+        if !self.preview {
+            haste_core::daemon::prune();
+        }
         Ok(())
     }
 
@@ -778,7 +783,7 @@ impl Desktop {
                         s.sync_tray();
                     });
                 } else {
-                    #[cfg(any(windows, target_os = "macos"))]
+                    #[cfg(target_os = "macos")]
                     if refresh {
                         haste_core::daemon::prune();
                     }

@@ -7,7 +7,7 @@ mod process;
 mod tmux;
 
 use crate::safety;
-#[cfg(test)]
+#[cfg(any(test, windows))]
 pub(crate) use apps::read_settings;
 pub(crate) use apps::{
     allowed_app, allowed_name, app_names, permitted_apps, revalidate, running_apps, settings,

@@ -1,4 +1,4 @@
-//! Opt-in iPhone control. Only the desktop runtime starts a listener; previews
+//! Opt-in iPhone control. Only the profile owner starts a listener; previews
 //! and snapshot renders never touch the network or read paired credentials.
 
 #[cfg(target_os = "macos")]
@@ -25,6 +25,7 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::{mpsc, watch};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 pub struct Status {
     pub enabled: bool,
     pub pairing: bool,
@@ -34,6 +35,7 @@ pub struct Status {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 pub struct Device {
     pub name: String,
     pub model: String,
@@ -57,6 +59,7 @@ pub struct Device {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 pub enum Control {
     Enable,
     Disable,

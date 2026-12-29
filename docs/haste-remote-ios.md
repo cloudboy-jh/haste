@@ -10,6 +10,8 @@
 
 Sharing and all phone permissions start off. You can view work without granting control or sharing file names.
 
+With **Share this PC** on, quitting the desktop app stops voice input and desktop tasks, not the phone connection or Compi sessions. Turn sharing off in Devices to disconnect. `haste host` runs the host without starting voice input. After quitting the desktop app, `haste host --stop` stops the host without changing your permissions. The `cargo dev` runner stops its host on exit or rebuild.
+
 1. On the PC, open **Settings → Devices**, turn on **Share this PC** and choose **Pair iPhone**. Use the same private network as the iPhone. Allow Haste on private networks if Windows prompts.
 2. On iPhone Home, start pairing. If you already have a computer, tap its name to add another. Select the PC by name and confirm only if the codes match on both screens.
 3. On the PC, enable **View Activity**. Start work in Haste or Compi. Check **Activity** on iPhone for live updates and **Machines** for idle sessions. **File names** optionally adds reported file names, not folders or contents.

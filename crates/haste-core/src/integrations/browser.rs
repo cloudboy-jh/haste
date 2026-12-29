@@ -113,8 +113,8 @@ pub(super) fn verify_browser_process(browser: &str, pid: u32) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub(super) fn verify_bridge_process(pid: u32) -> Result<()> {
-    owner::Owner::from_pid(pid)?.verify_haste()
+pub(crate) fn verify_bridge_process(pid: u32) -> Result<std::os::windows::io::OwnedHandle> {
+    owner::Owner::verify_haste(pid)
 }
 
 impl Pairing {

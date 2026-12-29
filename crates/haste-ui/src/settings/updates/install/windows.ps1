@@ -47,6 +47,17 @@ if (!$parent.WaitForExit(30000)) { exit 1 }
 try {
     Verify-Staged
     if ((Get-FileHash -LiteralPath $live -Algorithm SHA256).Hash -ne $original) { throw 'Another installation won' }
+    # Only the verified, disconnected host for this profile may be stopped.
+    $stop = New-Object System.Diagnostics.ProcessStartInfo
+    $stop.FileName = $live
+    $stop.Arguments = 'host --stop'
+    $stop.UseShellExecute = $false
+    $stop.CreateNoWindow = $true
+    $stop.RedirectStandardOutput = $true
+    $hostProcess = [Diagnostics.Process]::Start($stop)
+    if (!$hostProcess.WaitForExit(10000) -or $hostProcess.ExitCode -ne 0) { throw 'Haste host still running' }
+    Verify-Staged
+    if ((Get-FileHash -LiteralPath $live -Algorithm SHA256).Hash -ne $original) { throw 'Another installation won' }
     [IO.File]::Replace($staged, $live, $backup)
     Mark-Download $live
     if ((Get-FileHash -LiteralPath $live -Algorithm SHA256).Hash -ne $expected) { throw 'Changed' }

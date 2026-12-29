@@ -8,7 +8,7 @@ The harness owns the conversation and execution. Haste connects the user to it. 
 
 ## One owner per user and profile
 
-Today the [desktop app](../crates/haste-ui/src/lib.rs) starts the [journal owner](../crates/haste-core/src/daemon.rs), [phone server](../crates/haste-core/src/remote/server.rs) and voice session together. Closing the window preserves them. Exiting the process does not.
+On Windows, **Share this PC** keeps the [background host](../crates/haste-core/src/daemon/host.rs) available after quitting the desktop. Reopen Haste to reconnect. The Mac still runs its host inside the desktop app.
 
 | Component | Responsibility |
 | --- | --- |
@@ -16,7 +16,7 @@ Today the [desktop app](../crates/haste-ui/src/lib.rs) starts the [journal owner
 | Per-user daemon | Hold the existing profile lock. Own pairing, grants, request receipts, the [Activity feed](../crates/haste-core/src/daemon/feed.rs) and agent connections. Keep supported sessions available when the UI exits or the phone disconnects. |
 | [iPhone fleet](../ios/Haste/MachineFleet.swift) | One authenticated connection per computer. Combine active sessions in Activity. Keep idle sessions in Machines. Record and transcribe locally. |
 
-First separate ownership inside the existing runtime. Then move that owner into a background process with versioned, same-user IPC (Windows named pipe, Mac Unix socket). Desktop and CLI reconnect as clients, never as a second writer or listener. Keep interactive operations unavailable when the desktop disconnects or locks. After restart, rediscover sessions from their source. Never replay prompts or relaunch work automatically.
+The Windows desktop connects through a versioned, same-user named pipe. The Mac equivalent needs a Unix socket. Desktop and CLI reconnect as clients, never as a second writer or listener. Keep interactive operations unavailable when the desktop disconnects or locks. After restart, rediscover sessions from their source. Never replay prompts or relaunch work automatically.
 
 ## A common contract, different capabilities
 

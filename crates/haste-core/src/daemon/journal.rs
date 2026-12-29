@@ -15,12 +15,15 @@ pub(super) fn error(e: impl std::fmt::Display) -> Error {
     )
 }
 
+type Label = std::borrow::Cow<'static, str>;
+
+#[cfg_attr(windows, derive(Serialize, serde::Deserialize))]
 pub(super) enum Change {
-    Begin(&'static str, &'static str),
-    Kind(&'static str),
-    Progress(&'static str),
-    Dispatch(&'static str, String),
-    AppResult(&'static str, &'static str),
+    Begin(Label, Label),
+    Kind(Label),
+    Progress(Label),
+    Dispatch(Label, String),
+    AppResult(Label, Label),
     Changes(super::feed::Changes),
     History(String),
     Finish(State),
@@ -129,6 +132,23 @@ impl Journal {
         )
         .map_err(error)?;
         tx.commit().map_err(error)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn detach(&self, days: u32) -> Result<()> {
+        let count = self
+            .0
+            .execute(
+                "UPDATE activity SET state='unknown', finished=?1, revision=revision+1
+             WHERE source='desktop' AND finished IS NULL",
+                [now_unix_ms()],
+            )
+            .map_err(error)?;
+        if count != 0 {
+            self.prune(days)?;
+            super::feed::CHANGED.notify_one();
+        }
+        Ok(())
     }
 
     pub(super) fn prune(&self, days: u32) -> Result<()> {
@@ -355,17 +375,16 @@ pub(super) fn live() -> Result<Option<Activity>> {
 fn snapshot(live: bool) -> Result<Activity> {
     let settings = inventory::settings().map_err(Error::new)?;
     let dir = data_dir();
-    let lock = File::open(dir.join("daemon.lock"))
-        .map_err(|_| {
-            Error::with_fix(
-                "No local Activity yet.",
-                if cfg!(windows) {
-                    "start Haste on this PC"
-                } else {
-                    "start Haste on this Mac"
-                },
-            )
-        })?;
+    let lock = File::open(dir.join("daemon.lock")).map_err(|_| {
+        Error::with_fix(
+            "No local Activity yet.",
+            if cfg!(windows) {
+                "start Haste on this PC"
+            } else {
+                "start Haste on this Mac"
+            },
+        )
+    })?;
     let online = match lock.try_lock_shared() {
         Ok(()) => {
             lock.unlock().map_err(error)?;
@@ -381,13 +400,11 @@ fn snapshot(live: bool) -> Result<Activity> {
     if current.excluded_apps != settings.excluded_apps
         || current.retention_days != settings.retention_days
     {
-        return Err(Error::new(
-            if cfg!(windows) {
-                "App exclusions changed. Refresh to try again."
-            } else {
-                "Mac app exclusions changed. Refresh to try again."
-            },
-        ));
+        return Err(Error::new(if cfg!(windows) {
+            "App exclusions changed. Refresh to try again."
+        } else {
+            "Mac app exclusions changed. Refresh to try again."
+        }));
     }
     Ok(snapshot)
 }
@@ -403,7 +420,7 @@ mod tests {
         let settings = RwLock::new(Settings::default());
         let db = Journal::open(&dir, 30).unwrap();
         for change in [
-            Change::Begin("desktop", "repositories"),
+            Change::Begin("desktop".into(), "repositories".into()),
             Change::Changes(crate::daemon::feed::Changes {
                 files: 2,
                 added: 26,
@@ -454,14 +471,20 @@ mod tests {
         let settings = RwLock::new(Settings::default());
         let now = now_unix_ms();
         for id in ["before", "after"] {
-            db.apply(id, now, Change::Begin("iphone", "command"), &settings)
+            db.apply(
+                id,
+                now,
+                Change::Begin("iphone".into(), "command".into()),
+                &settings,
+            )
+            .unwrap();
+            db.apply(id, now, Change::Kind("open".into()), &settings)
                 .unwrap();
-            db.apply(id, now, Change::Kind("open"), &settings).unwrap();
             if id == "after" {
                 db.apply(
                     id,
                     now,
-                    Change::Dispatch("open", "spotify.exe".into()),
+                    Change::Dispatch("open".into(), "spotify.exe".into()),
                     &settings,
                 )
                 .unwrap();
@@ -498,13 +521,13 @@ mod tests {
         assert!(db.claim(&[7; 32]).unwrap());
         assert!(!db.claim(&[7; 32]).unwrap());
         let send = |id, change| db.apply(id, now, change, &settings).unwrap();
-        send("a", Change::Begin("desktop", "task"));
-        send("a", Change::Progress("running"));
-        send("a", Change::Dispatch("open", "spotify.exe".into()));
+        send("a", Change::Begin("desktop".into(), "task".into()));
+        send("a", Change::Progress("running".into()));
+        send("a", Change::Dispatch("open".into(), "spotify.exe".into()));
         send("a", Change::History("run-1".into()));
-        send("b", Change::Begin("iphone", "command"));
+        send("b", Change::Begin("iphone".into(), "command".into()));
         send("b", Change::Finish(State::Blocked));
-        send("b", Change::Progress("running"));
+        send("b", Change::Progress("running".into()));
         let live = db.read(&settings.read().unwrap(), true, false).unwrap();
         let tasks = db.read(&settings.read().unwrap(), true, true).unwrap();
         assert_eq!(tasks.records.len(), 1);

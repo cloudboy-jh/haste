@@ -38,7 +38,11 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
         &ROUTE,
         if cfg!(windows) { "Share this PC" } else { "Share this Mac" },
         if cfg!(windows) {
-            "Make this PC discoverable on the local network. Choose what your iPhone can do after pairing."
+            if std::env::var_os("HASTE_DEV_RUNNER").is_some() {
+                "Share this PC on the local network while Haste Dev is running."
+            } else {
+                "Share this PC on the local network, even after you quit Haste. Turn this off to disconnect your iPhone."
+            }
         } else if std::env::var_os("HASTE_INSTANCE").is_some() {
             "Make this Mac discoverable on the local network. Haste Dev reconnects after a restart if Keychain allows access to this build."
         } else {

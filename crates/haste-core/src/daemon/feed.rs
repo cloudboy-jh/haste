@@ -37,6 +37,7 @@ pub(crate) fn session_title(text: &str) -> Option<&str> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(windows, derive(serde::Deserialize))]
 pub struct Feed {
     pub machine: String,
     pub items: Vec<Item>,
@@ -49,6 +50,7 @@ pub struct Feed {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(windows, derive(serde::Deserialize))]
 pub struct Item {
     pub id: String,
     pub revision: String,
@@ -412,6 +414,8 @@ impl Feed {
             if row.finished_ms.is_none() {
                 let mut item = Item::from(row);
                 crate::session::live::project(&mut item);
+                #[cfg(windows)]
+                super::host::project(&mut item);
                 self.items.push(item);
                 continue;
             }
@@ -568,12 +572,19 @@ async fn capture() -> Result<Feed, String> {
     .map_err(|_| "Could not read Activity.".to_string())?
 }
 
-type Update = Option<Result<Feed, String>>;
+pub(super) type Update = Option<Result<Feed, String>>;
 static STREAM: Mutex<Weak<watch::Sender<Update>>> = Mutex::new(Weak::new());
 pub(crate) static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub fn desktop(feed: &Feed) -> Feed {
     let mut items = feed.items.clone();
+    #[cfg(windows)]
+    for item in items
+        .iter_mut()
+        .filter(|i| i.source == "Haste" && !i.is_result())
+    {
+        crate::session::live::project(item);
+    }
     crate::session::live::decorate(&mut items);
     Feed {
         machine: feed.machine.clone(),
@@ -608,6 +619,10 @@ pub fn dismiss(keys: Vec<[u8; 32]>) -> Result<(), String> {
 }
 
 pub fn subscribe() -> watch::Receiver<Update> {
+    #[cfg(windows)]
+    if let Some(super::Owner::Desktop(client)) = OWNER.get() {
+        return client.subscribe();
+    }
     let mut stream = STREAM.lock().unwrap();
     if let Some(tx) = stream.upgrade().filter(|tx| !tx.is_closed()) {
         let mut rx = tx.subscribe();
@@ -732,6 +747,13 @@ async fn respond_inner(
         return Err("Enter a shorter, non-empty reply.".into());
     }
     if id.starts_with("haste:") {
+        #[cfg(windows)]
+        if matches!(OWNER.get(), Some(super::Owner::Local(_))) {
+            if action != "stop" || text != "stop" {
+                return Err("Review this task on your PC.".into());
+            }
+            return super::host::stop_task(id, revision).await;
+        }
         return crate::session::live::respond(&id, &revision, &action, &text).await;
     }
     let source = if id.starts_with("compi:") {

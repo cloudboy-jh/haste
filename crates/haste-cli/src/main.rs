@@ -41,6 +41,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Run the Windows background host without the desktop or microphone
+    #[cfg(windows)]
+    Host {
+        /// Stop the host after quitting the desktop app
+        #[arg(long)]
+        stop: bool,
+        #[arg(long, hide = true, conflicts_with = "stop")]
+        auto: bool,
+    },
     /// Register the native messaging host for the specified browser extension.
     ExtensionInstall {
         #[arg(long)]
@@ -261,6 +270,20 @@ fn main() {
                 .expect("tokio runtime");
             rt.block_on(async move {
                 match other {
+                    #[cfg(windows)]
+                    Cmd::Host { stop, auto } => {
+                        if stop {
+                            haste_core::daemon::host::shutdown().await?;
+                        } else {
+                            haste_core::daemon::host::run(auto).await?;
+                        }
+                        if cli.json {
+                            println!("{}", json!({"running": false}));
+                        } else {
+                            println!("Haste host stopped.");
+                        }
+                        Ok(())
+                    }
                     Cmd::Run {
                         hotkey,
                         kill_hotkey,
