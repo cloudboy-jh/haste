@@ -1215,6 +1215,7 @@ mod tests {
         assert!(matches!(received.try_recv(), Ok(UiAction::ClearDictations)));
     }
 
+    #[cfg(windows)]
     #[test]
     fn history_search_keeps_focus_when_a_notice_appears() {
         let settings = Settings {

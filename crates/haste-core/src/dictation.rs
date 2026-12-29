@@ -206,7 +206,8 @@ impl Target {
         if text.is_empty() {
             return Err(Error::new("No text left to insert after formatting"));
         }
-        tokio::task::spawn_blocking(move || {
+        let start = std::time::Instant::now();
+        let result = tokio::task::spawn_blocking(move || {
             let _reservation = reservation;
             native::insert(&self.0, &text, &cancel)?;
             Ok(text)

@@ -87,6 +87,7 @@ fn known_action(value: &str) -> bool {
             | "browser_download"
             | "hotkey"
             | "press_key"
+            | "check_field"
             | "type_text"
             | "set_value"
             | "cdp_type"

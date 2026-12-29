@@ -203,6 +203,7 @@ fn origin(
     need_window: bool,
     activity: Option<mpsc::Sender<()>>,
     destination: Option<Snapshot>,
+    marks: Option<Arc<CaptureTiming>>,
 ) -> impl Future<Output = Result<Origin, Failure>> + Send + 'static {
     let editing = destination.is_some();
     let press = destination.unwrap_or_else(context::command_press);
@@ -251,10 +252,21 @@ fn origin(
                     let focus = || context::voice_press(window);
                     #[cfg(not(target_os = "macos"))]
                     let focus = context::voice_press;
-                    probe_field(window, focus, || {
+                    let started = Instant::now();
+                    let result = probe_field(window, focus, || {
                         let snapshot = settings.read().unwrap().clone();
                         dictation::capture(&snapshot)
-                    })
+                    });
+                    if let (Some(marks), Err(error)) = (marks, &result) {
+                        let code = match error.message.as_str() {
+                            context::UNCERTAIN_EDITOR => "ambiguous",
+                            APP_CHANGED => "stale",
+                            context::NO_TEXT_BOX => "not_found",
+                            other => crate::control::code(other),
+                        };
+                        let _ = marks.field_failure.set((started.elapsed(), code));
+                    }
+                    result
                 }))
             } else {
                 Probe::Idle
@@ -321,6 +333,7 @@ struct CaptureTiming {
     authorized: OnceLock<()>,
     ready: OnceLock<Instant>,
     final_text: OnceLock<Instant>,
+    field_failure: OnceLock<(Duration, &'static str)>,
 }
 
 struct Submission {
@@ -591,7 +604,7 @@ impl Mic {
         };
         let job = match destination {
             Destination::Local(_, _) => {
-                let local = origin(deps.settings.clone(), reply.is_none(), None, None);
+                let local = origin(deps.settings.clone(), reply.is_none(), None, None, None);
                 let access = marks.clone();
                 CaptureJob::Local(Box::pin(async move {
                     let routing = async {
@@ -856,7 +869,7 @@ impl Mic {
                 Verification::Unconfirmed
             };
             request.finish(status, verification);
-            if changed {
+            if changed || result.is_err() {
                 overlay.history_changed();
             }
             result
@@ -959,6 +972,7 @@ impl Session {
             false,
             activity,
             Some(release_press()),
+            None,
         );
         self.deps.overlay.set(PillState::Thinking);
         self.mic.deliver(
@@ -1124,14 +1138,10 @@ impl Session {
                             .finish(Status::Silent, Verification::NotRun);
                         return self.project(None);
                     }
-                    Err(error @ Failure::Field(_)) => {
-                        capture
-                            .into_request()
-                            .finish(error.status(), Verification::NotRun);
-                        return self.error(error);
-                    }
                     Err(error) => {
-                        self.mic.release(&self.deps);
+                        if !matches!(error, Failure::Field(_)) {
+                            self.mic.release(&self.deps);
+                        }
                         // A fast privacy denial can beat the Tab in Alt+Tab.
                         // Stop audio immediately, but wait for a real gesture
                         // before displaying an error.
@@ -1140,9 +1150,16 @@ impl Session {
                             self.mic.capture = Some(capture);
                             return;
                         }
-                        capture
-                            .into_request()
-                            .finish(error.status(), Verification::NotRun);
+                        let mut request = capture.into_request();
+                        let dictating = request.trace.mode == trace::Mode::Dictate;
+                        if dictating && matches!(error, Failure::Field(_)) {
+                            request.route(TraceRoute::Dictation);
+                            request.trace.intents.push(Intent::Insert);
+                        }
+                        request.finish(error.status(), Verification::NotRun);
+                        if dictating {
+                            self.deps.overlay.history_changed();
+                        }
                         return self.error(error);
                     }
                 };
@@ -1173,6 +1190,12 @@ impl Session {
                             self.deps.overlay.history_changed();
                         }
                         self.error(match failure {
+                            Failure::Field(e) if kept && e.message == context::UNCERTAIN_EDITOR => {
+                                Failure::Field(Error::with_fix(
+                                    "This editor didn’t expose the caret.",
+                                    "Your words are in History → Dictation. Choose Copy to paste them manually.",
+                                ))
+                            }
                             Failure::Field(_) if kept => {
                                 let settings = self.deps.settings.read().unwrap();
                                 Failure::Field(Error::with_fix("Dictation saved", format!(
@@ -1343,6 +1366,9 @@ mod tests {
                 Probe::Changed,
                 Probe::Checking(tokio::spawn(async {
                     Err(Error::new(context::NO_TEXT_BOX))
+                })),
+                Probe::Checking(tokio::spawn(async {
+                    Err(Error::new(context::UNCERTAIN_EDITOR))
                 })),
             ] {
                 let origin = Origin::<()> {

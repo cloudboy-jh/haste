@@ -41,6 +41,8 @@ Haste Dev also answers “What time is it?” and “What’s today’s date?”
 
 Open a task or dictation in **History** to see its execution details. **Copy diagnostic report** copies one request’s timings, route, outcome and usage without the transcript, result, window title, device name or tool arguments. Copy the task with results separately only when you want to share that content.
 
+On Windows, **History → Dictation** also shows failed field checks, even when no words were saved. If an edit couldn’t be verified, check the destination before pasting again. Select the saved draft and choose **Copy** to paste it yourself. A diagnostics-only entry has no text to copy.
+
 Run `haste trace list` for retained requests, `haste trace last` for the latest completion, `haste trace show <id>` for one receipt or `haste trace stats` for timing distributions. Add `--json` before `trace` for structured output. Point `HASTE_DATA_DIR` at `target/haste-dev/data` to inspect a development instance instead of the installed app.
 
 `haste trace stats --group-by source` separates Home clicks, floating Mercury pill clicks and shortcut gestures. The source is where you started, even if you stopped another way. Older “Pill” entries may include Home clicks, so they appear separately as legacy and `--source pill` excludes them. History shows the source in the expanded receipt.

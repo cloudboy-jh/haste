@@ -7,7 +7,7 @@ use crate::storage::Settings;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use windows::core::{BOOL, BSTR};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{
     SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize,
@@ -26,7 +26,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetGUIThreadInfo, GUITHREADINFO,
+    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, SendMessageTimeoutW, GUITHREADINFO,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, WM_CHAR,
 };
 
 fn changed() -> Error {
@@ -42,7 +43,7 @@ pub fn focused_with(settings: &Settings) -> Result<Option<Field>> {
         let Some(live) = Live::find(uia, settings, None)? else {
             return Ok(None);
         };
-        let snapshot = live.read()?;
+        let snapshot = live.read();
         live.validate(uia)?;
         Ok(Some(live.capture(&snapshot)))
     })
@@ -80,7 +81,22 @@ pub fn insert(field: &Field, text: &str, cancel: &CancellationToken) -> Result<(
             Editor::Native(edit) => edit.replace(&before, text, recheck)?,
             Editor::Plain(plain) => {
                 let expected = before.replace(text)?;
-                if before.value != expected.value {
+                if before.value != expected.value && live.chromium_editor()? {
+                    // A whole-value write bypasses the editor's input event and can
+                    // replace its DOM without changing the application's document.
+                    recheck()?;
+                    send_text(live.focus, text, || {
+                        if cancel.is_cancelled() {
+                            return Err(Error::new("Dictation cancelled"));
+                        }
+                        live.check_focus()?;
+                        if !has_edit_focus(&live.element, false)? {
+                            return Err(changed());
+                        }
+                        Ok(())
+                    })?;
+                    return verify_text(plain, &before, &expected, || live.validate(uia));
+                } else if before.value != expected.value {
                     let value = BSTR::from(expected.value.as_str());
                     recheck()?;
                     unsafe { plain.value.SetValue(&value) }.map_err(|_| uncertain())?;
@@ -110,6 +126,7 @@ pub fn insert(field: &Field, text: &str, cancel: &CancellationToken) -> Result<(
                         return Err(uncertain());
                     }
                     unsafe { caret.Select() }.map_err(|_| uncertain())?;
+                    return verify_text(plain, &before, &expected, || live.validate(uia));
                 }
                 expected
             }
@@ -128,7 +145,7 @@ fn gui_focus(window: Window) -> Result<HWND> {
         ..Default::default()
     };
     unsafe { GetGUIThreadInfo(window.thread, &mut info) }.map_err(|_| changed())?;
-    if info.hwndActive != window.hwnd
+    if (info.hwndActive != window.hwnd && info.hwndActive != info.hwndFocus)
         || !window.contains(info.hwndFocus)
         || !info.hwndMenuOwner.0.is_null()
     {
@@ -254,7 +271,10 @@ impl Live {
         let editor = match native {
             Some(edit) if handle == focus => Editor::Native(edit),
             Some(_) => return Err(changed()),
-            None => Editor::Plain(Plain::new(&element)?),
+            None => {
+                ensure_unprotected(&element)?;
+                Editor::Plain(Plain::new(&element)?)
+            }
         };
         let live = Self {
             window,
@@ -266,6 +286,19 @@ impl Live {
         };
         live.validate(uia)?;
         Ok(Some(live))
+    }
+
+    fn chromium_editor(&self) -> Result<bool> {
+        let framework = unsafe { self.element.CurrentFrameworkId() }.map_err(|_| stale())?;
+        if framework.to_string() != "Chrome" {
+            return Ok(false);
+        }
+        let mut class = [0u16; 64];
+        let n = unsafe { GetClassNameW(self.focus, &mut class) } as usize;
+        match String::from_utf16_lossy(&class[..n]).as_str() {
+            "Chrome_RenderWidgetHostHWND" | "Chrome_WidgetWin_1" => Ok(true),
+            _ => Err(unsupported()),
+        }
     }
 
     fn check_focus(&self) -> Result<()> {
@@ -294,14 +327,7 @@ impl Live {
             };
             let handle = self.window.bound(uia, &active)?;
             if matches!(self.editor, Editor::Plain(_)) {
-                // The default value of an unsupported IsPassword property is
-                // false. Require the provider to actually report false.
-                let password = active
-                    .GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true)
-                    .map_err(|_| super::protected())?;
-                if boolean(&password) != Some(false) {
-                    return Err(super::protected());
-                }
+                ensure_unprotected(&active)?;
             }
             if !uia
                 .CompareElements(&self.element, &active)
@@ -380,6 +406,18 @@ fn editor_host(pid: u32) -> Result<bool> {
         || ["Code.exe", "Code - Insiders.exe", "Cursor.exe", "Compi.exe"]
             .iter()
             .any(|host| name.eq_ignore_ascii_case(host)))
+}
+
+// UIA defaults an unsupported IsPassword property to false. Require
+// explicit evidence before reading text or allowing local draft recovery.
+fn ensure_unprotected(element: &Element) -> Result<()> {
+    let password = unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }
+        .map_err(|_| super::protected())?;
+    if boolean(&password) == Some(false) {
+        Ok(())
+    } else {
+        Err(super::protected())
+    }
 }
 
 fn boolean(value: &VARIANT) -> Option<bool> {
@@ -513,6 +551,27 @@ fn focused_child(uia: &Automation, root: &Element) -> Result<Option<Element>> {
 struct Plain {
     value: IUIAutomationValuePattern,
     text: IUIAutomationTextPattern,
+    codemirror: bool,
+}
+
+// Chromium represents an empty CodeMirror line as a <br>. When that line
+// gains text, the <br> disappears and adjacent text blocks gain separators.
+// Project only the UIA snapshot, never write this value back to the editor.
+fn project_blank_line(snapshot: &mut Snapshot) {
+    let pos = snapshot.selection.start;
+    let left = &snapshot.value[..pos];
+    let right = &snapshot.value[pos + 1..];
+    let leading = !left.is_empty() && !left.ends_with('\n');
+    let trailing = !right.is_empty() && !right.starts_with('\n');
+    match (leading, trailing) {
+        (false, false) => {
+            snapshot.value.remove(pos);
+        }
+        (true, true) => snapshot.value.insert(pos, '\n'),
+        _ => {}
+    }
+    let caret = pos + usize::from(leading);
+    snapshot.selection = caret..caret;
 }
 
 fn range_text(range: &IUIAutomationTextRange) -> Result<String> {
@@ -579,7 +638,7 @@ impl Plain {
             after
                 .MoveEndpointByRange(START, &selected, END)
                 .map_err(|_| invalid_selection())?;
-            Snapshot::uia(
+            let mut snapshot = Snapshot::uia(
                 value,
                 &range_text(&before)?,
                 &range_text(&selected)?,

@@ -416,10 +416,11 @@ impl Failure {
         if error.message == crate::clipboard::UNREAD {
             return "The app didn't request the text. Check the text box before trying again.";
         }
-        if crate::control::code(&error.message) == "uncertain" {
-            "Couldn't verify the edit. Check the text box before trying again."
-        } else {
-            "Couldn't insert text. Check the text box and try again."
+        match crate::control::code(&error.message) {
+            "no_effect" => "The editor reported no change. Check the text box before pasting.",
+            "unverified" => "The editor changed. Check the words and cursor before pasting again.",
+            "uncertain" => "Couldn't verify the edit. Check the text box before trying again.",
+            _ => "Couldn't insert text. Check the text box and try again.",
         }
     }
 
@@ -450,7 +451,12 @@ impl Failure {
                     .get_or_insert_with(|| "Try again in an allowed app.".into());
                 e
             }
-            Self::Delivery(mut e) if crate::control::code(&e.message) == "uncertain" => {
+            Self::Delivery(mut e)
+                if matches!(
+                    crate::control::code(&e.message),
+                    "uncertain" | "unverified" | "no_effect"
+                ) =>
+            {
                 e.message = Self::delivery_summary(&e).into();
                 e
             }
