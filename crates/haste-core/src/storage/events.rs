@@ -7,8 +7,8 @@ mod usage;
 pub use crate::control::attempt;
 pub use usage::{ModelCall, Usage};
 
-use crate::safety;
 use crate::error::{Error, Result};
+use crate::safety;
 use crate::storage::{data_dir, Settings};
 use serde::{Deserialize, Serialize, Serializer};
 use std::borrow::Cow;
@@ -40,6 +40,30 @@ pub struct Attempt {
     pub code: String,
 }
 
+impl Attempt {
+    /// Never include tool output, app identities or provider errors in diagnostics.
+    pub fn explanation(&self) -> Option<&'static str> {
+        Some(match (self.action.as_str(), self.code.as_str()) {
+            ("list_apps", "invalid") => "Haste couldn’t read the format of the app list.",
+            ("list_apps", "unavailable") => "The running app list wasn’t available.",
+            ("list_apps", "failed") => "Haste couldn’t verify the running app list.",
+            ("list_windows", "invalid") => "Haste couldn’t read the format of the window list.",
+            ("list_windows", "unavailable") => "The window list wasn’t available.",
+            ("launch_app", "ambiguous") => "More than one app matched that name.",
+            ("launch_app", "unavailable") => "Haste couldn’t find a verified copy of the app.",
+            ("launch_app", "unverified") => "Haste couldn’t verify the app or confirm it opened.",
+            ("desktop_report", "failed" | "unavailable") => "Haste couldn’t verify this reading.",
+            (_, "blocked") => "Haste blocked this action before it ran.",
+            (_, "denied") => "Permission was denied.",
+            (_, "timeout") => "The action timed out. Check the result before retrying.",
+            (_, "unsupported") => "This action isn’t supported on this computer.",
+            (_, "stale") => "The target changed before Haste could finish.",
+            (_, "uncertain" | "unverified") => "Check the result before retrying.",
+            _ => return None,
+        })
+    }
+}
+
 // Tool names originate in part from the model and external drivers. Even an
 // identifier-looking string could contain user data. Only persist known labels.
 fn known_action(value: &str) -> bool {
@@ -50,6 +74,7 @@ fn known_action(value: &str) -> bool {
             | "arrange_window"
             | "media_control"
             | "haste_settings"
+            | "desktop_report"
             | "clipboard_write"
             | "clipboard_read"
             | "launch_app"
@@ -62,6 +87,7 @@ fn known_action(value: &str) -> bool {
             | "browser_download"
             | "hotkey"
             | "press_key"
+            | "check_field"
             | "type_text"
             | "set_value"
             | "cdp_type"
@@ -188,6 +214,7 @@ struct Entry<'a> {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Event<'a> {
+    Trace(Box<crate::trace::Trace>),
     Dictation {
         words: u64,
         ms: u64,
@@ -198,6 +225,44 @@ enum Event<'a> {
         learn: bool,
         report: Cow<'a, Report>,
     },
+}
+
+// Unit sessions must not read or write the installed app's diagnostics.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TRACE_DIR: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn trace_store() -> Option<(Store, Settings)> {
+    #[cfg(test)]
+    return TRACE_DIR.with_borrow(|path| {
+        path.clone()
+            .map(|dir| (Store::new(dir), Settings::default()))
+    });
+    #[cfg(not(test))]
+    Some((Store::new(data_dir()), Settings::load()))
+}
+
+pub(crate) fn save_trace(trace: Box<crate::trace::Trace>) -> Result<()> {
+    if let Some((store, settings)) = trace_store() {
+        store.append(&settings, Event::Trace(trace))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn traces() -> Result<Vec<crate::trace::Trace>> {
+    let Some((store, settings)) = trace_store() else {
+        return Ok(Vec::new());
+    };
+    Ok(store
+        .load(&settings)?
+        .into_iter()
+        .rev()
+        .filter_map(|entry| match entry.event {
+            Event::Trace(trace) => Some(*trace),
+            _ => None,
+        })
+        .collect())
 }
 
 pub(crate) fn dictation(words: usize, ms: u64) -> bool {
@@ -249,6 +314,7 @@ fn aggregate(entries: &[Entry<'_>]) -> Profile {
     let mut cost = Some(0.0);
     for entry in entries {
         match &entry.event {
+            Event::Trace(_) => continue,
             Event::Dictation { words, .. } => {
                 stats.words = stats.words.saturating_add(*words);
                 stats.dictations += 1;

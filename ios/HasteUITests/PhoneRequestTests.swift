@@ -4,6 +4,49 @@ final class PhoneRequestTests: XCTestCase {
     private let field = UUID()
     private let voice = PhoneRequest.Source.voice(.dictation)
 
+    func testSuggestionsUseOnlyKnownCommandsOnTheRightMacAtTheRightTime() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = TaskUsage(pairing: UUID(), defaults: defaults)
+        let second = TaskUsage(pairing: UUID(), defaults: defaults)
+        XCTAssertNil(TaskSuggestion.matching(PhoneRequest("Dictate What’s running?")))
+        XCTAssertNil(TaskSuggestion.matching(PhoneRequest("Read my private notes")))
+        XCTAssertEqual(TaskSuggestion.matching(PhoneRequest("What's running on my Mac?")), .apps)
+        first.record(.displays, hour: 8)
+        first.record(.microphone, hour: 19)
+        first.record(.microphone, hour: 20)
+        XCTAssertEqual(first.ranked(expanded: true, brave: false, hour: 9).first, .displays)
+        XCTAssertEqual(first.ranked(expanded: true, brave: false, hour: 21).first, .microphone)
+        XCTAssertFalse(first.ranked(expanded: false, brave: false, hour: 9).contains(.displays))
+        XCTAssertFalse(first.ranked(expanded: true, brave: false, hour: 9).contains(.brave))
+        second.record(.tasks, hour: 8)
+        XCTAssertEqual(second.ranked(expanded: true, brave: false, hour: 9).first, .tasks)
+        first.clear()
+        XCTAssertNotEqual(first.ranked(expanded: true, brave: false, hour: 9).first, .displays)
+        XCTAssertEqual(second.ranked(expanded: true, brave: false, hour: 9).first, .tasks)
+    }
+
+    func testPCSuggestionsRespectGrantsEvenWhenUsageFavorsMacCommands() {
+        let suite = UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { return XCTFail("No preferences suite") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let usage = TaskUsage(pairing: UUID(), defaults: defaults)
+        usage.record(.brave, hour: 9)
+        usage.record(.cpu, hour: 9)
+        func suggestions(_ pc: PCControls?) -> [TaskSuggestion] {
+            usage.ranked(expanded: true, brave: true, pc: pc, hour: 9)
+        }
+        XCTAssertTrue(suggestions(PCControls()).isEmpty)
+        XCTAssertEqual(suggestions(PCControls(uptime: true)), [.uptime])
+        XCTAssertEqual(suggestions(PCControls(media: true)), [.pauseSpotify])
+        let readings = suggestions(PCControls(systemInfo: true))
+        XCTAssertEqual(readings.first, .cpu)
+        XCTAssertFalse(readings.contains(.brave))
+        XCTAssertFalse(readings.contains(.pauseSpotify))
+        XCTAssertFalse(suggestions(nil).contains(.cpu))
+    }
+
     func testDictationKeepsEveryWordLiteralEvenWithoutAnEditor() {
         let recording = VoiceRecording(intent: .dictation, field: field)
         for words in ["Open Spotify", "Haste, open Spotify", "Dictate", "Dictate hello"] {

@@ -703,7 +703,7 @@ mod tests {
     fn pair(talk: &str, kill: &str) -> Bindings {
         vec![
             (
-                Role::Voice(Talk::Agent),
+                Role::Voice(Talk::Dictation),
                 MacKey::from_chord(&parse_chord(talk).unwrap()).unwrap(),
             ),
             (
@@ -771,9 +771,9 @@ mod tests {
         assert_eq!(
             drain(&mut rx),
             [
-                SoloDown(Talk::Agent),
-                Up(Talk::Agent),
-                SoloDown(Talk::Agent)
+                SoloDown(Talk::Dictation),
+                Up(Talk::Dictation),
+                SoloDown(Talk::Dictation)
             ]
         );
         settings.talk_hotkey = "rightctrl".into();
@@ -785,7 +785,11 @@ mod tests {
         kb.input(12, KEYCODE_RIGHT_CONTROL, 0, 410, false, &shared);
         assert_eq!(
             drain(&mut rx),
-            [Discard(Talk::Agent), SoloDown(Talk::Agent), Up(Talk::Agent)]
+            [
+                Discard(Talk::Dictation),
+                SoloDown(Talk::Dictation),
+                Up(Talk::Dictation)
+            ]
         );
     }
 
@@ -805,7 +809,7 @@ mod tests {
         kb.input(12, KEYCODE_RIGHT_CONTROL, 0, 40, false, &shared);
         assert!(kb.input(10, talk, 0, 50, false, &shared));
         assert!(kb.input(11, talk, 0, 60, false, &shared));
-        assert_eq!(drain(&mut rx), [Down(Talk::Agent), Up(Talk::Agent)]);
+        assert_eq!(drain(&mut rx), [Down(Talk::Dictation), Up(Talk::Dictation)]);
     }
 
     #[test]
@@ -873,7 +877,7 @@ mod tests {
         assert_eq!(
             drain(&mut rx),
             [
-                SoloDown(Talk::Agent),
+                SoloDown(Talk::Dictation),
                 SoloDown(Talk::Command),
                 Up(Talk::Command)
             ]
@@ -904,7 +908,7 @@ mod tests {
             assert_eq!(
                 drain(&mut rx),
                 [
-                    SoloDown(Talk::Agent),
+                    SoloDown(Talk::Dictation),
                     SoloDown(Talk::Command),
                     Discard(Talk::Command)
                 ]
@@ -946,7 +950,7 @@ mod tests {
         assert!(kb.input(10, KEYCODE_ESCAPE, FLAG_ALT, 20, true, &shared));
         kb.input(12, KEYCODE_LEFT_OPTION, 0, 30, false, &shared);
         assert!(kb.input(11, KEYCODE_ESCAPE, 0, 40, false, &shared));
-        assert_eq!(drain(&mut rx), [Cancel, SoloDown(Talk::Agent), Cancel]);
+        assert_eq!(drain(&mut rx), [Cancel, SoloDown(Talk::Dictation), Cancel]);
     }
 
     #[test]

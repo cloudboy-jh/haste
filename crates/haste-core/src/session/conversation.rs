@@ -33,11 +33,6 @@ pub(super) fn classify(text: &str, has_context: bool) -> (Intent, &str) {
         }
         "test" | "testing" | "test test" | "testing testing" | "mic check" | "mic test"
         | "microphone check" | "microphone test" | "is this thing on" => reply("I hear you."),
-        "can you hear me"
-        | "can you hear me now"
-        | "do you hear me"
-        | "is my mic working"
-        | "is my microphone working" => reply("Loud and clear."),
         "testing one two three"
         | "testing 1 2 3"
         | "testing 123"
@@ -55,17 +50,19 @@ pub(super) fn classify(text: &str, has_context: bool) -> (Intent, &str) {
         "thanks" | "thank you" | "thanks a lot" | "thank you so much" | "thanks so much" => {
             reply("Anytime.")
         }
-        "never mind" | "nevermind" | "forget it" | "no thanks" => Intent::Local(Local::Idle),
-        "status"
-        | "task status"
-        | "are you working"
-        | "are you still working"
-        | "are you busy"
-        | "what are you doing"
-        | "what are you doing right now"
-        | "what are you working on"
-        | "whats your status"
-        | "what is your status" => Intent::Status,
+        "never mind"
+        | "nevermind"
+        | "forget it"
+        | "no thanks"
+        | "scratch that"
+        | "wait"
+        | "hold on"
+        | "cancel that"
+        | "stop"
+        | "cancel"
+        | "wait dont send that"
+        | "dont send that"
+        | "do not send that" => Intent::Local(Local::Idle),
         _ => request(phrase, has_context),
     };
     (intent, text)
@@ -127,21 +124,35 @@ fn normalized(text: &str) -> Cow<'_, str> {
 }
 
 fn request(phrase: &str, has_context: bool) -> Intent {
-    let mut body = phrase;
-    while let Some(rest) = ["please ", "can you ", "could you ", "would you "]
-        .iter()
-        .find_map(|prefix| body.strip_prefix(prefix))
-    {
-        body = rest;
+    let body = crate::brain::request(phrase);
+    let local = body
+        .strip_suffix(" in haste")
+        .or_else(|| body.strip_suffix(" haste"))
+        .unwrap_or(body);
+    let local = local.strip_suffix(" for me").unwrap_or(local);
+    if crate::brain::task_status(local) {
+        return Intent::Status;
     }
-    if crate::brain::report(body).is_some() {
-        return Intent::Command;
-    }
-    match body {
+    match local {
+        "status"
+        | "are you working"
+        | "are you still working"
+        | "are you busy"
+        | "what are you doing"
+        | "what are you doing right now"
+        | "what are you working on"
+        | "whats your status"
+        | "what is your status" => return Intent::Status,
+        "hear me"
+        | "hear me now"
+        | "do you hear me"
+        | "check my mic"
+        | "check my microphone"
+        | "is my mic working"
+        | "is my microphone working" => return reply("Loud and clear."),
         "help"
         | "help me"
         | "what can you do"
-        | "what can you do for me"
         | "what do you do"
         | "what can you help me with"
         | "how can you help"
@@ -151,6 +162,12 @@ fn request(phrase: &str, has_context: bool) -> Intent {
         | "what can i say" => {
             return Intent::Local(Local::Discover);
         }
+        _ => {}
+    }
+    if crate::brain::report(local).is_some() || crate::brain::measurement(local) {
+        return Intent::Command;
+    }
+    match body {
         "can you" | "could you" | "would you" | "please" | "i need you to" | "i want you to" => {
             return reply("What would you like me to do?");
         }
@@ -287,7 +304,8 @@ fn needs_tools(body: &str) -> bool {
             | (_, "turn" | "fix" | "move" | "minimize" | "maximize" | "refresh" | "reload")
             | (_, "navigate" | "click" | "press" | "type" | "copy" | "paste" | "send" | "run")
             | (_, "check" | "inspect" | "find" | "search" | "show" | "create" | "write" | "edit")
-            | (_, "save" | "delete" | "select" | "change" | "add" | "mute") => return true,
+            | (_, "save" | "delete" | "select" | "change" | "add" | "mute" | "pause" | "resume")
+            | (_, "install" | "connect" | "dispatch") => return true,
             _ => {}
         }
         previous = word;
@@ -324,8 +342,31 @@ mod tests {
         }
         let (intent, _) = classify("Never mind.", true);
         assert!(matches!(intent, Intent::Local(Local::Idle)));
-        for text in ["Are you working?", "What are you doing?"] {
+        for text in [
+            "Are you working?",
+            "What are you doing?",
+            "Show my tasks",
+            "Hey Haste, would you show me my open tasks now?",
+            "What tasks do I have running on my Mac?",
+            "Please list my tasks in Haste.",
+        ] {
             assert!(matches!(classify(text, false).0, Intent::Status), "{text}");
+        }
+    }
+
+    #[test]
+    fn interruptions_never_become_questions_or_actions() {
+        for text in [
+            "Stop!",
+            "Wait, don’t send that.",
+            "Hold on",
+            "Scratch that",
+            "Cancel that",
+        ] {
+            assert!(
+                matches!(classify(text, true).0, Intent::Local(Local::Idle)),
+                "{text}"
+            );
         }
     }
 
@@ -390,6 +431,13 @@ mod tests {
     fn commands_observations_and_mixed_requests_still_need_verification() {
         for text in [
             "Can you open Spotify?",
+            "What’s running on my Mac?",
+            "Could you show me what apps are running on my Mac?",
+            "Could you turn Spotify down a little?",
+            "Pause Spotify, actually resume Spotify.",
+            "Connect GitHub",
+            "Install Blender on BruisedPear",
+            "Use Oh My Pi to update sign-in across all three repos on BruisedPear",
             "What tabs are open?",
             "How many displays?",
             "Hey Haste, how many displays are connected?",

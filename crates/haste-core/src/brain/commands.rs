@@ -4,6 +4,8 @@ use crate::overlay::SettingsPage;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+mod inspection;
+pub(crate) use inspection::measurement;
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +46,12 @@ pub(crate) enum Report {
     Apps,
     Displays,
     Playing,
+    Uptime,
+    Cpu,
+    Memory,
+    Storage,
+    Battery,
+    Network,
 }
 
 #[derive(Debug)]
@@ -74,7 +82,12 @@ impl Command {
                 }
                 description
             }
-            Self::Playback(Media::Volume(percent), _) => format!("Speaker volume: {percent}%"),
+            Self::Playback(Media::Volume(percent), target) => {
+                format!(
+                    "{} volume: {percent}%",
+                    target.as_deref().unwrap_or("Speaker")
+                )
+            }
             Self::Playback(action, Some(player)) => format!("{action:?}: {player}"),
             Self::Playback(action, None) => format!("Audio: {action:?}"),
             Self::Settings(page) => format!("Haste Settings: {page:?}"),
@@ -118,43 +131,174 @@ pub(super) fn settings_page(name: &str) -> Option<SettingsPage> {
     }
 }
 
+fn observation(text: &str) -> &str {
+    let text = text
+        .strip_suffix(" right now")
+        .or_else(|| text.strip_suffix(" now"))
+        .unwrap_or(text);
+    let text = inspection::on_device(text);
+    text.strip_suffix(" right now").unwrap_or(text)
+}
+
+/// A session read, not an app target. Keep launch verbs and explicit app
+/// labels ("show the Tasks app") out of this grammar.
+pub(crate) fn task_status(text: &str) -> bool {
+    let text = observation(text);
+    let text = text.strip_suffix(" in haste").unwrap_or(text);
+    if let Some(subject) = ["show me ", "show ", "list ", "check ", "tell me "]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+    {
+        let subject = subject
+            .strip_prefix("all of ")
+            .or_else(|| subject.strip_prefix("all "))
+            .unwrap_or(subject);
+        let subject = subject
+            .strip_prefix("my ")
+            .or_else(|| subject.strip_prefix("the "))
+            .unwrap_or(subject);
+        return matches!(
+            subject,
+            "tasks"
+                | "active tasks"
+                | "running tasks"
+                | "current tasks"
+                | "open tasks"
+                | "haste tasks"
+                | "task list"
+                | "task status"
+                | "status of my tasks"
+        );
+    }
+    matches!(
+        text,
+        "my tasks"
+            | "active tasks"
+            | "running tasks"
+            | "task status"
+            | "my task status"
+            | "what are my tasks"
+            | "what are my active tasks"
+            | "what tasks do i have"
+            | "what tasks do i have running"
+            | "what tasks are running"
+            | "which tasks are running"
+            | "what tasks are active"
+            | "how many tasks are running"
+            | "are any tasks running"
+            | "whats the status of my tasks"
+            | "what is the status of my tasks"
+    )
+}
+
 /// Match the whole request. "List apps and mute speakers" is not a report.
 pub(crate) fn report(text: &str) -> Option<Report> {
-    let text = text.replace(['\'', '’'], "");
-    if let Some(mut rest) = ["list ", "show me ", "show "]
+    let normalized;
+    let text = if text.contains(['\'', '’']) {
+        normalized = text.replace(['\'', '’'], "");
+        normalized.as_str()
+    } else {
+        text
+    };
+    let original = text;
+    let text = observation(text);
+    let verb = [
+        "list ",
+        "show me ",
+        "show ",
+        "tell me ",
+        "let me know ",
+        "check ",
+        "showing me ",
+        "get ",
+        "give me ",
+        "read ",
+    ]
+    .iter()
+    .find_map(|prefix| text.strip_prefix(prefix));
+    let text = verb.unwrap_or(text);
+    if let Some(reading) = inspection::reading(text, original.len() != text.len()) {
+        return Some(reading);
+    }
+    if verb.is_some() {
+        let mut rest = text;
+        while let Some(noun) = [
+            "all ",
+            "of ",
+            "my ",
+            "the ",
+            "currently ",
+            "running ",
+            "open ",
+        ]
         .iter()
-        .find_map(|verb| text.strip_prefix(verb))
-    {
-        while let Some(noun) = ["all ", "my ", "the ", "running ", "open "]
-            .iter()
-            .find_map(|filler| rest.strip_prefix(filler))
+        .find_map(|filler| rest.strip_prefix(filler))
         {
             rest = noun;
         }
-        return match rest {
-            "apps" | "applications" => Some(Report::Apps),
-            "displays" | "monitors" => Some(Report::Displays),
-            _ => None,
-        };
+        match rest {
+            "apps" | "applications" => return Some(Report::Apps),
+            "displays" | "monitors" | "screens" | "connected displays" | "connected monitors"
+            | "connected screens" => return Some(Report::Displays),
+            _ => {}
+        }
     }
-    match text.as_str() {
+    if let Some(question) = text
+        .strip_prefix("what ")
+        .or_else(|| text.strip_prefix("which "))
+    {
+        if let Some(state) = question
+            .strip_prefix("apps ")
+            .or_else(|| question.strip_prefix("applications "))
+        {
+            if matches!(
+                state,
+                "are running"
+                    | "are open"
+                    | "are currently running"
+                    | "are currently open"
+                    | "do i have open"
+                    | "do i have running"
+            ) {
+                return Some(Report::Apps);
+            }
+        }
+    }
+    match text {
         "whats running"
         | "what is running"
-        | "what apps are running"
-        | "which apps are running"
-        | "what applications are running"
-        | "what apps are open"
-        | "which apps are open" => Some(Report::Apps),
+        | "whats currently running"
+        | "what is currently running"
+        | "whats open"
+        | "what is open"
+        | "running apps"
+        | "how many apps are running"
+        | "how many apps are open"
+        | "how many applications are running" => Some(Report::Apps),
         "how many displays"
         | "how many displays are connected"
+        | "how many displays are connected to my mac"
+        | "how many displays do i have"
         | "how many monitors"
-        | "how many monitors are connected" => Some(Report::Displays),
+        | "how many monitors are connected"
+        | "how many monitors are connected to my mac"
+        | "how many monitors do i have"
+        | "how many screens"
+        | "how many screens are connected"
+        | "what displays are connected"
+        | "which displays are connected"
+        | "what monitors are connected"
+        | "which monitors are connected"
+        | "how many screens do i have"
+        | "connected displays" => Some(Report::Displays),
         "whats playing"
         | "what is playing"
+        | "whats currently playing"
+        | "what is currently playing"
         | "now playing"
         | "what song is playing"
         | "what song is this"
-            if cfg!(target_os = "macos") =>
+            if cfg!(any(windows, target_os = "macos")) =>
         {
             Some(Report::Playing)
         }
@@ -172,8 +316,103 @@ pub(super) fn parse(text: &str) -> Option<Command> {
     playback(text).or_else(|| arrange(text))
 }
 
-fn playback(text: &str) -> Option<Command> {
+fn percent(amount: &str) -> Option<u8> {
+    let raw = amount
+        .strip_suffix(" percent")
+        .or_else(|| amount.strip_suffix('%'))
+        .unwrap_or(amount)
+        .trim();
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        return raw.parse::<u8>().ok().filter(|n| *n <= 100);
+    }
+    if raw == "zero" {
+        return Some(0);
+    }
+    if raw == "one hundred" {
+        return Some(100);
+    }
+    if let Some(number) = super::grammar::number(raw) {
+        return Some(number);
+    }
+    let (tens, ones) = raw.split_once([' ', '-']).unwrap_or((raw, ""));
+    let base = match tens {
+        "twenty" => 20,
+        "thirty" => 30,
+        "forty" => 40,
+        "fifty" => 50,
+        "sixty" => 60,
+        "seventy" => 70,
+        "eighty" => 80,
+        "ninety" => 90,
+        _ => return None,
+    };
+    if ones.is_empty() {
+        return Some(base);
+    }
+    Some(base + super::grammar::number(ones).filter(|n| *n < 10)?)
+}
+
+fn volume_target(target: &str) -> Option<Option<String>> {
+    let target = target.strip_prefix("the ").unwrap_or(target);
+    if matches!(
+        target,
+        "volume" | "speaker volume" | "system volume" | "output volume"
+    ) {
+        return Some(None);
+    }
+    let name = ["spotify", "apple music"].into_iter().find(|&player| {
+        target
+            .strip_prefix(player)
+            .is_some_and(|rest| matches!(rest, "" | " volume" | "'s volume" | "’s volume"))
+            || target.strip_prefix("volume on ") == Some(player)
+            || target.strip_prefix("volume in ") == Some(player)
+    })?;
+    Some(Some(name.into()))
+}
+
+// A named volume change must stay attached to that player. Never silently
+// fall back to the speakers or infer a target from the last active session.
+fn volume(text: &str) -> Option<Command> {
     use Media::*;
+    if let Some((target, amount)) = text.strip_prefix("set ").and_then(|s| s.split_once(" to ")) {
+        return Some(Command::Playback(
+            Volume(percent(amount)?),
+            volume_target(target)?,
+        ));
+    }
+    let text = [" a little bit", " a little", " a bit", " slightly"]
+        .iter()
+        .find_map(|suffix| text.strip_suffix(suffix))
+        .unwrap_or(text);
+    let (action, target) = if let Some(target) = text
+        .strip_prefix("lower ")
+        .or_else(|| text.strip_prefix("turn down "))
+    {
+        (Quieter, target)
+    } else if let Some(target) = text
+        .strip_prefix("raise ")
+        .or_else(|| text.strip_prefix("turn up "))
+    {
+        (Louder, target)
+    } else {
+        let (target, direction) = text
+            .strip_prefix("turn ")
+            .unwrap_or(text)
+            .rsplit_once(' ')?;
+        match direction {
+            "up" => (Louder, target),
+            "down" => (Quieter, target),
+            _ => return None,
+        }
+    };
+    Some(Command::Playback(action, volume_target(target)?))
+}
+
+pub(crate) fn playback(text: &str) -> Option<Command> {
+    use Media::*;
+    if let Some(command) = volume(text) {
+        return Some(command);
+    }
     // People also name the player first: "Spotify pause".
     if let Some((player, verb)) = text.rsplit_once(' ') {
         if matches!(player, "spotify" | "apple music" | "itunes")
@@ -188,36 +427,19 @@ fn playback(text: &str) -> Option<Command> {
     let action = match text {
         "mute" | "mute sound" | "mute audio" | "mute volume" | "mute speakers" => Mute,
         "unmute" | "unmute sound" | "unmute audio" | "unmute volume" | "unmute speakers" => Unmute,
-        "volume up" | "turn it up" | "turn up the volume" | "turn the volume up"
-        | "raise volume" | "louder" => Louder,
-        "volume down"
-        | "turn it down"
-        | "turn down the volume"
-        | "turn the volume down"
-        | "lower volume"
-        | "quieter" => Quieter,
+        "turn it up" | "louder" => Louder,
+        "turn it down" | "quieter" => Quieter,
         _ => {
-            if let Some(amount) = [
-                "set volume to ",
-                "set the volume to ",
-                "volume to ",
-                "volume ",
-            ]
-            .iter()
-            .find_map(|prefix| text.strip_prefix(prefix))
+            if let Some(amount) = ["volume to ", "volume "]
+                .iter()
+                .find_map(|prefix| text.strip_prefix(prefix))
             {
-                let raw = amount
-                    .strip_suffix(" percent")
-                    .or_else(|| amount.strip_suffix('%'))
-                    .unwrap_or(amount)
-                    .trim();
-                let percent = raw.parse::<u8>().ok().filter(|n| *n <= 100)?;
-                Volume(percent)
+                Volume(percent(amount)?)
             } else {
                 let (verb, rest) = text.split_once(' ').unwrap_or((text, ""));
                 let action = match verb {
                     "play" | "resume" => Play,
-                    "pause" => Pause,
+                    "pause" | "pausing" => Pause,
                     "next" | "skip" => Next,
                     "previous" => Previous,
                     _ => return None,
@@ -225,6 +447,9 @@ fn playback(text: &str) -> Option<Command> {
                 let rest = rest.strip_prefix("the ").unwrap_or(rest);
                 let rest = [
                     "music on ",
+                    "music in ",
+                    "playback in ",
+                    "song in ",
                     "playback on ",
                     "track on ",
                     "track in ",
@@ -336,7 +561,9 @@ pub(super) fn clarification(text: &str) -> Option<&'static str> {
             Some("Which window and position? Try ‘split Compi left’ or ‘move Compi to display two’. Nothing moved."),
         "volume" | "mute" | "unmute" => Some("Specify speaker volume from 0 to 100, mute or unmute. Microphones are never changed."),
         "set" if text.starts_with("set volume") || text.starts_with("set the volume") => Some("What speaker volume from 0 to 100?"),
-        "pause" | "play" | "resume" if text.contains(" or ") => Some("Which player should I control? Name one player."),
+        "pause" | "pausing" | "resume" | "spotify" | "skip" | "previous" | "next" => Some("Which player should I control? Name one player and one action."),
+        "play" if text.contains(" or ") => Some("Which player should I control? Name one player."),
+        "turn" | "set" | "lower" | "raise" if text.contains("spotify") || text.contains("apple music") || text.contains("volume") => Some("Which volume should I change? Name the speakers or one player and a level from 0 to 100."),
         _ => None,
     }
 }

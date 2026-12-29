@@ -10,11 +10,12 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use std::{
     io::{self, Read, Write},
-    os::{fd::AsRawFd, unix::process::CommandExt},
     process::{Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+#[cfg(unix)]
+use std::os::{fd::AsRawFd, unix::process::CommandExt};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Host {
@@ -389,29 +390,32 @@ impl Host {
     ) -> Result<T, String> {
         validate(&self.alias)?; // Host fields are public; validate at the trust boundary too.
         revalidate(excluded)?;
-        let mut cmd = Command::new("/usr/bin/ssh");
+        let mut cmd = Command::new(ssh_program());
         cmd.args([
             "-T",
             "-a",
             "-x",
-            "-S",
-            "none",
             "-oBatchMode=yes",
             "-oStrictHostKeyChecking=yes",
             "-oUpdateHostKeys=no",
             "-oVerifyHostKeyDNS=no",
             "-oClearAllForwardings=yes",
-            "-oTunnel=no",
             "-oPermitLocalCommand=no",
-            "-oControlMaster=no",
-            "-oControlPersist=no",
-            "-oForkAfterAuthentication=no",
             "-oConnectTimeout=4",
             "-oConnectionAttempts=1",
             "-oPreferredAuthentications=publickey",
             "-oAddKeysToAgent=no",
-            "--",
-        ])
+        ]);
+        #[cfg(not(windows))]
+        cmd.args([
+            "-S",
+            "none",
+            "-oTunnel=no",
+            "-oControlMaster=no",
+            "-oControlPersist=no",
+            "-oForkAfterAuthentication=no",
+        ]);
+        cmd.args(["--"])
         .arg(&self.alias)
         .arg(remote(self.windows))
         .env("SSH_ASKPASS_REQUIRE", "never");
@@ -454,6 +458,64 @@ fn remote(windows: bool) -> String {
 
 // A blocking read or reader-thread join can outlive SSH if a helper inherits
 // stdout. Poll a nonblocking pipe under the same deadline as the child.
+fn ssh_program() -> &'static str {
+    if cfg!(windows) {
+        r"C:\Windows\System32\OpenSSH\ssh.exe"
+    } else {
+        "/usr/bin/ssh"
+    }
+}
+
+#[cfg(windows)]
+fn exchange(mut cmd: Command, key: &str) -> Result<Vec<u8>, String> {
+    use std::os::windows::process::CommandExt;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|_| FAILED)?;
+    let mut stdin = child.stdin.take().ok_or(FAILED)?;
+    let mut stdout = child.stdout.take().ok_or(FAILED)?;
+    let key = key.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let sent = (|| -> io::Result<()> {
+            writeln!(stdin, "{key}")?;
+            let mut data = Vec::new();
+            let mut buf = [0; 8192];
+            loop {
+                match stdout.read(&mut buf)? {
+                    0 => break,
+                    n if data.len() + n > LIMIT => {
+                        return Err(io::Error::other("SSH response exceeds the size limit."));
+                    }
+                    n => data.extend_from_slice(&buf[..n]),
+                }
+            }
+            tx.send(Ok(data)).ok();
+            Ok(())
+        })();
+        if let Err(error) = sent {
+            tx.send(Err(error.to_string())).ok();
+        }
+    });
+    let result = rx.recv_timeout(Duration::from_secs(12));
+    let failed = !matches!(result, Ok(Ok(_)));
+    if failed {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    match result {
+        Ok(Ok(data)) if status.is_ok_and(|status| status.success()) => Ok(data),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err("SSH timed out.".into()),
+        _ => Err(FAILED.into()),
+    }
+}
+
+#[cfg(unix)]
 fn exchange(mut cmd: Command, key: &str) -> Result<Vec<u8>, String> {
     let mut child = cmd
         .stdin(Stdio::piped())

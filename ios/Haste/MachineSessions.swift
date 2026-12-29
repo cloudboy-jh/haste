@@ -56,16 +56,26 @@ struct CompiIcon: View {
         if remote.connected, remote.expanded, remote.snapshotError == nil,
            let app = remote.snapshot?.apps.first(where: { $0.name == "Compi" }), remote.icons[app.pid] != nil {
             AppIcon(app: app, size: size)
+        } else if remote.isPC {
+            Image(systemName: "terminal.fill").font(.title).frame(width: size, height: size).accessibilityHidden(true)
         }
     }
 }
 
 struct SessionIcon: View {
+    @EnvironmentObject private var remote: Remote
     let item: WorkItem
     let size: CGFloat
 
     var body: some View {
-        if item.harness == "Terminal" {
+        if item.source == "Haste", item.project != nil, remote.connected, remote.expanded,
+           let app = remote.snapshot?.apps.first(where: {
+               $0.name == item.origin || $0.playerName == item.origin || (item.origin == "Brave" && $0.name == "Brave Browser")
+           }), remote.icons[app.pid] != nil {
+            AppIcon(app: app, size: size)
+        } else if item.harness == "Haste" {
+            Image("Hare").resizable().scaledToFit().frame(width: size, height: size).accessibilityHidden(true)
+        } else if item.harness == "Terminal" {
             if item.source == "Compi" { CompiIcon(size: size) }
         } else {
             HarnessTile(item: item, size: size)
@@ -145,7 +155,7 @@ struct SessionList: View {
                     Divider()
                 }
                 ForEach(rows) { item in
-                    SessionButton(item: item) { select(item.ref(on: feed.machine)) }
+                    SessionButton(item: item) { select(feed.ref(item)) }
                     Divider()
                 }
             }
@@ -165,7 +175,7 @@ struct SessionList: View {
                     Text("Tab \(tab)").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                         .accessibilityAddTraits(.isHeader)
                     ForEach((session.tabs[tab] ?? []).sorted { $0.number < $1.number }) { pane in
-                        SessionButton(item: pane.item, pane: pane.number) { select(pane.item.ref(on: feed.machine)) }
+                        SessionButton(item: pane.item, pane: pane.number) { select(feed.ref(pane.item)) }
                     }
                 }
                 .padding(.leading, 16)

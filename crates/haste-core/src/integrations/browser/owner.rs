@@ -23,7 +23,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows_sys::Win32::UI::Shell::{
     SHGetFolderPathW, CSIDL_LOCAL_APPDATA, CSIDL_PROGRAM_FILES, CSIDL_PROGRAM_FILESX86,
@@ -109,7 +109,11 @@ impl Owner {
     }
 
     pub(super) fn from_pid(pid: u32) -> Result<Self> {
-        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        Self::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+    }
+
+    fn open(pid: u32, access: u32) -> Result<Self> {
+        let process = unsafe { OpenProcess(access, 0, pid) };
         if process.is_null() {
             return Err(unverified());
         }
@@ -138,12 +142,13 @@ impl Owner {
         installed.then_some(()).ok_or_else(unverified)
     }
 
-    pub(super) fn verify_haste(&self) -> Result<()> {
+    pub(super) fn verify_haste(pid: u32) -> Result<OwnedHandle> {
+        let peer = Self::open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)?;
         let exe = std::env::current_exe().map_err(|_| unverified())?;
-        self.image()?
+        peer.image()?
             .as_os_str()
             .eq_ignore_ascii_case(exe.as_os_str())
-            .then_some(())
+            .then_some(peer.process)
             .ok_or_else(unverified)
     }
 

@@ -6,6 +6,7 @@ use tokio::sync::watch;
 #[derive(Debug)]
 pub struct RemoteTask {
     pub(crate) activity: Option<crate::daemon::Ticket>,
+    pub(crate) review_plans: bool,
     pub text: String,
     pub cancel: CancellationToken,
     pub approval: watch::Sender<bool>,
@@ -36,10 +37,13 @@ impl From<ApprovalError> for RunOutcome {
 type Pending = BoxFuture<'static, Result<(tasks::Launch, WindowContext), ApprovalError>>;
 
 pub(super) struct Phone {
+    pub(super) workflow_receipt: bool,
     pub(super) approval: watch::Sender<bool>,
     pub(super) result: oneshot::Sender<std::result::Result<String, String>>,
     pub(super) pending: Option<Pending>,
 }
+
+pub(crate) const DECLINED: &str = "The task was declined or cancelled on your Mac.";
 
 impl Phone {
     // Model summaries, tool results and even error fixes may contain private
@@ -47,11 +51,12 @@ impl Phone {
     pub(super) fn finish(self, outcome: &RunOutcome, attempted: bool) {
         self.approval.send_replace(false);
         let reply = match outcome {
+            RunOutcome::Done { summary, .. } if self.workflow_receipt => Ok(summary.clone()),
             RunOutcome::Done { .. } => Ok("Completed on your Mac.".into()),
             // Once dispatch started we cannot promise nothing changed. A
             // closed result channel tells the remote runtime to report unknown.
             _ if attempted => return,
-            RunOutcome::Cancelled => Err("The task was declined or cancelled on your Mac.".into()),
+            RunOutcome::Cancelled => Err(DECLINED.into()),
             RunOutcome::Question { .. } => Err("Haste needs more detail. Check your Mac.".into()),
             RunOutcome::Limit { .. } => Err("The task reached a limit on your Mac.".into()),
             _ => Err("Couldn’t complete the task. Check Haste on your Mac.".into()),

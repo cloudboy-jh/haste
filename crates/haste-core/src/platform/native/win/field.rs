@@ -7,7 +7,7 @@ use crate::storage::Settings;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use windows::core::{BOOL, BSTR};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{
     SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize,
@@ -17,16 +17,17 @@ use windows::Win32::System::Variant::{VARIANT, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
     IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
     IUIAutomationValuePattern, SupportedTextSelection_None, TextPatternRangeEndpoint_End as END,
-    TextPatternRangeEndpoint_Start as START, TextUnit_Character, TreeScope_Descendants,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
-    UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId, UIA_IsTextPatternAvailablePropertyId,
-    UIA_IsValuePatternAvailablePropertyId, UIA_PaneControlTypeId, UIA_TextControlTypeId,
-    UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
-    UIA_CONTROLTYPE_ID,
+    TextPatternRangeEndpoint_Start as START, TextUnit_Character, TextUnit_Line,
+    TreeScope_Descendants, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId,
+    UIA_IsTextPatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
+    UIA_PaneControlTypeId, UIA_TextControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId,
+    UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetGUIThreadInfo, GUITHREADINFO,
+    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, SendMessageTimeoutW, GUITHREADINFO,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, WM_CHAR,
 };
 
 fn changed() -> Error {
@@ -42,8 +43,18 @@ pub fn focused_with(settings: &Settings) -> Result<Option<Field>> {
         let Some(live) = Live::find(uia, settings, None)? else {
             return Ok(None);
         };
-        let snapshot = live.read()?;
+        let snapshot = live.read();
         live.validate(uia)?;
+        let snapshot = snapshot.map_err(|error| {
+            // Only an already validated, unprotected editor can keep a draft.
+            if matches!(live.editor, Editor::Plain(_))
+                && error.message == invalid_selection().message
+            {
+                Error::new(crate::context::UNCERTAIN_EDITOR)
+            } else {
+                error
+            }
+        })?;
         Ok(Some(live.capture(&snapshot)))
     })
 }
@@ -80,7 +91,22 @@ pub fn insert(field: &Field, text: &str, cancel: &CancellationToken) -> Result<(
             Editor::Native(edit) => edit.replace(&before, text, recheck)?,
             Editor::Plain(plain) => {
                 let expected = before.replace(text)?;
-                if before.value != expected.value {
+                if before.value != expected.value && live.chromium_editor()? {
+                    // A whole-value write bypasses the editor's input event and can
+                    // replace its DOM without changing the application's document.
+                    recheck()?;
+                    send_text(live.focus, text, || {
+                        if cancel.is_cancelled() {
+                            return Err(Error::new("Dictation cancelled"));
+                        }
+                        live.check_focus()?;
+                        if !has_edit_focus(&live.element, false)? {
+                            return Err(changed());
+                        }
+                        Ok(())
+                    })?;
+                    return verify_text(plain, &before, &expected, || live.validate(uia));
+                } else if before.value != expected.value {
                     let value = BSTR::from(expected.value.as_str());
                     recheck()?;
                     unsafe { plain.value.SetValue(&value) }.map_err(|_| uncertain())?;
@@ -110,6 +136,7 @@ pub fn insert(field: &Field, text: &str, cancel: &CancellationToken) -> Result<(
                         return Err(uncertain());
                     }
                     unsafe { caret.Select() }.map_err(|_| uncertain())?;
+                    return verify_text(plain, &before, &expected, || live.validate(uia));
                 }
                 expected
             }
@@ -122,13 +149,150 @@ pub fn insert(field: &Field, text: &str, cancel: &CancellationToken) -> Result<(
     })
 }
 
+// Only send printable Unicode to the already verified renderer, never a
+// global key, accelerator, clipboard shortcut, Tab or Enter. No retry once
+// any part may have reached the editor.
+fn send_text(hwnd: HWND, text: &str, check: impl Fn() -> Result<()>) -> Result<()> {
+    if !crate::dictation::single_line(text) {
+        return Err(Error::new(
+            "This editor needs a single line. Copy the full text from History → Dictation.",
+        ));
+    }
+    let mut started = false;
+    for ch in text.chars() {
+        check().map_err(|error| if started { uncertain() } else { error })?;
+        for unit in ch.encode_utf16(&mut [0; 2]) {
+            let sent = unsafe {
+                SendMessageTimeoutW(
+                    hwnd,
+                    WM_CHAR,
+                    WPARAM(*unit as usize),
+                    LPARAM(1),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                    300,
+                    None,
+                )
+            };
+            if sent.0 == 0 {
+                return Err(uncertain());
+            }
+            started = true;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::w;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    #[test]
+    fn chromium_blank_line_is_not_the_end_of_the_previous_line() {
+        // ValuePattern, caret and resulting text from Electron / CodeMirror.
+        for (value, pos, result, caret) in [
+            ("\n", 0, "word", 4),
+            ("first\n", 5, "first\nword", 10),
+            ("first\nlast", 5, "first\nword\nlast", 10),
+            ("first\n\n", 5, "first\nword\n", 10),
+            ("first\n\n", 6, "first\nword", 10),
+            ("\nlast", 0, "word\nlast", 4),
+        ] {
+            let mut line = Snapshot::uia(value.into(), &value[..pos], "", &value[pos..]).unwrap();
+            let end = line.capture(1, 2, 3, 4, vec![5], false);
+            project_blank_line(&mut line);
+            let blank = line.capture(1, 2, 3, 4, vec![5], false);
+            if pos == 5 {
+                assert_ne!(end, blank);
+                assert_eq!(blank.adjacent().0, Some('\n'));
+            }
+            let written = line.replace("word").unwrap();
+            assert_eq!(written.value, result);
+            assert_eq!(written.selection, caret..caret);
+        }
+    }
+
+    #[test]
+    fn targeted_text_replaces_selection_without_shortcuts_or_replay() {
+        unsafe {
+            let hwnd = wm::CreateWindowExW(
+                wm::WS_EX_NOACTIVATE,
+                w!("EDIT"),
+                w!("left OLD right"),
+                wm::WS_POPUP,
+                0,
+                0,
+                250,
+                40,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let edit = Edit::from_handle(HWND(hwnd)).unwrap();
+            wm::SendMessageW(hwnd, windows::Win32::UI::Controls::EM_SETSEL, 5, 8);
+            for input in ["submit\r", "new\nline", "tab\t", "\u{1b}"] {
+                assert!(send_text(HWND(hwnd), input, || Ok(())).is_err());
+            }
+            assert_eq!(edit.read().unwrap().value, "left OLD right");
+            send_text(HWND(hwnd), "café 𐐀", || Ok(())).unwrap();
+            assert_eq!(edit.read().unwrap().value, "left café 𐐀 right");
+            let sent = std::cell::Cell::new(false);
+            let err = send_text(HWND(hwnd), "xy", || {
+                if sent.replace(true) {
+                    Err(changed())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(crate::control::code(&err.message), "uncertain");
+            assert_eq!(edit.read().unwrap().value, "left café 𐐀x right");
+            wm::DestroyWindow(hwnd);
+        }
+    }
+}
+
+// Chromium and AccessKit can publish the value and the selection in
+// separate updates. Wait for both without ever writing a second time.
+fn verify_text(
+    plain: &Plain,
+    before: &Snapshot,
+    expected: &Snapshot,
+    validate: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        validate().map_err(|_| uncertain())?;
+        let current = plain.read();
+        if current.as_ref().is_ok_and(|snapshot| snapshot == expected) {
+            return validate().map_err(|_| uncertain());
+        }
+        if Instant::now() >= deadline {
+            validate().map_err(|_| uncertain())?;
+            return Err(match current {
+                Ok(snapshot) if snapshot == *before => {
+                    Error::new("no_effect: the editor reported no change")
+                }
+                Ok(_) => {
+                    Error::new("unverified: the edit or caret differed from the expected result")
+                }
+                Err(_) => uncertain(),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn gui_focus(window: Window) -> Result<HWND> {
     let mut info = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
     unsafe { GetGUIThreadInfo(window.thread, &mut info) }.map_err(|_| changed())?;
-    if info.hwndActive != window.hwnd
+    if (info.hwndActive != window.hwnd && info.hwndActive != info.hwndFocus)
         || !window.contains(info.hwndFocus)
         || !info.hwndMenuOwner.0.is_null()
     {
@@ -254,7 +418,10 @@ impl Live {
         let editor = match native {
             Some(edit) if handle == focus => Editor::Native(edit),
             Some(_) => return Err(changed()),
-            None => Editor::Plain(Plain::new(&element)?),
+            None => {
+                ensure_unprotected(&element)?;
+                Editor::Plain(Plain::new(&element)?)
+            }
         };
         let live = Self {
             window,
@@ -266,6 +433,19 @@ impl Live {
         };
         live.validate(uia)?;
         Ok(Some(live))
+    }
+
+    fn chromium_editor(&self) -> Result<bool> {
+        let framework = unsafe { self.element.CurrentFrameworkId() }.map_err(|_| stale())?;
+        if framework.to_string() != "Chrome" {
+            return Ok(false);
+        }
+        let mut class = [0u16; 64];
+        let n = unsafe { GetClassNameW(self.focus, &mut class) } as usize;
+        match String::from_utf16_lossy(&class[..n]).as_str() {
+            "Chrome_RenderWidgetHostHWND" | "Chrome_WidgetWin_1" => Ok(true),
+            _ => Err(unsupported()),
+        }
     }
 
     fn check_focus(&self) -> Result<()> {
@@ -294,14 +474,7 @@ impl Live {
             };
             let handle = self.window.bound(uia, &active)?;
             if matches!(self.editor, Editor::Plain(_)) {
-                // The default value of an unsupported IsPassword property is
-                // false. Require the provider to actually report false.
-                let password = active
-                    .GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true)
-                    .map_err(|_| super::protected())?;
-                if boolean(&password) != Some(false) {
-                    return Err(super::protected());
-                }
+                ensure_unprotected(&active)?;
             }
             if !uia
                 .CompareElements(&self.element, &active)
@@ -380,6 +553,18 @@ fn editor_host(pid: u32) -> Result<bool> {
         || ["Code.exe", "Code - Insiders.exe", "Cursor.exe", "Compi.exe"]
             .iter()
             .any(|host| name.eq_ignore_ascii_case(host)))
+}
+
+// UIA defaults an unsupported IsPassword property to false. Require
+// explicit evidence before reading text or allowing local draft recovery.
+fn ensure_unprotected(element: &Element) -> Result<()> {
+    let password = unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }
+        .map_err(|_| super::protected())?;
+    if boolean(&password) == Some(false) {
+        Ok(())
+    } else {
+        Err(super::protected())
+    }
 }
 
 fn boolean(value: &VARIANT) -> Option<bool> {
@@ -513,6 +698,27 @@ fn focused_child(uia: &Automation, root: &Element) -> Result<Option<Element>> {
 struct Plain {
     value: IUIAutomationValuePattern,
     text: IUIAutomationTextPattern,
+    codemirror: bool,
+}
+
+// Chromium represents an empty CodeMirror line as a <br>. When that line
+// gains text, the <br> disappears and adjacent text blocks gain separators.
+// Project only the UIA snapshot, never write this value back to the editor.
+fn project_blank_line(snapshot: &mut Snapshot) {
+    let pos = snapshot.selection.start;
+    let left = &snapshot.value[..pos];
+    let right = &snapshot.value[pos + 1..];
+    let leading = !left.is_empty() && !left.ends_with('\n');
+    let trailing = !right.is_empty() && !right.starts_with('\n');
+    match (leading, trailing) {
+        (false, false) => {
+            snapshot.value.remove(pos);
+        }
+        (true, true) => snapshot.value.insert(pos, '\n'),
+        _ => {}
+    }
+    let caret = pos + usize::from(leading);
+    snapshot.selection = caret..caret;
 }
 
 fn range_text(range: &IUIAutomationTextRange) -> Result<String> {
@@ -543,8 +749,19 @@ impl Plain {
                     tp.SupportedTextSelection()
                         .is_ok_and(|sel| sel != SupportedTextSelection_None)
                 })
-                .ok_or_else(invalid_selection)?;
-            Ok(Self { value, text })
+                .ok_or_else(|| Error::new(crate::context::UNCERTAIN_EDITOR))?;
+            let codemirror = element.CurrentFrameworkId().is_ok_and(|id| id == "Chrome")
+                && element.CurrentClassName().is_ok_and(|class| {
+                    class
+                        .to_string()
+                        .split_ascii_whitespace()
+                        .any(|c| c == "cm-content")
+                });
+            Ok(Self {
+                value,
+                text,
+                codemirror,
+            })
         }
     }
 
@@ -579,12 +796,31 @@ impl Plain {
             after
                 .MoveEndpointByRange(START, &selected, END)
                 .map_err(|_| invalid_selection())?;
-            Snapshot::uia(
+            let mut snapshot = Snapshot::uia(
                 value,
                 &range_text(&before)?,
                 &range_text(&selected)?,
                 &range_text(&after)?,
-            )
+            )?;
+            // The same exposed byte offset can mean either side of a line
+            // boundary. Only the actual line range distinguishes them.
+            if self.codemirror
+                && snapshot.selection.is_empty()
+                && snapshot.value[snapshot.selection.start..].starts_with('\n')
+            {
+                let line = selected.Clone().map_err(|_| invalid_selection())?;
+                line.ExpandToEnclosingUnit(TextUnit_Line)
+                    .map_err(|_| invalid_selection())?;
+                if selected
+                    .CompareEndpoints(START, &line, START)
+                    .map_err(|_| invalid_selection())?
+                    == 0
+                    && range_text(&line)? == "\n"
+                {
+                    project_blank_line(&mut snapshot);
+                }
+            }
+            Ok(snapshot)
         }
     }
 

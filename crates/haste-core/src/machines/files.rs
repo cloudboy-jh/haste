@@ -1,11 +1,15 @@
 //! Bounded filename search. Never read file contents or follow links.
+#[cfg(unix)]
 use std::ffi::CStr;
+#[cfg(unix)]
 use std::os::unix::{
     ffi::OsStrExt,
     fs::OpenOptionsExt,
     io::{AsRawFd, IntoRawFd},
 };
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 pub struct Hit {
     pub path: PathBuf,
@@ -29,7 +33,9 @@ pub fn search(query: &str) -> Result<Results, String> {
     })
 }
 
+#[cfg(unix)]
 struct Directory(*mut libc::DIR);
+#[cfg(unix)]
 impl Drop for Directory {
     fn drop(&mut self) {
         // SAFETY: fdopendir transferred one open descriptor to this owner.
@@ -39,6 +45,7 @@ impl Drop for Directory {
     }
 }
 
+#[cfg(unix)]
 fn scan(roots: &[String], query: &str) -> Results {
     let mut out = Results::default();
     let needle = query.trim().to_lowercase();
@@ -93,7 +100,10 @@ fn scan(roots: &[String], query: &str) -> Results {
             let Ok(name) = raw.to_str() else { continue };
             if name.starts_with('.')
                 || name.chars().any(char::is_control)
-                || matches!(name, "node_modules" | "target" | "DerivedData" | "vendor")
+                || matches!(
+                    name.as_str(),
+                    "node_modules" | "target" | "DerivedData" | "vendor"
+                )
             {
                 continue;
             }
@@ -148,8 +158,113 @@ fn scan(roots: &[String], query: &str) -> Results {
     out
 }
 
+#[cfg(windows)]
+fn scan(roots: &[String], query: &str) -> Results {
+    let mut out = Results::default();
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return out;
+    }
+    let mut queue = std::collections::VecDeque::new();
+    for raw in roots {
+        if let Ok(root) = crate::projects::validate_root(raw) {
+            let dir = PathBuf::from(root);
+            queue.push_back((dir.clone(), dir));
+        } else {
+            out.partial = true;
+        }
+    }
+    let mut budget = 50_000;
+    let mut seen = std::collections::HashSet::new();
+    'dirs: while let Some((root, path)) = queue.pop_front() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => meta,
+            _ => {
+                out.partial = true;
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            out.partial = true;
+            continue;
+        }
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(_) => {
+                out.partial = true;
+                continue;
+            }
+        };
+        for entry in entries {
+            if budget == 0 || out.hits.len() >= 100 {
+                out.partial = true;
+                break 'dirs;
+            }
+            budget -= 1;
+            let Ok(entry) = entry else {
+                out.partial = true;
+                continue;
+            };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.')
+                || name.chars().any(char::is_control)
+                || matches!(
+                    name.as_str(),
+                    "node_modules" | "target" | "DerivedData" | "vendor"
+                )
+            {
+                continue;
+            }
+            let Ok(child_meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if child_meta.file_type().is_symlink() {
+                continue;
+            }
+            let folder = child_meta.is_dir();
+            if !folder && !child_meta.is_file() {
+                continue;
+            }
+            let child = entry.path();
+            if folder {
+                queue.push_back((root.clone(), child.clone()));
+            }
+            if name.to_lowercase().contains(&needle) {
+                let modified = child_meta
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|time| time.as_secs())
+                    .unwrap_or(0);
+                let relative = child
+                    .strip_prefix(root.parent().unwrap_or(&root))
+                    .unwrap_or(&child)
+                    .to_owned();
+                out.hits.push(Hit {
+                    path: child,
+                    relative,
+                    folder,
+                    modified,
+                });
+            }
+        }
+    }
+    out.hits.sort_unstable_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     #[test]
     fn project_search_skips_hidden_files_and_links_outside_the_root() {
         let tmp = std::env::temp_dir()
@@ -172,6 +287,27 @@ mod tests {
                 .map(|h| h.relative.as_path())
                 .collect::<Vec<_>>(),
             [std::path::Path::new("project/src/Release.rs")]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn project_search_skips_hidden_files_without_reading_contents() {
+        let tmp = std::env::temp_dir().join(format!("haste-search-{}", std::process::id()));
+        let project = tmp.join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/Release.rs"), "secret contents").unwrap();
+        std::fs::write(project.join(".release"), []).unwrap();
+        let roots = [project.display().to_string()];
+        let found = super::scan(&roots, "release");
+        std::fs::remove_dir_all(tmp).unwrap();
+        assert_eq!(
+            found
+                .hits
+                .iter()
+                .map(|h| h.relative.as_path())
+                .collect::<Vec<_>>(),
+            [std::path::Path::new("project\\src\\Release.rs")]
         );
     }
 }

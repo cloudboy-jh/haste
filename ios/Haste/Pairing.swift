@@ -23,7 +23,7 @@ struct Pairing: View {
                     }
                     if wide || !showingDiscovery {
                         Wordmark(connected: showingDiscovery).frame(width: 152)
-                        Text("Your voice remote for Mac")
+                        Text("Your voice remote for Mac and PC")
                             .font(.title3).foregroundStyle(.secondary)
                     }
                 }
@@ -57,7 +57,7 @@ struct Pairing: View {
                             showingDiscovery = true
                             remote.start()
                         } label: {
-                            Label("Pair a Mac", systemImage: "laptopcomputer")
+                            Label("Pair a computer", systemImage: "laptopcomputer")
                                 .font(.headline).frame(maxWidth: .infinity).foregroundStyle(Color.obsidian)
                         }
                         .buttonStyle(.glassProminent).controlSize(.extraLarge)
@@ -92,8 +92,8 @@ struct Pairing: View {
 
     @ViewBuilder private var discovery: some View {
         VStack(spacing: 8) {
-            Text("Pair a Mac").font(.title2.weight(.semibold))
-            Text("On your Mac, open Haste → Settings → iPhone. Turn on Share this Mac and choose Pair iPhone.")
+            Text("Pair a computer").font(.title2.weight(.semibold))
+            Text("On your Mac or PC, open Haste → Settings → Devices. Turn on sharing and choose Pair iPhone.")
                 .font(.subheadline).foregroundStyle(.secondary)
         }
         if remote.computers.isEmpty {
@@ -116,7 +116,7 @@ struct Pairing: View {
             Label("You’re pairing Simulator, not a physical iPhone. Each has its own pairing and permissions.",
                   systemImage: "iphone.gen3")
             #endif
-            Label("Testing Haste Dev? Start pairing there, not in Haste. A Simulator pairing doesn’t connect your iPhone. Check existing pairings in Settings → iPhone on your Mac.",
+            Label("Testing Haste Dev? Start pairing there, not in Haste. A Simulator pairing doesn’t connect your iPhone. Check existing pairings in Settings → Devices on your computer.",
                   systemImage: "laptopcomputer.and.iphone")
             if remote.notice == nil {
                 Label(Remote.networkHelp, systemImage: "wifi")
@@ -137,7 +137,7 @@ struct Pairing: View {
                 .background(Color.porcelain.opacity(0.06), in: .rect(cornerRadius: 16))
                 .privacySensitive().accessibilityIdentifier("pairingCode")
             if remote.confirming {
-                ProgressView("Confirm on your Mac")
+                ProgressView("Confirm on your computer")
             } else {
                 Text("Confirm only if both codes match.").font(.subheadline).foregroundStyle(.secondary)
                 Button("Codes Match") {
@@ -185,7 +185,7 @@ private struct PrivateRouteEditor: View {
 
     var body: some View {
         Form {
-            Section(remote.computer ?? "Paired Mac") {
+            Section(remote.hostName) {
                 if remote.connected {
                     Label("Connected via \(remote.routeName)", systemImage: "lock.fill")
                         .accessibilityIdentifier("connectedRoute")
@@ -205,7 +205,7 @@ private struct PrivateRouteEditor: View {
                     .focused($editing)
                     .privacySensitive()
                     .redacted(reason: scenePhase == .active ? [] : .privacy)
-                    .accessibilityLabel("Mac’s Tailscale IP address")
+                    .accessibilityLabel("Your \(remote.hostKind)’s Tailscale IP address")
                     .accessibilityIdentifier("privateAddress")
                 let route = PrivateRoute(address)
                 if !address.isEmpty && route == nil {
@@ -222,9 +222,9 @@ private struct PrivateRouteEditor: View {
                         .accessibilityIdentifier("removePrivateAddress")
                 }
             } header: {
-                Text("Mac’s Tailscale IP address")
+                Text("Your \(remote.hostKind)’s Tailscale IP address")
             } footer: {
-                Text("Haste tries Bonjour first, then this address for the same paired Mac. Connect both devices to Tailscale and allow TCP port 48978. For a different port, enter 100.64.0.1:48979 or [fd7a:115c:a1e0::1]:48979 using your Mac’s address and port.")
+                Text("Haste tries Bonjour first, then this address for the same paired \(remote.hostKind). Connect both devices to Tailscale and allow TCP port 48978. For a different port, enter 100.64.0.1:48979 or [fd7a:115c:a1e0::1]:48979 using your \(remote.hostKind)’s address and port.")
             }
         }
         .scrollContentBackground(.hidden)

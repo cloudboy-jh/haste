@@ -44,12 +44,9 @@ final class ActivityTests: XCTestCase {
             add(shot)
         }
         choose("Start walkthrough")
-        let card = app.buttons["homeWork-restore"]
-        XCTAssertTrue(card.label.contains("Planning the layout"), card.label)
-        capture("Plan")
-        card.tap()
         let detail = app.scrollViews["workDetail"]
         XCTAssertTrue(detail.staticTexts["Planning the layout"].waitForExistence(timeout: 3))
+        capture("Plan")
         for (stage, message) in [("Build", "Building pane and folder restore"),
                                  ("Test", "Running regression tests"),
                                  ("Blocked", "Two regression tests failed"),
@@ -83,10 +80,10 @@ final class ActivityTests: XCTestCase {
         XCTAssertFalse(app.staticTexts["workReceipt"].exists)
         choose("preview-Activity")
         XCTAssertTrue(app.buttons["homeWork-restore"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["homeWork-restore"].label.contains("3 workers"))
+        XCTAssertFalse(app.buttons["sendAnswer"].exists)
     }
 
-    func testDisconnectedAndIdleActivityUseOnePaneUntilOpeningWork() {
+    func testDisconnectedAndIdleActivityUseOnePaneAndActiveDuoShowsSplitView() {
         continueAfterFailure = false
         let hinge = XCUIDevice.shared.hinge
         let initial = hinge?.angle
@@ -125,7 +122,12 @@ final class ActivityTests: XCTestCase {
         XCTAssertTrue(app.buttons["homeWork-restore"].waitForExistence(timeout: 5))
         navigate(app, to: "activity")
         XCTAssertTrue(app.buttons["work-restore"].waitForExistence(timeout: 3))
-        checkOverview("Activity overview")
+        if hinge != nil {
+            XCTAssertTrue(app.staticTexts["Select a task"].exists)
+            XCTAssertLessThan(app.scrollViews["activityList"].frame.width, app.frame.width * 0.6)
+        } else {
+            checkOverview("Activity overview")
+        }
         app.buttons["work-restore"].tap()
         XCTAssertTrue(app.buttons["sendAnswer"].waitForExistence(timeout: 3))
         app.buttons["backToActivity"].tap()
@@ -193,7 +195,7 @@ final class ActivityTests: XCTestCase {
         XCTAssertTrue(app.buttons["machine-Terminals"].isSelected)
         app.buttons["machine-Agents"].tap()
         XCTAssertTrue(list.buttons["work-voice"].waitForExistence(timeout: 3))
-        XCTAssertTrue(list.buttons["work-voice"].label.contains("2 workers"))
+        XCTAssertTrue(list.buttons["work-voice"].label.contains("3 workers"))
         capture("Agents")
         if let hinge {
             hinge.angle = 0
@@ -286,6 +288,61 @@ final class ActivityTests: XCTestCase {
         XCTAssertTrue(result.wait(for: \.label, toEqual: "Preview · Opened a new Brave tab.", timeout: 4))
     }
 
+    func testCommandDockStaysOutsideTheListAndTargetsTheSameMacAcrossFolds() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-preview-fleet", "-dockPlacement", "Automatic"]
+        let hinge = XCUIDevice.shared.hinge
+        let initial = hinge?.angle
+        defer { if let initial { hinge?.angle = initial } }
+        app.launch()
+        let mic = app.buttons["speak"]
+        let keyboard = app.buttons["keyboard"]
+        let more = app.buttons["navigation"]
+        func check(_ list: String, _ title: String, unfolded: Bool) {
+            let content = app.scrollViews[list]
+            XCTAssertTrue(content.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertTrue(mic.isHittable)
+            XCTAssertTrue(keyboard.isHittable)
+            XCTAssertEqual(mic.label, "Talk to MacBook Pro")
+            XCTAssertLessThanOrEqual(content.frame.maxY, mic.frame.minY)
+            XCTAssertLessThanOrEqual(keyboard.frame.maxX, mic.frame.minX)
+            if unfolded {
+                XCTAssertEqual(more.frame.midY, mic.frame.midY, accuracy: 2)
+                XCTAssertLessThan(more.frame.maxX, keyboard.frame.minX)
+            } else if hinge != nil {
+                XCTAssertLessThan(mic.frame.maxX, more.frame.minX)
+            } else {
+                XCTAssertLessThan(mic.frame.maxY, more.frame.minY)
+            }
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = title
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        hinge?.angle = .pi
+        navigate(app, to: "activity")
+        check("activityList", "Activity dock", unfolded: hinge != nil)
+        app.buttons["work-review"].tap()
+        check("workDetail", "Studio task", unfolded: hinge != nil)
+        if let hinge {
+            hinge.angle = 0
+            XCTAssertTrue(app.scrollViews["activityList"].waitForNonExistence(timeout: 5))
+            check("workDetail", "Closed task", unfolded: false)
+        }
+        app.buttons["machines"].swipeUp()
+        check("machineList", "Machines dock", unfolded: false)
+        if let hinge {
+            hinge.angle = .pi
+            XCTAssertTrue(app.buttons["work-voice"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            check("machineList", "Open Machines dock", unfolded: true)
+        }
+        keyboard.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["draft"].firstMatch.waitForExistence(timeout: 3))
+        XCTAssertEqual(app.buttons["computer"].label, "MacBook Pro")
+        XCTAssertFalse(app.buttons["navigation"].exists)
+    }
+
     func testDockRemoteDismissesWithoutLosingTheTaskOrSubmittingAnAnswer() {
         let hinge = XCUIDevice.shared.hinge
         let initial = hinge?.angle
@@ -302,7 +359,7 @@ final class ActivityTests: XCTestCase {
             add(shot)
         }
         hinge?.angle = 0
-        XCTAssertTrue(app.buttons["otherActivity"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(machines.wait(for: \.isHittable, toEqual: true, timeout: 5))
         machines.tap()
         XCTAssertTrue(full.waitForExistence(timeout: 3))
         XCTAssertTrue(app.buttons["keyboard"].isHittable)
@@ -317,7 +374,7 @@ final class ActivityTests: XCTestCase {
         capture("Machines")
         if let hinge {
             hinge.angle = .pi
-            let sessions = app.buttons["work-reconnect"]
+            let sessions = app.buttons["work-voice"]
             XCTAssertTrue(sessions.wait(for: \.isHittable, toEqual: true, timeout: 5))
             XCTAssertGreaterThan(sessions.frame.minX, app.sliders["macVolume"].frame.maxX)
             capture("Unfolded Machines")
@@ -347,6 +404,223 @@ final class ActivityTests: XCTestCase {
         }
         XCTAssertTrue(choice.isSelected)
         XCTAssertFalse(app.staticTexts["workReceipt"].exists)
+    }
+
+    func testPhonePlanCanBeAnsweredAndStoppedWhileItsCommandIsPending() {
+        let app = launch()
+        app.buttons["previewMenu"].tap()
+        app.buttons["Approval"].tap()
+        let approve = app.buttons["approveWork"]
+        XCTAssertTrue(approve.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["home"].isSelected)
+        XCTAssertTrue(app.staticTexts["Restore the layout when Compi reopens?"].exists)
+        XCTAssertTrue(app.staticTexts["Test reopening with two and three panes."].exists)
+        XCTAssertEqual(approve.label, "Accept")
+        XCTAssertEqual(app.buttons["declineWork"].label, "Decline")
+        XCTAssertFalse(app.buttons["sendAnswer"].exists)
+        XCTAssertFalse(app.buttons["dismissWork"].exists)
+        XCTAssertFalse(app.staticTexts["workReceipt"].exists)
+        let hinge = XCUIDevice.shared.hinge
+        let original = hinge?.angle
+        defer { if let original { hinge?.angle = original } }
+        if let hinge {
+            hinge.angle = .pi
+            XCTAssertTrue(approve.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertFalse(app.scrollViews["activityList"].exists)
+            hinge.angle = 0
+        }
+        if !approve.isHittable { app.swipeUp() }
+        XCTAssertTrue(approve.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "Plan ready"
+        shot.lifetime = .keepAlways
+        add(shot)
+        approve.tap()
+        let stop = app.buttons["stopWork"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 3))
+        XCTAssertFalse(approve.exists)
+        stop.tap()
+        app.alerts.buttons["Stop task"].tap()
+        XCTAssertTrue(app.staticTexts["result"].wait(for: \.label, toEqual: "Turn cancelled", timeout: 4))
+        XCTAssertFalse(stop.exists)
+        XCTAssertTrue(app.buttons["viewInActivity"].waitForExistence(timeout: 3))
+        app.buttons["viewInActivity"].tap()
+        let detail = app.scrollViews["workDetail"]
+        XCTAssertTrue(detail.staticTexts["Turn cancelled"].waitForExistence(timeout: 3))
+        XCTAssertTrue(detail.staticTexts["Restore split panes"].exists)
+    }
+
+    func testClosingAPlanDoesNotAnswerAndActivityDeclineTargetsThatPlan() {
+        let app = launch()
+        app.buttons["previewMenu"].tap()
+        app.buttons["Approval"].tap()
+        XCTAssertTrue(app.buttons["approveWork"].waitForExistence(timeout: 3))
+        app.buttons["dismissResult"].tap()
+        XCTAssertTrue(app.buttons["returnToTask"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["approveWork"].exists)
+        XCTAssertFalse(app.staticTexts["workReceipt"].exists)
+        app.buttons["returnToTask"].tap()
+        let activity = app.buttons["viewInActivity"]
+        XCTAssertTrue(activity.waitForExistence(timeout: 3))
+        if !activity.isHittable { app.swipeUp() }
+        activity.tap()
+        XCTAssertTrue(app.scrollViews["workDetail"].waitForExistence(timeout: 3))
+        let decline = app.buttons["declineWork"]
+        XCTAssertEqual(decline.label, "Decline")
+        if !decline.isHittable { app.scrollViews["workDetail"].swipeUp() }
+        decline.tap()
+        XCTAssertTrue(app.staticTexts["Request declined"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["stopWork"].exists)
+    }
+
+    func testSafetyApprovalIsNotAPlanAndReadOnlyExplainsHowToRespond() {
+        let app = launch()
+        navigate(app, to: "activity")
+        app.buttons["work-tabs"].tap()
+        let approve = app.buttons["approveWork"]
+        XCTAssertTrue(approve.waitForExistence(timeout: 3))
+        XCTAssertEqual(approve.label, "Approve")
+        XCTAssertEqual(app.buttons["declineWork"].label, "Deny")
+        app.buttons["previewMenu"].tap()
+        app.buttons["View only"].tap()
+        XCTAssertTrue(approve.waitForNonExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["declineWork"].exists)
+        let help = app.descendants(matching: .any)["workUnavailable"].firstMatch
+        XCTAssertTrue(help.waitForExistence(timeout: 3))
+        XCTAssertTrue(help.label.contains("Direct work"))
+        XCTAssertFalse(app.staticTexts["workReceipt"].exists)
+    }
+
+    func testRunningStepStaysVisibleAfterTestsAndBranchIsInDetails() {
+        let app = launch()
+        navigate(app, to: "activity")
+        let row = app.buttons["work-voice"]
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+        XCTAssertTrue(row.label.contains("Running regression tests"), row.label)
+        XCTAssertFalse(row.label.contains("fix/voice-shortcuts"))
+        row.tap()
+        let detail = app.scrollViews["workDetail"]
+        XCTAssertTrue(detail.staticTexts["Branch: fix/voice-shortcuts"].waitForExistence(timeout: 3))
+        XCTAssertTrue(detail.staticTexts["Haste"].exists)
+        XCTAssertFalse(app.buttons["followUp"].exists)
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "Session progress"
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
+    func testFileActivityExpandsAndStaysOpenAcrossFolds() {
+        let hinge = XCUIDevice.shared.hinge
+        let original = hinge?.angle
+        defer { if let original { hinge?.angle = original } }
+        hinge?.angle = 0
+        let app = launch()
+        navigate(app, to: "activity")
+        let list = app.scrollViews["activityList"]
+        let row = list.buttons["work-voice"]
+        XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertFalse(row.label.contains("Speech.swift"))
+        row.tap()
+
+        let detail = app.scrollViews["workDetail"]
+        let files = detail.descendants(matching: .any)["workFiles"].firstMatch
+        func file(_ name: String) -> XCUIElement {
+            detail.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
+        }
+        func capture(_ name: String) {
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = name
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        let edited = file("Speech.swift")
+        let read = file("Cargo.toml")
+        XCTAssertTrue(files.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(files.label.contains("2 edited"))
+        XCTAssertTrue(files.label.contains("2 read"))
+        XCTAssertFalse(edited.exists)
+        capture("File summary")
+        files.tap()
+        XCTAssertTrue(edited.waitForExistence(timeout: 3))
+        XCTAssertTrue(edited.label.contains("Edited"))
+        XCTAssertTrue(edited.label.contains("24 additions"))
+        XCTAssertTrue(edited.label.contains("8 deletions"))
+        XCTAssertTrue(read.label.contains("Read"))
+        XCTAssertFalse(read.label.contains("additions"))
+        XCTAssertLessThan(edited.frame.minY, read.frame.minY)
+        XCTAssertTrue(detail.staticTexts["Branch: fix/voice-shortcuts"].exists)
+        capture("File activity")
+        if let hinge {
+            hinge.angle = .pi
+            XCTAssertTrue(list.waitForExistence(timeout: 5))
+            XCTAssertTrue(edited.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertLessThanOrEqual(list.frame.maxX, detail.frame.minX)
+            capture("File activity unfolded")
+            hinge.angle = 0
+            XCTAssertTrue(list.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(edited.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            capture("File activity folded")
+        }
+        files.tap()
+        XCTAssertTrue(edited.waitForNonExistence(timeout: 3))
+        XCTAssertFalse(read.exists)
+    }
+
+    func testActivityReportAndPlaybackReceiptUseTheirOwnControls() {
+        let app = launch()
+        navigate(app, to: "activity")
+        let list = app.scrollViews["activityList"]
+        func open(_ id: String) {
+            XCTAssertTrue(list.waitForExistence(timeout: 3))
+            let row = list.buttons["work-\(id)"]
+            if !row.isHittable { list.swipeUp() }
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 3))
+            row.tap()
+        }
+        open("layout")
+        let changes = app.scrollViews["workDetail"].descendants(matching: .any)["changes"].firstMatch
+        XCTAssertTrue(changes.waitForExistence(timeout: 3))
+        XCTAssertEqual(changes.label, "2 files, 26 additions, 12 deletions")
+        XCTAssertTrue(app.buttons["followUp"].exists)
+        app.buttons["backToActivity"].tap()
+        open("music")
+        XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["followUp"].exists)
+        XCTAssertFalse(changes.exists)
+        app.buttons["Pause"].tap()
+        XCTAssertTrue(app.staticTexts["Playback paused"].waitForExistence(timeout: 4))
+    }
+
+    func testDismissHidesADecisionWithoutAnsweringAndClearOnlyAffectsFilteredResults() {
+        let app = launch()
+        openDecision(app)
+        app.buttons["dismissWork"].tap()
+        let list = app.scrollViews["activityList"]
+        XCTAssertTrue(list.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["work-restore"].waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["work-tabs"].exists)
+        app.buttons["searchWork"].tap()
+        let search = app.textFields["activitySearch"]
+        XCTAssertTrue(search.waitForExistence(timeout: 3))
+        search.tap()
+        search.typeText("sign-in")
+        XCTAssertTrue(app.buttons["work-layout"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["work-music"].exists)
+        app.buttons["clearResults"].tap()
+        let confirm = app.alerts.buttons["Clear results"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 3))
+        app.alerts.buttons["Cancel"].tap()
+        XCTAssertTrue(confirm.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["work-layout"].exists)
+        app.buttons["clearResults"].tap()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 3))
+        confirm.tap()
+        XCTAssertTrue(app.buttons["work-layout"].waitForNonExistence(timeout: 3))
+        app.buttons["Close search"].tap()
+        XCTAssertTrue(app.buttons["work-music"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["work-tabs"].exists)
+        XCTAssertTrue(app.buttons["work-voice"].exists)
+        XCTAssertFalse(app.buttons["work-layout"].exists)
     }
 
     func testAnswerSelectionSurvivesFoldAndRequiresExplicitSend() {
@@ -426,6 +700,20 @@ final class ActivityTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Checking the new layout"].exists)
         XCTAssertFalse(app.staticTexts["workReceipt"].exists)
         XCTAssertFalse(app.buttons["sendAnswer"].exists)
+    }
+
+    func testMacDecisionReplacesPhoneControlsWithoutAnotherAnswer() {
+        let app = launch()
+        navigate(app, to: "activity")
+        app.buttons["work-tabs"].tap()
+        XCTAssertTrue(app.buttons["approveWork"].waitForExistence(timeout: 3))
+        app.buttons["previewMenu"].tap()
+        app.buttons["Session changed"].tap()
+        XCTAssertTrue(app.scrollViews["workDetail"].staticTexts["Checking the new layout"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["approveWork"].exists)
+        XCTAssertFalse(app.buttons["declineWork"].exists)
+        XCTAssertFalse(app.buttons["reviewChange"].exists)
+        XCTAssertFalse(app.staticTexts["workReceipt"].exists)
     }
 
     func testReadOnlyUpdateRemovesQuestionAndChoiceBeforeSending() {

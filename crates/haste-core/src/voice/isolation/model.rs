@@ -9,7 +9,8 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 pub(super) const HOP: usize = 160;
 const WINDOW: usize = 2 * HOP;
 const BINS: usize = HOP + 1;
-const FRAMES: usize = 8;
+// Amortize the 999-frame attention cache over 120 ms of audio per call.
+const FRAMES: usize = 12;
 pub(in crate::voice) const BLOCK: usize = FRAMES * HOP;
 const HEADS: usize = 6;
 const WIDTH: usize = 64;
@@ -21,7 +22,17 @@ static MODEL: LazyLock<Result<Mutex<Session>>> = LazyLock::new(|| {
     let env = ort::init().with_telemetry(false).build().map_err(failure)?;
     let session = Session::builder(&env)
         .map_err(failure)?
+        // The quantized filter runs on CPU. Core ML splits this small graph
+        // across devices and misinfers the rank of the fixed-size output.
+        .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
+        .map_err(failure)?
         .with_intra_threads(1)
+        .map_err(failure)?
+        // Both regular input and the padded final block have the same
+        // shape. Let ORT plan the attention buffers once at load time.
+        .with_dimension_override("C", FRAMES as i64)
+        .map_err(failure)?
+        .with_dimension_override("RC", (HISTORY + FRAMES) as i64)
         .map_err(failure)?
         .commit_from_memory(include_bytes!(
             "../../../../../assets/voice-isolation/step.onnx"
@@ -191,6 +202,7 @@ impl Separator {
         let mut re = [0.0; FRAMES * BINS];
         let mut im = [0.0; FRAMES * BINS];
         let mut vowels = [false; FRAMES];
+        let mut power = [0.0; FRAMES];
         let mut fricatives = 0;
         for (i, hop) in pcm.as_chunks::<HOP>().0.iter().enumerate() {
             self.fft.analyze(&self.previous, hop)?;
@@ -208,6 +220,7 @@ impl Separator {
                 peak = peak.max(power);
             }
             let total = bands.iter().sum::<f32>();
+            power[i] = total;
             if peak < 0.45 * total {
                 vowels[i] = bands[1] > 0.65 * total;
                 fricatives += usize::from(bands[2] > 0.65 * total);
@@ -254,10 +267,17 @@ impl Separator {
         let preserve =
             suppressed && (vowels.iter().filter(|&&v| v).count() >= 2 || fricatives >= 5);
         for (i, hop) in out.as_chunks_mut::<HOP>().0.iter_mut().enumerate() {
+            // A stop consonant can look like noise until the vowel arrives.
+            // Keep its attack only above the preceding noise and immediately
+            // before confident speech. This never confirms speech by itself.
+            let attack = i >= 2
+                && power[i] > 4.0 * power[i - 2]
+                && presence[i] < 0.5
+                && presence[i + 1..].iter().take(5).any(|&p| p >= 0.85);
             for (j, z) in self.fft.bins.iter_mut().enumerate() {
                 let k = i * BINS + j;
                 *z = Complex32::new(clean_re[k], clean_im[k]);
-                if (preserve || vowels[i]) && j >= 6 {
+                if (attack || preserve || vowels[i]) && j >= 6 {
                     *z = *z * 0.75 + Complex32::new(re[k], im[k]) * 0.25;
                 }
                 *z *= restore;

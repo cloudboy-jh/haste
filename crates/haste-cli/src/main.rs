@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use clap::{Parser, Subcommand};
 use haste_core::agent::model::{ModelClient, OpenRouterClient, DEFAULT_OPENROUTER_MODEL};
 use haste_core::agent::tools::ToolRegistry;
@@ -21,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 mod doctor;
+mod trace;
 
 #[derive(Parser)]
 #[command(
@@ -38,6 +41,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Run the Windows background host without the desktop or microphone
+    #[cfg(windows)]
+    Host {
+        /// Stop the host after quitting the desktop app
+        #[arg(long)]
+        stop: bool,
+        #[arg(long, hide = true, conflicts_with = "stop")]
+        auto: bool,
+    },
     /// Register the native messaging host for the specified browser extension.
     ExtensionInstall {
         #[arg(long)]
@@ -57,9 +69,9 @@ enum Cmd {
         #[arg(long, default_value = "target/haste-snaps")]
         out: PathBuf,
     },
-    /// Run headless. Speak to type in a text field, or address Haste for a command.
+    /// Run headless with separate dictation and command shortcuts.
     Run {
-        /// Override the talk shortcut
+        /// Override the dictation shortcut
         #[arg(long)]
         hotkey: Option<String>,
         #[arg(long)]
@@ -82,6 +94,11 @@ enum Cmd {
     Model {
         #[command(subcommand)]
         action: ModelCmd,
+    },
+    /// Inspect retained request diagnostics without transcripts or results
+    Trace {
+        #[command(subcommand)]
+        action: trace::Action,
     },
     /// Interpret quoted transcripts without a microphone or executing any action
     Replay {
@@ -165,6 +182,38 @@ enum ModelCmd {
     Licenses,
 }
 
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn SetStdHandle(n_std_handle: u32, h_handle: isize) -> i32;
+    }
+
+    let valid = |h: isize| h != 0 && h != INVALID_HANDLE_VALUE;
+    unsafe {
+        let handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .map(|kind| (kind, GetStdHandle(kind)));
+        if valid(handles[1].1) {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            for (kind, handle) in handles {
+                if valid(handle) {
+                    let _ = SetStdHandle(kind, handle);
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     // Launching with no arguments opens the desktop companion on Windows and
     // macOS; subcommands and flags still route through clap.
@@ -189,6 +238,8 @@ fn main() {
         }
         return;
     }
+    #[cfg(windows)]
+    attach_parent_console();
     let cli = Cli::parse();
     let result = match cli.cmd {
         Cmd::ExtensionInstall { id, browser } => {
@@ -210,6 +261,7 @@ fn main() {
         #[cfg(target_os = "macos")]
         Cmd::Activity => cmd_activity(cli.json),
         Cmd::Context => cmd_context(cli.json),
+        Cmd::Trace { action } => trace::run(cli.json, action),
         Cmd::Replay { text, failed } => cmd_replay(cli.json, text, failed),
         other => {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -218,6 +270,20 @@ fn main() {
                 .expect("tokio runtime");
             rt.block_on(async move {
                 match other {
+                    #[cfg(windows)]
+                    Cmd::Host { stop, auto } => {
+                        if stop {
+                            haste_core::daemon::host::shutdown().await?;
+                        } else {
+                            haste_core::daemon::host::run(auto).await?;
+                        }
+                        if cli.json {
+                            println!("{}", json!({"running": false}));
+                        } else {
+                            println!("Haste host stopped.");
+                        }
+                        Ok(())
+                    }
                     Cmd::Run {
                         hotkey,
                         kill_hotkey,
@@ -238,6 +304,7 @@ fn main() {
                     | Cmd::App { .. }
                     | Cmd::Snap { .. }
                     | Cmd::Replay { .. }
+                    | Cmd::Trace { .. }
                     | Cmd::Context => unreachable!(),
                 }
             })
@@ -686,7 +753,6 @@ async fn cmd_run(
                 "event": "started",
                 "talk": settings.talk_hotkey,
                 "command": settings.command_hotkey,
-                "wake_word": settings.wake_word,
                 "kill": settings.kill_hotkey,
                 "model": model_id,
                 "tools": tools.specs().len(),
@@ -696,13 +762,13 @@ async fn cmd_run(
     } else {
         let gesture = if settings.tap_to_talk { "tap" } else { "hold" };
         println!(
-            "haste: {gesture} {} to talk, {} for commands anywhere (kill: {}), model {model_id}, {} tools",
+            "haste: {gesture} {} to dictate, {} for commands anywhere (kill: {}), model {model_id}, {} tools",
             shortcut_label(&settings.talk_hotkey),
             shortcut_label(&settings.command_hotkey),
             shortcut_label(&settings.kill_hotkey),
             tools.specs().len()
         );
-        println!("haste: speak in a field to type, elsewhere to ask or run commands. Escape cancels recording.");
+        println!("haste: select a text box before finishing dictation. Escape cancels recording.");
         println!("haste: Haste Voice (NVIDIA Parakeet, on device); Ctrl+C to quit");
     }
 

@@ -2,8 +2,10 @@ use super::*;
 use crate::dictation;
 use crate::storage::ListeningStyle;
 use crate::timing::{self, Metric};
+use crate::trace::{self, Activation, Intent, Route as TraceRoute};
 use futures_util::future::BoxFuture;
 use std::future::{pending, Future};
+use std::sync::OnceLock;
 use tokio::task::JoinHandle;
 
 pub(super) enum Probe<T> {
@@ -16,8 +18,7 @@ pub(super) enum Probe<T> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Route {
-    Auto,
-    WakeWord,
+    Dictation,
     Command,
     Reply,
 }
@@ -38,8 +39,8 @@ pub(super) enum Spoken<T = dictation::Target> {
     },
 }
 
-const APP_CHANGED: &str = "The active app changed. Speak again.";
-const NO_FIELD: &str = "Click in a text box before dictating.";
+const APP_CHANGED: &str = "The text destination changed.";
+const NO_FIELD: &str = "No text box selected.";
 
 // Never keep words aimed at a protected field or an app that refused access.
 fn unplaced(failure: &Failure) -> bool {
@@ -76,8 +77,7 @@ impl<T> Origin<T> {
             .ok_or_else(|| Failure::Field(no_field()))
     }
 
-    // Only explicit requests and armed task replies may bypass a slow editor.
-    // A failed check is never evidence that speech was meant for the agent.
+    // The gesture selects the mode. Neither recognition nor an editor failure can change it.
     pub(super) async fn resolve(mut self, outcome: StopOutcome, route: Route) -> CaptureResult<T> {
         let StopOutcome::Transcript(text) = outcome else {
             return Ok(None);
@@ -85,66 +85,29 @@ impl<T> Origin<T> {
         if text.trim().is_empty() {
             return Ok(None);
         }
-        let address = (route != Route::Auto).then(|| addressed(&text)).flatten();
         let window = self.window.take();
-        let app = || {
-            window
-                .as_ref()
-                .map_or_else(String::new, |w| w.process_name.clone())
-        };
-        if let Some(body) = after_word(address.unwrap_or(&text), "dictate") {
-            let text = dictation_text(body)?;
-            return match self.target().await {
-                Ok(target) => Ok(Some(Spoken::Insert(text, target))),
-                Err(failure) if unplaced(&failure) => Ok(Some(Spoken::Unplaced {
-                    text,
-                    app: app(),
-                    failure,
-                })),
-                Err(failure) => Err(failure),
-            };
-        }
-        if matches!(route, Route::Command | Route::Reply) || address.is_some() {
-            // Conversation parsing strips the address for new requests.
-            let request = match (route, address) {
+        if route != Route::Dictation {
+            if dictated(&text).is_some() {
+                return Err(Failure::Field(Error::new(
+                    "Use the dictation shortcut to type those words.",
+                )));
+            }
+            let request = match (route, addressed(&text)) {
                 (Route::Reply, Some(body)) => body.to_owned(),
                 _ => text,
             };
             return Ok(Some(Spoken::Request(request, window)));
         }
-        let field = self.probe().await;
-        // A sound-alike isn't an explicit address. Never let it bypass an
-        // uncertain editor or a protected field.
-        if route == Route::WakeWord && field.is_ok() {
-            if let Some(body) = misheard(&text) {
-                return Ok(Some(Spoken::Request(body.to_owned(), window)));
-            }
-        }
-        Ok(Some(match field {
-            Ok(Some(target)) => Spoken::Insert(text.into(), target),
-            // In an editor with the wake word off, “Haste, dictate …” is
-            // literal. Outside one, command parsing would strip “Haste”;
-            // never let the resulting dictation payload reach a provider.
-            Ok(None) if dictated(&text).is_some() => Spoken::Unplaced {
-                text: text.into(),
-                app: app(),
-                failure: Failure::Field(no_field()),
-            },
-            Ok(None) => Spoken::Request(text, window),
-            // A complete local command is safe to run. Anything else might be
-            // private text, so it must not reach a model.
-            Err(Failure::Field(e))
-                if e.message == context::NO_TEXT_BOX && crate::brain::known(&text) =>
-            {
-                Spoken::Request(text, window)
-            }
-            Err(failure) if unplaced(&failure) => Spoken::Unplaced {
-                text: text.into(),
-                app: app(),
+        let text = Arc::from(text.trim());
+        match self.target().await {
+            Ok(target) => Ok(Some(Spoken::Insert(text, target))),
+            Err(failure) if unplaced(&failure) => Ok(Some(Spoken::Unplaced {
+                text,
+                app: window.map_or_else(String::new, |w| w.process_name),
                 failure,
-            },
-            Err(failure) => return Err(failure),
-        }))
+            })),
+            Err(failure) => Err(failure),
+        }
     }
 }
 
@@ -154,13 +117,14 @@ fn no_field() -> Error {
 
 fn keep(
     dictations: &DictationStore,
+    id: &str,
     text: &str,
     app: String,
     duration_ms: u64,
     inserted: bool,
 ) -> bool {
     let entry = DictationEntry {
-        id: HistoryEntry::new_id(),
+        id: id.to_owned(),
         timestamp_unix_ms: now_unix_ms(),
         text: text.trim().to_owned(),
         app,
@@ -180,9 +144,11 @@ fn probe_field(
     capture: impl FnOnce() -> Result<Option<dictation::Target>>,
 ) -> Result<Option<dictation::Target>> {
     use context::Focus;
-    let changed =
-        || Error::new("The text box changed. Click where you want to dictate and try again.");
+    let changed = || Error::new(APP_CHANGED);
     let press = focus()?.ok_or_else(changed)?;
+    #[cfg(not(target_os = "macos"))]
+    let expected = window;
+    #[cfg(target_os = "macos")]
     let expected = context::Press {
         focus: press.focus,
         ..window
@@ -223,23 +189,24 @@ fn authorize_origin<T>(
     Ok(Some(authorized))
 }
 
-// The editor can resolve before or after the first words. Only the recording
-// that started the probe can receive its verdict; the target stays in Origin.
-pub(super) enum Preview {
-    Waiting(oneshot::Receiver<Preview>),
-    Hidden,
-    Dictation,
-    Command,
+type Snapshot = Result<Option<context::Press>>;
+
+fn release_press() -> Snapshot {
+    #[cfg(target_os = "macos")]
+    return context::command_press();
+    #[cfg(not(target_os = "macos"))]
+    context::voice_press()
 }
 
-// Check the original app and start the editor probe alongside recording.
 fn origin(
     settings: Arc<RwLock<Settings>>,
     need_window: bool,
     activity: Option<mpsc::Sender<()>>,
-    preview: Option<oneshot::Sender<Preview>>,
+    destination: Option<Snapshot>,
+    marks: Option<Arc<CaptureTiming>>,
 ) -> impl Future<Output = Result<Origin, Failure>> + Send + 'static {
-    let press = context::command_press();
+    let editing = destination.is_some();
+    let press = destination.unwrap_or_else(context::command_press);
     // Only sample coordinates on the press path. Display enumeration can
     // involve several WindowServer round trips and must not delay the mic.
     #[cfg(target_os = "macos")]
@@ -257,9 +224,13 @@ fn origin(
             tokio::time::sleep(context::HANDOFF).await;
         }
         tokio::task::spawn_blocking(move || {
-            let authorized = authorize_origin(press, context::command_press, |app| {
-                context::authorize(app, &excluded)
-            })?;
+            let current = if editing {
+                release_press
+            } else {
+                context::command_press
+            };
+            let authorized =
+                authorize_origin(press, current, |app| context::authorize(app, &excluded))?;
             #[cfg(target_os = "macos")]
             if !crate::platform::macos::accessibility_trusted() {
                 return Ok(Origin {
@@ -267,9 +238,9 @@ fn origin(
                     field: Probe::NoAccessibility,
                 });
             }
-            let field = if authorized.is_none() {
-                // A handoff loses the original destination. Addressed commands
-                // can still run without it, but ordinary speech cannot.
+            let field = if !editing {
+                Probe::Idle
+            } else if authorized.is_none() {
                 Probe::Changed
             } else if let Some(window) =
                 press.filter(|p| p.window_id != 0 && p.pid != std::process::id())
@@ -281,24 +252,23 @@ fn origin(
                     let focus = || context::voice_press(window);
                     #[cfg(not(target_os = "macos"))]
                     let focus = context::voice_press;
-                    let target = probe_field(window, focus, || {
-                        // Release the lock before waiting for the editor.
+                    let started = Instant::now();
+                    let result = probe_field(window, focus, || {
                         let snapshot = settings.read().unwrap().clone();
                         dictation::capture(&snapshot)
-                    })?;
-                    if let Some(tx) = preview {
-                        let _ = tx.send(if target.is_some() {
-                            Preview::Dictation
-                        } else {
-                            Preview::Command
-                        });
+                    });
+                    if let (Some(marks), Err(error)) = (marks, &result) {
+                        let code = match error.message.as_str() {
+                            context::UNCERTAIN_EDITOR => "ambiguous",
+                            APP_CHANGED => "stale",
+                            context::NO_TEXT_BOX => "not_found",
+                            other => crate::control::code(other),
+                        };
+                        let _ = marks.field_failure.set((started.elapsed(), code));
                     }
-                    Ok(target)
+                    result
                 }))
             } else {
-                if let Some(tx) = preview {
-                    let _ = tx.send(Preview::Command);
-                }
                 Probe::Idle
             };
             let window = need_window.then(|| {
@@ -321,7 +291,7 @@ fn origin(
 type CaptureResult<T = dictation::Target> = Result<Option<Spoken<T>>, Failure>;
 
 enum Destination {
-    Local(Option<mpsc::Sender<()>>),
+    Local(Source, Option<mpsc::Sender<()>>),
     #[cfg(target_os = "macos")]
     Machine(oneshot::Sender<Result<String, String>>),
 }
@@ -355,11 +325,30 @@ async fn machine_access(settings: Arc<RwLock<Settings>>) -> Result<(), Failure> 
     .map_err(|_| Failure::Access(Error::new("Could not check microphone access.")))?
 }
 
+// The capture future and the UI receiver run independently. Keep timestamps
+// with this gesture, including when the release wins the race with mic startup.
+#[derive(Default)]
+struct CaptureTiming {
+    audio: Arc<crate::voice::CaptureMarks>,
+    authorized: OnceLock<()>,
+    ready: OnceLock<Instant>,
+    final_text: OnceLock<Instant>,
+    field_failure: OnceLock<(Duration, &'static str)>,
+}
+
+struct Submission {
+    sent_at: Instant,
+    route: Route,
+    destination: Option<Snapshot>,
+}
+
 struct Capture {
     reply: Option<tasks::Reply>,
+    request: Request,
+    marks: Arc<CaptureTiming>,
     machine: Machine,
     partial: String,
-    preview: Preview,
+    tap_target: Option<Snapshot>,
     live_words: bool,
     started_at: Instant,
     warm: bool,
@@ -367,36 +356,67 @@ struct Capture {
     sent_at: Option<Instant>,
     route: Route,
     solo_held: bool,
-    submit: Option<oneshot::Sender<(Instant, Route)>>,
+    submit: Option<oneshot::Sender<Submission>>,
     updates: mpsc::UnboundedReceiver<VoiceUpdate>,
     job: CaptureJob,
     provisional_failure: Option<Failure>,
 }
 
 impl Capture {
-    fn listening(&self) -> PillState {
-        let mut command = matches!(self.preview, Preview::Command);
-        let mut words = "";
-        if matches!(self.preview, Preview::Dictation) {
-            let text = self.partial.trim();
-            let address = (self.route == Route::WakeWord)
-                .then(|| after_word(text, "haste"))
-                .flatten();
-            if let Some(body) = after_word(address.unwrap_or(text), "dictate") {
-                words = body;
-            } else if address.is_some()
-                || (self.route == Route::WakeWord && misheard(text).is_some())
-            {
-                command = true;
-            } else {
-                words = text;
-            }
+    fn into_request(mut self) -> Request {
+        let request = &mut self.request;
+        request.trace.mode = match self.route {
+            Route::Dictation => trace::Mode::Dictate,
+            Route::Command => trace::Mode::Command,
+            Route::Reply => trace::Mode::Reply,
+        };
+        request.trace.warm = Some(self.warm);
+        request.trace.retries = self
+            .marks
+            .audio
+            .retries
+            .load(std::sync::atomic::Ordering::Relaxed);
+        request.trace.timing.mic_ready_ms = self.marks.ready.get().map(|t| request.offset(*t));
+        request.trace.timing.first_audio_ms = self
+            .marks
+            .audio
+            .first_audio
+            .get()
+            .map(|t| request.offset(*t));
+        request.trace.timing.speech_detected_ms =
+            self.marks.audio.speech.get().map(|t| request.offset(*t));
+        request.trace.timing.released_ms = self.sent_at.map(|t| request.offset(t));
+        request.trace.timing.final_text_ms =
+            self.marks.final_text.get().map(|t| request.offset(*t));
+        if let Some(&(elapsed, code)) = self.marks.field_failure.get() {
+            request
+                .trace
+                .report
+                .attempts
+                .push(crate::storage::events::Attempt {
+                    action: "check_field".into(),
+                    strategy: if cfg!(windows) {
+                        "uia"
+                    } else {
+                        "accessibility"
+                    }
+                    .into(),
+                    requested: 1,
+                    completed: 0,
+                    ms: elapsed.as_millis() as u64,
+                    code: code.into(),
+                });
         }
+        self.request
+    }
+
+    fn listening(&self) -> PillState {
+        let command = self.route != Route::Dictation;
         PillState::Listening {
             locked: self.machine.tap_to_talk || self.machine.mode == Mode::Locked,
             command,
-            partial: if self.live_words {
-                words.to_owned()
+            partial: if self.live_words && !command {
+                self.partial.trim().to_owned()
             } else {
                 String::new()
             },
@@ -406,7 +426,6 @@ impl Capture {
 
 pub(super) enum Input {
     Update(VoiceUpdate),
-    Preview(Preview),
     Final(CaptureResult),
     #[cfg(target_os = "macos")]
     MachineFinal(Result<StopOutcome, Failure>),
@@ -421,6 +440,7 @@ struct Delivery {
     job: JoinHandle<Result<(), Failure>>,
 }
 
+#[derive(Clone, Copy)]
 struct Speech {
     sent_at: Instant,
     duration_ms: u64,
@@ -512,13 +532,14 @@ impl Mic {
                     },
                 }
             } => result,
-            preview = async {
-                match &mut capture.preview {
-                    Preview::Waiting(rx) => rx.await.unwrap_or(Preview::Hidden),
-                    _ => pending().await,
+            Some(update) = async {
+                while let Some(update) = capture.updates.recv().await {
+                    if !matches!(update, VoiceUpdate::Partial(_)) || capture.marks.authorized.get().is_some() {
+                        return Some(update);
+                    }
                 }
-            }, if capture.submit.is_some() => Input::Preview(preview),
-            Some(update) = capture.updates.recv(), if capture.submit.is_some() => Input::Update(update),
+                None
+            }, if capture.submit.is_some() => Input::Update(update),
         }
     }
 
@@ -538,47 +559,87 @@ impl Mic {
             Route::Reply
         } else if talk == Talk::Command {
             Route::Command
-        } else if settings.wake_word {
-            Route::WakeWord
         } else {
-            Route::Auto
+            Route::Dictation
         };
         drop(settings);
         let mut machine = Machine::new();
         machine.tap_to_talk = tap_to_talk;
-        let (notify, preview) = if matches!(route, Route::Command | Route::Reply) {
-            (None, Preview::Command)
-        } else {
-            let (tx, rx) = oneshot::channel();
-            (Some(tx), Preview::Waiting(rx))
-        };
         let voice = deps.voice.clone();
         let warm = voice.is_warm();
         let (tx, updates) = mpsc::unbounded_channel();
-        let (submit, release) = oneshot::channel::<(Instant, Route)>();
+        let (submit, release) = oneshot::channel::<Submission>();
+        let marks = Arc::new(CaptureTiming::default());
+        let timing_marks = marks.clone();
+        let source = match &destination {
+            Destination::Local(source, _) => *source,
+            #[cfg(target_os = "macos")]
+            Destination::Machine(_) => Source::Companion,
+        };
+        let activation = match source {
+            Source::Shortcut if tap_to_talk => Activation::Toggle,
+            Source::Shortcut => Activation::Hold,
+            _ => Activation::Click,
+        };
+        let request = Request::new(started_at, source).with_input(activation, trace::Input::Voice);
+        let settings = deps.settings.clone();
+        let activity = match &destination {
+            Destination::Local(_, activity) => activity.clone(),
+            #[cfg(target_os = "macos")]
+            Destination::Machine(_) => None,
+        };
         let audio = async move {
-            voice.start(tx).await.map_err(Failure::Activation)?;
+            voice
+                .start_measured(tx, timing_marks.audio.clone())
+                .await
+                .map_err(Failure::Activation)?;
+            let _ = timing_marks.ready.set(Instant::now());
             timing::record_voice(Metric::Activation, started_at.elapsed(), warm);
-            let (sent_at, route) = release
+            let Submission {
+                sent_at,
+                route,
+                destination,
+            } = release
                 .await
                 .map_err(|_| Failure::Activation(Error::new("Voice gesture ended")))?;
-            let result = voice.stop().await.map_err(Failure::Recognition)?;
-            if matches!(&result, StopOutcome::Transcript(text) if !text.trim().is_empty()) {
-                timing::record_voice(Metric::Recognition, sent_at.elapsed(), warm);
-            }
-            Ok::<_, Failure>((result, route))
+            let stop = async {
+                let result = voice.stop().await.map_err(Failure::Recognition)?;
+                if matches!(&result, StopOutcome::Transcript(text) if !text.trim().is_empty()) {
+                    let _ = timing_marks.final_text.set(Instant::now());
+                    timing::record_voice(Metric::Recognition, sent_at.elapsed(), warm);
+                }
+                Ok::<_, Failure>(result)
+            };
+            let target = async {
+                match destination {
+                    Some(press) => origin(
+                        settings,
+                        true,
+                        activity,
+                        Some(press),
+                        Some(timing_marks.clone()),
+                    )
+                    .await
+                    .map(Some),
+                    None => Ok(None),
+                }
+            };
+            let (result, target) = tokio::join!(stop, target);
+            Ok::<_, Failure>((result?, route, target?))
         };
         let job = match destination {
-            Destination::Local(activity) => {
-                let local = origin(deps.settings.clone(), reply.is_none(), activity, notify);
+            Destination::Local(_, _) => {
+                let local = origin(deps.settings.clone(), reply.is_none(), None, None, None);
+                let access = marks.clone();
                 CaptureJob::Local(Box::pin(async move {
                     let routing = async {
-                        let result = local.await;
+                        let result = local.await?;
+                        let _ = access.authorized.set(());
                         timing::record_voice(Metric::CommandRouting, started_at.elapsed(), warm);
-                        result
+                        Ok(result)
                     };
-                    let (origin, (outcome, route)) = tokio::try_join!(routing, audio)?;
-                    origin.resolve(outcome, route).await
+                    let (origin, (outcome, route, target)) = tokio::try_join!(routing, audio)?;
+                    target.unwrap_or(origin).resolve(outcome, route).await
                 }))
             }
             #[cfg(target_os = "macos")]
@@ -588,7 +649,7 @@ impl Mic {
                     result,
                     job: Box::pin(async move {
                         machine_access(settings.clone()).await?;
-                        let (outcome, _) = audio.await?;
+                        let (outcome, _, _) = audio.await?;
                         machine_access(settings).await?;
                         Ok(outcome)
                     }),
@@ -606,11 +667,13 @@ impl Mic {
         );
         let capture = Capture {
             reply,
+            request,
+            marks,
             machine,
             route,
             solo_held: event == Ev::SoloDown,
             partial: String::new(),
-            preview,
+            tap_target: None,
             live_words,
             started_at,
             warm,
@@ -658,17 +721,31 @@ impl Mic {
         let actions = capture.machine.on(event, now, false, false);
         if capture.machine.mode == Mode::TapPending && event == Ev::Up {
             capture.sent_at = Some(now);
+            capture.tap_target = (capture.route == Route::Dictation).then(release_press);
+            capture.request.trace.origin.as_mut().unwrap().activation = Activation::Tap;
         }
         for action in actions {
             match action {
                 Act::LockNow => {
                     capture.sent_at = None;
+                    capture.tap_target = None;
+                    capture.request.trace.origin.as_mut().unwrap().activation =
+                        Activation::DoubleTap;
                     deps.overlay.set(capture.listening());
                 }
                 Act::Stop(_) => {
                     let sent_at = *capture.sent_at.get_or_insert(now);
                     if let Some(submit) = capture.submit.take() {
-                        let _ = submit.send((sent_at, capture.route));
+                        let route = capture.route;
+                        let destination = capture
+                            .tap_target
+                            .take()
+                            .or_else(|| (route == Route::Dictation).then(release_press));
+                        let _ = submit.send(Submission {
+                            sent_at,
+                            route,
+                            destination,
+                        });
                     }
                     capture.updates.close();
                     deps.overlay.set_level(Default::default());
@@ -693,13 +770,20 @@ impl Mic {
 
     pub(super) fn discard(&mut self, deps: &SessionDeps) {
         if let Some(capture) = self.capture.take() {
-            #[cfg(target_os = "macos")]
-            if let CaptureJob::Machine { result, .. } = capture.job {
-                let _ = result.send(Err("Recording cancelled.".into()));
-            }
             deps.overlay.set_level(Default::default());
             if capture.provisional_failure.is_none() {
                 self.release(deps);
+            }
+            #[cfg(target_os = "macos")]
+            if let CaptureJob::Machine { result, .. } = capture.job {
+                let _ = result.send(Err("Recording cancelled.".into()));
+                return;
+            }
+            // An abandoned solo modifier (e.g. Alt+Tab) isn't a request.
+            if capture.provisional_until.is_none() {
+                capture
+                    .into_request()
+                    .finish(Status::Cancelled, Verification::NotRun);
             }
         }
     }
@@ -725,60 +809,100 @@ impl Mic {
         deps: &SessionDeps,
         destination: impl Future<Output = Result<dictation::Target, Failure>> + Send + 'static,
         edit: Edit,
-        speech: Option<Speech>,
+        mut request: Request,
+        voice: Option<Speech>,
     ) {
         let settings = deps.settings.read().unwrap().clone();
         let overlay = deps.overlay.clone();
         let dictations = deps.dictations.clone();
         let cancel = CancellationToken::new();
         let token = cancel.clone();
+        request.route(TraceRoute::Dictation);
+        request.trace.intents.push(Intent::Insert);
         let job = tokio::spawn(async move {
-            let target = tokio::select! {
-                biased;
-                _ = token.cancelled() => return Ok(()),
-                target = destination => target?,
-            };
-            let (words, dictated) = match edit {
-                Edit::Dictate(text) => (
-                    dictation::Words::Speech(
-                        dictation::remember(text).map_err(Failure::Recognition)?,
-                    ),
-                    true,
-                ),
-                Edit::Paste(words) => (words, false),
-            };
-            let app = context::process_name_for_pid(target.pid()).unwrap_or_default();
-            let result = target.insert(&words, &settings, token.clone()).await;
             let mut changed = false;
-            // Keep words that didn't land too, so they can be copied. Paste
-            // Last repeats an earlier entry, and a cancelled one isn't wanted.
-            if dictated && !token.is_cancelled() {
-                changed = keep(
-                    &dictations,
-                    result.as_deref().unwrap_or_else(|_| words.text()),
-                    app,
-                    speech.as_ref().map_or(0, |speech| speech.duration_ms),
-                    result.is_ok(),
-                );
-            }
-            if let (Some(speech), Ok(inserted)) = (&speech, &result) {
-                timing::record_voice(Metric::Insertion, speech.sent_at.elapsed(), speech.warm);
-                changed |= settings.statistics
-                    && crate::storage::events::dictation(
-                        inserted.split_whitespace().count(),
-                        speech.duration_ms,
+            let result: Result<(), Failure> = async {
+                let target = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Ok(()),
+                    target = destination => target?,
+                };
+                let (words, dictated) = match edit {
+                    Edit::Dictate(text) => (
+                        dictation::Words::Speech(
+                            dictation::remember(text).map_err(Failure::Recognition)?,
+                        ),
+                        true,
+                    ),
+                    Edit::Paste(words) => (words, false),
+                };
+                let app = context::process_name_for_pid(target.pid()).unwrap_or_default();
+                let result = target
+                    .insert(&words, &settings, token.clone(), &mut request.trace)
+                    .await;
+                if result.is_ok() {
+                    request.trace.timing.inserted_ms = Some(request.offset(Instant::now()));
+                }
+                // Keep words that didn't land too. Paste Last repeats an earlier
+                // entry, and a cancelled one isn't wanted.
+                if dictated && !token.is_cancelled() {
+                    changed = keep(
+                        &dictations,
+                        &request.trace.id,
+                        result.as_deref().unwrap_or_else(|_| words.text()),
+                        app,
+                        voice.map_or(0, |s| s.duration_ms),
+                        result.is_ok(),
                     );
+                }
+                if let (
+                    Some(Speech {
+                        sent_at,
+                        duration_ms,
+                        warm,
+                    }),
+                    Ok(inserted),
+                ) = (voice, &result)
+                {
+                    timing::record_voice(Metric::Insertion, sent_at.elapsed(), warm);
+                    changed |= settings.statistics
+                        && crate::storage::events::dictation(
+                            inserted.split_whitespace().count(),
+                            duration_ms,
+                        );
+                }
+                result.map(drop).map_err(|e| {
+                    Failure::Delivery(if voice.is_some() && changed {
+                        Error::with_fix(
+                            e.message,
+                            "If the words are missing, choose Copy in History → Dictation.",
+                        )
+                    } else if voice.is_some() {
+                        dictation::retry(e, &settings)
+                    } else {
+                        e
+                    })
+                })
             }
-            if changed {
+            .await;
+            let status = if token.is_cancelled() {
+                Status::Cancelled
+            } else {
+                result
+                    .as_ref()
+                    .err()
+                    .map_or(Status::Completed, Failure::status)
+            };
+            let verification = if request.trace.timing.inserted_ms.is_some() {
+                Verification::Inserted
+            } else {
+                Verification::Unconfirmed
+            };
+            request.finish(status, verification);
+            if changed || result.is_err() {
                 overlay.history_changed();
             }
-            result.map(drop).map_err(|e| {
-                Failure::Delivery(if speech.is_some() {
-                    dictation::retry(e, &settings)
-                } else {
-                    e
-                })
-            })
+            result
         });
         self.delivery = Some(Delivery { cancel, job });
     }
@@ -794,7 +918,27 @@ impl Session {
         }
     }
 
-    pub(super) fn start_from_pill(&mut self, command: bool, activity: Option<mpsc::Sender<()>>) {
+    #[cfg(target_os = "macos")]
+    pub(super) fn record_task(&mut self, source: Source, activity: Option<mpsc::Sender<()>>) {
+        if self.machine_target || self.voice_paused || self.mic.busy() || self.answers.busy() {
+            return;
+        }
+        self.stop_preview();
+        self.mic.begin(
+            Ev::Down,
+            Talk::Command,
+            true,
+            &self.deps,
+            None,
+            Destination::Local(source, activity),
+        );
+    }
+
+    pub(super) fn start_from_surface(
+        &mut self,
+        source: Source,
+        activity: Option<mpsc::Sender<()>>,
+    ) {
         #[cfg(target_os = "macos")]
         if self.machine_target {
             return;
@@ -803,14 +947,13 @@ impl Session {
             return;
         }
         self.stop_preview();
-        let talk = if command { Talk::Command } else { Talk::Agent };
         self.mic.begin(
             Ev::Down,
-            talk,
+            Talk::Command,
             true,
             &self.deps,
             None,
-            Destination::Local(activity),
+            Destination::Local(source, activity),
         );
     }
 
@@ -836,11 +979,16 @@ impl Session {
         );
     }
 
-    pub(super) fn dictate_now(&mut self, body: &str) {
-        self.edit_now(dictation_text(body).map(Edit::Dictate), None);
+    pub(super) fn dictate_now(&mut self, body: &str, request: Request) {
+        self.edit_now(dictation_text(body).map(Edit::Dictate), None, request);
     }
 
-    fn edit_now(&mut self, edit: Result<Edit, Failure>, activity: Option<mpsc::Sender<()>>) {
+    fn edit_now(
+        &mut self,
+        edit: Result<Edit, Failure>,
+        activity: Option<mpsc::Sender<()>>,
+        mut request: Request,
+    ) {
         if self.mic.owns_pill() {
             return;
         }
@@ -848,12 +996,20 @@ impl Session {
             Ok(edit) => edit,
             Err(error) => return self.error(error),
         };
-        let destination = origin(self.deps.settings.clone(), false, activity, None);
+        request.trace.mode = trace::Mode::Dictate;
+        let destination = origin(
+            self.deps.settings.clone(),
+            false,
+            activity,
+            Some(release_press()),
+            None,
+        );
         self.deps.overlay.set(PillState::Thinking);
         self.mic.deliver(
             &self.deps,
             async move { destination.await?.target().await },
             edit,
+            request,
             None,
         );
     }
@@ -879,7 +1035,9 @@ impl Session {
                 let edit = dictation::take_for_paste()
                     .map_err(Failure::Delivery)
                     .and_then(|words| words.map(Edit::Paste).ok_or(Failure::NothingToPaste));
-                return self.edit_now(edit, activity);
+                let request = Request::new(Instant::now(), Source::Shortcut)
+                    .with_input(Activation::Press, trace::Input::Paste);
+                return self.edit_now(edit, activity, request);
             }
             HotkeyEvent::Down(talk) => (Ev::Down, talk),
             HotkeyEvent::SoloDown(talk) => (Ev::SoloDown, talk),
@@ -888,13 +1046,19 @@ impl Session {
         };
         if let Some(capture) = &mut self.mic.capture {
             if capture.submit.is_some() {
-                // Adding Command to a held Option is one gesture, not a
-                // second tap. Keep the original audio, editor and reply.
+                // Adding Win/Command to a held Alt/Option keeps the same recording.
                 if capture.solo_held && talk == Talk::Command && edge == Ev::SoloDown {
-                    if capture.route != Route::Reply {
-                        capture.route = Route::Command;
-                        capture.preview = Preview::Command;
+                    if capture.route == Route::Dictation && capture.machine.mode != Mode::Locked {
+                        capture.reply = self.tasks.take_reply();
+                        capture.route = if capture.reply.is_some() {
+                            Route::Reply
+                        } else {
+                            Route::Command
+                        };
                         self.deps.overlay.set(capture.listening());
+                        if capture.reply.is_some() {
+                            self.refresh(None);
+                        }
                     }
                     return;
                 }
@@ -905,7 +1069,9 @@ impl Session {
             }
         } else if self.mic.delivery.is_none() && matches!(edge, Ev::Down | Ev::SoloDown) {
             self.interrupt_answer();
-            let reply = self.tasks.take_reply();
+            let reply = (talk == Talk::Command)
+                .then(|| self.tasks.take_reply())
+                .flatten();
             let tap = self.deps.settings.read().unwrap().tap_to_talk;
             self.mic.begin(
                 edge,
@@ -913,7 +1079,7 @@ impl Session {
                 tap,
                 &self.deps,
                 reply,
-                Destination::Local(activity),
+                Destination::Local(Source::Shortcut, activity),
             );
             if reply.is_some() {
                 self.refresh(None);
@@ -928,22 +1094,14 @@ impl Session {
     pub(super) fn input(&mut self, event: Input) {
         match event {
             Input::Update(VoiceUpdate::Level(level)) => self.deps.overlay.set_level(level),
-            Input::Preview(preview) => {
-                let capture = self.mic.capture.as_mut().unwrap();
-                capture.preview = preview;
-                if matches!(capture.preview, Preview::Command)
-                    || (matches!(capture.preview, Preview::Dictation)
-                        && !capture.partial.is_empty())
-                {
-                    self.deps.overlay.set(capture.listening());
-                }
-            }
             Input::Update(VoiceUpdate::Partial(text)) => {
                 let capture = self.mic.capture.as_mut().unwrap();
                 if text.trim().is_empty() || capture.partial == text {
                     return;
                 }
                 if capture.partial.is_empty() {
+                    capture.request.trace.timing.first_partial_ms =
+                        Some(capture.request.offset(Instant::now()));
                     timing::record_voice(
                         Metric::FirstWord,
                         capture.started_at.elapsed(),
@@ -951,7 +1109,7 @@ impl Session {
                     );
                 }
                 capture.partial = text;
-                if matches!(capture.preview, Preview::Dictation) {
+                if capture.route == Route::Dictation && capture.live_words {
                     self.deps.overlay.set(capture.listening());
                 }
             }
@@ -974,8 +1132,12 @@ impl Session {
                 }
             }
             Input::ConfirmedFailure => {
-                let capture = self.mic.capture.take().unwrap();
-                self.error(capture.provisional_failure.unwrap());
+                let mut capture = self.mic.capture.take().unwrap();
+                let failure = capture.provisional_failure.take().unwrap();
+                capture
+                    .into_request()
+                    .finish(failure.status(), Verification::NotRun);
+                self.error(failure);
             }
             #[cfg(target_os = "macos")]
             Input::MachineFinal(outcome) => {
@@ -1000,10 +1162,16 @@ impl Session {
                 self.deps.overlay.set_level(Default::default());
                 let spoken = match result {
                     Ok(Some(spoken)) => spoken,
-                    Ok(None) => return self.project(None),
-                    Err(error @ Failure::Field(_)) => return self.error(error),
+                    Ok(None) => {
+                        capture
+                            .into_request()
+                            .finish(Status::Silent, Verification::NotRun);
+                        return self.project(None);
+                    }
                     Err(error) => {
-                        self.mic.release(&self.deps);
+                        if !matches!(error, Failure::Field(_)) {
+                            self.mic.release(&self.deps);
+                        }
                         // A fast privacy denial can beat the Tab in Alt+Tab.
                         // Stop audio immediately, but wait for a real gesture
                         // before displaying an error.
@@ -1012,6 +1180,16 @@ impl Session {
                             self.mic.capture = Some(capture);
                             return;
                         }
+                        let mut request = capture.into_request();
+                        let dictating = request.trace.mode == trace::Mode::Dictate;
+                        if dictating && matches!(error, Failure::Field(_)) {
+                            request.route(TraceRoute::Dictation);
+                            request.trace.intents.push(Intent::Insert);
+                        }
+                        request.finish(error.status(), Verification::NotRun);
+                        if dictating {
+                            self.deps.overlay.history_changed();
+                        }
                         return self.error(error);
                     }
                 };
@@ -1019,19 +1197,41 @@ impl Session {
                 let duration_ms = sent_at
                     .saturating_duration_since(capture.started_at)
                     .as_millis() as u64;
+                let reply = capture.reply;
+                let warm = capture.warm;
+                let mut request = capture.into_request();
                 match spoken {
                     Spoken::Unplaced { text, app, failure } => {
+                        request.route(TraceRoute::Dictation);
+                        request.trace.intents.push(Intent::Insert);
                         // Paste Last can still put these words where they belong.
                         let kept = dictation::remember(text).is_ok_and(|text| {
-                            keep(&self.deps.dictations, &text, app, duration_ms, false)
+                            keep(
+                                &self.deps.dictations,
+                                &request.trace.id,
+                                &text,
+                                app,
+                                duration_ms,
+                                false,
+                            )
                         });
+                        request.finish(Status::Unplaced, Verification::NotRun);
                         if kept {
                             self.deps.overlay.history_changed();
                         }
                         self.error(match failure {
-                            Failure::Field(mut e) if kept => {
-                                e.fix = Some("Your words are saved in History → Dictation.".into());
-                                Failure::Field(e)
+                            Failure::Field(e) if kept && e.message == context::UNCERTAIN_EDITOR => {
+                                Failure::Field(Error::with_fix(
+                                    "This editor didn’t expose the caret.",
+                                    "Your words are in History → Dictation. Choose Copy to paste them manually.",
+                                ))
+                            }
+                            Failure::Field(_) if kept => {
+                                let settings = self.deps.settings.read().unwrap();
+                                Failure::Field(Error::with_fix("Dictation saved", format!(
+                                    "Select a text box and press {} to paste, or copy your words from History → Dictation.",
+                                    crate::hotkey::shortcut_label(&settings.paste_hotkey)
+                                )))
                             }
                             failure => failure,
                         });
@@ -1040,20 +1240,22 @@ impl Session {
                         let speech = Speech {
                             sent_at,
                             duration_ms,
-                            warm: capture.warm,
+                            warm,
                         };
                         self.mic.deliver(
                             &self.deps,
                             std::future::ready(Ok(target)),
                             Edit::Dictate(text),
+                            request,
                             Some(speech),
                         );
                     }
                     Spoken::Request(text, window) => {
-                        if let Some(reply) = capture.reply {
-                            self.direct(reply, text);
+                        if let Some(reply) = reply {
+                            request.route(TraceRoute::Reply);
+                            self.direct(reply, text, request);
                         } else {
-                            self.start(text, window.unwrap(), sent_at, Some(capture.warm));
+                            self.start(text, window.unwrap(), sent_at, Some(request));
                         }
                     }
                 }
@@ -1132,7 +1334,7 @@ mod tests {
             .is_err());
         }
         let result = probe_field(
-            window,
+            editor,
             || Ok(Some(editor)),
             || Err(Error::new("protected editor")),
         );
@@ -1140,7 +1342,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_stable_non_editor_or_idle_focus_allows_ordinary_requests() {
+    fn only_a_stable_non_editor_or_idle_focus_returns_no_target() {
         let control = Press {
             focus: Focus::Control(42),
             ..WINDOW
@@ -1154,13 +1356,15 @@ mod tests {
             Ok(None)
         ));
         assert!(matches!(
-            probe_field(WINDOW, || Ok(Some(control)), || Ok(None)),
+            probe_field(control, || Ok(Some(control)), || Ok(None)),
             Ok(None)
         ));
-        assert!(probe_field(WINDOW, || Ok(Some(caret)), || Ok(None)).is_err());
+        assert!(probe_field(caret, || Ok(Some(caret)), || Ok(None)).is_err());
+        #[cfg(windows)]
+        assert!(probe_field(control, || Ok(Some(caret)), || panic!()).is_err());
         let current = std::cell::Cell::new(control);
         assert!(probe_field(
-            WINDOW,
+            control,
             || Ok(Some(current.get())),
             || {
                 current.set(caret);
@@ -1171,196 +1375,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_same_words_insert_in_an_editor_and_run_elsewhere() {
-        let origin = |target: Option<u64>| Origin {
-            window: Some(WindowContext::unknown()),
-            field: Probe::Checking(tokio::spawn(async move { Ok(target) })),
-        };
-        for phrase in [
-            "Dictation test.",
-            "Hello!",
-            "What is a mutex?",
+    async fn dictation_is_literal_and_never_dispatches_without_a_target() {
+        for words in [
             "Open Spotify",
-            "Send that",
-            "Hastening",
-            "Haste.",
             "Haste, open Spotify",
-            "Paste list applications",
-            "What time is it?",
+            "Dictate yes",
+            "Haste, dictate yes",
         ] {
-            let speech = StopOutcome::Transcript(phrase.into());
+            let speech = StopOutcome::Transcript(words.into());
+            let editor = Origin {
+                window: None,
+                field: Probe::Checking(tokio::spawn(async { Ok(Some(42)) })),
+            };
             assert!(
-                matches!(origin(Some(42)).resolve(speech.clone(), Route::Auto).await,
-                Ok(Some(Spoken::Insert(text, 42))) if &*text == phrase)
+                matches!(editor.resolve(speech.clone(), Route::Dictation).await,
+                Ok(Some(Spoken::Insert(text, 42))) if &*text == words)
             );
-            assert!(matches!(origin(None).resolve(speech, Route::Auto).await,
-                Ok(Some(Spoken::Request(text, Some(_)))) if text == phrase));
-        }
-        let literal = StopOutcome::Transcript("Haste, dictate private words".into());
-        assert!(
-            matches!(origin(Some(42)).resolve(literal.clone(), Route::Auto).await,
-            Ok(Some(Spoken::Insert(text, 42))) if &*text == "Haste, dictate private words")
-        );
-        assert!(matches!(
-            origin(None).resolve(literal, Route::Auto).await,
-            Ok(Some(Spoken::Unplaced { .. }))
-        ));
-        let command = StopOutcome::Transcript("Haste, open Spotify".into());
-        assert!(
-            matches!(origin(Some(42)).resolve(command, Route::WakeWord).await,
-            Ok(Some(Spoken::Request(text, _))) if conversation::classify(&text, false).1 == "open Spotify")
-        );
-        let lost: Origin<u64> = Origin {
-            window: Some(WindowContext::unknown()),
-            field: Probe::Changed,
-        };
-        assert!(matches!(
-            lost.resolve(StopOutcome::Transcript("Open Spotify".into()), Route::Auto)
-                .await,
-            Ok(Some(Spoken::Unplaced { .. }))
-        ));
-        for (phrase, expected) in [
-            ("Dictate Haste, open Spotify", "Haste, open Spotify"),
-            ("Haste, dictate yes", "yes"),
-        ] {
-            let speech = StopOutcome::Transcript(phrase.into());
-            assert!(
-                matches!(origin(Some(42)).resolve(speech.clone(), Route::Reply).await,
-                Ok(Some(Spoken::Insert(text, 42))) if &*text == expected)
-            );
-            assert!(matches!(
-                origin(None).resolve(speech, Route::WakeWord).await,
-                Ok(Some(Spoken::Unplaced { text, .. })) if &*text == expected
-            ));
+            for field in [
+                Probe::Idle,
+                Probe::Changed,
+                Probe::Checking(tokio::spawn(async {
+                    Err(Error::new(context::NO_TEXT_BOX))
+                })),
+                Probe::Checking(tokio::spawn(async {
+                    Err(Error::new(context::UNCERTAIN_EDITOR))
+                })),
+            ] {
+                let origin = Origin::<()> {
+                    window: None,
+                    field,
+                };
+                assert!(
+                    matches!(origin.resolve(speech.clone(), Route::Dictation).await,
+                    Ok(Some(Spoken::Unplaced {text, ..})) if &*text == words)
+                );
+            }
         }
     }
 
     #[tokio::test]
-    async fn explicit_command_bypasses_the_field_but_never_forces_dictation_to_a_model() {
-        let origin = || Origin::<u64> {
-            window: Some(WindowContext::unknown()),
-            field: Probe::Checking(tokio::spawn(std::future::pending())),
-        };
-        let speech = StopOutcome::Transcript("What time is it?".into());
-        assert!(matches!(origin().resolve(speech, Route::Command).await,
-            Ok(Some(Spoken::Request(text, _))) if text == "What time is it?"));
-        let speech = StopOutcome::Transcript("Dictate open Spotify".into());
-        let lost = Origin::<u64> {
+    async fn commands_ignore_editors_but_reject_dictation_payloads() {
+        for route in [Route::Command, Route::Reply] {
+            let origin = || Origin::<()> {
+                window: None,
+                field: Probe::Checking(tokio::spawn(pending())),
+            };
+            let task = StopOutcome::Transcript("Open Spotify".into());
+            assert!(matches!(origin().resolve(task, route).await,
+                Ok(Some(Spoken::Request(text, _))) if text == "Open Spotify"));
+            for words in ["Dictate", "Dictate yes", "Haste, dictate private"] {
+                assert!(matches!(
+                    origin()
+                        .resolve(StopOutcome::Transcript(words.into()), route)
+                        .await,
+                    Err(Failure::Field(_))
+                ));
+            }
+        }
+        let origin = Origin::<()> {
             window: None,
             field: Probe::Changed,
         };
-        assert!(matches!(lost.resolve(speech, Route::Command).await,
-            Ok(Some(Spoken::Unplaced { text, .. })) if &*text == "open Spotify"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn without_accessibility_only_explicit_commands_can_bypass_the_field() {
-        let origin = || Origin::<u64> {
-            window: Some(WindowContext::unknown()),
-            field: Probe::NoAccessibility,
-        };
-        let speech = StopOutcome::Transcript("Open Spotify".into());
         assert!(matches!(
-            origin().resolve(speech.clone(), Route::Auto).await,
-            Err(Failure::Field(_))
-        ));
-        assert!(matches!(
-            origin().resolve(speech, Route::Command).await,
-            Ok(Some(Spoken::Request(_, _)))
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_misheard_name_runs_only_a_complete_command() {
-        let editor = || Origin {
-            window: Some(WindowContext::unknown()),
-            field: Probe::Checking(tokio::spawn(async { Ok(Some(42)) })),
-        };
-        for (phrase, command) in [
-            ("Paste list applications", "list applications"),
-            ("Taste, pause Spotify.", "pause Spotify."),
-            ("Hayes, list my tabs in Brave", "list my tabs in Brave"),
-        ] {
-            let speech = StopOutcome::Transcript(phrase.into());
-            assert!(
-                matches!(editor().resolve(speech, Route::WakeWord).await,
-                Ok(Some(Spoken::Request(text, Some(_)))) if text == command),
-                "{phrase}"
-            );
-        }
-        for phrase in [
-            "Paste this into the doc",
-            "Paste",
-            "Hayes wrote the report",
-            "Taste is subjective",
-            "List my tabs in Brave",
-            "List applications",
-        ] {
-            let speech = StopOutcome::Transcript(phrase.into());
-            assert!(
-                matches!(editor().resolve(speech, Route::WakeWord).await,
-                Ok(Some(Spoken::Insert(text, 42))) if &*text == phrase),
-                "{phrase}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn uncertain_editor_keeps_even_command_phrases_local_unless_addressed() {
-        let origin = || Origin::<u64> {
-            window: Some(WindowContext::unknown()),
-            field: Probe::Checking(tokio::spawn(async {
-                Err(Error::new(context::UNCERTAIN_EDITOR))
-            })),
-        };
-        for (phrase, expected) in [
-            ("Dictation test", "Dictation test"),
-            ("What time is it?", "What time is it?"),
-            ("Open Spotify", "Open Spotify"),
-            ("Paste list applications", "Paste list applications"),
-            ("Dictate Haste, open Spotify", "Haste, open Spotify"),
-        ] {
-            let speech = StopOutcome::Transcript(phrase.into());
-            assert!(matches!(origin().resolve(speech, Route::Auto).await,
-                Ok(Some(Spoken::Unplaced { text, .. })) if &*text == expected));
-        }
-        let speech = StopOutcome::Transcript("Haste, open Spotify".into());
-        assert!(matches!(
-            origin().resolve(speech, Route::WakeWord).await,
-            Ok(Some(Spoken::Request(_, _)))
-        ));
-    }
-
-    #[tokio::test]
-    async fn without_a_text_box_only_known_commands_run_and_other_words_are_kept() {
-        let failed = |message: &'static str| Origin::<u64> {
-            window: Some(WindowContext::unknown()),
-            field: Probe::Checking(tokio::spawn(async move { Err(Error::new(message)) })),
-        };
-        for phrase in ["List my tabs in Brave", "What's running?", "Pause Spotify"] {
-            let speech = StopOutcome::Transcript(phrase.into());
-            assert!(
-                matches!(failed(context::NO_TEXT_BOX).resolve(speech, Route::Auto).await,
-                Ok(Some(Spoken::Request(text, _))) if text == phrase),
-                "{phrase}"
-            );
-        }
-        for phrase in ["Dictation test", "What is a mutex?", "Tell Sam I'm late"] {
-            let speech = StopOutcome::Transcript(phrase.into());
-            assert!(
-                matches!(failed(context::NO_TEXT_BOX).resolve(speech, Route::Auto).await,
-                Ok(Some(Spoken::Unplaced { text, .. })) if &*text == phrase),
-                "{phrase}"
-            );
-        }
-        // For example a password field: never run or keep what was said.
-        let speech = StopOutcome::Transcript("Pause Spotify".into());
-        assert!(matches!(
-            failed("This field is protected.")
-                .resolve(speech, Route::Auto)
+            origin
+                .resolve(StopOutcome::Transcript("  ".into()), Route::Dictation)
                 .await,
-            Err(Failure::Field(_))
+            Ok(None)
         ));
     }
 
@@ -1372,7 +1452,9 @@ mod tests {
         let mut samples = [Duration::ZERO; 21];
         for elapsed in &mut samples {
             let start = Instant::now();
-            let route = origin(settings.clone(), true, None, None).await.unwrap();
+            let route = origin(settings.clone(), true, None, None, None)
+                .await
+                .unwrap();
             *elapsed = start.elapsed();
             assert!(route.window.is_some());
         }

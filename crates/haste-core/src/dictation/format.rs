@@ -8,7 +8,12 @@ pub(super) fn valid_text(text: &str) -> bool {
         .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
 }
 
-pub(super) async fn prepare(raw: &str, edges: Edges, settings: &Settings) -> String {
+pub(super) async fn prepare(
+    raw: &str,
+    edges: Edges,
+    settings: &Settings,
+    report: &mut crate::storage::events::Report,
+) -> String {
     let polished = match settings.dictation_mode.as_str() {
         "smart" => false,
         "polished" => true,
@@ -23,7 +28,7 @@ pub(super) async fn prepare(raw: &str, edges: Edges, settings: &Settings) -> Str
     // model still leaves deterministic on-device cleanup and the user's terms.
     let model = settings.local_model.trim();
     let refined = if polished && !model.is_empty() && raw.split_whitespace().nth(4).is_some() {
-        crate::brain::local::polish(raw, model)
+        crate::brain::local::polish(raw, model, report, settings)
             .await
             .ok()
             .filter(|s| !s.trim().is_empty() && valid_text(s))

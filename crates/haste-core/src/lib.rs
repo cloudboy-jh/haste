@@ -9,25 +9,26 @@ pub mod brain;
 pub mod clipboard;
 pub mod context;
 pub mod control;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod daemon;
 pub mod dictation;
 pub mod error;
 pub mod hotkey;
 pub mod integrations;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod machines;
 pub mod overlay;
 pub mod platform;
 pub mod projects;
-#[cfg(target_os = "macos")]
-pub mod remote;
+ #[cfg(any(target_os = "macos", windows))]
+ pub mod remote;
 pub mod safety;
 pub mod session;
 pub mod skills;
 pub mod sound;
 pub mod storage;
 pub mod timing;
+pub mod trace;
 pub mod voice;
 pub mod which;
 

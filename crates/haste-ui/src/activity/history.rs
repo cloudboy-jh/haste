@@ -6,8 +6,8 @@ use super::{
 use crate::settings::{
     controls::{Paint, MIC, NEXT},
     data,
-    pages::history_title,
-    skills,
+    pages::{history_title, task_actions},
+    receipt,
 };
 use haste_core::{
     clipboard, dictation,
@@ -776,7 +776,7 @@ fn dictated(s: &SettingsState, p: Paint, e: &DictationEntry, width: f32, height:
     if ago != 0 {
         time = format!("{} at {time}", date_label(ago, local));
     }
-    let machine = h.sample.map_or("This Mac", |(_, machine)| machine);
+    let machine = h.sample.map_or(crate::activity::this_computer(), |(_, machine)| machine);
     let font = if long {
         TextStyle::new(17.0, 440.0).lh(27.0)
     } else if compact {
@@ -824,18 +824,23 @@ fn dictated(s: &SettingsState, p: Paint, e: &DictationEntry, width: f32, height:
                 .pt(if compact { 15.0 } else { 22.0 }),
         );
     let viewport = scroll(&format!("dictation-{}", e.id));
+    let receipt = col()
+        .w_full()
+        .pt(18.0)
+        .child(receipt::view(s, p, &e.id, None));
     if long {
         return col()
             .grow(1.0)
             .min_h(0.0)
-            .child(viewport.child(body.pt(14.0).pb(20.0)))
+            .child(viewport.child(body.pt(14.0).pb(20.0).child(receipt)))
             .child(col().pt(14.0).pb(12.0).child(actions));
     }
     body = body.child(
         col()
             .w_full()
             .pt(if compact { 22.0 } else { 34.0 })
-            .child(actions),
+            .child(actions)
+            .child(receipt),
     );
     let available = height
         - 72.0
@@ -851,40 +856,7 @@ fn dictated(s: &SettingsState, p: Paint, e: &DictationEntry, width: f32, height:
     )
 }
 
-fn command(p: Paint, e: &HistoryEntry) -> El {
-    let transfer = |send: bool| {
-        let id = e.id.clone();
-        move |s: &mut SettingsState| {
-            let Some(e) = s.history.iter().find(|e| e.id == id) else {
-                return;
-            };
-            let md = if e.transcript.is_empty() && e.artifacts.is_empty() {
-                e.summary.clone()
-            } else {
-                e.artifacts.to_markdown(&e.transcript, &e.summary)
-            };
-            if send {
-                s.emit(UiAction::SendArtifactToCompi(md));
-            } else {
-                s.notice = Some(match clipboard::copy_text(&md) {
-                    Ok(()) => "Copied task and artifacts.".into(),
-                    Err(error) => error.message,
-                });
-            }
-        }
-    };
-    let id = e.id.clone();
-    let mut actions = row()
-        .gap(8.0)
-        .flex_wrap()
-        .child(p.button("Copy", transfer(false)))
-        .child(p.button("Send to Compi", transfer(true)))
-        .child(p.button("Copy diagnostics", move |s| data::copy_report(s, &id)));
-    if e.status == "done" {
-        let id = e.id.clone();
-        actions =
-            actions.child(p.button("Create skill from task", move |s| skills::promote(s, &id)));
-    }
+fn command(s: &SettingsState, p: Paint, e: &HistoryEntry) -> El {
     let mut body = scroll(&format!("command-{}", e.id))
         .gap(18.0)
         .pb(24.0)
@@ -905,7 +877,7 @@ fn command(p: Paint, e: &HistoryEntry) -> El {
             ))
             .wrap_anywhere(),
         )
-        .child(actions);
+        .child(task_actions(p, e));
     let body_text = |value: &str| {
         text(value)
             .font(TextStyle::new(14.0, 440.0).lh(21.0))
@@ -917,9 +889,7 @@ fn command(p: Paint, e: &HistoryEntry) -> El {
         body = body.child(body_text(&e.summary));
     }
     let artifacts = &e.artifacts;
-    if !e.transcript.is_empty() || !artifacts.is_empty() {
-        body = body.child(data::strategies(&artifacts.report, p));
-    }
+    body = body.child(receipt::view(s, p, &e.id, Some(&artifacts.report)));
     for (label, value) in [("Target", &e.target_window), ("Model", &e.model)] {
         if !value.is_empty() {
             body = body.child(p.section(label, body_text(value)));
@@ -996,7 +966,7 @@ pub(super) fn detail(s: &SettingsState, p: Paint, width: f32, height: f32) -> El
     }
     pane.child(match current {
         Some(Record::Dictation(i)) => dictated(s, p, &s.dictated[i], width - margin * 2.0, height),
-        Some(Record::Command(i)) => command(p, &s.history[i]),
+        Some(Record::Command(i)) => command(s, p, &s.history[i]),
         None => col().grow(1.0).center().child(p.caption(
             if !h.search.text.is_empty() || h.period != Period::Anytime {
                 "Try a different search or date range."

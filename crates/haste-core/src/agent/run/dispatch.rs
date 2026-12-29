@@ -50,29 +50,44 @@ fn discovery(gate: &dyn SafetyGate, name: &str, text: &str) -> Result<String, Fa
         "windows"
     };
     let mut data: Value = serde_json::from_str(text)
-        .map_err(|_| Failure::Recover("Could not read the app list.".into()))?;
+        .map_err(|_| Failure::Recover(format!("invalid: Could not read the {key} listing.")))?;
     let rows = data
         .get_mut(key)
         .and_then(Value::as_array_mut)
-        .ok_or_else(|| Failure::Recover("No app listing available.".into()))?;
+        .ok_or_else(|| Failure::Recover(format!("unavailable: No {key} listing available.")))?;
     rows.retain_mut(|row| {
-        let Some(pid) = row["pid"].as_u64().filter(|pid| *pid > 0) else {
+        let Some(pid) = row["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 0)
+        else {
             return false;
         };
-        if gate.decide("list_windows", &json!({"pid":pid})) != Decision::Allow {
+        let mut target = json!({"pid":pid});
+        if name == "list_apps" {
+            let Some(app) = row["name"].as_str().filter(|s| !s.trim().is_empty()) else {
+                return false;
+            };
+            target["process_name"] = json!(app);
+        }
+        if gate.decide(name, &target) != Decision::Allow {
             return false;
         }
         if let Some(fields) = row.as_object_mut() {
             fields.retain(|k, _| {
-                matches!(
-                    k.as_str(),
-                    "name" | "app_name" | "title" | "pid" | "window_id" | "minimized" | "bounds"
-                )
+                matches!(k.as_str(), "name" | "pid")
+                    || name == "list_windows"
+                        && matches!(
+                            k.as_str(),
+                            "app_name" | "title" | "window_id" | "minimized" | "bounds"
+                        )
             });
         }
         true
     });
-    Ok(json!({(key):rows}).to_string())
+    let mut listing = json!({});
+    listing[key] = data[key].take();
+    Ok(listing.to_string())
 }
 
 impl AgentRun {
@@ -85,28 +100,22 @@ impl AgentRun {
     }
 
     pub(super) async fn authorize(&mut self, name: &str, args: &Value) -> Result<(), Failure> {
-        let gate = self.gate.as_ref();
-        match self.permissions.decide(gate, name, args) {
+        match self.permissions.decide(self.gate.as_ref(), name, args) {
             Decision::Allow => Ok(()),
             Decision::Deny(reason) => Err(Failure::Recover(format!(
                 "Blocked: {reason}. Do not repeat this call."
             ))),
             Decision::Ask(action) => {
-                let (respond, decision) = oneshot::channel();
-                self.events
-                    .send(RunEvent::NeedsApproval { action, respond })
-                    .map_err(|_| Failure::Cancelled)?;
-                let approved = tokio::select! {
-                    biased;
-                    msg = self.steer.recv() => {
-                        return Err(match msg {
-                            Some(SteerMsg::Steer(text)) => Failure::Steer(text),
-                            _ => Failure::Cancelled,
-                        });
-                    }
-                    result = decision => result.unwrap_or(false),
-                };
-                let current = self.permissions.remember(gate, name, args, approved);
+                let approved = self
+                    .approval(|respond| RunEvent::NeedsApproval { action, respond })
+                    .await
+                    .map_err(|msg| match msg {
+                        SteerMsg::Steer(text) => Failure::Steer(text),
+                        SteerMsg::Cancel => Failure::Cancelled,
+                    })?;
+                let current = self
+                    .permissions
+                    .remember(self.gate.as_ref(), name, args, approved);
                 if !approved {
                     self.record_denial(args);
                     self.steps.push(format!("Denied: {name}"));
@@ -466,12 +475,16 @@ impl AgentRun {
             self.overlay.cursor_to(x, y);
         }
         self.first_action.get_or_insert_with(Instant::now);
-        self.steps.push(match name {
-            "arrange_window" => format!("Target: {}", self.app),
-            "media_control" => "Send playback or speaker command".into(),
-            "haste_settings" => "Show Settings without activating Haste".into(),
-            "desktop_report" => "Check the desktop".into(),
-            "launch_app" => format!("Open {}", self.app),
+        self.steps.push(match (&binding, name) {
+            (Binding::Local(actions::Local::Report(about)), _) => {
+                let mut step = format!("Check: {about:?}");
+                step["Check: ".len()..].make_ascii_lowercase();
+                step
+            }
+            (_, "arrange_window") => format!("Target: {}", self.app),
+            (_, "media_control") => "Send playback or speaker command".into(),
+            (_, "haste_settings") => "Show Settings without activating Haste".into(),
+            (_, "launch_app") => format!("Open {}", self.app),
             _ => name.to_owned(),
         });
         let result = match binding {
@@ -562,6 +575,48 @@ fn playback_target(tool: &str, args: &Value) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct AppGate;
+
+    impl SafetyGate for AppGate {
+        fn decide(&self, tool: &str, args: &Value) -> Decision {
+            if tool == "list_apps" && args["pid"] == 7 && args["process_name"] == "Editor" {
+                Decision::Allow
+            } else {
+                Decision::Deny("Excluded".into())
+            }
+        }
+    }
+
+    #[test]
+    fn list_apps_rechecks_processes_and_only_returns_permitted_identities() {
+        let listing = json!({"apps":[
+            {"pid":7,"name":"Editor","title":"private document","command":"secret"},
+            {"pid":8,"name":"Editor"},
+            {"pid":7,"name":"Other"}
+        ],"text":"unfiltered output"});
+        let Ok(filtered) = discovery(&AppGate, "list_apps", &listing.to_string()) else {
+            panic!("Expected a structured app listing");
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&filtered).unwrap(),
+            json!({"apps":[{"pid":7,"name":"Editor"}]})
+        );
+    }
+
+    #[test]
+    fn list_apps_failures_are_classified_without_echoing_the_listing() {
+        for (raw, expected) in [
+            ("1 app running: Private.", "invalid"),
+            (r#"{"text":"Private"}"#, "unavailable"),
+        ] {
+            let Err(Failure::Recover(note)) = discovery(&AppGate, "list_apps", raw) else {
+                panic!("Expected an unreadable listing to fail");
+            };
+            assert_eq!(crate::control::code(&note), expected);
+            assert!(!note.contains("Private"));
+        }
+    }
 
     #[test]
     fn protect_playback_without_blocking_independent_tabs_or_reading() {

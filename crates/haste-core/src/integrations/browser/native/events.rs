@@ -310,7 +310,7 @@ pub(super) fn uncertain() -> Error {
 fn failure(browser: Browser, status: isize) -> Error {
     let name = browser.name();
     Error::new(match status {
-        -1744 => format!("denied: Choose {name} in Haste Settings → Browser and click Connect."),
+        -1744 => format!("denied: Choose {name} in Haste Settings → Devices → Browser and click Connect."),
         -1743 | -1742 => format!(
             "denied: Allow Haste to control {name} in Mac System Settings → Privacy & Security → Automation."
         ),

@@ -30,6 +30,7 @@ struct Snapshot {
     instance: String,
     revision: String,
     updated_ms: u64,
+    title: Option<String>,
     project: Option<String>,
     model: Option<String>,
     state: String,
@@ -54,15 +55,36 @@ fn valid_report(report: &Evidence) -> bool {
         && report.steps.iter().all(|s| {
             matches!(
                 s.as_str(),
-                "Started" | "Read" | "Edited" | "Tests" | "PR" | "Answered"
-                    | "Working" | "Reading" | "Editing" | "Waiting" | "Stopping"
-                    | "Finished" | "Failed" | "Stopped" | "Unknown"
+                "Started"
+                    | "Read"
+                    | "Edited"
+                    | "Tests"
+                    | "PR"
+                    | "Answered"
+                    | "Working"
+                    | "Reading"
+                    | "Editing"
+                    | "Waiting"
+                    | "Stopping"
+                    | "Finished"
+                    | "Failed"
+                    | "Stopped"
+                    | "Unknown"
             )
         })
         && matches!(
             (report.passed, report.failed),
             (None, None) | (Some(0..=1_000_000), Some(0..=1_000_000))
         )
+        && report.changes.as_ref().is_none_or(|changes| {
+            (1..=10_000).contains(&changes.files)
+                && changes.added <= 1_000_000
+                && changes.removed <= 1_000_000
+                && changes.files <= changes.added + changes.removed
+        })
+        && report.files.len() <= 24
+        && (!report.more_files || !report.files.is_empty())
+        && report.files.iter().all(feed::FileActivity::valid)
         && report.artifact.as_deref().is_none_or(feed::valid_artifact)
 }
 
@@ -138,7 +160,14 @@ impl Snapshot {
         let key = Sha256::digest(format!("{process}:{}", self.instance));
         let id = format!("omp:{}", URL_SAFE_NO_PAD.encode(key));
         Ok(Item {
-            title: format!("Terminal · {}", &id[4..10]),
+            title: self
+                .title
+                .as_deref()
+                .and_then(feed::session_title)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    format!("{} · OMP", self.project.as_deref().unwrap_or("Terminal"))
+                }),
             id,
             revision: self.revision,
             source: "OMP".into(),
@@ -230,7 +259,7 @@ async fn exchange(process: ProcessId, request: Option<&[u8]>) -> Result<Vec<u8>,
     };
     socket.write_all(bytes).await.map_err(|_| failure)?;
     let mut line = Vec::new();
-    BufReader::new(socket.take(16384))
+    BufReader::new(socket.take(32 * 1024))
         .read_until(b'\n', &mut line)
         .await
         .map_err(|_| failure)?;

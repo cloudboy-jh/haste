@@ -11,6 +11,61 @@ fn pixels(png: &[u8]) -> Pixels {
     Pixels::from_rgba(image.width(), image.height(), image.into_raw())
 }
 
+pub(crate) fn file_icon(name: &str, size: f32, muted: rune::Color) -> rune::El {
+    use rune_theme_opencode::icons;
+
+    macro_rules! mark {
+        ($name:literal) => {{
+            static IMAGE: LazyLock<Pixels> = LazyLock::new(|| {
+                pixels(include_bytes!(concat!(
+                    "../../../ios/Haste/FileTypes/",
+                    $name,
+                    ".png"
+                )))
+            });
+            rune::el().size(size, size).pixels(&IMAGE)
+        }};
+    }
+
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let lower;
+    let ext = if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = ext.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        ext
+    };
+    match ext {
+        "rs" => mark!("rust"),
+        "swift" => mark!("swift"),
+        "ts" | "mts" | "cts" => mark!("typescript"),
+        "js" | "mjs" | "cjs" => mark!("javascript"),
+        "py" | "pyi" | "pyw" => mark!("python"),
+        "go" => mark!("go"),
+        "kt" | "kts" => mark!("kotlin"),
+        "rb" => mark!("ruby"),
+        "java" => mark!("java"),
+        "html" | "htm" => mark!("html"),
+        "css" => mark!("css"),
+        "jsx" | "tsx" => mark!("react"),
+        "vue" => mark!("vue"),
+        "md" | "markdown" | "mdx" => mark!("markdown"),
+        "json" | "jsonc" | "jsonl" => mark!("json"),
+        "toml" => mark!("toml"),
+        "yaml" | "yml" => mark!("yaml"),
+        "sh" | "bash" | "zsh" | "fish" => mark!("shell"),
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "heic" | "ico" => {
+            rune::icon(&icons::PHOTO, size).color(muted)
+        }
+        "ini" | "conf" | "cfg" | "config" | "plist" | "xcconfig" => {
+            rune::icon(&crate::settings::controls::GEAR, size).color(muted)
+        }
+        "lock" => rune::icon(&icons::LOCK, size).color(muted),
+        _ => rune::icon(&icons::FILE_DOCUMENT, size).color(muted),
+    }
+    .a11y_hidden()
+}
+
 pub(crate) fn wordmark_pixels() -> &'static Pixels {
     static MARK: LazyLock<Pixels> = LazyLock::new(|| {
         pixels(include_bytes!(

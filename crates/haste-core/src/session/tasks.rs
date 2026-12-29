@@ -4,6 +4,9 @@ use std::future::poll_fn;
 use std::task::Poll;
 use tokio::sync::watch;
 
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod live;
+
 /// AgentRun writes to this proxy, never to the shared pill. In particular a
 /// worker's terminal state must not replace another task or live microphone.
 struct TaskOverlay {
@@ -14,6 +17,8 @@ struct TaskOverlay {
 
 pub(super) enum Update {
     Activity(u64, PillState),
+    #[cfg(any(windows, target_os = "macos"))]
+    Control(live::Control),
     Cursor(u64, i64, i64),
     Click(u64, i64, i64),
 }
@@ -57,7 +62,23 @@ impl Overlay for TaskOverlay {
 
 struct Approval {
     action: String,
-    respond: oneshot::Sender<bool>,
+    #[cfg(any(windows, target_os = "macos"))]
+    plan: bool,
+    response: Response,
+}
+
+enum Response {
+    Binary(oneshot::Sender<bool>),
+    Choice(Vec<String>, oneshot::Sender<usize>),
+}
+
+impl Response {
+    fn closed(&self) -> bool {
+        match self {
+            Self::Binary(tx) => tx.is_closed(),
+            Self::Choice(_, tx) => tx.is_closed(),
+        }
+    }
 }
 
 /// A voice reply is bound at arm time, not looked up by selection at key-up.
@@ -75,11 +96,12 @@ pub(super) struct Launch {
     paused: watch::Receiver<bool>,
     updates: mpsc::UnboundedSender<Update>,
     config: crate::agent::run::RunConfig,
+    remote_review: bool,
 }
 
 struct Task {
     run: u64,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     receipt: crate::daemon::Request,
     // Opaque UI capability. Rotate whenever a different question is asked,
     // even if its text is identical, so a queued click cannot authorize it.
@@ -88,7 +110,7 @@ struct Task {
     target_window: String,
     model: String,
     started_at: Instant,
-    voice_warm: Option<bool>,
+    request: Request,
     artifacts: Arc<Mutex<DevArtifacts>>,
     steer: mpsc::UnboundedSender<SteerMsg>,
     #[cfg(target_os = "macos")]
@@ -108,6 +130,7 @@ impl Task {
     #[cfg(target_os = "macos")]
     fn launch_chat(&mut self, deps: &SessionDeps, launch: Launch, command: chat::Command) {
         self.chat = true;
+        self.request.route(crate::trace::Route::Website);
         self.transcript = Some("Browser chat".into());
         let settings = deps.settings.read().unwrap();
         let browser = crate::integrations::browser::check_access(&settings.browser, &settings)
@@ -153,13 +176,22 @@ impl Task {
         )
         .with_artifacts(self.artifacts.clone())
         .with_pause(launch.paused);
+        let run = if launch.remote_review {
+            run.with_remote_review()
+        } else {
+            run.with_plan_review()
+        };
         #[cfg(target_os = "macos")]
         {
             self.accepts_drafts = self.phone.is_none() && run.supports_follow_up();
+            if let Some(phone) = &mut self.phone {
+                phone.workflow_receipt = launch.remote_review && run.has_workflow_receipt();
+            }
         }
+        run.describe_route(&mut self.request);
         self.model = run.model_id().to_owned();
         let work = run.run();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         let work = crate::daemon::scope(Some(&self.receipt), work);
         tokio::spawn(work);
     }
@@ -180,20 +212,52 @@ impl Task {
     }
 
     fn pending(&self) -> Option<&Approval> {
-        self.approval.as_ref().filter(|a| !a.respond.is_closed())
+        self.approval.as_ref().filter(|a| !a.response.closed())
     }
 
     fn decide(&mut self, yes: bool) -> bool {
-        let Some(approval) = self.take_approval() else {
+        if !matches!(
+            self.pending().map(|a| &a.response),
+            Some(Response::Binary(_))
+        ) {
+            return false;
+        }
+        let Some(Approval {
+            response: Response::Binary(tx),
+            ..
+        }) = self.take_approval()
+        else {
             return false;
         };
         self.state = PillState::Thinking;
-        approval.respond.send(yes).is_ok()
+        tx.send(yes).is_ok()
+    }
+
+    fn choose(&mut self, index: usize) -> bool {
+        if !matches!(self.pending().map(|a| &a.response), Some(Response::Choice(options, _)) if index < options.len())
+        {
+            return false;
+        }
+        let Some(Approval {
+            response: Response::Choice(_, tx),
+            ..
+        }) = self.take_approval()
+        else {
+            return false;
+        };
+        self.state = PillState::Thinking;
+        tx.send(index).is_ok()
     }
 
     fn stop(&mut self) {
         self.cancel.cancel();
-        self.decide(false);
+        if let Some(Approval {
+            response: Response::Binary(tx),
+            ..
+        }) = self.take_approval()
+        {
+            let _ = tx.send(false);
+        }
         self.pause.send_replace(false);
     }
 
@@ -209,6 +273,18 @@ impl Task {
             return false;
         }
         if reply.answering {
+            if let Some(Approval {
+                response: Response::Choice(_, _),
+                ..
+            }) = self.pending()
+            {
+                // Never infer a folder, account or installation decision from “yes”.
+                if is_cancel_phrase(&text) {
+                    self.stop();
+                    return true;
+                }
+                return false;
+            }
             if let Some(yes) = parse_decision(&text) {
                 return self.decide(yes);
             }
@@ -226,6 +302,11 @@ impl Task {
             && self.pending().is_none()
             && !self.cancel.is_cancelled()
             && !self.steer.is_closed()
+    }
+
+    #[cfg(windows)]
+    fn can_follow_up(&self) -> bool {
+        false
     }
 
     fn steer(&mut self, text: String) -> bool {
@@ -268,13 +349,23 @@ impl Task {
         steps: Vec<String>,
         first: Option<Instant>,
     ) -> HistoryEntry {
-        let id = format!("{}-{}", HistoryEntry::new_id(), self.run);
-        #[cfg(target_os = "macos")]
+        let mut request = self.request;
+        let id = request.trace.id.clone();
+        #[cfg(any(windows, target_os = "macos"))]
         self.receipt.finish_task(&outcome, Some(&id));
         #[cfg(target_os = "macos")]
         if let Some(phone) = self.phone {
             phone.finish(&outcome, first.is_some());
         }
+        let result = match &outcome {
+            RunOutcome::Done { .. } => Status::Completed,
+            RunOutcome::Cancelled => Status::Cancelled,
+            RunOutcome::Question { .. } => Status::Clarification,
+            RunOutcome::Limit { .. } => Status::Limit,
+            _ if request.trace.route == crate::trace::Route::Clarify => Status::Clarification,
+            RunOutcome::Stuck { .. } => Status::Blocked,
+            RunOutcome::Error { .. } => Status::Failed,
+        };
         let status = outcome.status_label().to_owned();
         let summary = outcome.summary_text();
         let artifacts = match outcome {
@@ -293,7 +384,7 @@ impl Task {
                 .iter()
                 .any(|a| mentions_clipboard(&a.action));
         let first_action = first.map(|t| t.saturating_duration_since(self.started_at));
-        if let (Some(elapsed), Some(warm)) = (first_action, self.voice_warm) {
+        if let (Some(elapsed), Some(warm)) = (first_action, request.trace.warm) {
             crate::timing::record_voice(crate::timing::Metric::FirstAction, elapsed, warm);
         }
         let mut entry = HistoryEntry {
@@ -315,6 +406,10 @@ impl Task {
             steps,
             artifacts,
         };
+        request.trace.timing.first_action_ms = first.map(|at| request.offset(at));
+        request.trace.report = entry.artifacts.report.clone();
+        let evidence = request.trace.evidence(result);
+        request.finish(result, evidence);
         if sensitive {
             entry.transcript = "Clipboard action".into();
             entry.summary = "Clipboard contents not saved".into();
@@ -362,17 +457,17 @@ impl Tasks {
         transcript: String,
         context: WindowContext,
         started_at: Instant,
-        voice_warm: Option<bool>,
+        request: Request,
     ) -> Result<(), Failure> {
         let (task, launch) = self.reserve(
             deps,
             updates,
             transcript,
             started_at,
-            voice_warm,
+            request,
             CancellationToken::new(),
         )?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             task.receipt = crate::daemon::Request::desktop();
             task.receipt.executing();
@@ -392,12 +487,14 @@ impl Tasks {
         updates: mpsc::UnboundedSender<Update>,
         transcript: String,
         started_at: Instant,
-        voice_warm: Option<bool>,
+        request: Request,
         cancel: CancellationToken,
     ) -> Result<(&mut Task, Launch), Failure> {
         let config = {
             let settings = deps.settings.read().unwrap();
             if !self.has_room(&settings) {
+                drop(settings);
+                request.finish(Status::Busy, Verification::NotRun);
                 return Err(Failure::TaskLimit);
             }
             settings.limits.to_run_config()
@@ -409,14 +506,20 @@ impl Tasks {
         let (tx, events) = mpsc::unbounded_channel();
         self.live.push(Task {
             run: id,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             receipt: crate::daemon::Request::borrowed(None),
             id,
-            transcript: (!mentions_clipboard(&transcript)).then(|| transcript.clone()),
+            transcript: (!mentions_clipboard(&transcript)).then(|| {
+                if AgentRun::account_request(&transcript) {
+                    "Account access".to_owned()
+                } else {
+                    transcript.clone()
+                }
+            }),
             target_window: String::new(),
             model: String::new(),
             started_at,
-            voice_warm,
+            request,
             artifacts: Arc::new(Mutex::new(DevArtifacts::default())),
             steer,
             #[cfg(target_os = "macos")]
@@ -442,6 +545,7 @@ impl Tasks {
             paused,
             updates,
             config,
+            remote_review: false,
         };
         Ok((self.live.last_mut().unwrap(), launch))
     }
@@ -456,6 +560,7 @@ impl Tasks {
     ) -> bool {
         let RemoteTask {
             activity,
+            review_plans,
             text,
             cancel,
             approval,
@@ -467,17 +572,24 @@ impl Tasks {
         }
         let armed_selection = self.armed.and(self.selected);
         let now = Instant::now();
-        let (task, mut launch) =
-            match self.reserve(deps, updates.clone(), text, now, None, cancel.child_token()) {
-                Ok(slot) => slot,
-                Err(error) => {
-                    let _ = result.send(Err(error.summary().into()));
-                    return false;
-                }
-            };
+        let (task, mut launch) = match self.reserve(
+            deps,
+            updates.clone(),
+            text,
+            now,
+            Request::new(now, Source::Phone),
+            cancel.child_token(),
+        ) {
+            Ok(slot) => slot,
+            Err(error) => {
+                let _ = result.send(Err(error.summary().into()));
+                return false;
+            }
+        };
         task.receipt = crate::daemon::Request::borrowed(activity);
         if let Some(command) = chat::parse(&launch.transcript) {
             task.phone = Some(remote_task::Phone {
+                workflow_receipt: false,
                 approval,
                 result,
                 pending: None,
@@ -488,8 +600,25 @@ impl Tasks {
             }
             return true;
         }
+        // An opted-in phone can request a proposal without capturing the Mac's
+        // foreground window. Native permission prompts still belong to the Mac.
+        if review_plans && task.receipt.activity_id().is_some() {
+            task.phone = Some(remote_task::Phone {
+                workflow_receipt: false,
+                approval,
+                result,
+                pending: None,
+            });
+            launch.remote_review = true;
+            task.launch(deps, launch, WindowContext::unknown(), None);
+            if armed_selection.is_some() {
+                self.selected = armed_selection;
+            }
+            return true;
+        }
         if let Some(plan) = remote_task::confirmation_only(&launch.transcript) {
             task.phone = Some(remote_task::Phone {
+                workflow_receipt: false,
                 approval,
                 result,
                 pending: None,
@@ -501,13 +630,15 @@ impl Tasks {
             return true;
         }
         let run = task.run;
-        let action = format!(
-            "Run this iPhone request on your Mac? Haste may use desktop context and your model.\n{:?}",
-            launch.transcript
-        );
+        let action = if AgentRun::account_request(&launch.transcript) {
+            "Review an account request from your iPhone on this Mac?".to_owned()
+        } else {
+            format!("Run this iPhone request on your Mac? Haste may use desktop context and your model.\n{:?}", launch.transcript)
+        };
         let (respond, decision) = oneshot::channel();
         let settings = deps.settings.clone();
         task.phone = Some(remote_task::Phone {
+            workflow_receipt: false,
             approval,
             result,
             pending: Some(Box::pin(async move {
@@ -528,7 +659,7 @@ impl Tasks {
                 Ok((launch, context))
             })),
         });
-        self.ask(run, action, respond);
+        self.ask(run, action, respond, false);
         if armed_selection.is_some() {
             self.selected = armed_selection;
         }
@@ -595,6 +726,15 @@ impl Tasks {
         deps: &SessionDeps,
     ) -> Option<PillState> {
         match event {
+            RunEvent::Choice {
+                prompt,
+                options,
+                share,
+                respond,
+            } => {
+                self.request(run, prompt, Response::Choice(options, respond), share);
+            }
+            RunEvent::ReviewPlan { action, respond } => self.ask(run, action, respond, true),
             RunEvent::NeedsApproval { action, respond } => {
                 #[cfg(target_os = "macos")]
                 let action = if self
@@ -606,7 +746,7 @@ impl Tasks {
                 } else {
                     action
                 };
-                self.ask(run, action, respond)
+                self.ask(run, action, respond, false)
             }
             RunEvent::Finished {
                 outcome,
@@ -617,6 +757,12 @@ impl Tasks {
                 #[cfg(target_os = "macos")]
                 if task.chat {
                     task.receipt.finish_task(&outcome, None);
+                    let status = match &outcome {
+                        RunOutcome::Done { .. } => Status::Completed,
+                        RunOutcome::Cancelled => Status::Cancelled,
+                        _ => Status::Failed,
+                    };
+                    task.request.finish(status, Verification::Unconfirmed);
                     // Only this fixed, approved command can share a site response.
                     // Never put prompts, drafts or replies into task history.
                     if let Some(phone) = task.phone {
@@ -673,18 +819,29 @@ impl Tasks {
         None
     }
 
-    fn ask(&mut self, run: u64, action: String, respond: oneshot::Sender<bool>) {
+    fn ask(&mut self, run: u64, action: String, respond: oneshot::Sender<bool>, plan: bool) {
+        self.request(run, action, Response::Binary(respond), plan);
+    }
+
+    fn request(&mut self, run: u64, action: String, response: Response, _plan: bool) {
         let Some(task) = self.live.iter_mut().find(|task| task.run == run) else {
             return;
         };
-        if task.cancel.is_cancelled() || respond.is_closed() {
-            let _ = respond.send(false);
+        if task.cancel.is_cancelled() || response.closed() {
+            if let Response::Binary(tx) = response {
+                let _ = tx.send(false);
+            }
             return;
         }
         self.serial += 1;
         task.id = self.serial;
-        task.approval = Some(Approval { action, respond });
-        #[cfg(target_os = "macos")]
+        task.approval = Some(Approval {
+            action,
+            response,
+            #[cfg(any(windows, target_os = "macos"))]
+            plan: _plan,
+        });
+        #[cfg(any(windows, target_os = "macos"))]
         task.receipt.progress("approval");
         #[cfg(target_os = "macos")]
         if let Some(phone) = &task.phone {
@@ -718,6 +875,8 @@ impl Tasks {
         foreground: bool,
     ) -> bool {
         match update {
+            #[cfg(any(windows, target_os = "macos"))]
+            Update::Control(request) => return self.act(request),
             Update::Activity(run, state) => {
                 if let Some(task) = self.live.iter_mut().find(|t| t.run == run) {
                     task.state = state;
@@ -743,11 +902,15 @@ impl Tasks {
                 title: task.title(),
                 activity: task.activity(self.armed),
                 approval: task.pending().map(|a| a.action.clone()),
+                choices: match task.pending().map(|a| &a.response) {
+                    Some(Response::Choice(options, _)) => options.clone(),
+                    _ => Vec::new(),
+                },
                 paused: *task.pause.borrow(),
                 selected: self.selected == Some(task.run),
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 can_follow_up: task.can_follow_up(),
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 stopping: task.cancel.is_cancelled(),
             })
             .collect()
@@ -762,7 +925,7 @@ impl Tasks {
             });
         }
         if self.armed == Some(task.reply()) {
-            let key = crate::hotkey::shortcut_label(&settings.talk_hotkey);
+            let key = crate::hotkey::shortcut_label(&settings.command_hotkey);
             let gesture = if settings.tap_to_talk { "Tap" } else { "Hold" };
             return Some(PillState::ToolRunning {
                 tool: "steer".into(),
@@ -804,10 +967,16 @@ impl Tasks {
     pub(super) fn follow_up(&mut self, id: u64, text: String) -> Result<(), Failure> {
         // The UI capability changes with each approval. Never re-resolve a
         // stale address through the current selection or arm a voice reply.
-        let task = self.live.iter_mut()
+        let task = self
+            .live
+            .iter_mut()
             .find(|t| t.id == id && t.can_follow_up())
             .ok_or(Failure::ReplyChanged)?;
-        if text.trim().is_empty() || text.len() > 4096 || is_cancel_phrase(&text) || !task.steer(text) {
+        if text.trim().is_empty()
+            || text.len() > 4096
+            || is_cancel_phrase(&text)
+            || !task.steer(text)
+        {
             return Err(Failure::ReplyChanged);
         }
         if self.armed.is_some_and(|reply| reply.id == id) {
@@ -819,7 +988,12 @@ impl Tasks {
     pub(super) fn command(&mut self, command: SessionCommand) {
         use SessionCommand::*;
         let id = match command {
-            Select(id) | SteerTask(id) | Pause(id, _) | StopTask(id) | Decide(id, _) => id,
+            Select(id)
+            | SteerTask(id)
+            | Pause(id, _)
+            | StopTask(id)
+            | Decide(id, _)
+            | Choose(id, _) => id,
             _ => return,
         };
         let Some(task) = self
@@ -847,6 +1021,11 @@ impl Tasks {
                 }
             }
             StopTask(_) => task.stop(),
+            Choose(_, index) => {
+                if task.choose(index) && self.armed.is_some_and(|r| r.id == id) {
+                    self.armed = None;
+                }
+            }
             Decide(_, yes) => {
                 if self.armed == Some(task.reply()) {
                     self.armed = None;

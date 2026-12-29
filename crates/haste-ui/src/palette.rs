@@ -58,6 +58,8 @@ pub(crate) struct PillColors {
     pub coral: Color,
     pub neutral: (Color, Color, Color),
     pub accent: (Color, Color, Color),
+    #[cfg(target_os = "macos")]
+    pub primary: Color,
     pub stop: (Color, Color, Color),
 }
 
@@ -70,6 +72,8 @@ pub(crate) const OBSIDIAN: PillColors = PillColors {
     coral: CORAL,
     neutral: (OBSIDIAN_CARD, PEARL_TEXT, OBSIDIAN_BORDER),
     accent: (VIOLET_SOFT, VIOLET, VIOLET_BORDER),
+    #[cfg(target_os = "macos")]
+    primary: rgba8(205, 191, 255, 255),
     stop: (CORAL_SOFT, CORAL, rgba8(248, 113, 113, 82)),
 };
 
@@ -86,5 +90,7 @@ pub(crate) const PEARL: PillColors = PillColors {
     coral: CRIMSON,
     neutral: (rgba8(239, 238, 248, 255), INK, rgba8(214, 212, 228, 255)),
     accent: (rgba8(101, 66, 184, 22), AMETHYST, rgba8(101, 66, 184, 76)),
+    #[cfg(target_os = "macos")]
+    primary: AMETHYST,
     stop: (rgba8(190, 37, 58, 20), CRIMSON, rgba8(190, 37, 58, 72)),
 };

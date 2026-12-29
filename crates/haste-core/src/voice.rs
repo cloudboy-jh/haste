@@ -25,9 +25,9 @@ use capture::{Recorder, Samples};
 use futures_util::future::BoxFuture;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::{mpsc as std_mpsc, Mutex};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use transcribe_cpp::CancelToken;
 
@@ -78,6 +78,23 @@ pub struct ModelStatus {
     pub source: String,
 }
 
+/// Per-hold observations independent of the live preview channel. A short
+/// utterance can first pass the speech gate while stop drains the final audio.
+#[derive(Default)]
+pub struct CaptureMarks {
+    pub(crate) retries: std::sync::atomic::AtomicU8,
+    pub first_audio: OnceLock<Instant>,
+    pub speech: OnceLock<Instant>,
+}
+
+impl CaptureMarks {
+    fn detected(pending: &mut Option<&Self>) {
+        if let Some(marks) = pending.take() {
+            let _ = marks.speech.set(Instant::now());
+        }
+    }
+}
+
 /// Abstract voice engine so the session loop stays unit-testable without a
 /// physical microphone.
 pub trait VoiceEngine: Send + Sync {
@@ -86,6 +103,13 @@ pub trait VoiceEngine: Send + Sync {
     }
 
     fn start(&self, updates: mpsc::UnboundedSender<VoiceUpdate>) -> BoxFuture<'_, Result<()>>;
+    fn start_measured(
+        &self,
+        updates: mpsc::UnboundedSender<VoiceUpdate>,
+        _marks: Arc<CaptureMarks>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.start(updates)
+    }
     fn stop(&self) -> BoxFuture<'_, Result<StopOutcome>>;
     fn cancel(&self) -> BoxFuture<'_, Result<()>>;
 }
@@ -127,6 +151,7 @@ impl ActiveCapture {
         let cancel = CancelToken::new();
         let recorder = Recorder {
             isolate: false,
+            marks: None,
             ready,
             stop: stop_rx,
             cancel: cancel.clone(),
@@ -147,13 +172,7 @@ impl ActiveCapture {
             duck: None,
         };
         match tokio::time::timeout(START_TIMEOUT, started).await {
-            Ok(Ok(())) => {
-                #[cfg(target_os = "macos")]
-                {
-                    capture.duck = crate::actions::Duck::begin();
-                }
-                Ok(capture)
-            }
+            Ok(Ok(())) => Ok(capture),
             Ok(Err(_)) => {
                 // The session or microphone failed before it signalled readiness.
                 capture.result().await?;
@@ -220,9 +239,25 @@ impl LocalVoiceEngine {
             .map_err(|e| Error::new(format!("speech model loader failed: {e}")))?
     }
 
+    fn start_microphone(
+        &self,
+        updates: mpsc::UnboundedSender<VoiceUpdate>,
+        marks: Option<Arc<CaptureMarks>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let preferred = self.preferred_mic.lock().unwrap().clone();
+        Box::pin(
+            self.start_with(updates, marks, move |recorder, samples, avoid_bluetooth| {
+                recorder
+                    .microphone(preferred.as_deref(), avoid_bluetooth, samples)
+                    .map(|_| ())
+            }),
+        )
+    }
+
     async fn start_with(
         &self,
         updates: mpsc::UnboundedSender<VoiceUpdate>,
+        marks: Option<Arc<CaptureMarks>>,
         source: impl FnOnce(Recorder, &Samples, bool) -> Result<()> + Send + 'static,
     ) -> Result<()> {
         let mut active = self.active.lock().await;
@@ -233,7 +268,15 @@ impl LocalVoiceEngine {
         let plan = tokio::task::spawn_blocking(move || compute::Plan::resolve(path))
             .await
             .map_err(|e| Error::new(format!("speech model check failed: {e}")))??;
-        *active = Some(self.capture(plan, updates, source).await?);
+        let capture = self.capture(plan, updates, marks, source).await?;
+        // Only a live talk session should touch the system's output device.
+        #[cfg(target_os = "macos")]
+        let capture = {
+            let mut capture = capture;
+            capture.duck = crate::actions::Duck::begin();
+            capture
+        };
+        *active = Some(capture);
         Ok(())
     }
 
@@ -241,6 +284,7 @@ impl LocalVoiceEngine {
         &self,
         plan: compute::Plan,
         updates: mpsc::UnboundedSender<VoiceUpdate>,
+        marks: Option<Arc<CaptureMarks>>,
         source: impl FnOnce(Recorder, &Samples, bool) -> Result<()> + Send + 'static,
     ) -> Result<ActiveCapture> {
         let model = self.model.clone();
@@ -248,6 +292,7 @@ impl LocalVoiceEngine {
             let avoid_bluetooth = plan.avoid_bluetooth;
             let isolate = plan.isolate;
             recorder.isolate = isolate;
+            recorder.marks = marks.clone();
             let updates = recorder.updates.clone();
             let cancel = recorder.cancel.clone();
             // The mic can deliver its first packet and buffer the onset
@@ -259,7 +304,14 @@ impl LocalVoiceEngine {
                 recording.join()?;
                 return Ok(StopOutcome::NoSpeech);
             }
-            stt_worker(&decoder, recording, updates, cancel, isolate)
+            stt_worker(
+                &decoder,
+                recording,
+                updates,
+                cancel,
+                isolate,
+                marks.as_deref(),
+            )
         })
         .await
     }
@@ -271,14 +323,15 @@ impl VoiceEngine for LocalVoiceEngine {
     }
 
     fn start(&self, updates: mpsc::UnboundedSender<VoiceUpdate>) -> BoxFuture<'_, Result<()>> {
-        let preferred = self.preferred_mic.lock().unwrap().clone();
-        Box::pin(
-            self.start_with(updates, move |recorder, samples, avoid_bluetooth| {
-                recorder
-                    .microphone(preferred.as_deref(), avoid_bluetooth, samples)
-                    .map(|_| ())
-            }),
-        )
+        self.start_microphone(updates, None)
+    }
+
+    fn start_measured(
+        &self,
+        updates: mpsc::UnboundedSender<VoiceUpdate>,
+        marks: Arc<CaptureMarks>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.start_microphone(updates, Some(marks))
     }
 
     fn stop(&self) -> BoxFuture<'_, Result<StopOutcome>> {
@@ -320,6 +373,7 @@ fn stt_worker(
     updates: mpsc::UnboundedSender<VoiceUpdate>,
     cancel: CancelToken,
     isolate: bool,
+    marks: Option<&CaptureMarks>,
 ) -> Result<StopOutcome> {
     let options = transcribe_cpp::SessionOptions {
         n_threads: decoder.threads,
@@ -335,15 +389,62 @@ fn stt_worker(
         language: Some("en".to_string()),
         ..Default::default()
     };
-    let stream_opts = transcribe_cpp::StreamOptions::default();
+    // Parakeet Unified's 7-frame chunk and 2-frame lookahead keep short
+    // commands out of the 2.08 s default window's padded final pass.
+    let stream_opts = transcribe_cpp::StreamOptions {
+        family: Some(transcribe_cpp::StreamExtension::ParakeetBuffered(
+            transcribe_cpp::ParakeetBufferedStreamOptions {
+                chunk_ms: Some(560),
+                right_ms: Some(160),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    // Isolation only forwards confirmed speech (including its buffered onset).
+    // The pitch-only detector is for unprocessed input; it rejects whispers.
+    let mut activity = capture::SpeechActivity::new(marks);
+    // The first streaming window often commits no tokens. Decode one short
+    // preview on the same session, then give the untouched audio to the stream.
+    // Only the stream's final result can lead to insertion or an action.
+    const PREVIEW: usize = TARGET_SAMPLE_RATE as usize * 560 / 1000;
+    let onset = if updates.is_closed() {
+        Vec::new()
+    } else {
+        recording.prefix(PREVIEW)
+    };
+    if !isolate {
+        activity.observe(&onset);
+    }
+    let mut speech = !onset.is_empty() && (isolate || activity.detected());
+    let mut last_partial = String::new();
+    let mut preview = |text: &str| {
+        let text = text.trim();
+        if !text.is_empty() && text != last_partial && !cancel.is_cancelled() {
+            last_partial.clear();
+            last_partial.push_str(text);
+            let _ = updates.send(VoiceUpdate::Partial(text.to_owned()));
+        }
+    };
+    if speech && onset.len() >= PREVIEW && !cancel.is_cancelled() {
+        // A speculative decode is optional; it can't veto the real stream.
+        if let Ok(result) = session.run(&onset, &run_opts) {
+            preview(&result.text);
+        }
+    }
+    if cancel.is_cancelled() {
+        recording.join()?;
+        return Ok(StopOutcome::NoSpeech);
+    }
     let mut stream = session
         .stream(&run_opts, &stream_opts)
         .map_err(|e| Error::new(format!("STT stream failed: {e}")))?;
-    let mut last_partial = String::new();
-    // Isolation only forwards confirmed speech (including its buffered onset).
-    // The pitch-only detector is for unprocessed input; it rejects whispers.
-    let mut activity = capture::SpeechActivity::default();
-    let mut speech = false;
+    if !onset.is_empty() {
+        stream
+            .feed(&onset)
+            .map_err(|e| Error::new(format!("STT feed failed: {e}")))?;
+    }
+    drop(onset);
     recording.feed(|chunk| {
         if !isolate {
             activity.observe(chunk);
@@ -352,14 +453,8 @@ fn stt_worker(
         let update = stream
             .feed(chunk)
             .map_err(|e| Error::new(format!("STT feed failed: {e}")))?;
-        if update.result_changed && speech && !cancel.is_cancelled() {
-            let text = stream.text();
-            let full = text.full.trim();
-            if !full.is_empty() && full != last_partial {
-                last_partial.clear();
-                last_partial.push_str(full);
-                let _ = updates.send(VoiceUpdate::Partial(full.to_owned()));
-            }
+        if update.result_changed && speech && !updates.is_closed() {
+            preview(&stream.text().full);
         }
         Ok(())
     })?;

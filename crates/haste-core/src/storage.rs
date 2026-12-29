@@ -193,7 +193,6 @@ pub struct Settings {
     pub version: u32,
     pub talk_hotkey: String,
     pub command_hotkey: String,
-    pub wake_word: bool,
     pub kill_hotkey: String,
     pub tap_to_talk: bool,
     pub launch_at_startup: bool,
@@ -232,7 +231,6 @@ pub struct Settings {
     pub sound: crate::sound::SoundSettings,
     pub project_roots: Vec<String>,
     /// SSH config aliases only. Credentials and host keys stay with OpenSSH.
-    #[cfg(target_os = "macos")]
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub machine_hosts: std::collections::BTreeMap<String, bool>,
     pub repo_aliases: std::collections::BTreeMap<String, String>,
@@ -241,15 +239,16 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            version: 3,
+            version: 4,
             talk_hotkey: "leftalt".to_string(),
             command_hotkey: if cfg!(target_os = "macos") {
                 "alt+cmd"
+            } else if cfg!(windows) {
+                "alt+win"
             } else {
                 "ctrl+shift+space"
             }
             .into(),
-            wake_word: false,
             kill_hotkey: "ctrl+alt+k".to_string(),
             tap_to_talk: false,
             launch_at_startup: false,
@@ -285,7 +284,6 @@ impl Default for Settings {
             output_price: 0.0,
             sound: Default::default(),
             project_roots: Vec::new(),
-            #[cfg(target_os = "macos")]
             machine_hosts: Default::default(),
             repo_aliases: Default::default(),
         }
@@ -301,7 +299,7 @@ fn migrate_command_shortcut(settings: &mut Settings) {
     ]
     .map(|key| parse_chord(key).ok());
     let available = |key: &str| {
-        parse_chord(key)
+        crate::hotkey::parse_command_chord(key)
             .is_ok_and(|key| !existing.iter().flatten().any(|other| key.same_key(other)))
     };
     if !available(&settings.command_hotkey) {
@@ -337,7 +335,15 @@ impl Settings {
         if !cfg!(target_os = "macos") && settings.version < 3 {
             migrate_command_shortcut(&mut settings);
         }
-        settings.version = settings.version.max(3);
+        #[cfg(windows)]
+        if settings.version < 4
+            && settings
+                .command_hotkey
+                .eq_ignore_ascii_case("ctrl+shift+space")
+        {
+            settings.command_hotkey = "alt+win".into();
+        }
+        settings.version = settings.version.max(4);
         settings
     }
 
@@ -426,6 +432,9 @@ impl DevArtifacts {
                     "- {} via {}: {}/{} · {} ms · {}",
                     a.action, a.strategy, a.completed, a.requested, a.ms, a.code
                 );
+                if let Some(reason) = a.explanation() {
+                    let _ = writeln!(out, "  {reason}");
+                }
             }
         }
         if !self.repro_steps.is_empty() {
@@ -686,6 +695,27 @@ mod tests {
         crate::hotkey::validate_configured(&settings).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn upgrade_replaces_only_the_old_default_once() {
+        let path = std::env::temp_dir().join(format!("haste-keys-{}.json", HistoryEntry::new_id()));
+        for (version, key, expected) in [
+            (3, "ctrl+shift+space", "alt+win"),
+            (3, "f9", "f9"),
+            (4, "ctrl+shift+space", "ctrl+shift+space"),
+        ] {
+            std::fs::write(
+                &path,
+                serde_json::json!({"version":version,"command_hotkey":key}).to_string(),
+            )
+            .unwrap();
+            let settings = Settings::load_from(&path);
+            assert_eq!(settings.command_hotkey, expected);
+            crate::hotkey::validate_configured(&settings).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn legacy_activation_settings_are_dropped_without_changing_custom_shortcuts() {
         let path = std::env::temp_dir().join(format!("haste-keys-{}.json", HistoryEntry::new_id()));
@@ -745,6 +775,26 @@ mod tests {
         store.clear().unwrap();
         assert!(store.list().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn copied_history_explains_failed_discovery_and_keeps_local_readings_identifiable() {
+        let mut artifacts = DevArtifacts::default();
+        for (action, code) in [("list_apps", "invalid"), ("desktop_report", "ok")] {
+            artifacts.report.attempts.push(events::Attempt {
+                action: action.into(),
+                strategy: "haste".into(),
+                requested: 1,
+                completed: u32::from(code == "ok"),
+                code: code.into(),
+                ..Default::default()
+            });
+        }
+        let saved = serde_json::to_vec(&artifacts).unwrap();
+        let loaded: DevArtifacts = serde_json::from_slice(&saved).unwrap();
+        let text = loaded.to_markdown("What's running?", "");
+        assert!(text.contains("format of the app list"));
+        assert!(text.contains("desktop_report via haste: 1/1"));
     }
 
     #[test]

@@ -1,13 +1,14 @@
 //! A local speech gate for decoder results, not a gate on the audio itself.
 //! Keep the whole onset and tail, including short words and unvoiced consonants.
 
-use super::TARGET_SAMPLE_RATE;
+use super::{CaptureMarks, TARGET_SAMPLE_RATE};
 
 const FRAME: usize = TARGET_SAMPLE_RATE as usize / 50; // 20 ms
 const HALF_RATE: usize = TARGET_SAMPLE_RATE as usize / 2;
 const NORMAL_POWER: f32 = FRAME as f32 / 2.0 * 0.0005 * 0.0005; // -66 dBFS RMS
 
-pub(in crate::voice) struct SpeechActivity {
+pub(in crate::voice) struct SpeechActivity<'a> {
+    marks: Option<&'a CaptureMarks>,
     frame: [f32; FRAME / 2],
     filled: usize,
     recent: [f32; 5],
@@ -15,9 +16,10 @@ pub(in crate::voice) struct SpeechActivity {
     detected: bool,
 }
 
-impl Default for SpeechActivity {
-    fn default() -> Self {
+impl<'a> SpeechActivity<'a> {
+    pub(in crate::voice) fn new(marks: Option<&'a CaptureMarks>) -> Self {
         Self {
+            marks,
             frame: [0.0; FRAME / 2],
             filled: 0,
             recent: [0.0; 5],
@@ -25,9 +27,12 @@ impl Default for SpeechActivity {
             detected: false,
         }
     }
-}
 
-impl SpeechActivity {
+    fn confirm(&mut self) {
+        self.detected = true;
+        CaptureMarks::detected(&mut self.marks);
+    }
+
     pub(in crate::voice) fn detected(&self) -> bool {
         self.detected
     }
@@ -63,13 +68,13 @@ impl SpeechActivity {
                         if power.max(prior) > power.min(prior) * 1.8 {
                             changed = true;
                             if power.min(prior) >= NORMAL_POWER {
-                                self.detected = true;
+                                self.confirm();
                                 return;
                             }
                         }
                     }
                     if changed && voiced >= 3 {
-                        self.detected = true;
+                        self.confirm();
                         return;
                     }
                 }
@@ -124,7 +129,8 @@ mod tests {
 
     #[test]
     fn silence_bias_hum_and_isolated_impulses_are_not_speech() {
-        let mut activity = SpeechActivity::default();
+        let marks = CaptureMarks::default();
+        let mut activity = SpeechActivity::new(Some(&marks));
         activity.observe(&[0.0; FRAME]);
         activity.observe(&[0.1; FRAME * 3]);
         let mut click = [0.0; FRAME];
@@ -140,11 +146,12 @@ mod tests {
             activity.observe(&hum);
         }
         assert!(!activity.detected());
+        assert!(marks.speech.get().is_none());
     }
 
     #[test]
     fn broadband_noise_with_changing_gain_cannot_trigger_a_command() {
-        let mut activity = SpeechActivity::default();
+        let mut activity = SpeechActivity::new(None);
         let mut state = 1u32;
         for frame in 0..100 {
             let gain = if frame % 2 == 0 { 0.025 } else { 0.1 };
@@ -160,7 +167,8 @@ mod tests {
     #[test]
     fn very_soft_speech_requires_sustained_pitch_and_harmonics() {
         for speech in [false, true] {
-            let mut activity = SpeechActivity::default();
+            let marks = CaptureMarks::default();
+            let mut activity = SpeechActivity::new(Some(&marks));
             for (frame, gain) in [0.0001, 0.0003, 0.0001].into_iter().enumerate() {
                 let samples = std::array::from_fn::<_, FRAME, _>(|i| {
                     let phase = TAU * 200.0 * i as f32 / TARGET_SAMPLE_RATE as f32;
@@ -173,13 +181,14 @@ mod tests {
                 });
                 activity.observe(&samples);
                 assert_eq!(activity.detected(), speech && frame == 2);
+                assert_eq!(marks.speech.get().is_some(), speech && frame == 2);
             }
         }
     }
 
     #[test]
     fn quiet_voiced_onset_survives_short_holds_and_odd_packet_boundaries() {
-        let mut activity = SpeechActivity::default();
+        let mut activity = SpeechActivity::new(None);
         let syllable = std::array::from_fn::<_, { FRAME * 3 }, _>(|j| {
             let phase = TAU * 180.0 * j as f32 / TARGET_SAMPLE_RATE as f32;
             let gain = [0.001, 0.003, 0.001][j / FRAME];

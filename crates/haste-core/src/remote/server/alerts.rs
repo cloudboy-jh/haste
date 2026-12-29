@@ -34,7 +34,7 @@ fn opaque(trust: &[u8; 32], fields: &[&str]) -> String {
     hex
 }
 
-fn reference(trust: &[u8; 32], machine: &str, item: &Item) -> String {
+pub(super) fn reference(trust: &[u8; 32], machine: &str, item: &Item) -> String {
     opaque(trust, &[machine, &item.id, &item.revision, &item.state])
 }
 
@@ -95,6 +95,7 @@ impl Server {
             token,
             provider,
             direct: self.status.device.as_ref().is_some_and(|d| d.direct),
+            plans: self.review_plans(),
             live: HashMap::new(),
             sending: None,
             tracker: Tracker::new(trust, watches),
@@ -107,8 +108,12 @@ impl Server {
             monitor.sending = None;
             // Revoke synchronously. Only a blank dismissal can outlive access.
             for watch in monitor.live.values() {
-                let end = monitor.provider.send(&watch.token, Payload::Live(&Progress::unavailable()));
-                tokio::spawn(async move { let _ = end.await; });
+                let end = monitor
+                    .provider
+                    .send(&watch.token, Payload::Live(&Progress::unavailable()));
+                tokio::spawn(async move {
+                    let _ = end.await;
+                });
             }
         }
     }
@@ -206,13 +211,18 @@ struct Notice {
 }
 
 impl Notice {
-    fn payload(&self, direct: bool) -> Payload<'_> {
+    fn payload(&self, direct: bool, plans: bool) -> Payload<'_> {
         let category = match (direct, self.category) {
+            (_, Category::Plan) if !direct || !plans => Category::Mac,
             (false, Category::FollowUp) => Category::Finished,
             (false, Category::Question) => Category::Mac,
             _ => self.category,
         };
-        Payload::Alert { reference: &self.reference, group: &self.group, category }
+        Payload::Alert {
+            reference: &self.reference,
+            group: &self.group,
+            category,
+        }
     }
 }
 
@@ -226,6 +236,13 @@ fn question(item: &Item) -> Option<[u8; 32]> {
         return None;
     }
     let mut hash = Sha256::new().chain_update(item.detail.as_bytes());
+    // A new plan can have the same wording as its predecessor. Replace the
+    // previous notification so its buttons address the new revision. Other
+    // sources can rotate revisions on progress alone and must remain quiet.
+    if activity::is_plan(item) {
+        hash.update([0]);
+        hash.update(item.revision.as_bytes());
+    }
     for choice in &item.choices {
         hash.update([0]);
         hash.update(choice.as_bytes());
@@ -321,10 +338,14 @@ impl Tracker {
                     reference: reference(&self.trust, &feed.machine, item),
                     group: opaque(&self.trust, &[&feed.machine, &item.id]),
                     category: match item.state.as_str() {
+                        "waiting" if activity::is_plan(item) => Category::Plan,
+                        "waiting" if item.source == "Haste" => Category::Mac,
                         "waiting" if question.is_some() => Category::Question,
                         "waiting" => Category::Mac,
                         "failed" => Category::Failed,
-                        "finished" if item.action.as_deref() == Some("follow_up") => Category::FollowUp,
+                        "finished" if item.action.as_deref() == Some("follow_up") => {
+                            Category::FollowUp
+                        }
                         "finished" => Category::Finished,
                         _ => Category::Workers,
                     },
@@ -349,6 +370,7 @@ impl Tracker {
 
 struct Delivery {
     live: Option<(Uuid, bool)>,
+    plan: bool,
     result: BoxFuture<'static, std::result::Result<(), SendError>>,
 }
 
@@ -357,6 +379,7 @@ pub(super) struct Monitor {
     token: String,
     tracker: Tracker,
     direct: bool,
+    plans: bool,
     live: HashMap<Uuid, live::Watch>,
     provider: Provider,
     sending: Option<Delivery>,
@@ -370,9 +393,26 @@ impl Monitor {
         self.direct = direct;
     }
 
+    // Strict policy can change without a feed revision. Withdraw only plan
+    // controls; a tracked task remains available for read-only review.
+    fn set_plans(&mut self, allowed: bool) {
+        let plans = self.direct && allowed;
+        if self.plans == plans {
+            return;
+        }
+        self.plans = plans;
+        if !plans && self.sending.as_ref().is_some_and(|d| d.plan) {
+            self.sending = None;
+        }
+        if !self.live.is_empty() {
+            self.updates.mark_changed();
+        }
+    }
+
     // Keep the HTTP future across select! cancellations. A slow network never
     // blocks a phone request or prevents the owner from revoking this grant.
-    pub(super) async fn next(&mut self, store: &mut Store) -> Result<()> {
+    pub(super) async fn next(&mut self, store: &mut Store, plans: bool) -> Result<()> {
+        self.set_plans(plans);
         let mut delay = None;
         if self.sending.is_none() && matches!(self.updates.has_changed(), Ok(false)) {
             let current = now();
@@ -381,18 +421,28 @@ impl Monitor {
                     watch.dispatch(current);
                     self.sending = Some(Delivery {
                         live: Some((*id, watch.state.terminal())),
-                        result: Box::pin(self.provider.send(&watch.token, Payload::Live(&watch.state))),
+                        plan: watch.state.plan,
+                        result: Box::pin(
+                            self.provider
+                                .send(&watch.token, Payload::Live(&watch.state)),
+                        ),
                     });
                 } else {
                     delay = Some(Duration::from_secs(watch.due() - current));
                 }
             }
             while self.sending.is_none() {
-                let Some(notice) = self.tracker.queue.pop_front() else { break };
+                let Some(notice) = self.tracker.queue.pop_front() else {
+                    break;
+                };
                 if store.reserve_alert(&notice.reference)? {
                     self.sending = Some(Delivery {
                         live: None,
-                        result: Box::pin(self.provider.send(&self.token, notice.payload(self.direct))),
+                        plan: self.plans && notice.category == Category::Plan,
+                        result: Box::pin(
+                            self.provider
+                                .send(&self.token, notice.payload(self.direct, self.plans)),
+                        ),
                     });
                 }
             }
@@ -404,7 +454,7 @@ impl Monitor {
                 let update = self.updates.borrow_and_update();
                 let feed = update.as_ref().and_then(|value| value.as_ref().ok());
                 for watch in self.live.values_mut() {
-                    watch.observe(&self.tracker.trust, feed, now());
+                    watch.observe(&self.tracker.trust, feed, now(), self.plans);
                 }
                 if let Some(feed) = feed {
                     self.tracker.observe(store, feed)?;

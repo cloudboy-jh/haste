@@ -13,6 +13,8 @@ pub fn resume_playback(player: &str) -> Result<String> {
 }
 #[cfg(target_os = "macos")]
 pub(crate) use media::{now_playing, speakers, verified as verified_media, Duck, Speakers};
+#[cfg(windows)]
+pub(crate) use media::{machine_media, media_observe, volume_percent};
 pub(crate) mod report;
 
 use crate::brain::{Layout, Media, Report};

@@ -1,32 +1,55 @@
 # Haste for iPhone
 
-[Set up Haste on iPhone](#try-haste-for-iphone-development) as a microphone and remote for a Mac on the same network. Open it to speak or check the computer, not to choose an agent or start a chat. No provider account, Compi installation or desktop microphone required.
+[Set up Haste on iPhone](#try-haste-for-iphone-development) as a microphone and remote for a Mac or Windows PC on the same network. No provider account, Compi installation or desktop microphone is required for local controls.
 
-**0.3.0 candidate:** Use the matching Mac and iPhone apps, including the Live Activity extension (iPhone build 19). Install the phone app from Xcode. Updating the Mac does not update the phone. Existing pairings keep their permissions.
+**Development builds:** Use matching desktop and iPhone apps, including the Live Activity extension. Updating the desktop does not update the phone. Updating an existing pairing grants no new permissions.
 
 [Product spec](../spec.md) · [Getting started](getting-started.md) · [Desktop control rules](control-layer-plan.md) · [Roadmap](next-steps.md#iphone-remote)
 
+## Add a Windows PC
+
+Sharing and all phone permissions start off. You can view work without granting control or sharing file names.
+
+With **Share this PC** on, quitting the desktop app stops voice input and desktop tasks, not the phone connection or Compi sessions. Turn sharing off in Devices to disconnect. `haste host` runs the host without starting voice input. After quitting the desktop app, `haste host --stop` stops the host without changing your permissions. The `cargo dev` runner stops its host on exit or rebuild.
+
+1. On the PC, open **Settings → Devices**, turn on **Share this PC** and choose **Pair iPhone**. Use the same private network as the iPhone. Allow Haste on private networks if Windows prompts.
+2. On iPhone Home, start pairing. If you already have a computer, tap its name to add another. Select the PC by name and confirm only if the codes match on both screens.
+3. On the PC, enable **View Activity**. Start work in Haste or Compi. Check **Activity** on iPhone for live updates and **Machines** for idle sessions. **File names** optionally adds reported file names, not folders or contents.
+4. Enable **Direct work** to follow up in a ready Compi session. Type or record a reply, check the PC, session and words, then tap **Send**. Folding Duo, changing the Home destination or reconnecting must not redirect or repeat a reply. If confirmation is lost, check Compi before sending again.
+
+Direct work also allows stopping supported Haste work and dismissing results without deleting History. Answer questions and approvals on the PC. Turning off **View Activity** clears both dependent permissions and disconnects the stream. **Forget iPhone** ends only this pairing.
+
+**System uptime**, **System readings** (including uptime) and **Media and volume** work independently of Activity. Try “How long has this PC been running?” with uptime enabled. Check `haste trace list --source phone` and `haste trace show <id>` in the same desktop profile for the Windows destination and zero model calls. Remote dictation into PC fields is not available.
+
 ## Try Haste for iPhone (development)
 
-The iPhone app is a separate Xcode install, not part of the desktop download. Use the [v0.2.1 source](https://github.com/cloudboy-jh/haste/tree/v0.2.1) with Haste 0.2.1 on your Mac. Pair one iPhone with one Mac on the same network.
+The iPhone app is a separate Xcode install, not part of the desktop download. Use matching development builds on each Mac and your iPhone.
 
-1. In Haste on Mac, choose **iPhone → Share this Mac → Pair iPhone**. If you’re already paired, leave sharing on. Haste and Haste Dev have separate pairings.
+1. In Haste on Mac, choose **Settings → Devices → Share this Mac → Pair iPhone**. If you’re already paired, leave sharing on. Haste and Haste Dev have separate pairings.
 2. Open `ios/Haste.xcodeproj` in Xcode with the iOS 27.1 SDK or later and the Metal Toolchain. Run the **Haste** scheme:
-   - **Physical iPhone:** Choose a signing team and enable Developer Mode on the phone. Use the same Wi-Fi as the Mac, allow incoming connections to Haste through the Mac firewall and grant Local Network access on iPhone. Tap **Pair a Mac** and select the Mac by name.
-   - **Simulator:** Run `cargo dev --settings` and enable pairing in Haste Dev instead. Choose **Pair a Mac → Haste Dev (Simulator)**. For sample data without a Mac connection, run the **Haste Preview** scheme.
-3. Confirm the matching codes on both devices. Hold the phone’s pill, slide right for Command if Dictation is enabled, ask “What can you do?” and release to send. Tap a suggestion to run it. To check speech first, open **More → Settings** and turn on **Review before sending**. Typed drafts still need **Send**.
+   - **Physical iPhone:** Choose a signing team and enable Developer Mode on the phone. Use the same Wi-Fi as the Mac, allow incoming connections to Haste through the Mac firewall and grant Local Network access on iPhone. Start pairing and select the Mac by name.
+   - **Simulator:** Run `cargo dev --settings` and enable pairing in Haste Dev instead. Choose **Haste Dev (Simulator)**. For sample data without a Mac connection, run the **Haste Preview** scheme.
+3. Confirm the matching codes on both devices. Hold Mercury on Home, ask “What can you do?” and release to send. To check speech first, open **More → Settings → Voice** and turn on **Review before sending**. Typed drafts still need **Send**.
+
+Tap the computer name on Home to pair another computer or change where new tasks go. Each computer controls its own permissions. Swiping through tasks, opening a notification or replying to another computer doesn’t switch the destination.
+
+With no active work, Home suggests shortcuts based on what you use on that Mac at this time of day. Tap one to edit it before sending. Only counts for built-in shortcuts are saved on the phone, not the words you said. Forgetting the Mac clears its counts.
+
+When work is active, swipe below Mercury. Decisions come first. Tap a task to review it without leaving Home, or choose **View in Activity**. Filter Activity by machine to focus on one computer. **Clear results** asks which computer when needed and leaves History intact.
 
 Tap the pill to start a recording that can continue outside Haste. Long-press the Dynamic Island or use the Lock Screen to stop or cancel. You’ll see microphone levels and status there, not your words or the reply.
 
-The Brave tab shortcut appears when [Haste Tabs](browser-setup.md#pair-a-browser) is ready in one Brave profile and the Mac allows the action. Check its status in the iPhone’s **Settings**. Choose what else to allow under **iPhone → Allowed on this iPhone** on the Mac:
+The Brave tab shortcut appears when [Haste Tabs](browser-setup.md#pair-a-browser) is ready in one Brave profile and the Mac allows the action. Check its status in the iPhone’s **Settings → Devices**. Choose what else to allow in **Settings → Devices** on the Mac:
 
 - **View Activity** shares session labels, projects, models, workers, milestones, reported test counts, optional pull request links and Haste request status while connected. It doesn't share dictation, chat history or the Mac process list.
-- **Direct work** adds follow-ups, answers to specific preference questions and Stop where the session allows it. It requires View Activity. It doesn't approve tools, commands or releases.
+- **File names** under **Advanced access** adds the names of files read or edited and reported line changes to task details. It starts off and requires View Activity. Turning off View Activity clears this permission. No folders, file contents or diffs are shared. Names stay out of History, notifications and the Lock Screen.
+- **Direct work** adds follow-ups, answers, Dismiss, Clear results and Stop where the source allows it. It requires View Activity.
+- **Review plans** lets this iPhone accept or decline plans and answer shared questions. Confirm to enable View Activity and Direct work together. Unlock to answer a plan from a notification or Live Activity. If the plan changed, review it again. Tool permissions, website messages and Strict approvals stay on Mac.
 - **App control** lets you open, show and minimize apps.
 - **Profile** shares your Mac’s activity totals, most-used apps and personal vocabulary when you open **More → Profile**. It’s off by default.
-- **Dictation** makes the pill type into the Mac field selected before recording. Slide right on the pill for a command or question. Haste checks the field and selection again before inserting. It never submits the text. Typed requests stay commands unless you start with “Dictate”.
+- **Dictation** enables **More → Dictate on Mac**. Select the Mac field before recording. Haste checks the field and selection again before inserting. It never submits the text. Typed requests stay commands unless you start with “Dictate”.
 - **Remote controls** shows apps, displays and task status in Machines. Tap **Machines** in the dock to adjust Mac volume with the slider, ±10 points or mute. You can also control playback or arrange a window. Window layout and dictation require Accessibility for the Mac app you paired.
-- **Desktop intelligence** lets you ask questions through the Mac’s provider and request desktop tasks. **Send** submits a request, not an approval. Only the Mac can approve actions or steer running tasks.
+- **Desktop intelligence** lets you ask questions through the Mac’s provider and request desktop tasks. **Send** submits a request, not an approval.
 
 ![Haste Remote on an unfolded iPhone Duo hears “Haste, split Calendar left.” On the paired Mac, Calendar moves to the left half of the screen while the editor keeps focus.](../assets/haste-remote.svg)
 
@@ -34,15 +57,15 @@ The Brave tab shortcut appears when [Haste Tabs](browser-setup.md#pair-a-browser
 
 Before pairing, tap the Mercury pill to test the microphone. Tap again to stop and see if Haste heard sound. This check runs for up to 30 seconds without transcribing or sending anything.
 
-After pairing, tap to start and tap again to send, or hold the pill while speaking and release to send. Slide up and release to cancel. The hare slides left as the pill opens to reveal the 27 × 7 voice matrix. Open **More → Settings** and turn on **Review before sending** to edit speech first. Settings also shows what the Mac allows and lets you forget it. Typed drafts require **Send**. Shortcuts and examples run on tap. Silence, cancellation and unfinished recognition never send a request automatically.
+After pairing, tap to start and tap again to send, or hold the pill while speaking and release to send. Slide up and release to cancel. The hare slides left as the pill opens to reveal the 27 × 7 voice matrix. Open **More → Settings → Voice** and turn on **Review before sending** to edit speech first. Settings also shows what the selected Mac allows and lets you forget it. Discover examples run on tap. Silence, cancellation and unfinished recognition never send a request automatically.
 
 Slide right on the pill to switch to **Command**, even mid-sentence. The whole recording goes with you. The hare and dots turn purple and silver, including on the Island and Lock Screen. Commands don’t show live words. During dictation, the latest words appear beside the pearl hare and dots once the Mac confirms a writable field. Turn off **Settings → Show live words** to hide them. If the Mac can’t confirm the field, **Not inserted on Mac** shows your words and the reason. Click in a writable Mac field, tap **Check Mac field**, then **Insert on Mac**. Checking alone never sends anything. Tap **Edit** only if you want to change the words.
 
-Tap to start if you want to switch apps while speaking. Long-press the Dynamic Island or use the Lock Screen to **Stop** or **Cancel**. Unlock the phone if prompted. Stop follows **Review before sending**; return to Haste to edit a draft. Cancel discards the recording. A hold interrupted by switching apps cancels instead. The Island shows the Mac name, microphone levels and status, never your words or the reply. Approvals still happen on the Mac. Reopen Haste to check a long-running request.
+Tap to start if you want to switch apps while speaking. Long-press the Dynamic Island or use the Lock Screen to **Stop** or **Cancel**. Unlock the phone if prompted. Stop follows **Review before sending**; return to Haste to edit a draft. Cancel discards the recording. A hold interrupted by switching apps cancels instead. The Island shows status, never your words or the reply.
 
-Use the same pill for commands, questions and dictation. In **iPhone → Allowed on this iPhone** on the Mac, turn on the permissions you want:
+Use **Home** for commands and questions. Turn on **Remote controls** on the Mac for “What’s running on my Mac?” Under **Settings → Devices → Advanced access**, choose the other permissions you want:
 
-- **Dictation** works without an AI provider or browser setup. Allow Accessibility for Haste on the Mac, click in an editable field and speak. Even “Haste, open Spotify” inserts those words. Without a field, your words stay on the phone. Slide right for commands. When Dictation is off, the pill says **Command** and no swipe is needed. Shortcuts and examples remain commands. Start a typed request with “Dictate” to force insertion.
+- **Dictation** works without an AI provider or browser setup. Allow Accessibility for Haste on the Mac, click in an editable field and choose **More → Dictate on Mac**. Even “Haste, open Spotify” inserts those words. Without a field, your words stay on the phone. Home starts a command. Start a typed request with “Dictate” to force insertion.
   If the browser reports only a page or window, Haste waits briefly for the field. If it still can't identify the control, it stops rather than sending the speech as a command.
   Haste checks the original field, text and available selection before inserting one line. Some web editors need **Settings → Voice → Text insertion → Allow clipboard access** on Mac. Haste sends Paste only to the verified app and restores the previous clipboard unless another copy intervenes. It never presses Return or edits a protected field. If the field changes, the connection drops or three minutes pass, start again.
 - **App control** lets you say “Open Spotify”, “Show Spotify” or “Minimize Spotify”. Open and Show ask macOS to bring the app forward, restoring its window if needed. Haste confirms the app is running even if you immediately switch away. Enable **Remote controls** as well to use the Apps list.
@@ -54,23 +77,32 @@ For offline voice commands on Apple silicon, download Haste Voice in Haste Dev a
 
 Try “Hello”, “Can you hear me?” or “Who are you?” without signing in. Ask **“What can you do?”** for examples based on your Mac’s permissions. Replies appear under the pill. Dismiss with × or use **Edit** to revise a blocked command before sending again.
 
-The **Brave tab** shortcut and Discover example appear only when the Mac allows the action and Haste Tabs is connected in one Brave profile. Check the status in iPhone **Settings**. For **“Open one new tab in Brave”**, set up **Browser → Advanced → Background tabs** on the Mac. Haste verifies the new inactive tab without switching tabs or bringing Brave forward. Dictation and website chat don’t need Haste Tabs.
+The **Brave tab** shortcut and Discover example appear only when the Mac allows the action and Haste Tabs is connected in one Brave profile. Check the status in iPhone **Settings → Devices → Advanced access**. For **“Open one new tab in Brave”**, set up **Settings → Devices → Browser → Advanced → Background tabs** on the Mac. Haste verifies the new inactive tab without switching tabs or bringing Brave forward. Dictation and website chat don’t need Haste Tabs.
 
 **Remote controls** grants access to:
 
 - **Apps and displays.** Ask “What’s running?” for app icons and window counts. Tap a group to see windows and available actions. Copies with the same name share one tile. “How many displays?” shows the arrangement, resolutions and the display with the front app’s top visible window. No screenshots or window titles.
+- **Mac status.** Ask “How long has my Mac been running?” or check CPU usage, RAM, storage, battery or network status. These are readings from the paired Mac, not the iPhone. No Desktop intelligence or AI account required.
 - **Window layout.** Select an app or say “Center Calendar” or “Split Calendar left”. Use the name shown in Apps. Active and minimized windows work too. If the app has several windows, select one on the Mac and say “Split this window left”. Window placement requires Accessibility on the Mac.
 - **Playback and speakers.** Ask “What’s playing?” or expand Spotify or Music in Apps. An open player can share the current track and cover while its card is visible if Haste already has Mac Automation access. Apple Music artwork comes from the Mac; Spotify covers load from Spotify’s image service on iPhone. Try “Pause Spotify” or “Resume Apple Music”.
 - **Mac volume.** Tap **Machines** in the dock. Drag the slider, tap the left speaker to mute or unmute, or tap the right speaker for 10-point steps. Tap outside to close. “Volume down” and “Volume up” also work by voice. Only the Mac’s output changes.
-- **Tasks.** See whether a Haste task is running, paused or waiting for approval. Task text and approval details stay on the computer. Respond on the Mac.
+- **Tasks.** Check the current step and review pending decisions in Activity. Dismiss hides the current update without stopping work. Clear results keeps History.
 
 **Desktop intelligence** is independent of the other permissions. It adds:
 
 - **Questions.** Ask “What is a mutex?” then speak a follow-up or tap **Tell me more**. Expand, collapse or copy the answer under the pill. Haste uses the provider signed in on the Mac. No phone login, desktop context, tools or History entry. Follow-ups use only this phone’s last three exchanges for up to three minutes. A command clears that context.
 - **Website chat.** After [Mac browser setup](browser-setup.md#pair-a-browser), try “Ask Grok about Rust”, “Send that in ChatGPT”, or “Clear the message in Grok”. Approve the exact text on Mac. “Show me the response from Grok” asks the Mac to share the latest finished answer with the phone. “Read me the response from Grok” also reads it aloud on an active iPhone. These commands don’t need a Haste AI account. Website replies aren’t saved to Haste History or used for follow-up questions.
-- **Desktop tasks.** Closing a named window, quitting an app or closing tabs asks for that action on the Mac. Broader tasks ask before checking desktop context or using a model. The Mac’s task limits, exclusions and action approvals still apply. The phone shows when approval is needed and receives a completion notice, not private task details. It cannot approve or steer another task.
+- **Desktop tasks.** By default the Mac asks before checking desktop context or using a model. With Review plans on, an explicit task can start planning without the current window. Review the proposal before it runs. The Mac’s task limits, exclusions and action approvals still apply.
 
 A blocked or failed control never retries through an agent. A lost reply is not proof of failure. Check the result before trying again.
+
+### Tasks to try in 0.4.1
+
+With Desktop intelligence and Review plans enabled, start on Home and watch the same task in Activity. Closing the view doesn’t stop the task.
+
+- **Connect GitHub.** Use a GitHub OAuth app with Device Flow enabled. Set the public `HASTE_GITHUB_CLIENT_ID` when building or launching the Mac app. Open GitHub on iPhone, enter the displayed code, then confirm the verified account. Haste saves read-only profile access on the Mac, not repository access. **Check GitHub** verifies it again. **Disconnect GitHub** removes the local sign-in. ChatGPT and OpenRouter sign-in still finish in Mac Settings.
+- **Download Firefox** or **Install Blender on BruisedPear.** Choose a folder and review the source. The catalog includes Blender, Firefox and Visual Studio Code. Mac uses Homebrew, Windows uses WinGet or portable Blender, and Linux uses the per-user Flatpak store. Browse subfolders and authorize remote writes on Mac.
+- **Use Oh My Pi to update sign-in across all three repos on BruisedPear.** Configure the SSH alias in Machines first. The target needs Python 3, Git and a signed-in Oh My Pi or Claude Code. Select up to eight checkouts. Only accepted work sends selected clean, tracked source to the chosen agent. Haste checks the edits and reports line counts. It doesn’t run project tests, commit or push.
 
 ## iPhone Duo and standard iPhone
 
@@ -78,15 +110,15 @@ Keep the SwiftUI and Metal project in `ios/` in this repository. Build with the 
 
 | Layout | Experience |
 | --- | --- |
-| Standard iPhone | Swipe through shared work inside Mercury, below the hare. Tap a task to open it in Activity. |
-| Duo closed · 466 × 678 pt | See one task at a time. Drafts, Send and Cancel stay reachable with the keyboard visible. |
-| Duo open · 951 × 669 pt | Home shows other work beside Mercury. In Activity, scroll the list beside the selected task. Machines puts controls beside sessions and displays. |
+| Standard iPhone | Speak or type on Home. Tap Review to open a decision in Activity. |
+| Duo closed · 466 × 678 pt | Open a task to review it. Drafts, Send and Cancel stay reachable with the keyboard visible. |
+| Duo open · 951 × 669 pt | In Activity, scroll the list beside the selected task. Machines puts controls beside sessions and displays. |
 
 **Automatic** places navigation below the clock on closed Duo and at the bottom on open Duo and standard iPhone. Choose **More → Settings → Navigation** to keep it on the **Side** or **Bottom** instead. Tap **Machines** for playback, volume, running apps, Brave controls and **Type**. Tap outside to close. Swipe up on **Machines** or tap **Machines ↗** in the remote for the full view.
 
 Home shows up to two workers on a running task. For a two-choice question, select an option and tap **Send answer**. Folding Duo never sends your selection. Tap the task title for the full review. After dictation, **Copy** is available on the result when **Show live words** is on.
 
-**More** also contains History, Discover and Profile. History shows recent shared work, not the Mac’s private dictation log. Progress appears only when the source reports multiple steps. Expand Workers to see who is involved.
+**More** also contains History, Discover and Profile. Clearing results in Activity keeps recent Mac receipts in History until they expire or you remove them on Mac. Compi and OMP results depend on the original session. Private dictation stays on the Mac.
 
 Both Duo displays are required. These [full-screen sizes](https://randyventures.com/blog/iphone-duo-screen-sizes-and-layout-notes-for-developers/) are references, not fixed frames. Adapt to window size, safe areas, keyboard, rotation and Dynamic Type. [Folding or unfolding](https://developer.apple.com/iphone-duo/prepare/) must preserve connection, selection, draft and in-flight request. Never repeat an action on resize.
 
@@ -136,13 +168,14 @@ Use Haste Dev and Xcode Simulator for daily checks. Pair a standard iPhone and t
 7. Tap the speaker on Home. Compare the percentage with Mac output, drag and release, tap − and +, then mute and unmute. Check that the drawer stays open, tap outside and reopen it. No task should appear in History.
 8. Start a tap recording and switch apps. Test Stop and Cancel separately from the Island and Lock Screen. Repeat with review enabled and with the Mac disconnected. Never send a cancelled draft or repeat a request.
 
-## Test Activity and Machines (0.3.0)
+## Test Activity and Machines
 
-1. Start work in Compi on the Mac. Open Home and select its card. Check that Activity shows the same project and agent. A terminal alone isn't a task. Look under Machines for idle sessions.
+1. Start work in Compi on the Mac. Check that Activity shows the same project and agent. A terminal alone isn't a task. Look under Machines for idle sessions.
 2. Enable **View Activity** for your paired phone. Open Haste on iPhone. Compare the same work on both devices. Without **Direct work**, you can see status but can't reply.
 3. Enable **Direct work**. Select a ready session, record a follow-up and check the destination and text before sending. Fold Duo and reconnect. Check that the original session received one message. If the result is unknown, check the source before sending anything else. Compi questions and approvals stay in Compi.
 4. To connect a standalone Mac terminal, start OMP with `omp -e /absolute/path/to/haste/tools/haste-omp.mjs`. Only use this on a trusted account: the extension accepts local requests from the same Mac user. Ask OMP to “Use haste_choice to ask whether I prefer Split or Inline.” Answer from one device and confirm the other can't answer again. Quit that OMP session to disconnect. Normal OMP permission prompts still require the terminal.
 5. Open a task and expand its workers. The silver thread shows observed steps, not a percentage or a predicted plan. A violet ring means the task needs you, amber means it failed and a check means the turn finished. A check doesn't mean tests passed or anything shipped.
+   To see files, turn on **File names** on the Mac and expand **Files** in a code task. Standalone OMP also needs `HASTE_SHARE_FILES=1` before the `omp` command. [How to read the counts](activity.md).
 6. In a connected OMP terminal, ask OMP to run tests and use `haste_report` with the passed and failed counts. Only the current turn’s reported results appear. To also share GitHub pull request links, start that session with `HASTE_SHARE_PR=1` and ask OMP to include the PR link. Opening it leaves Haste.
 7. To allow stopping just that terminal’s active turn, start OMP with `HASTE_ALLOW_STOP=1` before the `omp` command. Tap **Stop**, then **Stop turn**. Acknowledging the request isn't confirmation that work stopped. Check for cancellation in Activity. The phone also needs Direct work.
 8. Check that revoking access removes private detail and a pending reply can't become dictation or a new command. Test alerts with Haste open.

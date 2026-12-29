@@ -4,19 +4,32 @@ import SwiftUI
 struct HasteApp: App {
     #if HASTE_PUSH
     @UIApplicationDelegateAdaptor(ActivityPush.self) private var push
-    private var remote: Remote { push.remote }
+    private var fleet: MachineFleet { push.fleet }
     #else
-    @StateObject private var remote = Remote()
+    @StateObject private var fleet = MachineFleet()
     #endif
 
     var body: some Scene {
         WindowGroup {
-            Home()
-                .environmentObject(remote)
-                #if HASTE_PUSH
-                .environmentObject(push.live)
-                .onOpenURL { push.open($0) }
-                #endif
+            FleetHome(fleet: fleet)
+                .onOpenURL { url in
+                    if let key = ReviewLink.command.key(in: url) {
+                        fleet.openCommandReview(key)
+                    }
+                    #if HASTE_PUSH
+                    if let key = ReviewLink.work.key(in: url) { push.open(key) }
+                    #endif
+                }
         }
+    }
+}
+
+private struct FleetHome: View {
+    @ObservedObject var fleet: MachineFleet
+
+    var body: some View {
+        Home()
+            .environmentObject(fleet.selected)
+            .environmentObject(fleet)
     }
 }

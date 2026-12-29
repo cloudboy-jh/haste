@@ -172,6 +172,100 @@ impl Phone {
 }
 
 #[tokio::test]
+#[ignore = "read-only: requires an unlocked Mac with a battery and display"]
+async fn paired_phone_reads_machine_status_without_desktop_intelligence() {
+    let mut mac = Mac::launch().await;
+    let mut phone = mac.compare().await;
+    phone.send(json!({"type":"confirm"})).await;
+    mac.controls
+        .send(Control::Confirm(mac.code.clone()))
+        .unwrap();
+    let paired = phone.receive().await;
+    let auth = json!({"type":"auth","token":paired["token"]});
+    mac.controls.send(Control::SetAccess(true)).unwrap();
+    phone.ended().await;
+    let (mut phone, ready) = mac.reconnect(&auth).await;
+    assert_eq!(ready["intelligence"], false);
+    assert_eq!(ready["expanded"], true);
+    for (text, expected) in [
+        ("What's my uptime on this machine", "Uptime:"),
+        ("Check CPU usage and memory usage", "CPU usage:"),
+        ("How much disk space is free?", "Startup disk:"),
+        ("How much battery do I have left?", "Battery:"),
+        ("Am I connected?", "Network:"),
+        ("How many displays?", "display"),
+        ("What's running on my Mac", "Running:"),
+    ] {
+        let mut result = phone.ask(text).await;
+        let id = result["id"].clone();
+        timeout(WAIT, async {
+            while result["status"] == "pending" {
+                assert_ne!(result["kind"], "approval");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                phone.send(json!({"type":"lookup","id":id})).await;
+                result = phone.receive().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result["status"], "verified",
+            "{text}: {}",
+            result["message"]
+        );
+        let message = result["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{text}");
+        if expected == "CPU usage:" {
+            assert!(message.contains("\nRAM:"));
+        }
+        assert!(mac.commands.try_recv().is_err());
+        eprintln!(
+            "Phone: {}",
+            if expected == "Running:" {
+                "app list received"
+            } else {
+                message
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn phone_review_grants_only_required_access_and_revokes_with_direct_work() {
+    let mut mac = Mac::launch().await;
+    let mut phone = mac.compare().await;
+    phone.send(json!({"type":"confirm"})).await;
+    mac.controls
+        .send(Control::Confirm(mac.code.clone()))
+        .unwrap();
+    let paired = phone.receive().await;
+    let auth = json!({"type":"auth", "token":paired["token"]});
+    assert_eq!(paired["reviewPlans"], false);
+    mac.controls
+        .send(Control::EnableReviewPlansWithPrerequisites)
+        .unwrap();
+    phone.ended().await;
+    let (mut phone, ready) = mac.reconnect(&auth).await;
+    for grant in ["activity", "direct", "reviewPlans"] {
+        assert_eq!(ready[grant], true);
+    }
+    for denied in [
+        "expanded",
+        "apps",
+        "intelligence",
+        "dictation",
+        "profileAccess",
+    ] {
+        assert_eq!(ready[denied], false);
+    }
+    mac.controls.send(Control::SetDirect(false)).unwrap();
+    phone.ended().await;
+    let (_, revoked) = mac.reconnect(&auth).await;
+    assert_eq!(revoked["activity"], true);
+    assert_eq!(revoked["reviewPlans"], false);
+}
+
+#[tokio::test]
 async fn tls_disconnect_keeps_execution_and_revoke_ends_access() {
     let mut mac = Mac::launch().await;
     let mut phone = mac.compare().await;
@@ -201,6 +295,7 @@ async fn tls_disconnect_keeps_execution_and_revoke_ends_access() {
         ("Dictation test", "text box"),
         ("This is my draft.", "text box"),
         ("What's running?", "Remote controls"),
+        ("What's my uptime on this machine", "Remote controls"),
         ("Pause Spotify", "Remote controls"),
     ]
     .into_iter()

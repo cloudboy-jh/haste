@@ -1,12 +1,19 @@
 //! Desktop-only, on-demand inspection. No change to the phone or daemon wire format.
 pub mod files;
+#[cfg(target_os = "macos")]
 pub mod mac;
+#[cfg(windows)]
+pub mod win;
 pub mod ssh;
-mod system;
+pub(crate) mod system;
 pub mod terminal;
 
 use crate::daemon::inventory;
 pub use system::{identity, local_system};
+#[cfg(target_os = "macos")]
+pub use mac::Playback;
+#[cfg(windows)]
+pub use win::Playback;
 
 #[derive(Default, Clone, Debug)]
 pub struct System {

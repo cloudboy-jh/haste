@@ -116,7 +116,7 @@ pub(super) fn read_id(browser: &str) -> Result<Option<String>> {
 
 pub(super) fn paired(browser: &str) -> Result<String> {
     read_id(browser)?.ok_or_else(|| Error::new(format!(
-        "unavailable: Set up Haste Tabs for {browser} in Settings → Browser → Advanced → Background tabs."
+        "unavailable: Set up Haste Tabs for {browser} in Settings → Devices → Browser → Advanced → Background tabs."
     )))
 }
 

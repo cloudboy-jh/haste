@@ -252,9 +252,7 @@ impl McpStdioClient {
             Err(Error::new(joined))
         } else {
             observe(state);
-            if matches!(name, "list_windows" | "list_apps" | "parse_visual_regions")
-                && state.is_object()
-            {
+            if matches!(name, "list_windows" | "parse_visual_regions") && state.is_object() {
                 return Ok(state.to_string());
             }
             Ok(joined)

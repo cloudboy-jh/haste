@@ -18,13 +18,15 @@ tags:
 # Haste spec
 
 > [!info] Status
-> Haste 0.3.0 release candidate · December 26, 2026. Desktop builds run on Windows x64 and Apple silicon Macs. The separately installed iPhone app pairs with one Mac on the same network. Speech stays on the recording device. ChatGPT and OpenRouter are optional.
+> Haste 0.4.2 development build. Desktop builds run on Windows x64 and Apple silicon Macs. The separately installed iPhone app can pair with multiple Macs and Windows PCs on the same network. Speech stays on the recording device. ChatGPT and OpenRouter are optional.
 
 ## Pitch
 
 **Haste** is a voice remote for your computers. It transcribes speech on the recording device. Dictation goes to the field you’re editing, and built-in commands run without a remote model. For tasks that need reasoning, Haste’s agent uses your chosen provider and background tools while you keep working.
 
 **In development: [Activity and Machines](docs/activity.md).** See work already running in Compi and connected OMP terminals. Send a follow-up to the original session without moving the project or starting another chat. Keep active work separate from idle sessions. A finished turn alone doesn't verify a result.
++
++**Proposed: [Layer 2, dictation and an agent remote](docs/layer-2.md).** Ask an agent a question, start a session or continue one from desktop or iPhone. The harness owns the conversation. Local dictation works independently.
 
 - **Built for dev surfaces.** The browser (including devtools and dev dashboards), Compi, the editor, terminals and the file explorer. Disappears when idle unless pinned.
 - **Its own agent.** Haste runs a small, tight agent loop of its own, with a system prompt built around dev tasks. There is no bundled general-purpose coding agent.
@@ -55,19 +57,23 @@ Coding agents work in your repository and terminal. Haste handles the work aroun
 
 ## Haste for iPhone (development)
 
+An iPhone can select a Windows PC alongside a Mac. Windows sharing and each permission start off. Pair with matching codes. **System uptime**, **System readings** and **Media and volume** run locally without a provider. **View Activity** streams Windows Haste and Compi status. **File names** and **Direct work** require View Activity and turn off with it. Direct work permits explicit voice or typed follow-ups to ready Compi sessions, stopping supported Haste work and dismissing results. Questions and approvals stay on the PC. Reconnecting or looking up a request must not repeat it. Record the phone source and Windows destination without the submitted words or result.
+
 The phone is another way to use Haste across apps, not a Compi client or a switch for the desktop microphone. The user chooses a computer, speaks or types and sees the response. The desktop owns execution, permissions and approvals.
 
-[Haste for iPhone](docs/haste-remote-ios.md) pairs one iPhone with one Mac. Test the microphone before pairing. Tap or hold the pill to reveal the voice matrix. With Dictation enabled, the pill inserts every word literally in the original Mac field, including “Haste” and “Dictate”. If that field is unavailable, dictation stays on the phone for review and never becomes a command. Show live words beside the pearl hare and matrix only for confirmed dictation, unless hidden in Settings. Slide right on the pill before or during speech to use the whole utterance as a command. Hide words and switch to purple and silver, including on the Island and Lock Screen. With Dictation off, the pill starts in Command. Stopping sends the final transcript unless review is enabled, a draft is open or the field is uncertain. Typed drafts require Send and remain commands unless prefixed with “Dictate”. Examples and shortcuts run as commands on tap. Unfold Duo to see other work beside the pill and the Activity list beside a selected task.
+[Haste for iPhone](docs/haste-remote-ios.md) remembers each paired computer separately. Select the destination for new tasks on Home. Swipe through active work on all connected computers without changing that destination. Decisions come first. Open a task on Home or in Activity; replies and notification taps stay with the original computer and task. When idle, suggest available shortcuts using local counts per computer and time of day, never saved speech or task text.
 
-The paired phone uses desktop Haste’s greetings, microphone checks and Discover without sign-in. It can request a background tab in an authorized Brave window. **Remote controls** adds running apps, window layout, displays, Haste task status and playback. **Desktop intelligence** separately enables questions through the Mac’s provider and new desktop tasks. Phone follow-ups have their own three-exchange, three-minute memory. General questions receive no desktop context or tools. Broader tasks require explicit approval on the Mac before accessing context, planning or acting, in addition to normal desktop permissions.
+Test the microphone before pairing. Tap or hold Mercury on Home to give the Mac a task, or choose Type instead. Open More → Dictate on Mac to insert words literally in the original Mac field. If the field is unavailable, dictation stays on the phone for review and never becomes a command. Show live words only for confirmed dictation, unless hidden in Settings. Command recording uses purple and silver without live words. Stopping sends the final transcript unless review is enabled, a draft is open or the field is uncertain. Typed drafts require Send and remain commands unless prefixed with “Dictate”. Unfold Duo to see the Activity list beside the selected task.
+
+The paired phone uses desktop Haste’s greetings, microphone checks and Discover without sign-in. It can request a background tab in an authorized Brave window. **Remote controls** adds running apps, window layout, displays, Haste task status and playback. **Desktop intelligence** separately enables questions through the Mac’s provider and new desktop tasks. Phone follow-ups have their own three-exchange, three-minute memory. General questions receive no desktop context or tools. By default, broader tasks require approval on the Mac before checking desktop context or using a model. With Review plans enabled, explicit phone tasks can propose a plan without capturing the foreground window. Neither sending a request nor approving a plan grants permission for a sensitive action.
 
 **App control** allows opening, showing and minimizing named apps. **Dictation** inserts literal text into the field selected on the Mac when dictation starts. Recheck the field, contents, available selection and permissions before inserting. Editors that require Paste can use temporary Mac clipboard access with permission, without a browser connection. Never submit the field, execute the words or send them to a provider. Each permission is independent and starts off.
 
-**View Activity** shares permitted session labels, workers, observed milestones and reported results while connected. Only share a GitHub pull request link when enabled for that session. **Direct work** separately allows explicit replies, one answer to a current preference question and a confirmed stop for an opted-in OMP turn. Both permissions start off. Never turn a stale reply into a new command or a dictation. Approval prompts stay on the Mac. Private alerts and tracked Live Activities show status and counts, not session labels. Unlock and check the latest version before reviewing or starting a draft.
+**View Activity** shares permitted session labels, workers, observed milestones and reported results while connected. Only share a GitHub pull request link when enabled for that session. **Direct work** allows replies, exact choices, dismissal, clearing results and stopping Haste or an opted-in OMP turn. **Review plans** separately shares proposed Haste plans and lets the paired phone approve or decline the current proposal. All three permissions start off. Strict mode keeps approvals on Mac. Never turn a stale reply into a new command or a dictation. Private alerts and tracked Live Activities show status and counts, not session labels. Unlock and check the latest version before reviewing or starting a draft.
 
 **Profile** is a separate, off-by-default Mac permission. Show the paired devices under More → Profile on iPhone and Duo. Only while viewing Profile, read retained word and task totals, the most-used allowed apps by task count and personal vocabulary. Never share task history, dictated text or provider details. Keep vocabulary editing on the Mac.
 
-**Mercury and Dynamic Island.** Expand the pill into results and controls. With Remote controls enabled, tap Machines for Mac volume, 10-point steps and mute without a new task. A tap recording can continue outside the app. Stop or cancel from the Island or Lock Screen. Show status and levels, never private text. Keep approvals on Mac.
+**Mercury and Dynamic Island.** With Remote controls enabled, tap Machines for Mac volume, 10-point steps and mute without a new task. A tap recording can continue outside the app. Stop or cancel from the Island or Lock Screen. Show status and levels, never private text. Unlock to review decisions in Activity.
 
 **Website chat** is an explicit command, not dictation. Use open Grok or ChatGPT tabs in the authorized Mac browser. Require one Mac approval to send or clear the exact text. Only share a website reply with the iPhone after approval under Desktop intelligence. Keep website content out of Haste History and provider memory.
 
@@ -79,11 +85,24 @@ The goal is very low friction: install once, sign in once, then hold and talk.
 
 1. **Start Haste.** Unzip the desktop release. On Mac, move the signed and notarized app to Applications. For an isolated development profile, run `cargo dev --settings` from source. Grant Accessibility for the chosen Mac app (`Haste` or `Haste Dev`); screen recording is optional.
 2. **First run.** Haste Voice verifies and reuses a compatible local NVIDIA Parakeet model. If none is available, locate one or explicitly download it. ChatGPT and OpenRouter are optional for tasks requiring reasoning. Credentials stay in the OS keychain.
-3. **Use it.** Hold Left Option on Mac or Left Alt on Windows. Speak to type in a field or give commands and ask questions elsewhere. To give a command anywhere, hold Option+Command on Mac or Ctrl+Shift+Space on Windows. On Mac, adding Command while holding Option keeps the same recording and switches the hare and dot matrix to purple with silver-white highlights. Release either key to finish. The dot matrix responds to the microphone. Live words are optional.
+3. **Use it.** Hold Left Alt on Windows or Left Option on Mac to dictate. Select a text field before releasing. For commands, click Mercury on the desktop or Home, or hold Left Alt+Win on Windows or Option+Command on Mac. Adding Win or Command while dictating keeps the recording and switches to command mode. Release either key to finish.
 4. **Long instructions.** Double-tap the hotkey to lock recording on. Press it once more to stop and send.
-5. **Steer.** Choose Steer on a task and use the Talk shortcut shown in General.
-6. **Approvals.** Approve or deny the displayed action, or use the talk shortcut after choosing Steer. Normal dictation never answers an approval.
+5. **Steer.** Choose Steer on a task and use the Command shortcut shown in General.
+6. **Approvals.** Approve or deny the displayed action, or use the Command shortcut after choosing Steer. Dictation never answers an approval.
 7. **Stop.** Escape discards unsent speech without stopping tasks. Ctrl+Alt+K stops everything. Option+Command+Escape remains macOS Force Quit.
+
+## Task complexity
+
+Use the simplest execution path that can deliver the requested outcome. These are product rules, not modes the user selects. A long sentence can still describe one local action. Ask about an unclear target instead of escalating to an agent.
+
+1. **Dictation** — “Open Discord.” Insert those words in the field selected when recording finishes. Never execute them, even if insertion fails.
+2. **Machine action** — “What’s running?” or “Pause Spotify.” Read or control the named machine directly. Return the answer or a short confirmation.
+3. **Compound command** — “Pause Spotify, then open Discord.” Check the whole request before acting. Use native controls in order. Report what ran and where execution stopped; don't send failed actions to an agent.
+4. **Guided workflow** — “Sign in to GitHub” or “Install Blender.” Use the provider or installer, ask for a missing choice such as the destination, then verify the outcome.
+5. **Agent task** — “Find why the build failed.” Give one agent the investigation. Show findings and evidence. Propose edits separately if the request was read-only.
+6. **Chained agent work** — “Use OMP to update sign-in across the API, desktop and iPhone repos on BruisedPear.” Show one goal and a plan per repository. Let the user accept or decline each. Run independent parts together, wait for prerequisites, then check the combined result. Show which parts failed or were skipped. Arbitrary agent chains and combined verification are design targets, not promises of the current build.
+
+Permission depends on the action, not its complexity. Answer a shared decision once. A separate sensitive action may need its own approval. Dictation stays private, quick controls need no persistent task, and longer work stays available in Activity after closing the task view.
 
 ## Core loop (v1)
 
@@ -92,12 +111,13 @@ The goal is very low friction: install once, sign in once, then hold and talk.
 3. Haste:
    - Uses window context when available and permitted. A global command does not require a focused app.
    - Shows the non-activating pill on the monitor under the pointer, unless you have saved a position.
-   - Starts local microphone capture and streaming recognition. Each column lights up with a band of speech frequencies. Show provisional words only after verifying a writable field. Commands and task replies never show words. Switching to Command hides the preview without restarting the recording.
+   - Starts local microphone capture and streaming recognition. Show optional provisional words only during dictation in an allowed app. Commands and task replies never show words. Switching to Command hides the preview without restarting the recording.
    - On Mac, lower supported speaker output during recording without muting it. Restore the level when recording ends unless the output or volume changed.
 4. You let go (or, after a double-tap lock, press again).
-5. Talk inserts speech in an editable field, including questions and command phrases. Outside a field it requests a command or answer. Command requests a command or answer anywhere. Both shortcuts are configurable in General. Explicit steering and approval replies take precedence over automatic dictation. “Dictate” reserves the rest for the original verified field, even if it starts with “Haste”. Protected, failed or changed targets block insertion without falling back to commands. If a browser reports no text box, only a complete local command may run; other words stay in Dictation history. Silence takes no action.
-   - **Wake word** is off by default. When enabled, starting with “Haste” during a recording asks a question or gives a command even while editing. A sound-alike such as “Paste” counts only before a complete local command. This never starts the microphone.
+5. Dictation treats questions, commands and leading “Haste” or “Dictate” as text. Verify the field selected at release and recheck it before insertion. No field means a recoverable local draft, never a command. Protected fields and excluded apps block dictation. Silence takes no action. Commands and armed task replies use the Command shortcut regardless of focus.
+   - Busy microphone or app: at most three attempts total before a write. Never automatically repeat an uncertain edit or retry denied permissions.
    - Questions about local time, date, weekday, time zone, battery and OS version need no AI provider, task slot or active window.
+   - Uptime since boot, CPU usage, memory, startup disk space, battery level, network status, running apps and displays use local readings. A paired iPhone needs Remote controls to check these on the Mac. Unsupported hardware measurements stop locally, without an AI call.
 6. Haste handles app requests, window placement, explicit playback and speaker controls, its own Settings, navigation and tab lookup locally. Familiar commands run directly. Running apps, displays and, on Mac, the current track are read from the system without a model. Haste interprets paraphrases on-device without a sign-in. “This window” and “that app” refer to the window at shortcut press. If Haste is in front, they refer to the last app you were in, except closing or quitting, which needs a name. “Other monitor” is relative to the window being moved. Ambiguous commands ask for clarification. Complex tasks can use the model with the transcript and available context. “Open Spotify” launches, restores or brings Spotify forward. “Split Spotify left” arranges its window even if active or minimized. “Pause Spotify” controls playback without bringing it forward. Confirm before closing a window or quitting an app.
 7. The agent calls the model and runs actions until verified complete, preferring direct control (browser via CDP, Compi via Compi's daemon) and falling back to Cua Driver background tools.
    - When the task ends, History keeps the attempted steps, timing, and available artifacts, even on cancellation. Copy or send results to Compi from History. If Haste needs more detail, it asks and History records a question, not a failure.
@@ -137,13 +157,13 @@ Some loop ideas below are borrowed from [Freefall](https://github.com/walidboula
 ```mermaid
 flowchart TD
     U([Hold shortcut and speak]) --> V[Parakeet on your PC]
-    U --> X[Check exclusions and capture field at press]
+    U --> X[Check exclusions and capture command context]
     X --> R{Speech route}
     V -->|Transcript| R
-    R -->|Dictate or speech in a field| F{Verify field}
+    R -->|Dictation shortcut| F{Verify field at release}
     R -->|Explicit task reply| S[Respond to selected task]
     F -->|Writable| D[Recheck field and insert text]
-    R -->|Command shortcut, enabled wake word or no field| P{Local command match?}
+    R -->|Command shortcut or Mercury click| P{Local command match?}
     F -->|Protected, changed or uncertain| E1[Stop without running a command]
     P -->|Yes| G[Check permissions and approvals]
     P -->|No| A[Haste agent]
@@ -202,11 +222,12 @@ The original holographic hare in `assets/app-icon/` is Haste's application artwo
 - **Drag & pin:**
   - Drag anywhere on the pill to reposition it; remembers the last spot (resettable in Settings).
   - Normally **disappears completely when idle** (0 opacity / unmounted).
-  - **Always show pill** in Appearance or the tray keeps a 96 × 38 pt obsidian capsule visible. The centered holographic hare and beveled 3 pt rim with thicker reflective ends match the iPhone pill. The settled pill requests no animation frames.
+  - **Always show pill** in Appearance or the tray keeps a 96 × 38 pt obsidian capsule visible. The centered gummy hare head and beveled 3 pt rim with thicker reflective ends match the iPhone pill. The hare rests between occasional ear flicks, with no continuous redraws.
+  - **Hare motion:** the ears perk up for listening and snap forward for Command. The head bounces while working, tilts with a pulsing glow for attention and hops once for a verified success. Cancellation stops the hop immediately. Reduce Motion uses still poses instead.
   - **Hover** shifts the reflections and reveals a pearl chevron pointing toward the roomier side. Click the pill body to listen using the primary shortcut's routing, then click again to send. Click the chevron or right-click the pill to open the attached Settings and Auto-hide menu. Clicking the pill again, clicking outside, Escape or starting speech closes it. Dragging only moves the pill. The pill does not take focus; transparent margins pass clicks through.
 - **States of the same capsule:**
   - **Pinned idle ↔ voice matrix:** recording starts immediately. Chrome gathers around the hare (0–60 ms), the shell widens and the hare slides left (60–160 ms), the matrix emerges (100–220 ms) and the hare turns pearl (180–280 ms). A direct return to idle reverses the motion from its current frame. Reduced motion switches immediately. Listening never opens a panel.
-  - **Listening (hold):** 156 × 38 pt obsidian shell with a beveled graphite rim, no halo. A stationary 24 pt pearl-tinted hare sits to the left of a 27 × 7 matrix. Speech lights the dots symmetrically from a dim centerline, with a single holographic reflection and pearl peaks. Attack 25 ms, decay 160 ms. Reduced motion changes only centerline brightness. Show the lock indicator when locked. By default, the same pill expands on the first words of verified dictation. Keep the newest words on one line and fade overflow on the left. **Appearance → While dictating → Voice matrix** hides words.
+  - **Listening (hold):** 156 × 38 pt obsidian shell with a beveled graphite rim, no halo. The hare bobs gently to the left of a 27 × 7 matrix. Speech lights the dots symmetrically from a dim centerline, with a single holographic reflection and pearl peaks. Attack 25 ms, decay 160 ms. Reduced motion changes only centerline brightness. Show the lock indicator when locked. By default, the same pill expands on the first words of verified dictation. Keep the newest words on one line and fade overflow on the left. **Appearance → While dictating → Voice matrix** hides words.
   - **Thinking / working:** a wave travels across the matrix, then makes way for one live step line (e.g., `Reading console errors in Chrome`).
   - **Conversation:** greetings and microphone checks get a three-second reply. “What can you do?” opens Discover with clickable examples. General questions open an answer with Copy, Collapse and Dismiss. The provider receives only the question and recent conversation, never tools or window context. Keep the last three exchanges in memory for three minutes, separate from tasks, approvals and History.
   - **Expansion:** answers, Discover, tasks, approvals and error details grow out of the pill on the roomier side of the screen. A single obsidian silhouette with a liquid metal join expands over 460 ms and returns to the capsule on collapse. New speech can interrupt it. Reduced motion switches immediately.
@@ -226,18 +247,23 @@ The original holographic hare in `assets/app-icon/` is Haste's application artwo
 
 ### 4. Desktop window
 
-On Mac, Haste opens to Home after setup. Click the centered Mercury pill to start or finish a command. When there’s work, swipe across the attached card or use the arrows and dots to switch tasks. Answer a question with an explicit choice and Send answer, or open the task in Activity. Dictate with the Talk shortcut in the original text field. The recording view temporarily replaces the task; saved dictations stay in local History, not Activity. In Activity, search or filter the list and select a task to see its results or follow up with that session. Dismissing a result doesn't delete History. Mercury follows the selected theme, sits at the bottom on other pages and returns to the floating pill when you leave. Closing the window leaves shortcuts and tasks running. Pause Haste stops voice input without cancelling tasks; Quit ends the app.
+On Mac, Haste opens to Home after setup. Click Mercury to speak a new task or type one. Keep decisions separate from the pill. Review model-driven work before tools run. Dictate with Talk in the original text field. Saved dictations stay in local History. In Activity, search or filter the list and select a task to review plans, results, workers or follow up in the original session. Dismiss hides the displayed revision. Clear results hides finished, failed, cancelled and unknown results. Neither stops a task or deletes History. Mercury follows the selected theme and returns to the floating pill when you leave. Closing the window leaves shortcuts and tasks running. Pause Haste stops voice input without cancelling tasks; Quit ends the app.
 
-**Machines** shows this Mac’s activity, apps and windows, playback, displays, project file search, terminals, agents and system status. Add a Windows PC or Ubuntu server using an existing trusted SSH alias. Remote status is read-only. Click Mercury and review the request for the selected computer. No automatic delegation or fallback to this Mac. Preview a supported terminal pane only on request, without attaching or saving the screen. See [Machines](docs/activity.md#machines).
+**Machines** shows local activity, apps and windows, playback, displays, project file search, terminals, agents and system status. Add a Windows PC or Ubuntu server using an existing trusted SSH alias. Remote status is read-only. On Mac, click Mercury and review the request for the selected computer. No automatic delegation or fallback to this Mac. On Windows, voice commands stay on this PC. Open iPhone sharing from Machines to pair the PC in Devices. Preview a supported terminal pane only on request, without attaching or saving the screen. See [Machines](docs/activity.md#machines).
 
 1. **General** — status, shortcuts, Hold or Tap activation and launch at login.
 2. **Voice** — Haste Voice, model location, microphone selection, text style, vocabulary and sound effects. Voice Isolation is on by default. It favors foreground speech and adapts to room noise on the device. The pill and live transcription use the filtered audio without waiting to identify a speaker. Equally loud voices can still mix. Compare records four seconds and plays the original, then the filtered version. Neither recording is saved.
 3. **Intelligence** — optional providers and models.
-4. On Mac, **Browser**, **iPhone** and **Media** have separate sidebar entries. Check access without prompting. **Connect** requests browser Automation, **Share this Mac** enables iPhone pairing and **Request access** asks for Spotify or Apple Music permission. Keep optional background tabs under **Browser → Advanced**. Show the iPhone shortcut and Discover example only while the Mac can open a background Brave tab. Windows keeps **Connections** for browser setup.
-5. **Appearance** — choose System (default), Light or Dark for the desktop window and tray panel. Preview microphone response, choose voice matrix, matrix with live text or live text alone, pin or reset the pill, toggle the pointer, holographic effects and reduced motion.
-6. **Privacy** — approval policy and app exclusions.
+4. **Devices** on Mac — pair an iPhone, allow Remote controls or Review plans and inspect Advanced access. Browser and Media open from here. **Connect** requests browser Automation and **Request access** asks for Spotify or Apple Music permission. Keep optional background tabs under **Browser → Advanced**. Windows keeps **Connections** for browser setup.
+5. **Privacy & permissions** — approval policy, app exclusions and permissions. Appearance, including System, Light, Dark and reduced motion, lives under General on Mac.
 
 The collapsible Mac sidebar shows Home, Activity, Machines, History and Discover, with Profile and Settings below. The Activity count shows items that need attention. Open Settings to see the desktop preferences. General → Advanced contains Projects and Skills.
+
+Dispatch opens the task on Home. Close or start a new task without cancelling work. View in Activity opens the same task, never another task with a similar title. Plans use **Decline** and **Accept**. Folder, account and agent choices require an explicit selection. Never interpret a generic “yes” as a selection.
+
+- **Connect GitHub** uses GitHub device sign-in and requests read-only profile access. Verify the identity before offering to save it. Keep codes and credentials out of History, notifications and model prompts.
+- **Install Blender on BruisedPear** uses the configured machine, never a guessed substitute. Show the source, destination and permission before writing. Check the result. Trusted SSH connections remain read-only outside individually approved operations.
+- **Use Oh My Pi to update sign-in across all three repos on BruisedPear** requires an exact match. Review each checkout and agent before sharing selected clean, tracked source. Report observed file and line changes separately from test results. No push, commit or project commands. Remote writes require one-time approval on Mac.
 
 On iPhone, More → Settings → Navigation offers Automatic, Bottom and Side. Automatic uses side icons below the clock on closed Duo and centered bottom navigation on open Duo and standard iPhone. Show Home, Activity, Machines and More. Mark Activity when an item needs attention. Tap Machines for the compact remote, tap outside to close, or swipe up on Machines to see controls, sessions and displays. More contains History, Discover, Profile and Settings. Use Pearl glass in light mode and Obsidian in dark mode. Only show connected progress for multiple reported steps. Keep workers separate from steps. Home can show up to two worker updates or a short decision. Only Send answer submits a choice.
 
@@ -253,13 +279,13 @@ The main Rune window opens with the same hare and Haste wordmark as Settings.
 
 - **Autonomous (default):** routine actions on identified targets run without interruption. Sensitive actions such as sending, deleting, submitting or purchasing require confirmation.
 - **Balanced:** also ask before controlling an unfamiliar app for the current task. **Strict:** confirm each input.
-- **Voice answers:** explicitly arm the task with Steer, then answer with the talk shortcut. A normal dictation gesture never supplies consent.
+- **Voice answers:** explicitly arm the task with Steer, then answer with the Command shortcut. A normal dictation gesture never supplies consent.
 - **Excluded apps:** windows of excluded apps (e.g., 1Password, Bitwarden, KeePass) are never captured and never targeted.
 - **Kill switch:** dedicated kill chord stops dictation and the running agent immediately and calls cleanup.
 
 ## Steering (mid-task)
 
-- Use Steer on the intended task, then the Talk shortcut to change direction.
+- Use Steer on the intended task, then the Command shortcut to change direction.
 - Saying `"stop"`, `"cancel"`, or `"never mind"` cancels the task.
 - Double-tap lock applies to the initial recording; kill cancels from any state.
 

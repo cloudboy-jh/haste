@@ -14,6 +14,8 @@ use mac as platform;
 use win as platform;
 
 const APPS: &[(&str, &str, &[&str])] = &[
+    #[cfg(target_os = "macos")]
+    ("safari.exe", "Safari", &["safari browser"]),
     (
         "brave.exe",
         "Brave Browser",

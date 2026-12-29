@@ -21,6 +21,29 @@ fn choice() -> Snapshot {
 }
 
 #[test]
+fn names_do_not_replace_the_question_or_its_identity() {
+    let original = choice().project(process()).unwrap();
+    for name in [
+        "Restore split panes",
+        "Bearer secret",
+        "/private/key",
+        "ec44b4",
+    ] {
+        let mut session = choice();
+        session.title = Some(name.into());
+        let row = session.project(process()).unwrap();
+        if name == "Restore split panes" {
+            assert_eq!(row.title, name);
+        } else {
+            assert_eq!(row.title, original.title);
+        }
+        assert_eq!(row.id, original.id);
+        assert_eq!(row.detail, "Which view?");
+        assert!(feed::matches(&row, &original.revision, "answer", "Split"));
+    }
+}
+
+#[test]
 fn answers_are_exact_and_session_scoped() {
     let item = choice().project(process()).unwrap();
     assert!(feed::matches(&item, &item.revision, "answer", "Split"));
@@ -80,6 +103,8 @@ fn only_bounded_structured_evidence_crosses_the_socket() {
     let mut report = json!({
         "steps":["Edited", "Tests", "PR", "Working"],
         "passed":0, "failed":3,
+        "changes":{"files":2, "added":26, "removed":12, "path":"/private/src"},
+        "files":[{"name":"File.rs","edited":true,"added":12,"removed":8}],
         "artifact":"https://github.com/a-b/project_1.2/pull/42",
         "output":"private failure text"
     });
@@ -93,16 +118,44 @@ fn only_bounded_structured_evidence_crosses_the_socket() {
     let evidence = item.evidence.unwrap();
     assert_eq!((evidence.passed, evidence.failed), (Some(0), Some(3)));
     assert_eq!(evidence.artifact.unwrap(), report["artifact"]);
+    assert_eq!(evidence.files[0].name, "File.rs");
+    assert_eq!(evidence.files[0].removed, Some(8));
+    let changes = evidence.changes.unwrap();
+    assert_eq!((changes.files, changes.added, changes.removed), (2, 26, 12));
     for (key, value) in [
         ("passed", json!(-1)),
         ("failed", json!(null)),
         ("passed", json!(1.5)),
         ("failed", json!(1_000_001)),
+        ("changes", json!({"files":0,"added":1,"removed":0})),
+        ("changes", json!({"files":1,"added":0,"removed":0})),
+        ("changes", json!({"files":1,"added":-1,"removed":2})),
+        ("changes", json!({"files":1,"added":1,"removed":1_000_001})),
+        (
+            "changes",
+            json!({"files":10_001,"added":20_000,"removed":0}),
+        ),
+        ("changes", json!({"files":1,"added":1})),
+        ("files", json!([{"name":"a/b.rs","edited":true}])),
+        ("files", json!([{"name":".env","edited":false}])),
+        ("files", json!([{"name":"API.key","edited":false}])),
+        (
+            "files",
+            json!([{"name":"x.rs","edited":false,"added":1,"removed":0}]),
+        ),
+        ("files", json!([{"name":"x.rs","edited":true,"removed":0}])),
+        (
+            "files",
+            json!(vec![json!({"name":"x.rs","edited":true}); 25]),
+        ),
         ("steps", json!([])),
         ("steps", json!(["Read", "Edited", "Tests", "PR", "Working"])),
         ("steps", json!(["/private/file"])),
         ("steps", json!(["secret"])),
-        ("artifact", json!("https://github.com/user/repo/pull/42?token=secret")),
+        (
+            "artifact",
+            json!("https://github.com/user/repo/pull/42?token=secret"),
+        ),
     ] {
         let mut invalid = report.clone();
         invalid[key] = value;

@@ -71,7 +71,8 @@ impl Drop for Registration {
 fn replace(active: &mut Vec<Registration>, keys: &Bindings) -> Result<()> {
     let previous = active.len();
     for &(role, key) in keys {
-        if standalone(key.vk) || active.iter().any(|r| r.key == key) {
+        // A modifier pair has no trigger VK. Observe it in the hook, like solo Alt.
+        if key.vk == 0 || standalone(key.vk) || active.iter().any(|r| r.key == key) {
             continue;
         }
         let id = (1..=active.len() as i32 + 1)
@@ -200,7 +201,10 @@ impl Keyboard {
                 self.pressed = None;
                 let _ = self.events.send(HotkeyEvent::Up(talk));
             }
-            if self.solo.as_ref().is_some_and(|s| s.vk == vk) {
+            // A pair stores its Win key. Lifting either half finishes it once.
+            if self.solo.as_ref().is_some_and(|s| {
+                s.vk == vk || (vk == LEFT_ALT && matches!(s.vk as u16, VK_LWIN | VK_RWIN))
+            }) {
                 self.start_solo(); // A clean quick tap beat the grace timer.
                 let talk = self.solo.take().unwrap().talk;
                 self.last_release = Some((vk, event.time));
@@ -224,6 +228,31 @@ impl Keyboard {
                 let _ = self.events.send(HotkeyEvent::Cancel);
                 return true;
             }
+        }
+        // Observe both modifiers without swallowing them: native Win shortcuts
+        // and Alt+Tab must still get balanced edges if another key follows.
+        if matches!(vk as u16, VK_LMENU | VK_LWIN | VK_RWIN)
+            && self.held[VK_LMENU as usize]
+            && self.held[VK_LWIN as usize] != self.held[VK_RWIN as usize]
+            && self.held.iter().filter(|&&down| down).count() == 2
+            && self
+                .keys
+                .iter()
+                .any(|(role, key)| *role == Role::Voice(Talk::Command) && key.vk == 0)
+        {
+            let win = if self.held[VK_LWIN as usize] {
+                VK_LWIN
+            } else {
+                VK_RWIN
+            };
+            self.solo = Some(Solo {
+                vk: win as u32,
+                talk: Talk::Command,
+                listening: false,
+            });
+            self.start_solo();
+            self.last_release = None;
+            return false;
         }
         self.discard_solo();
         if standalone(vk) {
@@ -473,7 +502,7 @@ mod tests {
     fn pair(talk: &str, kill: &str) -> Bindings {
         vec![
             (
-                Role::Voice(Talk::Agent),
+                Role::Voice(Talk::Dictation),
                 Key::from(&parse_chord(talk).unwrap()),
             ),
             (Role::Kill, Key::from(&parse_chord(kill).unwrap())),
@@ -525,9 +554,9 @@ mod tests {
         assert_eq!(
             drain(&mut rx),
             [
-                SoloDown(Talk::Agent),
-                Up(Talk::Agent),
-                SoloDown(Talk::Agent)
+                SoloDown(Talk::Dictation),
+                Up(Talk::Dictation),
+                SoloDown(Talk::Dictation)
             ]
         );
         settings.talk_hotkey = "rightctrl".into();
@@ -539,7 +568,11 @@ mod tests {
         key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED | LLKHF_UP);
         assert_eq!(
             drain(&mut rx),
-            [Discard(Talk::Agent), SoloDown(Talk::Agent), Up(Talk::Agent)]
+            [
+                Discard(Talk::Dictation),
+                SoloDown(Talk::Dictation),
+                Up(Talk::Dictation)
+            ]
         );
     }
 
@@ -557,7 +590,7 @@ mod tests {
         key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED | LLKHF_UP);
         key(&mut kb, 0x77, 0);
         key(&mut kb, 0x77, LLKHF_UP);
-        assert_eq!(drain(&mut rx), [Down(Talk::Agent), Up(Talk::Agent)]);
+        assert_eq!(drain(&mut rx), [Down(Talk::Dictation), Up(Talk::Dictation)]);
     }
 
     #[test]
@@ -570,14 +603,14 @@ mod tests {
         assert_eq!(
             drain(&mut rx),
             [
-                SoloDown(Talk::Agent),
-                Up(Talk::Agent),
-                SoloDown(Talk::Agent)
+                SoloDown(Talk::Dictation),
+                Up(Talk::Dictation),
+                SoloDown(Talk::Dictation)
             ]
         );
         kb.start_solo();
         key(&mut kb, ALT, LLKHF_UP);
-        assert_eq!(drain(&mut rx), [Up(Talk::Agent)]);
+        assert_eq!(drain(&mut rx), [Up(Talk::Dictation)]);
     }
 
     #[test]
@@ -598,7 +631,7 @@ mod tests {
                 if delayed {
                     assert_eq!(
                         drain(&mut rx),
-                        [SoloDown(Talk::Agent), Discard(Talk::Agent)]
+                        [SoloDown(Talk::Dictation), Discard(Talk::Dictation)]
                     );
                 } else {
                     assert!(drain(&mut rx).is_empty());
@@ -608,9 +641,58 @@ mod tests {
     }
 
     #[test]
-    fn command_completes_once_on_trigger_release_even_after_modifier_release() {
+    fn modifier_command_works_in_either_order_including_repeated_taps_and_promotion() {
+        for win in [VK_LWIN, VK_RWIN] {
+            for down in [[ALT, win], [win, ALT]] {
+                for up in [[ALT, win], [win, ALT]] {
+                    let (mut kb, mut rx) = listener();
+                    rebind(&mut kb, &Settings::default());
+                    for _ in 0..2 {
+                        for vk in down {
+                            key(&mut kb, vk, 0);
+                        }
+                        key(&mut kb, down[1], 0);
+                        for vk in up {
+                            key(&mut kb, vk, LLKHF_UP);
+                        }
+                        let events = drain(&mut rx);
+                        assert!(
+                            events.ends_with(&[SoloDown(Talk::Command), Up(Talk::Command)]),
+                            "{events:?}"
+                        );
+                        assert!(!events.contains(&Up(Talk::Dictation)));
+                    }
+                }
+            }
+        }
         let (mut kb, mut rx) = listener();
         rebind(&mut kb, &Settings::default());
+        key(&mut kb, ALT, 0);
+        kb.start_solo();
+        key(&mut kb, VK_LWIN, 0);
+        key(&mut kb, K, 0);
+        key(&mut kb, ALT, LLKHF_UP);
+        key(&mut kb, VK_LWIN, LLKHF_UP);
+        assert_eq!(
+            drain(&mut rx),
+            [
+                SoloDown(Talk::Dictation),
+                SoloDown(Talk::Command),
+                Discard(Talk::Command)
+            ]
+        );
+    }
+
+    #[test]
+    fn command_completes_once_on_trigger_release_even_after_modifier_release() {
+        let (mut kb, mut rx) = listener();
+        rebind(
+            &mut kb,
+            &Settings {
+                command_hotkey: "ctrl+shift+space".into(),
+                ..Default::default()
+            },
+        );
         key(&mut kb, VK_LCONTROL, 0);
         key(&mut kb, VK_LSHIFT, 0);
         key(&mut kb, 0x20, 0);
@@ -651,7 +733,7 @@ mod tests {
         key(&mut kb, VK_LSHIFT, 0);
         assert!(!escape(&mut kb, 0, true));
         assert!(!escape(&mut kb, LLKHF_UP, true));
-        assert_eq!(drain(&mut rx), [Cancel, SoloDown(Talk::Agent), Cancel]);
+        assert_eq!(drain(&mut rx), [Cancel, SoloDown(Talk::Dictation), Cancel]);
     }
 
     #[test]
@@ -703,7 +785,7 @@ mod tests {
         key(&mut kb, ALT, LLKHF_UP);
         assert_eq!(
             drain(&mut rx),
-            [SoloDown(Talk::Agent), Discard(Talk::Agent)]
+            [SoloDown(Talk::Dictation), Discard(Talk::Dictation)]
         );
 
         key(&mut kb, ALT, 0);
@@ -718,10 +800,10 @@ mod tests {
         assert_eq!(
             drain(&mut rx),
             [
-                SoloDown(Talk::Agent),
-                Discard(Talk::Agent),
-                Down(Talk::Agent),
-                Up(Talk::Agent),
+                SoloDown(Talk::Dictation),
+                Discard(Talk::Dictation),
+                Down(Talk::Dictation),
+                Up(Talk::Dictation),
                 Kill
             ]
         );
@@ -738,7 +820,10 @@ mod tests {
         rebind(&mut kb, &settings);
         key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED);
         key(&mut kb, VK_RCONTROL, LLKHF_UP | LLKHF_EXTENDED);
-        assert_eq!(drain(&mut rx), [SoloDown(Talk::Agent), Up(Talk::Agent)]);
+        assert_eq!(
+            drain(&mut rx),
+            [SoloDown(Talk::Dictation), Up(Talk::Dictation)]
+        );
 
         key(&mut kb, VK_RCONTROL, LLKHF_EXTENDED);
         kb.start_solo();
@@ -749,7 +834,11 @@ mod tests {
         key(&mut kb, b'V' as u16, LLKHF_UP);
         assert_eq!(
             drain(&mut rx),
-            [SoloDown(Talk::Agent), Discard(Talk::Agent), PasteLast]
+            [
+                SoloDown(Talk::Dictation),
+                Discard(Talk::Dictation),
+                PasteLast
+            ]
         );
     }
 }

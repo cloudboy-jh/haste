@@ -14,6 +14,9 @@ use haste_core::auth::chatgpt::{ChatGptSession, MANAGE_USAGE_URL, PLAN_SCOPE};
 use haste_core::error::{Error, Result};
 use haste_core::overlay::{PillState, TaskView};
 use haste_core::storage::{DevArtifacts, HistoryEntry, ListeningStyle, Settings, Theme};
+use haste_core::trace::{
+    Activation, Input, Intent, Mode, Route, Source, Status, Timings, Trace, Verification,
+};
 use haste_core::voice::MicrophoneMode;
 use rune::render::{write_png, Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
 use rune::text::TextSystem;
@@ -174,7 +177,7 @@ fn render_view<'a, S: 'static>(
 
     // The companion's embedded Mercury uses the same compositing pass as live.
     let pixels = if let Some((painter, uniforms)) = effect(&rt.state, (w, h)) {
-        // Draw at the effect marker, behind the card's text and controls.
+        // Draw at the effect marker in the same pass as text and controls.
         renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
         renderer.set_fade_stops(rt.fade_stops());
         renderer.prepare(
@@ -241,6 +244,34 @@ fn sample_history() -> Vec<HistoryEntry> {
     ]
 }
 
+fn sample_dictation_receipt(state: &mut SettingsState) {
+    let entry = &state.dictated[0];
+    state.traces = Some(Ok(vec![Trace {
+        id: entry.id.clone(),
+        at_ms: entry.timestamp_unix_ms,
+        source: Source::Shortcut,
+        origin: Some(Source::Shortcut.origin(Activation::Hold, Input::Voice)),
+        destination: Some(haste_core::trace::Destination::local()),
+        mode: Mode::Dictate,
+        route: Route::Dictation,
+        status: Status::Completed,
+        intents: vec![Intent::Insert],
+        verification: Verification::Inserted,
+        provider_cost: Some(0.0),
+        warm: Some(true),
+        timing: Timings {
+            mic_ready_ms: Some(47.2),
+            first_partial_ms: Some(731.5),
+            released_ms: Some(entry.duration_ms as f64),
+            final_text_ms: Some(entry.duration_ms as f64 + 83.0),
+            inserted_ms: Some(entry.duration_ms as f64 + 90.5),
+            total_ms: entry.duration_ms as f64 + 91.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }]));
+}
+
 fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
     let settings = Settings {
         first_run_complete: !first_run,
@@ -254,9 +285,26 @@ fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
         },
     );
     st.tab = tab;
+    st.traces = Some(Ok(Vec::new()));
     st.preview = false;
     st.speech_checking = false;
     st.snapshot_connections();
+    #[cfg(windows)]
+    if tab == Tab::Devices {
+        st.set_remote(haste_core::remote::Status {
+            enabled: true,
+            device: Some(haste_core::remote::Device {
+                name: "iPhone".into(),
+                model: "iPhone Duo".into(),
+                connected: true,
+                last_seen: 1_800_000_000,
+                uptime: true,
+                activity: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
     #[cfg(target_os = "macos")]
     if matches!(tab, Tab::Devices | Tab::Machines) {
         st.set_remote(haste_core::remote::Status {
@@ -273,6 +321,8 @@ fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
                 profile: false,
                 activity: true,
                 direct: false,
+                review_plans: false,
+                file_names: false,
             }),
             ..Default::default()
         });
@@ -379,11 +429,37 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         (
             "pill-working.png",
             PillState::ToolRunning {
-                tool: "cdp_logs".into(),
-                activity: "Checking console and network logs…".into(),
+                tool: "compi".into(),
+                activity: "12 tests passed · Checking folders".into(),
             },
             true,
             1.8,
+        ),
+        (
+            "pill-plan.png",
+            PillState::NeedsApproval {
+                action: "Plan: Save each pane’s size and folder, reopen the layout, then test it locally. No push.".into(),
+            },
+            true,
+            0.0,
+        ),
+        (
+            "pill-finished.png",
+            PillState::Done {
+                summary: "Split panes restored\n3 files changed · 42 tests passed".into(),
+                artifacts: DevArtifacts::default(),
+            },
+            true,
+            0.0,
+        ),
+        (
+            "pill-app-result.png",
+            PillState::Done {
+                summary: "4 duplicate tabs closed\nThe active tab stayed open.".into(),
+                artifacts: DevArtifacts::default(),
+            },
+            false,
+            0.0,
         ),
         (
             "pill-approval.png",
@@ -435,7 +511,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                 },
             );
             st.theme = theme;
-            st.set_tasks(crate::preview::approval_tasks(&state));
+            st.set_tasks(crate::preview::example_tasks(&state));
             st.set_pill_state(state);
             st.phase = phase;
             render_pill_png(&gpu, &mut renderer, &holo, &path, st, desktop)?;
@@ -443,9 +519,22 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         }
     }
 
+    let question = PillState::NeedsApproval {
+        action: "Which folder should reopen in each pane?".into(),
+    };
+    let mut tasks = crate::preview::example_tasks(&question);
+    tasks[0].choices = vec!["Project folder".into(), "Last working folder".into()];
+    tasks[0].activity = "Needs an answer".into();
+    let mut st = PillOverlayState::new(false, PillCallbacks::default());
+    st.set_tasks(tasks);
+    st.set_pill_state(question);
+    let path = out_dir.join("pill-question.png");
+    render_pill_png(&gpu, &mut renderer, &holo, &path, st, desktop)?;
+    written.push(path);
+
     for (file, command, partial) in [
         ("pill-talk.png", false, ""),
-        ("pill-dictation.png", false, "Let’s review the changes"),
+        ("pill-dictation.png", false, "I’ll be back in five minutes."),
         ("pill-command.png", true, ""),
     ] {
         let mut st = PillOverlayState::new(true, PillCallbacks::default());
@@ -634,9 +723,10 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         let mut st = PillOverlayState::new(false, PillCallbacks::default());
         st.set_tasks(vec![
             TaskView {
-                #[cfg(target_os = "macos")]
+                choices: vec![],
+                #[cfg(any(windows, target_os = "macos"))]
                 can_follow_up: false,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 stopping: false,
                 id: 1,
                 title: "Check the checkout page".into(),
@@ -646,9 +736,10 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                 selected: true,
             },
             TaskView {
-                #[cfg(target_os = "macos")]
+                choices: vec![],
+                #[cfg(any(windows, target_os = "macos"))]
                 can_follow_up: false,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 stopping: false,
                 id: 2,
                 title: "Register the GitHub app".into(),
@@ -660,9 +751,10 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                 selected: false,
             },
             TaskView {
-                #[cfg(target_os = "macos")]
+                choices: vec![],
+                #[cfg(any(windows, target_os = "macos"))]
                 can_follow_up: false,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 stopping: false,
                 id: 3,
                 title: "Review the last deployment".into(),
@@ -771,19 +863,25 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         written.push(path);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     for (theme, dark) in [("obsidian", true), ("pearl", false)] {
         for (case, tab, selection) in [
-            ("workers", Tab::Home, "tests"),
-            ("decision", Tab::Home, "split"),
-            ("editing", Tab::Home, "omp:reconnect"),
-            ("action", Tab::Home, "haste:pause"),
-            ("finished", Tab::Home, "review"),
+            ("decision", Tab::Home, "haste:plan"),
+            ("type", Tab::Home, ""),
             ("dictation", Tab::Home, "split"),
+            ("running", Tab::Home, "omp:reconnect"),
+            ("result", Tab::Home, "haste:pause"),
+            ("question", Tab::Home, "haste:choice"),
+            ("choice", Tab::Activity, "haste:choice"),
+            ("inbox", Tab::Activity, ""),
+            ("plan", Tab::Activity, "haste:plan"),
+            ("approval", Tab::Activity, "haste:tabs"),
+            ("expired", Tab::Activity, "haste:expired"),
             ("action", Tab::Activity, "haste:pause"),
             ("dictation", Tab::History, ""),
             ("editing", Tab::Activity, "omp:reconnect"),
             ("workers", Tab::Activity, "tests"),
+            ("task-files", Tab::Activity, "tests"),
             ("decision", Tab::Activity, "split"),
             ("follow-up", Tab::Activity, "review"),
             ("single", Tab::Activity, "search"),
@@ -812,10 +910,20 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                 let path = out_dir.join(format!("{page}-{case}-{theme}{suffix}.png"));
                 let mut state = demo_settings_state(tab, false);
                 state.speech_model.installed = true;
+                #[cfg(target_os = "macos")]
                 if tab == Tab::Home {
                     state.snapshot_voice_ready();
                 }
-                state.workspace.sample(tab == Tab::Machines);
+                state.workspace.sample(tab == Tab::Machines, selection);
+                #[cfg(target_os = "macos")]
+                if tab == Tab::Home {
+                    state.mercury.project = Some("Compi".into());
+                    if case == "type" {
+                        state.mercury.task = Some(rune::TextEdit::new(
+                            "Restore split panes in Compi and check that the folders reopen.",
+                        ));
+                    }
+                }
                 if tab == Tab::Machines {
                     state.settings.machine_hosts.insert("desktop".into(), true);
                     state.settings.machine_hosts.insert("server".into(), false);
@@ -840,11 +948,20 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                 if tab == Tab::Activity && selection == "review" {
                     state.collapsed = true;
                 }
-                if !selection.is_empty() {
+                #[cfg(target_os = "macos")]
+                if tab == Tab::Home && !selection.is_empty() {
+                    state.workspace.focus_home(Some(selection.into()), 1);
+                } else if !selection.is_empty() {
                     state.workspace.select(Some(selection.into()));
                 }
+                #[cfg(windows)]
+                if tab != Tab::Home && !selection.is_empty() {
+                    state.workspace.select(Some(selection.into()));
+                }
+                #[cfg(target_os = "macos")]
                 if tab == Tab::History {
                     crate::activity::Workspace::sample_history(&mut state, !suffix.is_empty());
+                    sample_dictation_receipt(&mut state);
                 } else if case == "dictation" {
                     state.mercury.recording = Some(crate::settings::home::Recording {
                         locked: false,
@@ -858,12 +975,29 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
                             "Let’s review the shortcut changes after the regression tests finish."
                                 .into(),
                         partial: true,
+                        completion: false,
                         deadline: None,
                         usage: false,
                         copied: None,
                     });
                     state.activity = "Recording";
-                } else if case == "decision" {
+                } else if case == "task-files" {
+                    state.workspace.toggle_files();
+                } else if tab == Tab::Activity && case == "decision" {
+                    state.workspace.choose_answer(1);
+                } else if matches!(case, "command" | "ubuntu-voice") {
+                    state.mercury.recording = Some(crate::settings::home::Recording {
+                        locked: true,
+                        command: true,
+                    });
+                    state.mercury.level = example_level(0.72);
+                    state.mercury.pose = crate::hare::Pose::Command;
+                    state.activity = "Recording a command";
+                }
+                #[cfg(windows)]
+                if case == "task-files" {
+                    state.workspace.toggle_files();
+                } else if tab == Tab::Activity && case == "decision" {
                     state.workspace.choose_answer(1);
                 } else if matches!(case, "command" | "ubuntu-voice") {
                     state.mercury.recording = Some(crate::settings::home::Recording {
@@ -905,8 +1039,8 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         #[cfg(not(target_os = "macos"))]
         ("settings-connections.png", Tab::Connections, false),
         ("settings-browser.png", Tab::Browser, false),
-        #[cfg(target_os = "macos")]
-        ("settings-iphone.png", Tab::Devices, false),
+        #[cfg(any(target_os = "macos", windows))]
+        ("settings-devices.png", Tab::Devices, false),
         #[cfg(target_os = "macos")]
         ("settings-media.png", Tab::Media, false),
         ("settings-advanced.png", Tab::Advanced, false),
@@ -937,13 +1071,96 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         state.settings.browser_access = false;
         render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
         written.push(path);
+    }
 
+    #[cfg(any(target_os = "macos", windows))]
+    {
         let path = out_dir.join("settings-iphone-setup.png");
         let mut state = demo_settings_state(Tab::Devices, false);
         state.set_remote(Default::default());
         render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
         written.push(path);
     }
+
+    let path = out_dir.join("settings-history-receipt.png");
+    let mut state = demo_settings_state(Tab::History, false);
+    let entry = &mut state.history[0];
+    entry.transcript = "What’s the uptime on my machine?".into();
+    entry.summary = "Uptime: 16 days, 10 hours, 56 minutes.".into();
+    entry.duration_ms = 2875;
+    entry.first_action_ms = Some(2874);
+    entry.steps = vec!["desktop_report".into()];
+    entry.target_window.clear();
+    entry.model = "Haste Direct".into();
+    entry.artifacts = DevArtifacts::default();
+    entry
+        .artifacts
+        .report
+        .attempts
+        .push(haste_core::storage::events::Attempt {
+            action: "desktop_report".into(),
+            strategy: "haste".into(),
+            code: "ok".into(),
+            completed: 1,
+            requested: 1,
+            ms: 1,
+        });
+    state.expanded_receipt = Some(entry.id.clone());
+    state.traces = Some(Ok(vec![Trace {
+        id: entry.id.clone(),
+        at_ms: entry.timestamp_unix_ms,
+        source: Source::Home,
+        origin: Some(Source::Home.origin(Activation::Click, Input::Voice)),
+        destination: Some(haste_core::trace::Destination::local()),
+        mode: Mode::Command,
+        route: Route::Native,
+        status: Status::Completed,
+        intents: vec![Intent::Uptime],
+        verification: Verification::Read,
+        report: entry.artifacts.report.clone(),
+        provider_cost: Some(0.0),
+        warm: Some(true),
+        timing: Timings {
+            mic_ready_ms: Some(56.8),
+            first_partial_ms: Some(1839.6),
+            released_ms: Some(2700.0),
+            final_text_ms: Some(2872.5),
+            first_action_ms: Some(2873.5),
+            total_ms: 2875.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }]));
+    render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
+    written.push(path);
+
+    let path = out_dir.join("settings-history-failure.png");
+    let mut state = demo_settings_state(Tab::History, false);
+    let entry = &mut state.history[0];
+    entry.transcript = "What’s running on my Mac?".into();
+    entry.status = "stuck".into();
+    entry.summary = "Unlock your Mac to check running apps.".into();
+    entry.steps.clear();
+    entry.target_window.clear();
+    entry.model = "Haste Direct".into();
+    entry.artifacts = DevArtifacts::default();
+    entry
+        .artifacts
+        .report
+        .attempts
+        .push(haste_core::storage::events::Attempt {
+            action: "desktop_report".into(),
+            strategy: "haste".into(),
+            code: "unavailable".into(),
+            requested: 1,
+            ms: 12,
+            ..Default::default()
+        });
+    state.expanded_receipt = Some(entry.id.clone());
+    #[cfg(target_os = "macos")]
+    state.reveal_command("run-1".into());
+    render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
+    written.push(path);
 
     let path = out_dir.join("settings-history-dictation.png");
     let mut state = demo_settings_state(Tab::History, false);
@@ -972,7 +1189,7 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
     .into_iter()
     .map(
         |(text, app, inserted, minutes)| haste_core::storage::DictationEntry {
-            id: text.into(),
+            id: format!("dictation-sample-{minutes}"),
             timestamp_unix_ms: now - minutes * 60_000,
             text: text.into(),
             app: app.into(),
@@ -981,6 +1198,24 @@ pub fn render_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>> {
         },
     )
     .collect();
+    sample_dictation_receipt(&mut state);
+    #[cfg(windows)]
+    state
+        .traces
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .push(Trace {
+            id: "dictation-no-field".into(),
+            at_ms: now - 15 * 60_000,
+            mode: Mode::Dictate,
+            source: Source::Shortcut,
+            status: Status::Field,
+            verification: Verification::NotRun,
+            ..Default::default()
+        });
+    state.expanded_receipt = Some(state.dictated[0].id.clone());
     render_settings_png(&holo, &gpu, &mut renderer, &path, state)?;
     written.push(path);
 
@@ -1055,7 +1290,7 @@ fn speech_lights_both_halves_of_the_matrix_without_touching_the_hare_or_shell() 
         let x = (i % w as usize) as i32 - w as i32 / 2;
         let y = (i / w as usize) as i32 - h as i32 / 2;
         assert!(
-            (-40..68).contains(&x) && (-14..14).contains(&y),
+            (-34..85).contains(&x) && (-16..16).contains(&y),
             "spill at {x},{y}"
         );
         if !(-2..2).contains(&y) && b[1] > a[1].saturating_add(40) {

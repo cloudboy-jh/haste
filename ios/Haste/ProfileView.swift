@@ -110,7 +110,7 @@ struct ProfileView: View {
             }
         } else if remote.profileAccess == false {
             card("Profile sharing is off", symbol: "lock") {
-                Text("On your Mac, open Haste → Settings → iPhone → Profile and turn it on for this iPhone.")
+                Text("On your Mac, open Haste → Settings → Devices → Advanced access → Profile and turn it on for this iPhone.")
                     .accessibilityIdentifier("profileDisabled")
             }
         } else if let error = remote.profileError {

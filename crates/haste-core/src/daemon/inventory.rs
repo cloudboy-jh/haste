@@ -3,16 +3,19 @@
 
 mod apps;
 mod process;
+#[cfg(unix)]
 mod tmux;
 
 use crate::safety;
-#[cfg(test)]
+#[cfg(any(test, windows))]
 pub(crate) use apps::read_settings;
 pub(crate) use apps::{
-    allowed_app, allowed_name, app_names, revalidate, running_apps, settings, Desktop, Running,
+    allowed_app, allowed_name, app_names, permitted_apps, revalidate, running_apps, settings,
+    Desktop, Running,
 };
 use serde::{Serialize, Serializer};
 use std::fmt;
+#[cfg(unix)]
 pub(crate) use tmux::{bounded_output, tmux_client};
 use uuid::Uuid;
 
@@ -113,7 +116,7 @@ pub(super) fn omp_processes() -> Result<Vec<ProcessId>, String> {
     let owners = records
         .iter()
         .filter_map(|(&pid, record)| {
-            (process::executable(&record.path) == "omp" && record.permitted(&records)).then_some(
+            (process::stem(&record.path) == "omp" && record.permitted(&records)).then_some(
                 ProcessId {
                     boot,
                     pid,
@@ -137,13 +140,26 @@ fn agent_name(executable: &str) -> Option<&'static str> {
     })
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Pane {
+    server: u32,
+    session: u32,
+    window: u32,
+    pane: u32,
+    attached: bool,
+    child: u32,
+}
+
 impl Inventory {
     pub fn capture() -> Result<Self, String> {
         let excluded = settings()?.excluded_apps;
         let boot = process::boot()?;
         let mut records = process::records(&excluded)?;
         let desktop = Desktop::read(&excluded, Some(&mut records))?;
+        #[cfg(unix)]
         let panes = tmux::panes(&records);
+        #[cfg(windows)]
+        let panes = Vec::new();
         // Bracket the other sources with process checks. PID reuse or exec
         // invalidates the app, all its windows and every derived observation.
         records.retain(|&pid, record| record.current(pid));
@@ -152,12 +168,7 @@ impl Inventory {
         Ok(inventory)
     }
 
-    fn project(
-        boot: Uuid,
-        records: &process::Records,
-        desktop: Desktop,
-        panes: Vec<tmux::Pane>,
-    ) -> Self {
+    fn project(boot: Uuid, records: &process::Records, desktop: Desktop, panes: Vec<Pane>) -> Self {
         let mut processes = Vec::with_capacity(records.len());
         let mut terminals = Vec::new();
         let mut agents = Vec::new();
@@ -172,17 +183,40 @@ impl Inventory {
                 started_us: record.stamp.started_us,
             };
             let executable = process::executable(&record.path);
-            match executable {
-                "Terminal" | "iTerm2" | "ghostty" | "Ghostty" | "kitty" | "alacritty"
-                | "wezterm-gui" | "Compi" | "compi" | "Tern" | "Rex" | "Herdr" | "tmux" => {
-                    terminals.push(Terminal::Host { process: id });
-                }
-                "sh" | "bash" | "zsh" | "fish" | "nu" | "tcsh" if record.stamp.tty => {
-                    terminals.push(Terminal::Shell { process: id });
-                }
-                _ => {}
+            let name = process::stem(&record.path);
+            if matches!(
+                name,
+                "Terminal"
+                    | "iTerm2"
+                    | "ghostty"
+                    | "Ghostty"
+                    | "kitty"
+                    | "alacritty"
+                    | "wezterm-gui"
+                    | "wezterm"
+                    | "Compi"
+                    | "compi"
+                    | "Tern"
+                    | "Rex"
+                    | "Herdr"
+                    | "tmux"
+                    | "WindowsTerminal"
+                    | "wt"
+                    | "powershell"
+                    | "pwsh"
+                    | "cmd"
+                    | "wsl"
+            ) || matches!(
+                name.to_ascii_lowercase().as_str(),
+                "windowsterminal" | "wt" | "powershell" | "pwsh" | "cmd" | "wsl"
+            ) {
+                terminals.push(Terminal::Host { process: id });
+            } else if matches!(name, "sh" | "bash" | "zsh" | "fish" | "nu" | "tcsh")
+                && record.stamp.tty
+            {
+                terminals.push(Terminal::Shell { process: id });
             }
-            if let Some(name) = agent_name(executable) {
+            if let Some(name) = agent_name(name) {
                 agents.push(Agent { process: id, name });
             }
             processes.push(Process {

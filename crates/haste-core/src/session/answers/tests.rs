@@ -37,14 +37,40 @@ async fn local_speech_and_observations_do_not_require_a_provider() {
         phone.classify("Hey Haste, help!", &model),
         PhoneIntent::Discover
     );
+    for text in [
+        "Are you working?",
+        "Show my tasks",
+        "Hey Haste, could you please show me my tasks?",
+        "Please list all of my running tasks for me.",
+        "What tasks are running right now?",
+        "Check my task status",
+    ] {
+        assert_eq!(phone.classify(text, &model), PhoneIntent::Status, "{text}");
+    }
+    for text in [
+        "Can you hear me?",
+        "Check my microphone",
+        "Could you hear me now?",
+    ] {
+        assert!(
+            matches!(phone.classify(text, &model), PhoneIntent::Reply(_)),
+            "{text}"
+        );
+    }
     assert_eq!(
-        phone.classify("Are you working?", &model),
-        PhoneIntent::Status
+        phone.classify("What can you do?", &model),
+        PhoneIntent::Discover
     );
     for text in [
         "How many displays are connected?",
+        "How many displays?",
         "What’s running?",
+        "What’s playing?",
         "Open a tab in Brave",
+        "Open one new tab in Brave",
+        "Open Tasks",
+        "Show the Tasks app",
+        "Show my tasks and open Notes",
     ] {
         assert_eq!(
             phone.classify(&format!("Hey Haste, {text}"), &model),
@@ -135,7 +161,7 @@ async fn replacing_the_provider_before_dispatch_or_completion_drops_old_context(
     phone.ask(question, &model).await.unwrap();
     assert_eq!(replacement.0.lock().unwrap()[0].len(), 2);
 
-    let request = phone.memory.request("Why?".into(), &model).unwrap();
+    let request = phone.memory.request("Why?".into(), &model, None).unwrap();
     let turn = request.await;
     *model.write().unwrap() = Some(Arc::new(Recorder::default()));
     assert!(phone.memory.finish(turn, &model).is_err());

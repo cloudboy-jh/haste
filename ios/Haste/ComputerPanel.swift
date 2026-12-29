@@ -77,7 +77,7 @@ struct ComputerPanel: View {
                 ContentUnavailableView {
                     Label("Remote controls are off", systemImage: "lock")
                 } description: {
-                    Text("Turn on Remote controls in Mac Settings → iPhone.")
+                    Text("Turn on Remote controls in Mac Settings → Devices.")
                         .accessibilityIdentifier("remoteControlsHint")
                 } actions: {
                     if section == .apps && remote.apps {
@@ -233,7 +233,7 @@ struct InventoryCard: View {
                     .textFieldStyle(.roundedBorder).autocorrectionDisabled().submitLabel(.search)
             }
             if !inline && !remote.apps {
-                Label("Turn on App control in Mac Settings → iPhone.",
+                Label("Turn on App control in Mac Settings → Devices → Advanced access.",
                       systemImage: "lock")
                     .font(.footnote).foregroundStyle(.secondary)
                     .accessibilityIdentifier("appControlHint")

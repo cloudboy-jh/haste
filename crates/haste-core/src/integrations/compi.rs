@@ -1,12 +1,12 @@
 //! Compi daemon client: talks directly to Compi's per-user named pipe
 //! (Windows) or Unix socket (macOS/Linux) with Compi's 5-byte framed JSON
-//! control protocol (Hello protocol_version 50).
+//! control protocol. Negotiate v51 for thread metadata, retaining older clients.
 //!
 //! Used both to send dev artifacts to an open Compi session from History/Pill
 //! and as direct-control tools (`compi_list_threads`, `compi_send_message`) in
 //! Haste's agent loop.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod work;
 
 use crate::agent::model::ToolSpec;
@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const COMPI_PROTOCOL_VERSION: u32 = 50;
+pub const COMPI_PROTOCOL_VERSION: u32 = 51;
 const CONTROL_FRAME: u8 = 1;
 const MAX_CONTROL_BYTES: usize = 8 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -181,6 +181,7 @@ pub struct CompiClient {
     stream: Box<dyn PipeStream>,
     next_id: u64,
     endpoint: String,
+    protocol_version: u32,
 }
 
 impl CompiClient {
@@ -227,8 +228,9 @@ impl CompiClient {
             stream,
             next_id: 1,
             endpoint: endpoint.to_string(),
+            protocol_version,
         };
-        client.hello(protocol_version).await?;
+        client.hello().await?;
         Ok(client)
     }
 
@@ -236,7 +238,8 @@ impl CompiClient {
         &self.endpoint
     }
 
-    async fn hello(&mut self, version: u32) -> Result<()> {
+    async fn hello(&mut self) -> Result<()> {
+        let version = self.protocol_version;
         let reply = self
             .request(json!({
                 "type": "hello",

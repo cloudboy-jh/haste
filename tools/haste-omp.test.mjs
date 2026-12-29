@@ -8,7 +8,7 @@ const mac = { skip: process.platform !== 'darwin' };
 
 // Exercise the extension via the same event handlers and Unix socket as OMP.
 // Invoke tool handlers directly, without relying on provider schema enforcement.
-function terminal(t, { stop = false, share = false } = {}) {
+function terminal(t, { stop = false, share = false, files = false } = {}) {
   const events = new Map();
   const tools = new Map();
   const ctx = {
@@ -17,13 +17,16 @@ function terminal(t, { stop = false, share = false } = {}) {
     isIdle: () => false, hasPendingMessages: () => false,
     ui: { notify: message => assert.fail(message) },
   };
-  const previous = { HASTE_ALLOW_STOP: process.env.HASTE_ALLOW_STOP, HASTE_SHARE_PR: process.env.HASTE_SHARE_PR };
+  const previous = { HASTE_ALLOW_STOP: process.env.HASTE_ALLOW_STOP, HASTE_SHARE_PR: process.env.HASTE_SHARE_PR,
+    HASTE_SHARE_FILES: process.env.HASTE_SHARE_FILES };
   if (stop) process.env.HASTE_ALLOW_STOP = '1'; else delete process.env.HASTE_ALLOW_STOP;
   if (share) process.env.HASTE_SHARE_PR = '1'; else delete process.env.HASTE_SHARE_PR;
+  if (files) process.env.HASTE_SHARE_FILES = '1'; else delete process.env.HASTE_SHARE_FILES;
   const field = type => ({ type, optional: () => ({ type, optional: true }) });
   try {
     haste({
       on: (name, handler) => events.set(name, handler),
+      getSessionName: () => ctx.name,
       registerTool: tool => tools.set(tool.name, tool),
       zod: { object: shape => shape, string: () => field(String), number: () => field(Number), array: item => [item] },
       sendUserMessage: () => assert.fail('Stop must never become a prompt'),
@@ -33,7 +36,7 @@ function terminal(t, { stop = false, share = false } = {}) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   }
-  const emit = (name, data = {}) => events.get(name)(data, ctx);
+  const emit = (name, data = {}, who = ctx) => events.get(name)(data, who);
   t.after(() => emit('session_shutdown'));
   emit('session_start');
   emit('agent_start');
@@ -51,6 +54,20 @@ async function request(fields = { op: 'read' }) {
 }
 
 const abort = ({ instance, revision }, text = 'stop') => request({ instance, revision, op: 'stop', text });
+
+test('live names follow renames without replacing the turn or exposing private labels', mac, async t => {
+  const { ctx } = terminal(t);
+  ctx.name = 'Restore split panes';
+  const before = await request();
+  assert.equal(before.title, ctx.name);
+  ctx.name = 'Restore the last layout';
+  const after = await request();
+  assert.equal(after.title, ctx.name);
+  assert.equal(after.revision, before.revision);
+  for (ctx.name of [undefined, '/private/work', 'Bearer credentials', 'Fix ghp_secret', 'me@example.com']) {
+    assert.equal((await request()).title, null);
+  }
+});
 
 test('a normal opt-in never exposes stop or a repository link', mac, async t => {
   const { emit, ctx, report } = terminal(t);
@@ -97,6 +114,137 @@ test('abort requires the active main turn, exact text and a fresh one-use revisi
   emit('agent_end', { messages: [{ stopReason: 'aborted' }] });
   ctx.isIdle = () => true;
   assert.equal((await request()).state, 'cancelled');
+});
+
+test('only successful edit receipts from this turn and its workers contribute counts', mac, async t => {
+  const { emit, ctx, report } = terminal(t);
+  const child = { ...ctx, agent: { kind: 'sub', id: 'worker', parentId: 'root' } };
+  const edit = { toolName: 'edit', isError: false, details: { path: 'secret.rs', diff: '-1|old\n+1|new\n+2|secret' } };
+  emit('tool_result', { ...edit, isError: true });
+  emit('tool_result', { ...edit, toolName: 'bash' });
+  emit('tool_result', edit, child);
+  assert.equal((await request()).evidence.changes, undefined);
+  emit('tool_result', edit);
+  await report({ passed: 1, failed: 0 });
+  emit('agent_start', {}, child);
+  emit('tool_result', { ...edit, details: { diff: '+1|aggregate', perFileResults: [
+    { path: `${ctx.cwd}/secret.rs`, diff: ' 1|context\n-2|secret' },
+    { path: 'another.rs', diff: '+10|secret' },
+    { path: 'ignored', rejected: 'rejected', diff: '+1|ignored' },
+  ] } }, child);
+  emit('agent_end', { messages: [{ stopReason: 'stop' }] }, child);
+  const turn = await request();
+  assert.deepEqual(turn.evidence.changes, { files: 2, added: 3, removed: 2 });
+  assert.equal(turn.evidence.passed, null);
+  assert.equal(turn.workers[0].state, 'finished');
+  assert.doesNotMatch(JSON.stringify(turn), /secret|another|private|hidden/);
+  emit('tool_result', { toolName: 'read', isError: false, input: { path: 'visible.rs' } });
+  assert.equal((await request()).evidence.files, undefined);
+  emit('agent_start');
+  emit('tool_result', edit, child);
+  assert.equal((await request()).evidence.changes, undefined);
+});
+
+test('file sharing merges observed edits across workers without inventing churn for writes', mac, async t => {
+  const { emit, ctx, report } = terminal(t, { files: true });
+  const child = { ...ctx, cwd: `${ctx.cwd}/src`, agent: { kind: 'sub', id: 'worker', parentId: 'root' } };
+  const read = path => ({ toolName: 'read', isError: false, input: { path } });
+  emit('tool_result', read('docs/Notes 2.md:raw:1-10,:-2'));
+  emit('tool_result', read('src/main.rs:L8+L2:raw'));
+  emit('tool_result', { toolName: 'edit', isError: false, details: { path: 'src/main.rs', diff: '+1|hidden\n-2|hidden' } });
+  await report({ passed: 1, failed: 0 });
+  emit('agent_start', {}, child);
+  emit('tool_result', { ...read('lib.rs'), details: { resolvedPath: `${child.cwd}/lib.rs` } }, child);
+  assert.equal((await request()).evidence.passed, 1);
+  emit('tool_result', { toolName: 'apply_patch', isError: false, details: { diff: '+1|aggregate', perFileResults: [
+    { path: './main.rs', diff: '+2|hidden\n+3|hidden' },
+    { path: '../test/main.rs', diff: '-22|hidden' },
+    { path: 'rejected.rs', rejected: true, diff: '+1|hidden' },
+    { path: 'failed.rs', errorKind: 'no_match', diff: '+1|hidden' },
+  ] } }, child);
+  emit('tool_result', { toolName: 'write', isError: false, details: { resolvedPath: `${child.cwd}/lib.rs` } }, child);
+  emit('agent_end', { messages: [{ stopReason: 'stop' }] }, child);
+  emit('tool_result', read('late.rs'), child);
+  emit('tool_result', read('src/main.rs:conflicts'));
+  emit('tool_result', { toolName: 'write', isError: false, input: { path: 'config.toml', content: '+1|hidden' } });
+  const turn = await request();
+  assert.deepEqual(turn.evidence.files, [
+    { name: 'main.rs', edited: true, added: 3, removed: 1 },
+    { name: 'lib.rs', edited: true },
+    { name: 'main.rs', edited: true, added: 0, removed: 1 },
+    { name: 'config.toml', edited: true },
+    { name: 'Notes 2.md', edited: false },
+  ]);
+  assert.deepEqual(turn.evidence.changes, { files: 2, added: 3, removed: 2 });
+  assert.equal(turn.evidence.passed, null);
+  assert.equal(turn.evidence.more_files, undefined);
+  assert.doesNotMatch(JSON.stringify(turn), /src|docs|private|hidden|failed\.rs|rejected|late/);
+});
+
+test('file sharing rejects sensitive, nonlocal, failed, preview and unstructured targets', mac, async t => {
+  const { emit } = terminal(t, { files: true });
+  const read = { toolName: 'read', isError: false };
+  const edit = { toolName: 'edit', isError: false };
+  for (const path of [
+    '.env.local', '.npmrc', 'app.ENV', 'credentials.json', 'Secrets.swift', 'passwords', 'accessToken.js', 'private.txt',
+    'id_rsa.pub', 'id_ed25519', 'client.pem', 'SERVER.key', 'signing.p12', 'key', 'API_KEY.txt', 'passwd', 'shadow',
+    'github_pat_abc', 'a..b', ' leading', 'trailing ', 'tést.rs', 'x'.repeat(97), 'control\nname.txt', 'foo\\bar',
+    'agent://worker/result.rs', 'https://example.org/page', 'www.example.org/index', 'archive.zip:inside/file.rs',
+    'file.json?q=/other/file', 'docs/', '.', '..', 'docs/.', 'db.sqlite:users', 'one;dir/two', 'one,dir/two', 'bad.rs:unknown',
+  ]) {
+    emit('tool_result', { ...read, input: { path } });
+    emit('tool_result', { ...edit, details: { path } });
+  }
+  emit('tool_result', { ...read, isError: true, input: { path: 'missing.rs' } });
+  emit('tool_result', { ...read, input: { path: 'folder' }, details: { isDirectory: true } });
+  emit('tool_result', { ...read, input: { path: 'local://file.rs' }, details: { resolvedPath: '/tmp/backing.rs' } });
+  emit('tool_result', { ...read, details: { meta: { source: 'agent://worker' }, resolvedPath: '/tmp/worker.rs' } });
+  emit('tool_result', { ...read, input: { path: 'target' }, details: { kind: 'url' } });
+  emit('tool_result', { ...read, content: 'src/fake.rs', details: { displayContent: 'src/also-fake.rs' } });
+  emit('tool_result', { ...read, toolName: 'grep', input: { path: 'search.rs' } });
+  emit('tool_result', { ...edit, toolName: 'ast_edit', details: { applied: false, path: 'preview.rs', diff: '+1|hidden' } });
+  emit('tool_result', { ...edit, isError: true, details: { path: 'failed.rs', diff: '+1|hidden' } });
+  emit('tool_result', { ...edit, details: { path: 'service.key', diff: '+1|hidden' } });
+  const { evidence } = await request();
+  assert.deepEqual(evidence.changes, { files: 1, added: 1, removed: 0 });
+  assert.equal(evidence.files, undefined);
+  assert.equal(evidence.more_files, undefined);
+});
+
+test('file limit prioritizes edits and prompt boundaries exclude old worker receipts', mac, async t => {
+  const { emit, ctx } = terminal(t, { files: true });
+  const child = { ...ctx, agent: { kind: 'sub', id: 'worker', parentId: 'root' } };
+  emit('agent_start', {}, child);
+  for (let i = 0; i < 25; i++) {
+    emit('tool_result', { toolName: 'read', isError: false, input: { path: `src/${i}.ts:10-` } }, child);
+  }
+  const edit = { toolName: 'edit', isError: false, details: { path: 'src/24.ts', diff: '+1|hidden' } };
+  emit('tool_result', edit, child);
+  const { evidence } = await request();
+  assert.equal(evidence.more_files, true);
+  assert.equal(evidence.files.length, 24);
+  assert.deepEqual(evidence.files[0], { name: '24.ts', edited: true, added: 1, removed: 0 });
+  emit('before_agent_start', { reason: 'prompt' });
+  emit('before_provider_request', {}, child);
+  emit('tool_result', edit, child);
+  assert.deepEqual((await request()).evidence, { steps: ['Working'], passed: null, failed: null, artifact: null });
+  emit('tool_result', { toolName: 'read', isError: false, details: { meta: { source: 'src/new.svg:img' } } });
+  assert.deepEqual((await request()).evidence.files, [{ name: 'new.svg', edited: false }]);
+  emit('agent_start');
+  assert.equal((await request()).evidence.files, undefined);
+});
+
+test('a completed turn cannot retain an unresolved approval event', mac, async t => {
+  const { emit, ctx } = terminal(t);
+  emit('plan_review_requested', { reviewId: 'old' });
+  assert.equal((await request()).state, 'waiting');
+  emit('agent_end', { messages: [{ stopReason: 'stop' }] });
+  ctx.isIdle = () => true;
+  const done = await request();
+  assert.equal(done.state, 'finished');
+  emit('plan_review_resolved', { reviewId: 'old' });
+  emit('agent_view_changed');
+  assert.equal((await request()).revision, done.revision);
 });
 
 test('bounded reports and actual milestones stay local to the reporting turn', mac, async t => {

@@ -35,15 +35,24 @@ glyph!(
     "M17 12a5 5 0 1 1-10 0a5 5 0 1 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4L19 5"
 );
 glyph!(MOON, "M21 13.2A9 9 0 0 1 10.8 3A9.1 9.1 0 1 0 21 13.2Z");
-glyph!(SIDEBAR, "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM9 4v16M5 8h1m-1 4h1");
-glyph!(PROFILE, "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM15 9a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM5 19q7-9 14 0");
+glyph!(
+    SIDEBAR,
+    "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM9 4v16M5 8h1m-1 4h1"
+);
+glyph!(
+    PROFILE,
+    "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM15 9a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM5 19q7-9 14 0"
+);
 glyph!(GEAR, "M10 2h4l.6 2.5 2 1.1L19 5l2 3.5-1.9 1.8v3.4l1.9 1.8-2 3.5-2.4-.6-2 1.1L14 22h-4l-.6-2.5-2-1.1L5 19l-2-3.5 1.9-1.8v-3.4L3 8.5 5 5l2.4.6 2-1.1ZM16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z");
-glyph!(SPARKLES, "M14 7q0 8 7 8-7 0-7 8 0-8-7-8 7 0 7-8ZM7 2v7M4 5.5h6M18 3v2m-1-1h2");
+glyph!(
+    SPARKLES,
+    "M14 7q0 8 7 8-7 0-7 8 0-8-7-8 7 0 7-8ZM7 2v7M4 5.5h6M18 3v2m-1-1h2"
+);
 glyph!(
     HOME,
     "M3 10l9-7 9 7v10a1 1 0 0 1-1 1h-5v-8H9v8H4a1 1 0 0 1-1-1Z"
 );
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 glyph!(ACTIVITY, "M2 13h4l4-10 5 18 3-8h4");
 glyph!(NEXT, "M9 6l6 6-6 6");
 glyph!(HISTORY, "M3 4v6h6M4 9a9 9 0 1 1 2 10M12 7v6l4 2");
@@ -89,7 +98,7 @@ glyph!(
     MUSIC,
     "M9 17.5a3.5 2.5 0 1 1-7 0 3.5 2.5 0 1 1 7 0ZM21 15.5a3.5 2.5 0 1 1-7 0 3.5 2.5 0 1 1 7 0ZM9 17.5V5l12-2v12.5M9 9l12-2"
 );
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 glyph!(
     PHONE,
     "M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2ZM10 18.5h4"
@@ -381,13 +390,29 @@ impl Paint {
             .key(label)
     }
 
+    pub(super) fn keycap(self, key: &str) -> El {
+        let k = self.k;
+        el().radius(5.0)
+            .fill(k.c.layer_03)
+            .min_w(26.0)
+            .h(25.0)
+            .px(8.0)
+            .center()
+            .border(self.hair, k.c.border_base)
+            .child(
+                text(key)
+                    .font(TextStyle::new(12.5, 560.0))
+                    .color(k.c.text_base),
+            )
+    }
+
     pub(super) fn shortcut(self, s: &SettingsState, binding: Binding) -> El {
         let rec = &s.shortcuts[binding as usize];
         let (glyph, title, hint) = match binding {
             Binding::Talk => (
                 &KEYS,
-                "Talk shortcut",
-                "Dictate in a text field. Elsewhere, ask a question or give a command.",
+                "Dictation shortcut",
+                "Start anywhere. Select a text box before you finish speaking.",
             ),
             Binding::Command => (
                 &ROUTE,
@@ -395,7 +420,7 @@ impl Paint {
                 if cfg!(target_os = "macos") && rec.is_recording() {
                     "Press a shortcut, or hold Option and Command together and release."
                 } else {
-                    "Give a command or ask a question even in a text field."
+                    "Give a command or ask a question from any app."
                 },
             ),
             Binding::Paste => (
@@ -436,20 +461,7 @@ impl Paint {
             );
         }
         for key in keys {
-            tray = tray.child(
-                el().radius(5.0)
-                    .fill(k.c.layer_03)
-                    .min_w(26.0)
-                    .h(25.0)
-                    .px(8.0)
-                    .center()
-                    .border(self.hair, k.c.border_base)
-                    .child(
-                        text(key)
-                            .font(TextStyle::new(12.5, 560.0))
-                            .color(k.c.text_base),
-                    ),
-            );
+            tray = tray.child(self.keycap(&key));
         }
         let recorder = decorate_control(
             tray,
@@ -506,16 +518,17 @@ impl SettingsState {
                 // macOS can send the physical edge before updating its flags.
                 // Check the *other* modifier, not the one changing right now.
                 let command = mods.logo || (cfg!(target_os = "macos") && mods.cmd);
-                let pair = cfg!(target_os = "macos")
+                let pair = cfg!(any(windows, target_os = "macos"))
                     && binding == Binding::Command
                     && !mods.ctrl
                     && match key {
-                        AltLeft | AltRight => command,
+                        AltLeft => command,
+                        AltRight => cfg!(target_os = "macos") && command,
                         SuperLeft | SuperRight => mods.alt,
                         _ => false,
                     };
                 let candidate = match key {
-                    _ if pair => Some("alt+cmd"),
+                    _ if pair => Some(if cfg!(windows) { "alt+win" } else { "alt+cmd" }),
                     AltLeft if !mods.ctrl && !command => Some("leftalt"),
                     ControlRight if !mods.alt && !command => Some("rightctrl"),
                     _ => None,

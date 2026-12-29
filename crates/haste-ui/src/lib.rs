@@ -19,7 +19,7 @@ macro_rules! app_label {
     };
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod activity;
 pub mod cursor;
 mod dev_display;
@@ -93,6 +93,11 @@ impl Overlay for RuneOverlay {
         };
         let pose = hare::Pose::for_state(&state);
         self.app.update_if(move |s, tx| {
+            #[cfg(target_os = "macos")]
+            let finished_dispatch =
+                activity.is_empty() && std::mem::take(&mut s.mercury.dispatching);
+            #[cfg(not(target_os = "macos"))]
+            let finished_dispatch = false;
             // Never replay a completion that happened off screen.
             let pose = if pose == hare::Pose::Success
                 && (!settings::home::mounted(s) || !s.mercury.visible() || !tx.window_visible())
@@ -101,7 +106,10 @@ impl Overlay for RuneOverlay {
             } else {
                 pose
             };
-            if s.activity == activity && s.mercury.recording == recording && s.mercury.pose == pose
+            if !finished_dispatch
+                && s.activity == activity
+                && s.mercury.recording == recording
+                && s.mercury.pose == pose
             {
                 return false;
             }
@@ -117,7 +125,7 @@ impl Overlay for RuneOverlay {
 
         self.pill.update(move |st, _| {
             if st.callbacks.preview {
-                st.set_tasks(preview::approval_tasks(&state));
+                st.set_tasks(preview::example_tasks(&state));
             }
             st.set_pill_state(state);
             st.sync_visibility();
@@ -130,16 +138,36 @@ impl Overlay for RuneOverlay {
             current.clear();
             current.extend(tasks.iter().map(haste_core::remote::TaskInfo::from));
         });
+        #[cfg(target_os = "macos")]
+        let selected = tasks
+            .iter()
+            .find(|t| t.selected)
+            .map(|t| (t.id, haste_core::daemon::feed::task_id(t.id)));
+        #[cfg(target_os = "macos")]
+        let target = selected.as_ref().and_then(|(_, receipt)| receipt.clone());
         let live = tasks.clone();
         self.app.update(move |s, _| {
             #[cfg(target_os = "macos")]
             if live.is_empty() && !s.tasks.is_empty() {
                 s.mercury.tasks_finished();
             }
+            #[cfg(target_os = "macos")]
+            if s.mercury.dispatching && s.tab == Tab::Home && live.len() > s.tasks.len() {
+                // Capture the receipt before posting to Rune: a quick command
+                // can finish before this frame, removing its live view ID.
+                if let Some((id, receipt)) =
+                    selected.filter(|(id, _)| !s.tasks.iter().any(|old| old.id == *id))
+                {
+                    s.mercury.dispatching = false;
+                    s.workspace.focus_home(receipt, id);
+                }
+            }
             s.tasks = live;
             s.sync_tray();
         });
         self.pill.update(move |st, _| {
+            #[cfg(target_os = "macos")]
+            st.set_activity_target(target);
             st.set_tasks(tasks);
             st.sync_visibility();
         });
@@ -150,8 +178,10 @@ impl Overlay for RuneOverlay {
             let refresh = s.tab == Tab::History;
             #[cfg(target_os = "macos")]
             let refresh = refresh || matches!(s.tab, Tab::Home | Tab::Activity);
+            #[cfg(windows)]
+            let refresh = refresh || s.tab == Tab::Activity;
             if refresh && s.desktop.as_ref().is_some_and(|d| d.app.is_visible()) {
-                s.emit(UiAction::RefreshHistory);
+                s.refresh_history();
             }
             false
         });
@@ -260,7 +290,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
     let mut app = App::new_with(spec, move || {
         let mut state = SettingsState::new(initial_settings, Vec::new(), actions);
         state.mercury.commands = Some(home_commands);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             state.workspace.visible = show_window_now;
         }
@@ -281,10 +311,9 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
     })
     .on_visibility(|_s, _visible, _| {
         #[cfg(target_os = "macos")]
-        {
-            settings::home::sync_host(_s, _visible);
-            _s.observe(_visible);
-        }
+        settings::home::sync_host(_s, _visible);
+        #[cfg(any(windows, target_os = "macos"))]
+        _s.observe(_visible);
     })
     .on_close(|s, _| {
         s.cancel_recording();
@@ -292,9 +321,11 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         s.mercury.focused = false;
         #[cfg(target_os = "macos")]
         {
+            s.mercury.leave_home();
             settings::home::sync_host(s, false);
-            s.observe(false);
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        s.observe(false);
         if let Some(link) = &s.desktop {
             link.app.set_dock_icon(false);
         }
@@ -335,7 +366,12 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         #[cfg(target_os = "macos")]
         on_open_activity: Arc::new({
             let h = app_handle.clone();
-            move || h.update(|s, _| s.open_desktop(Tab::Activity))
+            move |task| {
+                h.update(move |s, _| {
+                    s.open_desktop(Tab::Activity);
+                    s.workspace.show_task(task);
+                })
+            }
         }),
         on_open_settings: Arc::new({
             let h = app_handle.clone();
@@ -397,7 +433,7 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         dictations: Arc::new(HistoryStore::dictations()),
         voice: Arc::new(voice),
         hotkeys: Arc::new(Mutex::new(None)),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         remote: None,
         commands,
         preview,
@@ -419,8 +455,11 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
                 #[cfg(windows)]
                 tokio::spawn(tray::windows::watch(runtime.app.clone()));
                 if !preview {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     {
+                        #[cfg(windows)]
+                        let (controls, mut updates) = haste_core::daemon::host::attach();
+                        #[cfg(target_os = "macos")]
                         let (controls, mut updates) = haste_core::remote::start(
                             task_state,
                             runtime.commands.clone(),
@@ -476,15 +515,23 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
                     tokio::spawn(async move {
                         while let Some(command) = session_cmd_rx.recv().await {
                             overlay.set(match command {
-                                SessionCommand::StartListening { command } => {
-                                    PillState::Listening {
-                                        locked: true,
-                                        command,
-                                        partial: String::new(),
-                                    }
-                                }
+                                SessionCommand::StartListening { .. } => PillState::Listening {
+                                    locked: true,
+                                    command: true,
+                                    partial: String::new(),
+                                },
                                 SessionCommand::StopListening => PillState::Idle,
-                                SessionCommand::Example(phrase) => PillState::Reply {
+                                #[cfg(target_os = "macos")]
+                                SessionCommand::RecordTask(_) => PillState::Listening {
+                                    locked: true,
+                                    command: true,
+                                    partial: String::new(),
+                                },
+                                #[cfg(target_os = "macos")]
+                                SessionCommand::Dispatch(text) => PillState::Reply {
+                                    text: format!("Preview: {text}"),
+                                },
+                                SessionCommand::Example(_, phrase) => PillState::Reply {
                                     text: format!("Preview: {phrase}"),
                                 },
                                 SessionCommand::Approve(true) | SessionCommand::Decide(_, true) => {
@@ -522,6 +569,8 @@ struct Desktop {
     hotkeys: Arc<Mutex<Option<Hotkeys>>>,
     #[cfg(target_os = "macos")]
     remote: Option<mpsc::UnboundedSender<haste_core::remote::Control>>,
+    #[cfg(windows)]
+    remote: Option<haste_core::daemon::host::Controls>,
     commands: mpsc::UnboundedSender<SessionCommand>,
     preview: bool,
 }
@@ -707,6 +756,10 @@ impl Desktop {
         }
         self.gate.sync_from_settings(&next);
         *current = next;
+        #[cfg(windows)]
+        if !self.preview {
+            haste_core::daemon::prune();
+        }
         Ok(())
     }
 
@@ -737,7 +790,7 @@ impl Desktop {
                     self.app.update_if(move |s, _| {
                         s.sync_tray();
                         if refresh {
-                            s.emit(UiAction::RefreshHistory);
+                            s.refresh_history();
                         }
                         false
                     });
@@ -758,15 +811,19 @@ impl Desktop {
                 s.settings.pill.custom_display = display;
                 s.save();
             }),
-            UiAction::RefreshHistory => {
+            UiAction::RefreshHistory { traces } => {
                 let fresh = history.list();
                 let dictated = self.dictations.list();
-                #[cfg(target_os = "macos")]
+                let traces = traces.then(haste_core::trace::list);
+                #[cfg(any(windows, target_os = "macos"))]
                 let links = haste_core::daemon::desktop_history().unwrap_or_default();
                 app.update(move |s, _| {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(windows, target_os = "macos"))]
                     {
                         s.workspace.links = links;
+                    }
+                    if s.tab == Tab::History && traces.is_some() {
+                        s.traces = traces;
                     }
                     s.dictated = dictated;
                     if s.selected_history_id.is_none() {
@@ -802,13 +859,23 @@ impl Desktop {
                     );
                 });
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             UiAction::Machine(request) => request.run(app.clone(), activity),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             UiAction::WatchActivity { epoch, closed } => {
                 activity::watch(app.clone(), epoch, closed);
             }
+            #[cfg(any(windows, target_os = "macos"))]
+            UiAction::DismissActivity(keys) => activity::dismiss(app.clone(), keys),
             #[cfg(target_os = "macos")]
+            UiAction::HomeSpeech { ticket, words } => {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let words = words.await.ok();
+                    app.update(move |s, tx| settings::home::review_speech(s, tx, ticket, words));
+                });
+            }
+            #[cfg(any(windows, target_os = "macos"))]
             UiAction::Respond {
                 id,
                 revision,
@@ -819,6 +886,7 @@ impl Desktop {
                 tokio::spawn(async move {
                     let _activity = activity;
                     let result = haste_core::daemon::feed::respond(
+                        haste_core::trace::Source::Activity,
                         id.clone(),
                         revision.clone(),
                         action,
@@ -828,7 +896,7 @@ impl Desktop {
                     app.update(move |s, _| s.workspace.finish(id, revision, result));
                 });
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             UiAction::Remote(control) => {
                 if let Some(tx) = &self.remote {
                     if tx.send(control).is_err() {
@@ -838,11 +906,16 @@ impl Desktop {
                     }
                 }
             }
-            #[cfg(target_os = "macos")]
             UiAction::ResumePlayback { id, player } => settings::background(
                 app.clone(),
                 activity,
+                #[cfg(target_os = "macos")]
                 move || haste_core::actions::resume_playback(player),
+                #[cfg(windows)]
+                move || {
+                    haste_core::machines::win::media(player, "play")
+                        .map_err(haste_core::error::Error::new)
+                },
                 move |s, result| s.workspace.playback_result(id, result),
             ),
             #[cfg(target_os = "macos")]
@@ -1084,7 +1157,7 @@ impl Desktop {
             }
             UiAction::DeleteHistory(id) => {
                 let result = history.delete(&id);
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 let result = result.and_then(|_| haste_core::daemon::forget(Some(id)));
                 let fresh = history.list();
                 app.update(move |s, _| {
@@ -1096,6 +1169,9 @@ impl Desktop {
                 });
             }
             UiAction::DeleteDictation(id) => {
+                if haste_core::dictation::insert_pending(&id) {
+                    haste_core::dictation::cancel_insert();
+                }
                 let result = self.dictations.delete(&id);
                 let dictated = self.dictations.list();
                 app.update(move |s, _| {
@@ -1118,7 +1194,7 @@ impl Desktop {
                     app.update(move |s, _| s.notice = Some(e.message));
                     return;
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 if let Err(e) = haste_core::daemon::forget(None) {
                     app.update(move |s, _| s.notice = Some(e.message));
                 }

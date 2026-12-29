@@ -14,9 +14,13 @@ mod remote_task;
 pub(crate) use answers::{PhoneConversation, PhoneIntent};
 #[cfg(target_os = "macos")]
 pub use remote_task::RemoteTask;
+#[cfg(target_os = "macos")]
+pub(crate) use remote_task::DECLINED;
 mod replay;
 pub use replay::replay;
 mod tasks;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use tasks::live;
 
 use crate::agent::model::ModelClient;
 use crate::agent::run::{AgentRun, RunChannels, RunEvent, RunOutcome, SteerMsg};
@@ -30,6 +34,7 @@ use crate::sound::Cue;
 use crate::storage::{
     now_unix_ms, DevArtifacts, DictationEntry, DictationStore, HistoryEntry, HistoryStore, Settings,
 };
+use crate::trace::{Request, Source, Status, Verification};
 use crate::voice::{MicrophoneMode, StopOutcome, VoiceEngine, VoiceUpdate};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -52,17 +57,6 @@ fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 
 fn addressed(text: &str) -> Option<&str> {
     after_word(text, "haste").filter(|body| !body.is_empty())
-}
-
-/// Speech recognition often hears "Haste" as another word. Only accept one of
-/// those when a complete local command follows, so "Paste this here" is text.
-fn misheard(text: &str) -> Option<&str> {
-    [
-        "paste", "taste", "baste", "chaste", "hast", "haist", "hased", "hayes", "haze",
-    ]
-    .iter()
-    .find_map(|word| after_word(text, word))
-    .filter(|body| !body.is_empty() && crate::brain::known(body))
 }
 
 /// Reserve explicit dictation before any conversation or command parsing.
@@ -113,8 +107,9 @@ pub enum Act {
 pub enum SessionCommand {
     Cancel,
     StartListening {
-        command: bool,
+        source: Source,
     },
+    DismissError,
     StopListening,
     /// Transcribe for review only. Never route these words as a local request.
     #[cfg(target_os = "macos")]
@@ -134,6 +129,7 @@ pub enum SessionCommand {
     Pause(u64, bool),
     StopTask(u64),
     Decide(u64, bool),
+    Choose(u64, usize),
     SteerTask(u64),
     /// A reviewed desktop draft, never parsed as a spoken approval or stop.
     #[cfg(target_os = "macos")]
@@ -141,8 +137,13 @@ pub enum SessionCommand {
         id: u64,
         text: String,
     },
+    /// Home always starts a new task, never an armed reply or a dictation.
+    #[cfg(target_os = "macos")]
+    Dispatch(String),
+    #[cfg(target_os = "macos")]
+    RecordTask(Source),
     /// An explicit Discover selection starts new work, never a steering reply.
-    Example(&'static str),
+    Example(Source, &'static str),
     #[cfg(target_os = "macos")]
     Remote(RemoteTask),
     SimulateUtterance(String),
@@ -301,11 +302,19 @@ fn normalize(text: &str) -> String {
 
 /// "stop", "cancel", "never mind": cancel the running task by voice.
 pub fn is_cancel_phrase(text: &str) -> bool {
+    let words = normalize(text);
+    let words = words.strip_prefix("please ").unwrap_or(&words);
     matches!(
-        normalize(text).as_str(),
+        words.strip_suffix(" please").unwrap_or(words),
         "stop"
             | "stop it"
+            | "stop that"
+            | "stop this task"
+            | "stop the task"
             | "cancel"
+            | "cancel this task"
+            | "cancel the task"
+            | "scratch that"
             | "cancel that"
             | "cancel it"
             | "never mind"
@@ -329,13 +338,15 @@ pub fn parse_decision(text: &str) -> Option<bool> {
         "go ahead",
         "do it",
         "send it",
+        "accept",
         "approve",
         "approved",
         "confirm",
         "confirmed",
     ];
     const NO: &[&str] = &[
-        "no", "nope", "nah", "don't", "do not", "deny", "reject", "stop", "cancel", "wait",
+        "no", "nope", "nah", "don't", "don’t", "deny", "decline", "reject", "stop", "cancel",
+        "wait",
     ];
     let normalized = normalize(text);
     if YES.contains(&normalized.as_str())
@@ -345,11 +356,8 @@ pub fn parse_decision(text: &str) -> Option<bool> {
     {
         return Some(true);
     }
-    if NO.contains(&normalized.as_str()) {
-        return Some(false);
-    }
     let first = normalized.split_whitespace().next()?;
-    if NO.contains(&first) {
+    if NO.contains(&first) || normalized.starts_with("do not ") || normalized == "do not" {
         return Some(false);
     }
     None
@@ -391,15 +399,28 @@ enum Failure {
 }
 
 impl Failure {
+    fn status(&self) -> Status {
+        match self {
+            Self::Activation(_) => Status::Microphone,
+            Self::Recognition(_) => Status::Recognition,
+            Self::Access(_) => Status::Access,
+            Self::Field(_) => Status::Field,
+            Self::Delivery(_) | Self::NothingToPaste => Status::Failed,
+            Self::TaskLimit => Status::Busy,
+            Self::ReplyChanged => Status::Stale,
+        }
+    }
+
     fn delivery_summary(error: &Error) -> &'static str {
         #[cfg(target_os = "macos")]
         if error.message == crate::clipboard::UNREAD {
             return "The app didn't request the text. Check the text box before trying again.";
         }
-        if crate::control::code(&error.message) == "uncertain" {
-            "Couldn't verify the edit. Check the text box before trying again."
-        } else {
-            "Couldn't insert text. Check the text box and try again."
+        match crate::control::code(&error.message) {
+            "no_effect" => "The editor reported no change. Check the text box before pasting.",
+            "unverified" => "The editor changed. Check the words and cursor before pasting again.",
+            "uncertain" => "Couldn't verify the edit. Check the text box before trying again.",
+            _ => "Couldn't insert text. Check the text box and try again.",
         }
     }
 
@@ -430,7 +451,12 @@ impl Failure {
                     .get_or_insert_with(|| "Try again in an allowed app.".into());
                 e
             }
-            Self::Delivery(mut e) if crate::control::code(&e.message) == "uncertain" => {
+            Self::Delivery(mut e)
+                if matches!(
+                    crate::control::code(&e.message),
+                    "uncertain" | "unverified" | "no_effect"
+                ) =>
+            {
                 e.message = Self::delivery_summary(&e).into();
                 e
             }
@@ -528,8 +554,10 @@ pub async fn run(
                 if let Some(cmd) = cmd {
                     if !acquire(&mut activity) { break; }
                     match cmd {
-                        SessionCommand::StartListening { command } => {
-                            session.start_from_pill(command, activity.clone())
+                        #[cfg(target_os = "macos")]
+                        SessionCommand::RecordTask(source) => session.record_task(source, activity.clone()),
+                        SessionCommand::StartListening { source } => {
+                            session.start_from_surface(source, activity.clone())
                         }
                         other => session.command(other),
                     }
@@ -574,6 +602,8 @@ pub async fn run(
                 if !session.mic.owns_pill() {
                     let cue = match &event {
                         RunEvent::NeedsApproval { .. }
+                        | RunEvent::Choice { .. }
+                        | RunEvent::ReviewPlan { .. }
                         | RunEvent::Finished { outcome: RunOutcome::Question { .. }, .. } => Cue::Approval,
                         RunEvent::Finished { outcome: RunOutcome::Done { .. }, .. } => Cue::Complete,
                         RunEvent::Finished { outcome: RunOutcome::Cancelled, .. } => Cue::Cancelled,
@@ -591,6 +621,9 @@ pub async fn run(
                 }
             }
             _ = tokio::signal::ctrl_c() => break,
+        }
+        if session.mic.owns_pill() {
+            session.notice = None;
         }
         crate::hotkey::set_listening(session.mic.recording());
         match (listening, session.mic.listening()) {
@@ -635,6 +668,11 @@ impl Session {
             SessionCommand::TestMicrophone(mode, done) => mic_test::start(self, mode, done),
             SessionCommand::StopMicrophoneTest => self.stop_preview(),
             SessionCommand::StopListening => self.mic.stop_from_pill(&self.deps),
+            SessionCommand::DismissError => {
+                if self.notice.take().is_some() {
+                    self.project(None);
+                }
+            }
             #[cfg(target_os = "macos")]
             SessionCommand::MachineSpeech { result } => self.machine_speech(result),
             #[cfg(target_os = "macos")]
@@ -678,38 +716,76 @@ impl Session {
     }
 
     fn control(&mut self, command: SessionCommand) {
+        use crate::trace::{Activation, Input};
         match command {
             SessionCommand::Cancel => self.kill(),
-            SessionCommand::Example(phrase) => {
-                if self.mic.busy() || self.answers.busy() {
+            #[cfg(target_os = "macos")]
+            SessionCommand::Dispatch(text) => {
+                if text.trim().is_empty() {
                     return;
                 }
-                if let Some(body) = dictated(phrase) {
-                    return self.dictate_now(body);
+                if self.mic.busy() || self.answers.busy() {
+                    self.respond(PillState::Reply {
+                        text: "Finish your current request, then send this task again.".into(),
+                    });
+                    return;
                 }
-                let now = Instant::now();
+                if dictated(&text).is_some() {
+                    self.respond(PillState::Reply {
+                        text: "Use the dictation shortcut to type those words.".into(),
+                    });
+                    return;
+                }
                 let origin =
                     context::capture_allowed(&self.deps.settings.read().unwrap().excluded_apps);
                 match origin {
-                    Ok(context) => self.start(phrase.into(), context, now, None),
+                    Ok(context) => {
+                        let now = Instant::now();
+                        let request = Request::new(now, Source::Home)
+                            .with_input(Activation::Submit, Input::Text);
+                        self.start(text, context, now, Some(request));
+                    }
                     Err(error) => self.error(Failure::Access(error)),
                 }
             }
+            SessionCommand::Example(source, phrase) => {
+                if self.mic.busy() || self.answers.busy() {
+                    return;
+                }
+                let now = Instant::now();
+                let request =
+                    Request::new(now, source).with_input(Activation::Click, Input::Preset);
+                if let Some(body) = dictated(phrase) {
+                    return self.dictate_now(body, request);
+                }
+                let origin =
+                    context::capture_allowed(&self.deps.settings.read().unwrap().excluded_apps);
+                match origin {
+                    Ok(context) => self.start(phrase.into(), context, now, Some(request)),
+                    Err(error) => {
+                        request.finish(Status::Access, Verification::NotRun);
+                        self.error(Failure::Access(error));
+                    }
+                }
+            }
             #[cfg(target_os = "macos")]
-            SessionCommand::FollowUp { id, text } => match self.tasks.follow_up(id, text) {
-                Ok(()) => self.refresh(None),
-                Err(error) => self.error(error),
-            },
+            SessionCommand::FollowUp { id, text } => {
+                let request = Request::follow_up(Source::Companion);
+                let result = self.tasks.follow_up(id, text);
+                self.finish_reply(request, result);
+            }
             SessionCommand::SimulateUtterance(text) => {
                 if text.trim().is_empty() {
                     return;
                 }
                 self.interrupt_answer();
                 if let Some(body) = dictated(&text) {
-                    return self.dictate_now(body);
+                    return self.dictate_now(body, Request::new(Instant::now(), Source::Desktop));
                 }
                 if let Some(reply) = self.tasks.take_reply() {
-                    self.direct(reply, text);
+                    let mut request = Request::new(Instant::now(), Source::Desktop);
+                    request.route(crate::trace::Route::Reply);
+                    self.direct(reply, text, request);
                 } else {
                     let context = context::capture_filtered(
                         &self.deps.settings.read().unwrap().excluded_apps,
@@ -730,11 +806,11 @@ impl Session {
         text: String,
         context: WindowContext,
         sent_at: Instant,
-        voice_warm: Option<bool>,
+        request: Option<Request>,
     ) {
-        let text = match self.route_speech(text) {
-            Some(command) => command,
-            None => return,
+        let request = request.unwrap_or_else(|| Request::new(sent_at, Source::Desktop));
+        let Some((text, request)) = self.route_speech(text, request) else {
+            return;
         };
         match self.tasks.start(
             &self.deps,
@@ -742,7 +818,7 @@ impl Session {
             text,
             context,
             sent_at,
-            voice_warm,
+            request,
         ) {
             Ok(()) => {
                 self.cue(Cue::Accepted);
@@ -752,15 +828,29 @@ impl Session {
         }
     }
 
-    fn direct(&mut self, reply: tasks::Reply, text: String) {
-        match self.tasks.direct(reply, text) {
-            Ok(()) => self.refresh(None),
-            Err(error) => self.error(error),
+    fn direct(&mut self, reply: tasks::Reply, text: String, request: Request) {
+        let result = self.tasks.direct(reply, text);
+        self.finish_reply(request, result);
+    }
+
+    fn finish_reply(&mut self, request: Request, result: std::result::Result<(), Failure>) {
+        match result {
+            Ok(()) => {
+                request.finish(Status::Completed, Verification::NotApplicable);
+                self.refresh(None);
+            }
+            Err(error) => {
+                request.finish(error.status(), Verification::NotRun);
+                self.error(error);
+            }
         }
     }
 
     fn refresh(&self, terminal: Option<PillState>) {
-        self.deps.overlay.tasks(self.tasks.views());
+        let views = self.tasks.views();
+        #[cfg(any(windows, target_os = "macos"))]
+        self.tasks.publish(&views, &self.updates);
+        self.deps.overlay.tasks(views);
         self.project(terminal);
     }
 
@@ -780,7 +870,12 @@ impl Session {
         }
         if !self.mic.owns_pill() {
             self.cue(Cue::Error);
-            self.notice = Some(Instant::now() + Duration::from_secs(3));
+            let seconds = if matches!(failure, Failure::Field(_) | Failure::Delivery(_)) {
+                8
+            } else {
+                5
+            };
+            self.notice = Some(Instant::now() + Duration::from_secs(seconds));
             self.deps.overlay.set(PillState::Error {
                 message: failure.message(),
             });
@@ -988,6 +1083,11 @@ mod tests {
         assert_eq!(parse_decision("go ahead"), Some(true));
         assert_eq!(parse_decision("not yet, scroll down first"), None);
         assert!(is_cancel_phrase("Never mind"));
+        assert!(is_cancel_phrase("Please stop this task."));
+        assert!(is_cancel_phrase("Scratch that, please."));
+        assert!(!is_cancel_phrase("Scratch that, check the archive instead"));
+        assert_eq!(parse_decision("Don’t send that"), Some(false));
+        assert_eq!(parse_decision("Do not approve this"), Some(false));
         assert!(!is_cancel_phrase("stop the server and restart it"));
     }
 }

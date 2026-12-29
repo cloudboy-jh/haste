@@ -60,8 +60,10 @@ async fn synthetic_speech_latency() {
     for (pass, latency) in release_times.iter_mut().enumerate() {
         let (callback, input) = oneshot::channel();
         let start = Instant::now();
-        let capture =
-            engine.start_with(mpsc::unbounded_channel().0, move |recorder, samples, _| {
+        let capture = engine.start_with(
+            mpsc::unbounded_channel().0,
+            None,
+            move |recorder, samples, _| {
                 recorder.record(
                     samples,
                     TARGET_SAMPLE_RATE,
@@ -73,7 +75,8 @@ async fn synthetic_speech_latency() {
                     },
                 )?;
                 Ok(())
-            });
+            },
+        );
         // Deliver 10 ms callbacks on the audio clock, not as one burst on stop.
         let play = async {
             let mut input = input.await.unwrap();

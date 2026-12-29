@@ -110,7 +110,13 @@ pub fn summary() -> Vec<Summary> {
 }
 
 fn summarize(label: String, samples: &VecDeque<Duration>) -> Summary {
-    let mut ms: Vec<_> = samples.iter().map(|d| d.as_secs_f64() * 1000.0).collect();
+    distribution(
+        label,
+        samples.iter().map(|d| d.as_secs_f64() * 1000.0).collect(),
+    )
+}
+
+pub(crate) fn distribution(label: String, mut ms: Vec<f64>) -> Summary {
     ms.sort_unstable_by(f64::total_cmp);
     let count = ms.len();
     Summary {

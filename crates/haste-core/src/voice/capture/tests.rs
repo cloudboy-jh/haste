@@ -5,6 +5,23 @@ mod room;
 #[cfg(windows)]
 mod synthetic;
 
+#[test]
+fn only_busy_open_can_retry_and_never_a_fourth_attempt() {
+    let mut retries = 0;
+    for kind in [
+        ErrorKind::PermissionDenied,
+        ErrorKind::DeviceChanged,
+        ErrorKind::StreamInvalidated,
+    ] {
+        assert_eq!(open_retry(kind, &mut retries), None);
+    }
+    assert_eq!(retries, 0);
+    let first = open_retry(ErrorKind::DeviceBusy, &mut retries).unwrap();
+    assert!(open_retry(ErrorKind::DeviceBusy, &mut retries).unwrap() > first);
+    assert_eq!(open_retry(ErrorKind::DeviceBusy, &mut retries), None);
+    assert_eq!(retries, 2);
+}
+
 fn resample(rate: u32, data: &[f32], packet: usize) -> Vec<Vec<f32>> {
     let (tx, rx) = std_mpsc::sync_channel(16);
     let mut resampler = Resampler::new(rate, &tx);
@@ -18,7 +35,7 @@ fn resample(rate: u32, data: &[f32], packet: usize) -> Vec<Vec<f32>> {
 #[test]
 fn resampling_keeps_first_sample_fractional_phase_and_partial_tail() {
     let chunks = resample(48_000, &[0.5; 4800], 479);
-    assert_eq!(chunks, [vec![0.5; CHUNK], vec![0.5; 320]]);
+    assert!(chunks.into_iter().flatten().eq([0.5; 1600]));
     let ramp: Vec<_> = (0..4410).map(|n| n as f32 / 4410.0).collect();
     let whole = resample(44_100, &ramp, ramp.len());
     assert_eq!(whole, resample(44_100, &ramp, 13));
@@ -30,7 +47,7 @@ fn resampling_keeps_first_sample_fractional_phase_and_partial_tail() {
 #[test]
 fn xruns_mark_the_right_packet_without_interpolating_across_a_gap() {
     let (tx, rx) = std_mpsc::sync_channel(1);
-    let (mut input, mut errors, mut audio) = Audio::new(2, SampleFormat::U16, 8000);
+    let (mut input, mut errors, mut audio) = Audio::new(2, SampleFormat::U16, Some(8000));
     let mut resampler = Resampler::new(8000, &tx);
     input.push(&[32768u16, 49152], u32::from);
     for _ in 0..100 {
@@ -46,7 +63,8 @@ fn xruns_mark_the_right_packet_without_interpolating_across_a_gap() {
 #[test]
 fn route_change_discards_queued_speech_instead_of_splicing_devices() {
     let (tx, rx) = std_mpsc::sync_channel(1);
-    let (mut input, mut errors, mut audio) = Audio::new(1, SampleFormat::F32, TARGET_SAMPLE_RATE);
+    let (mut input, mut errors, mut audio) =
+        Audio::new(1, SampleFormat::F32, Some(TARGET_SAMPLE_RATE));
     let mut resampler = Resampler::new(16_000, &tx);
     input.push(&[0.5; CHUNK], f32::to_bits);
     errors.report(ErrorKind::DeviceChanged.into());
@@ -58,7 +76,8 @@ fn route_change_discards_queued_speech_instead_of_splicing_devices() {
 #[test]
 fn burst_delivery_with_repeated_xruns_preserves_every_sample() {
     let (tx, rx) = std_mpsc::sync_channel(16);
-    let (mut input, mut errors, mut audio) = Audio::new(1, SampleFormat::I16, TARGET_SAMPLE_RATE);
+    let (mut input, mut errors, mut audio) =
+        Audio::new(1, SampleFormat::I16, Some(TARGET_SAMPLE_RATE));
     let mut resampler = Resampler::new(16_000, &tx);
     for burst in 0..50 {
         let packet = |start: usize| std::array::from_fn::<_, 160, _>(|i| (start + i) as i16);
@@ -76,9 +95,69 @@ fn burst_delivery_with_repeated_xruns_preserves_every_sample() {
 }
 
 #[test]
+fn partial_preview_neither_drops_nor_repeats_words_in_the_final_stream() {
+    for count in [0, 1, 4, 5, 6, 12] {
+        let (tx, rx) = std_mpsc::channel();
+        for pair in (0..count).collect::<Vec<_>>().chunks(2) {
+            tx.send(pair.iter().map(|&v| v as f32).collect()).unwrap();
+        }
+        drop(tx);
+        let recording = Recording {
+            mic: Some(thread::spawn(|| Ok(()))),
+            cancel: CancelToken::new(),
+            rx,
+        };
+        let mut audio = recording.prefix(5);
+        assert_eq!(audio.len(), count.min(6));
+        recording
+            .feed(|chunk| {
+                audio.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert!(audio.into_iter().eq((0..count).map(|v| v as f32)));
+    }
+}
+
+#[test]
+fn cold_isolation_keeps_the_onset_and_tail_even_if_released_before_it_loads() {
+    // More 10 ms callbacks than the raw ring can hold, plus a short final block.
+    let frames = (PACKETS + 64) * 160 + 23;
+    let (released, closed) = std_mpsc::channel();
+    let xruns = with_isolation(
+        &CancelToken::new(),
+        |samples| {
+            let (mut input, mut errors, mut audio) = Audio::new(1, SampleFormat::I16, None);
+            let mut resampler = Resampler::new(TARGET_SAMPLE_RATE, samples);
+            for start in (0..frames).step_by(160) {
+                let packet = std::array::from_fn::<_, 160, _>(|i| (start + i) as i16);
+                if start == PACKETS * 160 {
+                    errors.report(ErrorKind::Xrun.into());
+                }
+                input.push(&packet[..160.min(frames - start)], |v| v as u32);
+                audio.drain(Some(&mut resampler), |_| panic!("unfiltered level"))?;
+            }
+            resampler.finish()?;
+            released.send(()).unwrap();
+            Ok(audio.queue.xruns.load(Ordering::Relaxed))
+        },
+        move |blocks, _| {
+            closed.recv_timeout(START_TIMEOUT).unwrap();
+            assert!(blocks
+                .iter()
+                .flatten()
+                .eq((0..frames).map(|i| i as i16 as f32 / 32768.0)));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(xruns, 1);
+}
+
+#[test]
 fn overloaded_callback_and_decoder_fail_instead_of_returning_a_truncated_command() {
     let (tx, rx) = std_mpsc::sync_channel(1);
-    let (mut input, _, mut audio) = Audio::new(2, SampleFormat::F32, TARGET_SAMPLE_RATE);
+    let (mut input, _, mut audio) = Audio::new(2, SampleFormat::F32, Some(TARGET_SAMPLE_RATE));
     let mut resampler = Resampler::new(16_000, &tx);
     for _ in 0..PACKETS {
         input.push(&[0.5, 0.5], f32::to_bits);
@@ -98,7 +177,7 @@ fn overloaded_callback_and_decoder_fail_instead_of_returning_a_truncated_command
 #[test]
 fn ring_wraps_and_splits_oversized_callbacks_on_whole_frames() {
     let (tx, rx) = std_mpsc::sync_channel(4);
-    let (mut input, _, mut audio) = Audio::new(3, SampleFormat::I16, TARGET_SAMPLE_RATE);
+    let (mut input, _, mut audio) = Audio::new(3, SampleFormat::I16, Some(TARGET_SAMPLE_RATE));
     let mut resampler = Resampler::new(16_000, &tx);
     for _ in 0..PACKETS - 1 {
         input.push(&[0i16, 0, 0], |v| v as u32);
@@ -115,7 +194,7 @@ fn ring_wraps_and_splits_oversized_callbacks_on_whole_frames() {
 
 #[test]
 fn a_sleeping_microphone_is_distinct_from_a_stalled_recording() {
-    let (_input, _errors, mut audio) = Audio::new(1, SampleFormat::F32, TARGET_SAMPLE_RATE);
+    let (_input, _errors, mut audio) = Audio::new(1, SampleFormat::F32, Some(TARGET_SAMPLE_RATE));
     audio.name = "Desk".into();
     audio.last_packet -= STALE;
     audio.drain(None, |_| panic!("no packet")).unwrap();
@@ -127,7 +206,8 @@ fn a_sleeping_microphone_is_distinct_from_a_stalled_recording() {
 
 #[test]
 fn silent_packets_keep_the_stream_alive_but_a_stalled_driver_aborts_the_hold() {
-    let (mut input, _errors, mut audio) = Audio::new(1, SampleFormat::F32, TARGET_SAMPLE_RATE);
+    let (mut input, _errors, mut audio) =
+        Audio::new(1, SampleFormat::F32, Some(TARGET_SAMPLE_RATE));
     audio.last_packet -= STALE;
     input.push(&[0.0; 160], f32::to_bits);
     let mut level = None;
@@ -142,7 +222,8 @@ fn silent_packets_keep_the_stream_alive_but_a_stalled_driver_aborts_the_hold() {
 #[test]
 fn preview_only_emits_levels_until_stopped_or_disconnected() {
     for disconnect in [true, false] {
-        let (mut input, _errors, mut audio) = Audio::new(2, SampleFormat::I32, TARGET_SAMPLE_RATE);
+        let (mut input, _errors, mut audio) =
+            Audio::new(2, SampleFormat::I32, Some(TARGET_SAMPLE_RATE));
         input.push(&[i32::MAX, 0].repeat(160), |word| word as u32);
         let (tx, stop) = std_mpsc::channel();
         let mut sender = Some(tx);
@@ -166,7 +247,8 @@ fn preview_only_emits_levels_until_stopped_or_disconnected() {
 
 #[test]
 fn expired_preview_never_forwards_queued_audio() {
-    let (mut input, _errors, mut audio) = Audio::new(1, SampleFormat::F32, TARGET_SAMPLE_RATE);
+    let (mut input, _errors, mut audio) =
+        Audio::new(1, SampleFormat::F32, Some(TARGET_SAMPLE_RATE));
     input.push(&[0.2; 160], f32::to_bits);
     let (_tx, stop) = std_mpsc::channel();
     let mut levels = Vec::new();
@@ -179,7 +261,8 @@ fn expired_preview_never_forwards_queued_audio() {
 #[test]
 fn bad_float_samples_cannot_poison_the_meter_or_reach_the_decoder() {
     let (tx, rx) = std_mpsc::sync_channel(1);
-    let (mut input, _errors, mut audio) = Audio::new(1, SampleFormat::F32, TARGET_SAMPLE_RATE);
+    let (mut input, _errors, mut audio) =
+        Audio::new(1, SampleFormat::F32, Some(TARGET_SAMPLE_RATE));
     let mut resampler = Resampler::new(16_000, &tx);
     input.push(&[f32::NAN; CHUNK], f32::to_bits);
     assert!(audio
@@ -230,6 +313,63 @@ async fn consecutive_captures_drain_on_stop_and_discard_on_cancel() {
 }
 
 #[tokio::test]
+async fn short_hold_marks_the_first_packet_and_speech_even_after_preview_closes() {
+    let marks = Arc::new(CaptureMarks::default());
+    let observed = marks.clone();
+    let (ready, started) = oneshot::channel();
+    let (stop, stop_rx) = std_mpsc::channel();
+    let recorder = Recorder {
+        isolate: false,
+        marks: Some(marks.clone()),
+        ready,
+        stop: stop_rx,
+        cancel: CancelToken::new(),
+        updates: mpsc::unbounded_channel().0,
+    };
+    let recording = recorder
+        .start(move |recorder, samples| {
+            recorder.record(
+                samples,
+                TARGET_SAMPLE_RATE,
+                1,
+                SampleFormat::F32,
+                |mut input, _, _| {
+                    input.push(&[], f32::to_bits);
+                    assert!(observed.first_audio.get().is_none());
+                    input.push(&[0.0; 320], f32::to_bits);
+                    assert!(observed.first_audio.get().is_some());
+                    let syllable = std::array::from_fn::<_, 640, _>(|i| {
+                        let gain = if i < 320 { 0.01 } else { 0.03 };
+                        gain * (std::f32::consts::TAU * i as f32 / 80.0).sin()
+                    });
+                    input.push(&syllable, f32::to_bits);
+                    Ok(input)
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    tokio::time::timeout(START_TIMEOUT, started)
+        .await
+        .unwrap()
+        .unwrap();
+    let released = Instant::now();
+    stop.send(()).unwrap();
+    assert!(*marks.first_audio.get().unwrap() <= released);
+    assert!(marks.speech.get().is_none());
+
+    // A cold decoder can start consuming the buffered audio after release.
+    let mut activity = SpeechActivity::new(Some(&marks));
+    recording
+        .feed(|pcm| {
+            activity.observe(pcm);
+            Ok(())
+        })
+        .unwrap();
+    assert!(*marks.speech.get().unwrap() >= released);
+}
+
+#[tokio::test]
 async fn release_and_decoder_failure_both_close_the_mic_during_decoder_setup() {
     for failed in [false, true] {
         let (ready, started) = oneshot::channel();
@@ -237,6 +377,7 @@ async fn release_and_decoder_failure_both_close_the_mic_during_decoder_setup() {
         let (closed, done) = oneshot::channel();
         let recorder = Recorder {
             isolate: false,
+            marks: None,
             ready,
             stop: stop_rx,
             cancel: CancelToken::new(),
@@ -343,13 +484,17 @@ async fn repeated_pcm_transcription() {
         let pcm = pcm.clone();
         let start = Instant::now();
         engine
-            .start_with(mpsc::unbounded_channel().0, move |recorder, samples, _| {
-                recorder.record(samples, 16_000, 1, SampleFormat::I16, |mut input, _, _| {
-                    input.push(&pcm, |v| v as u32);
-                    Ok(input)
-                })?;
-                Ok(())
-            })
+            .start_with(
+                mpsc::unbounded_channel().0,
+                None,
+                move |recorder, samples, _| {
+                    recorder.record(samples, 16_000, 1, SampleFormat::I16, |mut input, _, _| {
+                        input.push(&pcm, |v| v as u32);
+                        Ok(input)
+                    })?;
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
         let ready = start.elapsed();

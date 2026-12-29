@@ -4,6 +4,8 @@ use crate::error::{Error, Result};
 use crate::platform::workspace;
 use crate::storage::Settings;
 
+mod system;
+
 pub(crate) fn read(about: Report, settings: &Settings) -> Result<String> {
     match about {
         Report::Apps => {
@@ -38,6 +40,14 @@ pub(crate) fn read(about: Report, settings: &Settings) -> Result<String> {
             }
         }
         Report::Playing => playing(settings),
+        Report::Uptime => system::uptime(),
+        Report::Cpu => system::cpu(),
+        Report::Memory => system::memory(),
+        Report::Storage => system::storage(),
+        Report::Network => system::network(),
+        Report::Battery => crate::brain::battery_level()
+            .map(|percent| format!("Battery: {percent}%."))
+            .ok_or_else(|| Error::new("No battery level is available on this computer.")),
     }
 }
 
@@ -60,14 +70,34 @@ fn apps(settings: &Settings) -> Result<Vec<String>> {
 fn playing(settings: &Settings) -> Result<String> {
     let tracks = super::media::playing(settings);
     Ok(if tracks.is_empty() {
-        "No track found in Spotify or Apple Music. If one is playing, check Settings → Media."
+        "No track found in Spotify or Apple Music. If one is playing, check Settings → Devices → Media."
             .into()
     } else {
         tracks.join("\n")
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn playing(settings: &Settings) -> Result<String> {
+    Ok(match super::media::media_observe(settings) {
+        Some(track) if !track.artist.is_empty() => format!(
+            "{} — {} by {} ({})",
+            track.player,
+            track.title,
+            track.artist,
+            if track.playing { "playing" } else { "paused" }
+        ),
+        Some(track) => format!(
+            "{} — {} ({})",
+            track.player,
+            track.title,
+            if track.playing { "playing" } else { "paused" }
+        ),
+        None => "No track found in a supported music player.".into(),
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn playing(_: &Settings) -> Result<String> {
-    Err(Error::new("Track details require macOS."))
+    Err(Error::new("Track details require macOS or Windows."))
 }

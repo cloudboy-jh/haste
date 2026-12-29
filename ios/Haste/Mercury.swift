@@ -67,8 +67,8 @@ struct Mercury: View, Animatable {
             .overlay(alignment: .top) {
                 if resting {
                     Rectangle().fill(ShaderLibrary.hasteRestingHare(
-                        .boundingRect, .image(Image("HareMotion").renderingMode(.original)),
-                        .float(frame.hare.y), .float(scale), .float(pillWidth)))
+                        .boundingRect, .image(Image("HareLayers").renderingMode(.original)),
+                        .float(frame.hare[5]), .float(scale), .float(pillWidth)))
                         .frame(height: pillHeight)
                 }
             }
@@ -122,14 +122,15 @@ private struct MercuryFrame {
     var voice: Float = 0
     var reduced = false
     var result: Float = 0
-    // Previous tile, current tile, crossfade progress.
-    var hare = SIMD3<Float>(0, 0, 1)
+    // Head offset, stretch, tilt; lower and upper ear angles, eye stretch, glow boost.
+    var hare = SIMD8<Float>.zero
     var bands = [Float](repeating: 0, count: VoiceSpectrum.columns)
 
     func shader(scale: CGFloat, layout: SIMD4<Float>, light: Bool) -> Shader {
         ShaderLibrary.hasteMercury(
-            .boundingRect, .image(Image("HareMotion").renderingMode(.original)),
-            .float3(hare.x, hare.y, hare.z),
+            .boundingRect, .image(Image("HareLayers").renderingMode(.original)),
+            .float4(hare[0], hare[1], hare[2], hare[3]),
+            .float4(hare[4], hare[5], hare[6], hare[7]),
             .float4(transfer, phase, voice, reduced ? 1 : 0),
             .float3(result, Float(scale), light ? 1 : 0),
             .float4(layout.x, layout.y, layout.z, layout.w),
@@ -141,8 +142,7 @@ private struct MercuryFrame {
 /// A presentation clock, local to the artwork. No frame ticks go through Home,
 /// and a change of direction retraces the same 280 ms path without a restart.
 private final class MercuryMotion: ObservableObject {
-    // Each clip occupies two consecutive rows in the 12 × 12 atlas.
-    private enum Pose: Int {
+    private enum Pose {
         case idle, listening, command, working, attention, leap
 
         var duration: CFTimeInterval {
@@ -155,18 +155,38 @@ private final class MercuryMotion: ObservableObject {
             case .leap: 1.25
             }
         }
-    }
 
-    private struct Clip {
-        let pose: Pose
-        var elapsed: CFTimeInterval = 0
-
-        var tile: Float {
-            if pose == .idle {
-                // Only the first six steps move the ear, out and back.
-                return Float((min(elapsed, pose.duration - elapsed) * 50).rounded())
+        // Match hare.rs. Offsets are fractions of visible height, angles clockwise degrees.
+        func sample(_ elapsed: CFTimeInterval, reduced: Bool) -> SIMD8<Float> {
+            let t = reduced ? 0 : Float(elapsed)
+            let phase = 2 * Float.pi * t / Float(duration)
+            switch self {
+            case .idle:
+                guard t > 0 && t < Float(duration) else { return .zero }
+                let flick = sin(phase * 0.5)
+                return SIMD8(0, 0, 0, 0, 0, 8 * flick * flick, 0, 0)
+            case .listening:
+                let bob = sin(phase)
+                return SIMD8(0, -0.03 * bob, 0.02 * bob, 0, 6, 6, 0.08, 0)
+            case .command:
+                let snap = pow(0.5 + 0.5 * cos(phase), 3)
+                let ear = 6 + 4 * snap
+                return SIMD8(0.04 * snap, 0.04, 0, 2 + 2 * snap, ear, ear, -0.25, 0)
+            case .working:
+                let bounce = sin(phase)
+                let ear = -4 + 4 * sin(2 * Float.pi * (t - 0.080) / Float(duration))
+                return SIMD8(0, -0.04 * bounce, 0.03 * bounce, -2, ear, ear, 0, 0)
+            case .attention:
+                return SIMD8(0, 0, 0, -8, 0, 0, 0.18, 0.34 + 0.30 * cos(phase))
+            case .leap:
+                if reduced { return SIMD8(0, 0, 0, -4, 5, 5, -0.4, 0.3) }
+                guard t < Float(duration) else { return .zero }
+                let hop = max(0, sin(Float.pi * min(1, t / 0.86)))
+                let land = max(0, sin(Float.pi * min(1, max(0, (t - 0.76) / 0.49))))
+                let stretch = 0.03 * hop - 0.04 * land
+                return SIMD8(0, -0.10 * hop + 0.02 * land, stretch, -5 * hop,
+                             -6 * hop, -6 * hop, -0.5 * land, 0.3 * hop)
             }
-            return Float(pose.rawValue * 24 + min(23, Int(elapsed / pose.duration * 24)))
         }
     }
 
@@ -175,8 +195,10 @@ private final class MercuryMotion: ObservableObject {
     private var previousStatus: Mercury.Status?
     private var reaction: Pose?
     private var frame = MercuryFrame()
-    private var source = Clip(pose: .idle)
-    private var destination = Clip(pose: .idle)
+    private var source = SIMD8<Float>.zero
+    private var pose = Pose.idle
+    private var elapsed: CFTimeInterval = 0
+    private var blend: Float = 1
 
     var resting: Bool { twitch != nil }
 
@@ -191,59 +213,45 @@ private final class MercuryMotion: ObservableObject {
     }
 
     private func animate(_ next: Pose, at time: CFTimeInterval, step: CFTimeInterval, snap: Bool) {
-        var blend = frame.hare.z
-        if snap {
-            destination = Clip(pose: next)
+        if snap || (pose == .leap && next != pose) {
+            elapsed = 0
             blend = 1
+        } else if next != pose {
+            source = frame.hare
+            elapsed = 0
+            blend = 0
         } else {
-            // Reverse the actual mix. With a third pose, finish toward the
-            // nearer endpoint (at most 60 ms) rather than dropping a layer.
-            if next != destination.pose && blend < 1 && (source.pose == next || blend < 0.5) {
-                swap(&source, &destination)
-                blend = 1 - blend
-            }
-            blend = min(1, blend + Float(step / 0.120))
-            if blend == 1 && next != destination.pose {
-                source = destination
-                destination = Clip(pose: next)
-                blend = 0
-            }
+            blend = min(1, blend + Float(step / 0.180))
+            if next != .idle { elapsed += step }
         }
-
-        let resting = next == .idle && destination.pose == .idle && blend == 1
+        pose = next
+        let resting = next == .idle && blend == 1
             && !frame.reduced && frame.transfer == 0 && frame.voice == 0 && frame.result == 0
         if resting {
             // The OS may coalesce a long sleep. Start on the first visible
             // frame, not partway through a flick whose deadline already passed.
             if let wake, time >= wake { twitch = time }
             if let twitch, time - twitch < Pose.idle.duration {
-                destination.elapsed = max(0, time - twitch)
+                elapsed = max(0, time - twitch)
             } else {
-                destination.elapsed = 0
+                elapsed = 0
                 twitch = time + .random(in: 8...15)
             }
         } else {
             twitch = nil
-            if destination.pose == .idle {
-                let remaining = min(destination.elapsed, Pose.idle.duration - destination.elapsed)
-                destination.elapsed = max(0, remaining - step)
-            } else if destination.pose == next && blend > 0 {
-                destination.elapsed += step
-                if destination.elapsed >= next.duration {
-                    destination.elapsed -= next.duration
-                }
-            }
+            if next == .idle { elapsed = 0 }
         }
-        let tile = destination.tile
-        frame.hare = SIMD3(blend == 1 ? tile : source.tile, tile, blend)
+        let target = pose.sample(elapsed, reduced: frame.reduced)
+        let weight = blend * blend * (3 - 2 * blend)
+        frame.hare = blend == 1 ? target : source + (target - source) * weight
     }
 
     func advance(time: CFTimeInterval, listening: Bool, finalizing: Bool,
                  spectrum: SIMD32<Float>, status: Mercury.Status, reduced: Bool,
                  command: Bool, showsWords: Bool) -> MercuryFrame {
         let snap = reduced || frame.reduced || last == nil
-        let step = snap || wake != nil ? 0 : min(0.050, max(0, time - (last ?? time)))
-        let dt = Float(step)
+        let step = snap || wake != nil ? 0 : max(0, time - (last ?? time))
+        let dt = Float(min(0.050, step))
         let active = listening || finalizing
         let target: Float = active ? 0.280 : 0
         let wasClosed = frame.transfer == 0
@@ -271,7 +279,7 @@ private final class MercuryMotion: ObservableObject {
             case .attention, .approval, .blocked: reaction = .attention
             default: reaction = nil
             }
-        } else if let pose = reaction, destination.pose == pose, destination.elapsed + step >= pose.duration {
+        } else if reaction == pose, elapsed + step >= pose.duration {
             reaction = nil
         }
         // The card carries ongoing progress. Only recognition itself runs;
@@ -281,6 +289,12 @@ private final class MercuryMotion: ObservableObject {
             next = command ? .command : .listening
         } else if finalizing {
             next = .working
+        } else if reduced {
+            switch status {
+            case .attention, .approval, .blocked: next = .attention
+            case .verified: next = .leap
+            default: next = .idle
+            }
         } else {
             next = reaction ?? .idle
         }

@@ -16,6 +16,15 @@ struct HasteActivityAttributes: ActivityAttributes {
         var bands: [Double] = []
         var runningStep: Int?
         var recording: Recording?
+        var reference: String?
+        var plan: Bool?
+
+        var reviewURL: URL? {
+            switch phase {
+            case .running, .approval, .done, .error: ReviewLink.command.url(reference)
+            case .listening, .finishing: nil
+            }
+        }
 
         // Only status and visual state cross into WidgetKit, never user or Mac text.
         var label: String {
@@ -23,14 +32,13 @@ struct HasteActivityAttributes: ActivityAttributes {
             case .listening: "Listening"
             case .finishing: "Finishing…"
             case .running: "Running"
-            case .approval: "Approve on Mac"
+            case .approval: plan == true ? "Plan ready" : reference == nil ? "Review on Mac" : "Needs you"
             case .done: "Done"
             case .error: "Check Haste"
             }
         }
     }
 
-    let computer: String
     let sessionID: String
 }
 

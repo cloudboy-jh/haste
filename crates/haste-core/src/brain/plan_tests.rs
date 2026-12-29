@@ -243,6 +243,129 @@ fn browser_commands_keep_the_requested_identity_and_count() {
 }
 
 #[test]
+fn conversational_inventory_and_media_are_ordered_local_actions() {
+    for text in [
+        "What's running on my Mac?",
+        "Could you show me what apps are running on my Mac?",
+        "Would you please tell me which applications are currently open on this Mac?",
+        "Um, can you list all my running apps for me, please?",
+        "What’s running on my Mac right now?",
+    ] {
+        let Some(Plan::Steps(steps)) = Plan::parse(text).unwrap() else {
+            panic!("{text}")
+        };
+        assert!(
+            matches!(
+                steps.as_slice(),
+                [Direct::Local(Command::Report(Report::Apps))]
+            ),
+            "{text}"
+        );
+    }
+    let text = "Uh, please pause Spotify and then turn it down a little, and show me what apps are running on my Mac?";
+    let Some(Plan::Steps(steps)) = Plan::parse(text).unwrap() else {
+        panic!("{text}")
+    };
+    assert_eq!(
+        steps.iter().map(Direct::call).collect::<Vec<_>>(),
+        [
+            ("media_control", json!({"op":"pause","player":"spotify"})),
+            ("media_control", json!({"op":"quieter","player":"spotify"})),
+            ("desktop_report", json!({"about":"apps"})),
+        ]
+    );
+    for (text, op, player) in [
+        (
+            "Could you turn Spotify down a little?",
+            json!("quieter"),
+            json!("spotify"),
+        ),
+        (
+            "Set Spotify’s volume to thirty-five percent",
+            json!({"volume":35}),
+            json!("spotify"),
+        ),
+        (
+            "Set the volume in Apple Music to 0%",
+            json!({"volume":0}),
+            json!("apple music"),
+        ),
+        (
+            "Turn the speaker volume down a bit",
+            json!("quieter"),
+            Value::Null,
+        ),
+        (
+            "Set speaker volume to 100%",
+            json!({"volume":100}),
+            Value::Null,
+        ),
+    ] {
+        assert_eq!(
+            single(text),
+            ("media_control", json!({"op":op,"player":player})),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn explicit_repairs_replace_one_command_and_never_rewrite_payloads() {
+    for (heard, intended) in [
+        (
+            "Pause Spotify — actually, resume Spotify.",
+            "resume Spotify",
+        ),
+        (
+            "Pause Spotify, no, I meant Apple Music.",
+            "pause Apple Music",
+        ),
+        (
+            "Set Spotify volume to 80, sorry, forty percent",
+            "set Spotify volume to 40%",
+        ),
+        ("Open Steam, scratch that, open Spotify", "open Spotify"),
+        ("Please pause, pause Spotify", "pause Spotify"),
+    ] {
+        assert_eq!(single(heard), single(intended), "{heard}");
+    }
+    let text = "Wait, no, actually resume Spotify and close the slow ones!";
+    assert_eq!(
+        single(&format!("Could you copy to clipboard: {text}")).1["text"],
+        text
+    );
+    let steps = Direct::plan(&format!("pause Spotify then copy to clipboard: {text}")).unwrap();
+    assert_eq!(steps[1].call().1["text"], text);
+    assert_eq!(
+        single("open https://example.org/Actually?no=1 in Chrome").1["url"],
+        "https://example.org/Actually?no=1"
+    );
+}
+
+#[test]
+fn ambiguity_interruptions_and_malformed_chains_are_not_planner_requests() {
+    for text in [
+        "What's running on my Mac and close the slow ones?",
+        "Show me what apps are running, then close them",
+        "Pause Spotify and close the slow one",
+        "Open Spotify and close it",
+        "Pause Spotify and delete my downloads",
+        "Do something vague and pause Spotify",
+        "List apps and turn it down",
+        "Pause Spotify and set its volume to 101%",
+        "Turn Spotify down or up",
+        "Pause Spotify, no",
+        "Pause Spotify, actually send it",
+        "Pause Spotify — wait, don't do that",
+        "Open Spotify, never mind",
+        "Open Spotify then quit Steam, actually open Brave",
+        "Wait, don't send that",
+    ] {
+        assert!(Plan::parse(text).is_err(), "{text}");
+    }
+}
+
+#[test]
 fn editor_commands_are_not_arbitrary_paths_or_ordinary_launches() {
     for text in [
         "Open my project in VS Code",

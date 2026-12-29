@@ -1,5 +1,5 @@
-//! Index app bundles without opening them, following symlinks or inspecting
-//! window content. A discovered name is not authority to start the bundle.
+//! Index app bundles without opening them or inspecting window content.
+//! A discovered name is not authority to start the bundle.
 
 use super::index::{App, Index};
 use super::{unsafe_start, Error, Result};
@@ -13,6 +13,21 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+const SAFARI: &str = "/Applications/Safari.app";
+const SAFARI_CRYPTEX: &str = "/System/Cryptexes/App/System/Applications/Safari.app";
+const SAFARI_MOUNT: &str = "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app";
+
+// Recent macOS exposes Safari through two links. Keep the physical bundle
+// for both Launch Services and proc_pidpath. Never follow arbitrary app links
+// or trust a different destination just because its basename matches.
+fn safari_alias(path: &Path) -> Option<PathBuf> {
+    if path != Path::new(SAFARI) && path != Path::new(SAFARI_CRYPTEX) {
+        return None;
+    }
+    let physical = path.canonicalize().ok()?;
+    matches!(physical.to_str(), Some(SAFARI_CRYPTEX | SAFARI_MOUNT)).then_some(physical)
+}
 
 fn scan_dir(index: &mut Index, dir: &Path, depth: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -62,7 +77,8 @@ fn running_bundles(mut visit: impl FnMut(u32, &Path)) {
                 if path.is_absolute() && path.extension().is_some_and(|e| e == "app") {
                     let pid: libc::pid_t = msg_send![app, processIdentifier];
                     if pid > 0 {
-                        visit(pid as u32, path);
+                        let physical = safari_alias(path);
+                        visit(pid as u32, physical.as_deref().unwrap_or(path));
                     }
                 }
             }
@@ -77,6 +93,9 @@ fn scan() -> Index {
     }
     if let Some(home) = std::env::var_os("HOME") {
         scan_dir(&mut index, &PathBuf::from(home).join("Applications"), 2);
+    }
+    if let Some(bundle) = safari_alias(Path::new(SAFARI)) {
+        index.add_bundle(bundle, true);
     }
     running_bundles(|_, path| index.add_bundle(path.to_owned(), false));
     index
@@ -199,7 +218,16 @@ fn main_executable(app: &App) -> Result<Image> {
     use core_foundation::base::TCFType;
     use core_foundation::string::CFString;
 
-    let invalid = || Error::new("Cannot verify the installed application bundle.");
+    let safari = app.display.eq_ignore_ascii_case("Safari");
+    let invalid = || {
+        if safari {
+            Error::new(
+                "unverified: I couldn't verify Apple's Safari. Check the original app in Applications before retrying.",
+            )
+        } else {
+            Error::new("Cannot verify the installed application bundle.")
+        }
+    };
     let path = &app.path;
     if !path.is_absolute()
         || !path.extension().is_some_and(|s| s == "app")
@@ -240,6 +268,16 @@ fn main_executable(app: &App) -> Result<Image> {
             }
             Some(CStr::from_ptr(value).to_str().ok()?.to_owned())
         };
+        if safari
+            && (!matches!(
+                path.to_str(),
+                Some(SAFARI | "/System/Applications/Safari.app" | SAFARI_CRYPTEX | SAFARI_MOUNT)
+            ) || bundle_id.as_deref() != Some("com.apple.Safari")
+                || exe.file_name() != Some(OsStr::new("Safari"))
+                || metadata.uid() != 0)
+        {
+            return None;
+        }
         Some(Image {
             executable: exe.to_owned(),
             bundle_id,
@@ -467,6 +505,62 @@ mod tests {
         };
         assert!(target.check(&app, &["org.example.reader".into()]).is_err());
         assert!(target.check(&app, &["Reader.app".into()]).is_err());
+    }
+
+    #[test]
+    fn safari_requires_a_discovered_bundle_and_rejects_lookalike_links() {
+        let mut index = Index::default();
+        index.add_bundle("/Applications/Safary.app".into(), true);
+        let error = index.resolve_target("Safari", false).unwrap_err();
+        assert!(error.message.contains("Safari"));
+        assert!(error.message.contains("Applications"));
+
+        let root = std::env::temp_dir().join(format!("haste-apps-{}", getrandom::u64().unwrap()));
+        let fake = root.join("Hidden/Safari.app");
+        std::fs::create_dir_all(&fake).unwrap();
+        let link = root.join("Safari.app");
+        std::os::unix::fs::symlink(&fake, &link).unwrap();
+        assert!(safari_alias(&link).is_none());
+        scan_dir(&mut index, &root, 0);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(index.resolve_target("Safari", false).is_err());
+
+        index.add_bundle(SAFARI_MOUNT.into(), true);
+        index.add_bundle(SAFARI_MOUNT.into(), false);
+        assert_eq!(index.resolve_target("Safari", false).unwrap(), "safari.exe");
+        index.add_bundle("/Volumes/Other/Safari.app".into(), false);
+        let error = index.resolve_target("Safari", false).unwrap_err();
+        assert!(error.message.starts_with("ambiguous:"));
+    }
+
+    #[test]
+    #[ignore = "read-only: requires the system Safari installation on this Mac"]
+    fn installed_safari_resolves_and_binds_without_opening_it() {
+        use super::super::named::{Op, Prepared};
+        use crate::storage::Settings;
+
+        let exe = super::super::resolve_target("Safari").unwrap();
+        assert_eq!(exe, "safari.exe");
+        let app = catalog(|index| index.target(&exe).cloned()).unwrap();
+        assert!(app.installed);
+        assert_eq!(app.path, Path::new(SAFARI).canonicalize().unwrap());
+        let target = live_target(&app).unwrap();
+        assert_eq!(target.image.bundle_id.as_deref(), Some("com.apple.Safari"));
+        assert_eq!(
+            target.image.executable,
+            app.path.join("Contents/MacOS/Safari")
+        );
+        assert!(needs_start(&app, false)
+            .unwrap_err()
+            .message
+            .contains("focus"));
+
+        let mut settings = Settings::default();
+        Prepared::bind(Op::Show, "Safari", &settings).unwrap();
+        for excluded in ["Safari.app", "safari.exe", "com.apple.Safari"] {
+            settings.excluded_apps = vec![excluded.into()];
+            assert!(Prepared::bind(Op::Show, "Safari", &settings).is_err());
+        }
     }
 
     #[test]

@@ -314,11 +314,11 @@
 				PUSH_CONDITION_YES = HASTE_PUSH;
 				PUSH_ENTITLEMENTS_YES = "Haste-Push.entitlements";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(PUSH_CONDITION_$(HASTE_PUSH))";
-				CURRENT_PROJECT_VERSION = 19;
+				CURRENT_PROJECT_VERSION = 22;
 				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*][arch=arm64]" = "$(SRCROOT)/../target/ios-voice";
-				MARKETING_VERSION = 0.3.0;
+				MARKETING_VERSION = 0.4.2;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.haste.iphone;
 				SUPPORTS_MACCATALYST = NO;
 				"SWIFT_INCLUDE_PATHS[sdk=iphonesimulator*][arch=arm64]" = "$(SRCROOT)/../target/ios-voice";
@@ -334,11 +334,11 @@
 				PUSH_CONDITION_YES = HASTE_PUSH;
 				PUSH_ENTITLEMENTS_YES = "Haste-Push.entitlements";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(PUSH_CONDITION_$(HASTE_PUSH))";
-				CURRENT_PROJECT_VERSION = 19;
+				CURRENT_PROJECT_VERSION = 22;
 				EXCLUDED_SOURCE_FILE_NAMES = "PreviewApp-*.png";
 				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
-				MARKETING_VERSION = 0.3.0;
+				MARKETING_VERSION = 0.4.2;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.haste.iphone;
 				SUPPORTS_MACCATALYST = NO;
 			};
@@ -363,14 +363,14 @@
 		D00000000000000000000011 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				CURRENT_PROJECT_VERSION = 19;
+				CURRENT_PROJECT_VERSION = 22;
 				INFOPLIST_FILE = "HasteLiveActivity-Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.3.0;
+				MARKETING_VERSION = 0.4.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "dev.haste.iphone.live-activity";
 				SKIP_INSTALL = YES;
 				SUPPORTS_MACCATALYST = NO;
@@ -380,14 +380,14 @@
 		D00000000000000000000012 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				CURRENT_PROJECT_VERSION = 19;
+				CURRENT_PROJECT_VERSION = 22;
 				INFOPLIST_FILE = "HasteLiveActivity-Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.3.0;
+				MARKETING_VERSION = 0.4.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "dev.haste.iphone.live-activity";
 				SKIP_INSTALL = YES;
 				SUPPORTS_MACCATALYST = NO;

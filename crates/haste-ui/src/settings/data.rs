@@ -1,6 +1,6 @@
 use super::*;
 use haste_core::{
-    storage::events::{self, Report},
+    storage::events,
     storage::{data_dir, now_unix_ms},
 };
 use std::io::{self, BufWriter, Write};
@@ -26,6 +26,8 @@ impl Erase {
                 s.confirm = None;
                 let result = match self {
                     Self::Statistics => events::clear().map(|_| {
+                        s.traces = None;
+                        s.expanded_receipt = None;
                         if s.tab == Tab::Profile {
                             // Discard a pending refresh without scanning the PC again.
                             s.system.loading = false;
@@ -107,12 +109,7 @@ fn export_stats(s: &mut SettingsState) {
     });
 }
 
-fn diagnostics_json(
-    cfg: &Settings,
-    speech_installed: bool,
-    shortcut_error: bool,
-    report: Option<&Report>,
-) -> String {
+fn diagnostics_json(cfg: &Settings, speech_installed: bool, shortcut_error: bool) -> String {
     // Never copy the system inventory, accounts, tasks, paths, URLs or device names.
     serde_json::json!({
         "haste": env!("CARGO_PKG_VERSION"),
@@ -145,17 +142,15 @@ fn diagnostics_json(
         "browser_access": cfg.browser_access,
         "max_tasks": cfg.max_tasks,
         "approval_policy": cfg.approval_policy,
-        "report": report,
     })
     .to_string()
 }
 
-fn copy(s: &SettingsState, report: Option<&Report>) -> String {
+fn copy(s: &SettingsState) -> String {
     let text = diagnostics_json(
         &s.settings,
         s.speech_model.installed,
         s.hotkey_error.is_some(),
-        report,
     );
     match haste_core::clipboard::copy_text(&text) {
         Ok(()) => "Copied diagnostics without task text or account details.".into(),
@@ -164,7 +159,7 @@ fn copy(s: &SettingsState, report: Option<&Report>) -> String {
 }
 
 fn copy_button(p: Paint) -> El {
-    p.button("Copy diagnostics", |s| s.notice = Some(copy(s, None)))
+    p.button("Copy diagnostics", |s| s.notice = Some(copy(s)))
 }
 
 pub(super) fn diagnostics(p: Paint) -> El {
@@ -180,12 +175,6 @@ pub(super) fn diagnostics(p: Paint) -> El {
             )],
         ),
     )
-}
-
-pub(crate) fn copy_report(s: &mut SettingsState, id: &str) {
-    if let Some(entry) = s.history.iter().find(|e| e.id == id) {
-        s.notice = Some(copy(s, Some(&entry.artifacts.report)));
-    }
 }
 
 fn entry_parts(raw: &str) -> Option<(&str, &str)> {
@@ -318,7 +307,7 @@ pub(super) fn privacy(s: &SettingsState, p: Paint) -> El {
         p.switch(&BOOK, "Learn from successful tasks", "Suggest repeated commands as skills. With statistics on, prefer strategies that worked before.",
             cfg.learning, |cfg| cfg.learning ^= true),
         p.item(&HISTORY, "Retention in days", "Applies to statistics and suggestions, not history or saved skills.", retention),
-        p.item(&CHART, "Statistics", "Includes strategy records.", stats_actions(s,p)),
+        p.item(&CHART, "Statistics", "Includes strategy records and text-free execution traces.", stats_actions(s,p)),
         p.item(&BOOK, "Skill suggestions", "Saved skills stay in your library.", Erase::Suggestions.button(s,p,"Clear suggestions")),
         p.item(&HISTORY, "Task history", "Includes task text and artifact details.",
             row().gap(8.0).flex_wrap().child(p.button("Review", |s| s.open_history(false)))
@@ -347,7 +336,7 @@ fn success_count(successes: u64, total: u64) -> String {
     )
 }
 
-fn cost(amount: Option<f64>) -> String {
+pub(super) fn cost(amount: Option<f64>) -> String {
     match amount {
         Some(n) if n > 0.0 && n < 0.0001 => "< $0.0001".into(),
         Some(n) => format!("${n:.4}"),
@@ -520,22 +509,26 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
     };
     page = page.child(
         row()
+            .key("profile-header")
             .center_y()
             .gap(8.0)
             .child(p.caption(&status).grow(1.0).min_w(0.0))
             .child(refresh)
-            .child(p.button("Privacy", |s| s.navigate(Tab::Privacy))),
+            .child(p.button("Privacy & permissions", |s| s.navigate(Tab::Privacy))),
     );
     if s.system.loading && s.system.profile.is_none() {
         return page
-            .child(p.caption("Loading local profile statistics…"))
-            .child(system_details(s, p));
+            .child(
+                p.caption("Loading local profile statistics…")
+                    .key("profile-loading"),
+            )
+            .child(system_details(s, p).key("profile-system"));
     }
     match &s.system.profile {
         Some(Ok(profile)) if profile.tasks == 0 && profile.dictations == 0 => {
             page = page
-                .child(p.caption("No activity recorded. With usage statistics enabled, try a command or say “hello” in a text field."))
-                .child(stats_actions(s, p));
+                .child(p.caption("No activity recorded. With usage statistics enabled, try a command or say “hello” in a text field.").key("profile-empty"))
+                .child(stats_actions(s, p).key("profile-actions"));
         }
         Some(Ok(profile)) => {
             let usage = p.group("activity", [
@@ -545,7 +538,7 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
                 p.item(&CURSOR, "Actions completed", "Includes completed parts of interrupted tasks.", p.value(&profile.actions.to_string())),
                 p.item(&icons::CUBE, "Tasks without cloud calls", "Includes local model use.", p.value(&profile.local_tasks.to_string())),
             ]);
-            page = page.child(p.section("Activity", usage));
+            page = page.child(p.section("Activity", usage).key("profile-activity"));
             let calls = profile.model_calls;
             let mut model = vec![p.item(
                 &icons::CUBE,
@@ -570,7 +563,10 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
                     p.value(&cost(profile.cost)),
                 ));
             }
-            page = page.child(p.section("Model usage", p.group("usage", model)));
+            page = page.child(
+                p.section("Model usage", p.group("usage", model))
+                    .key("profile-model"),
+            );
             if !profile.apps.is_empty() {
                 let apps = profile.apps.iter().map(|(app, total, ok)| {
                     p.item(
@@ -580,7 +576,10 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
                         p.value(&success_count(*ok, *total)),
                     )
                 });
-                page = page.child(p.section("Successful tasks by app", p.group("apps", apps)));
+                page = page.child(
+                    p.section("Successful tasks by app", p.group("apps", apps))
+                        .key("profile-apps"),
+                );
             }
             if !profile.strategies.is_empty() {
                 let rows = profile.strategies.iter().map(|row| {
@@ -591,54 +590,26 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
                         p.value(&success_count(row.verified, row.attempts)),
                     )
                 });
-                page = page
-                    .child(p.section("Verified attempts by strategy", p.group("strategies", rows)));
+                page = page.child(
+                    p.section("Verified attempts by strategy", p.group("strategies", rows))
+                        .key("profile-strategies"),
+                );
             }
-            page = page.child(stats_actions(s, p));
+            page = page.child(stats_actions(s, p).key("profile-actions"));
         }
         Some(Err(e)) => {
-            page = page.child(p.caption(&e.message)).child(stats_actions(s, p));
+            page = page
+                .child(p.caption(&e.message).key("profile-error"))
+                .child(stats_actions(s, p).key("profile-actions"));
         }
         None => {
-            page = page.child(p.caption("Refresh to load local statistics."));
+            page = page.child(
+                p.caption("Refresh to load local statistics.")
+                    .key("profile-idle"),
+            );
         }
     }
-    page.child(system_details(s, p))
-}
-
-pub(crate) fn strategies(report: &Report, p: Paint) -> El {
-    let mut attempts = col().gap(8.0);
-    if report.attempts.is_empty() {
-        attempts = attempts.child(p.caption("No strategy attempts recorded."));
-    }
-    for (index, a) in report.attempts.iter().enumerate() {
-        let line = format!("{}. {} · {}", index + 1, a.action, a.strategy);
-        let outcome = format!(
-            "{} of {} completed · {} ms · {}",
-            a.completed, a.requested, a.ms, a.code
-        );
-        attempts = attempts.child(
-            col()
-                .gap(2.0)
-                .child(
-                    text(line)
-                        .font(p.k.ty.ui_medium)
-                        .color(p.k.c.text_base)
-                        .wrap(),
-                )
-                .child(p.caption(&outcome)),
-        );
-    }
-    if report.model_calls > 0 {
-        attempts = attempts.child(p.caption(&format!(
-            "Model calls: {} · Reported tokens: {} in, {} out · Estimated cost: {}",
-            report.model_calls,
-            report.input_tokens,
-            report.output_tokens,
-            cost(report.cost)
-        )));
-    }
-    p.section("Execution strategies", attempts)
+    page.child(system_details(s, p).key("profile-system"))
 }
 
 #[cfg(test)]
@@ -654,7 +625,7 @@ mod tests {
             "https://github.com/example/private".into(),
         );
         settings.microphone = Some("Sensitive microphone".into());
-        let json = diagnostics_json(&settings, true, false, None);
+        let json = diagnostics_json(&settings, true, false);
         assert!(!json.contains("Sensitive"));
         assert!(!json.contains("private"));
     }

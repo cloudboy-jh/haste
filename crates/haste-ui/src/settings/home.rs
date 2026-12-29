@@ -2,6 +2,7 @@ use super::*;
 use crate::holo_painter::HoloUniforms;
 use haste_core::hotkey::shortcut_label;
 use haste_core::session::SessionCommand;
+use haste_core::trace::Source;
 use haste_core::voice::{VoiceLevel, VOICE_BANDS};
 use rune::Live;
 #[cfg(target_os = "macos")]
@@ -16,8 +17,10 @@ const LISTENING: f32 = 238.0;
 const HEIGHT: f32 = 58.0;
 
 #[cfg(target_os = "macos")]
-fn dimensions(tab: Tab, compact: bool) -> (f32, f32, f32) {
-    if tab == Tab::Home && compact {
+fn dimensions(tab: Tab, compact: bool, docked: bool) -> (f32, f32, f32) {
+    if docked {
+        (112.0, LISTENING, 44.0)
+    } else if tab == Tab::Home && compact {
         (196.0, 296.0, 70.0)
     } else if tab == Tab::Home {
         (240.0, 352.0, 92.0)
@@ -43,7 +46,15 @@ pub(crate) struct Mercury {
     on_screen: bool,
     rect: Live<[f32; 4]>,
     #[cfg(target_os = "macos")]
-    card: Live<[f32; 4]>,
+    pub(crate) task: Option<TextEdit>,
+    #[cfg(target_os = "macos")]
+    previous_task: Option<TextEdit>,
+    #[cfg(target_os = "macos")]
+    pub(crate) project: Option<String>,
+    #[cfg(target_os = "macos")]
+    speech: Option<Arc<()>>,
+    #[cfg(target_os = "macos")]
+    pub(crate) dispatching: bool,
     #[cfg(target_os = "macos")]
     compact: std::cell::Cell<bool>,
     #[cfg(target_os = "macos")]
@@ -84,7 +95,15 @@ impl Default for Mercury {
             on_screen: false,
             rect: Live::new([0.0; 4]),
             #[cfg(target_os = "macos")]
-            card: Live::new([0.0; 4]),
+            task: None,
+            #[cfg(target_os = "macos")]
+            previous_task: None,
+            #[cfg(target_os = "macos")]
+            project: None,
+            #[cfg(target_os = "macos")]
+            speech: None,
+            #[cfg(target_os = "macos")]
+            dispatching: false,
             #[cfg(target_os = "macos")]
             compact: std::cell::Cell::new(false),
             #[cfg(target_os = "macos")]
@@ -144,6 +163,8 @@ pub(crate) fn poll(s: &mut SettingsState, clock: f64, tx: &mut Tx) -> bool {
     #[cfg(target_os = "macos")]
     sync_host(s, tx.window_visible());
     let visible = mounted(s) && s.mercury.visible() && tx.window_visible();
+    #[cfg(target_os = "macos")]
+    let docked = s.tab == Tab::Home && s.workspace.focused_task() && s.mercury.recording.is_none();
     let m = &mut s.mercury;
     let active = visible && !s.settings.pill.reduce_motion && !m.system_reduce_motion;
     m.playback
@@ -153,7 +174,7 @@ pub(crate) fn poll(s: &mut SettingsState, clock: f64, tx: &mut Tx) -> bool {
         const ELAPSED: rune::WakeKey = rune::WakeKey::new(3);
         const RESULT: rune::WakeKey = rune::WakeKey::new(4);
         let recording = m.recording.is_some();
-        let (idle, listening, _) = dimensions(s.tab, m.compact.get());
+        let (idle, listening, _) = dimensions(s.tab, m.compact.get(), docked);
         m.transfer.set_widths(idle, listening);
         if m.transfer.step(
             clock,
@@ -164,12 +185,8 @@ pub(crate) fn poll(s: &mut SettingsState, clock: f64, tx: &mut Tx) -> bool {
             tx.wake_after(Duration::ZERO);
         }
         let mut redraw = false;
-        if visible
-            && (s.tab == Tab::Activity
-                || (s.tab == Tab::Home && m.card.get()[2] > 0.0 && !recording))
-        {
-            let interval = if s.tab == Tab::Home { 60 } else { 1 };
-            let next = (clock as u64 / interval + 1) * interval;
+        if visible && s.tab == Tab::Activity {
+            let next = clock as u64 + 1;
             if m.second != Some(next) {
                 redraw = m.second.replace(next).is_some();
                 tx.wake_at_key(ELAPSED, next as f64);
@@ -235,24 +252,6 @@ impl Mercury {
             (mercury, reveal)
         };
         let px = scale * zoom;
-        let (panel, join) = ([0.0; 4], [0.0; 4]);
-        #[cfg(target_os = "macos")]
-        let (panel, join) = {
-            let [left, top, width, height] = self.card.get();
-            if width > 0.0 && height > 0.0 {
-                (
-                    [
-                        (left + width * 0.5 - x - w * 0.5) / zoom,
-                        (top + height * 0.5 - y - h * 0.5) / zoom,
-                        width / zoom,
-                        height / zoom,
-                    ],
-                    [1.0, 1.0, 28.0 / zoom, w * 0.82 / zoom],
-                )
-            } else {
-                (panel, join)
-            }
-        };
         let mut bands = [0.0; 28];
         if let Some(mode) = self.recording {
             for (to, from) in bands.iter_mut().zip(self.level.bands) {
@@ -289,8 +288,8 @@ impl Mercury {
             weights: [0.0; 4],
             matrix: [14.0, 0.0, 4.0, reveal],
             bands,
-            panel,
-            join,
+            panel: [0.0; 4],
+            join: [0.0; 4],
             mercury,
             hare: self.pose.sample(0.0, reduced),
             slot: [0.0, 0.0, 0.0, f32::from(pearl)],
@@ -304,6 +303,7 @@ impl Mercury {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(super) fn status(s: &SettingsState, p: Paint) -> El {
     let k = p.k;
     let color = if s.paused {
@@ -340,7 +340,7 @@ fn home_pill(s: &SettingsState, p: Paint) -> (El, &'static str) {
         Some(_) => "Release to finish",
         None if !s.tasks.is_empty() || !s.activity.is_empty() => "Check the floating pill",
         None if !s.voice_ready() => "Voice setup",
-        None => "Click to speak",
+        None => "Click to give a command",
     };
     let mut pill = rune::effect(crate::pill::HOLO_EFFECT_MARK)
         .key(if recording.is_some() {
@@ -373,89 +373,20 @@ fn home_pill(s: &SettingsState, p: Paint) -> (El, &'static str) {
                     s.mercury.send(SessionCommand::StopListening);
                 } else if s.voice_ready() && s.tasks.is_empty() && s.activity.is_empty() {
                     // Home has focus, not a text field. Never paste into the app behind it.
-                    s.mercury
-                        .send(SessionCommand::StartListening { command: true });
+                    s.mercury.send(SessionCommand::StartListening {
+                        source: Source::Home,
+                    });
                 }
             });
     }
     (pill, label)
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(super) fn page(s: &SettingsState, p: Paint, _reduced: bool, _size: (f32, f32)) -> El {
     let k = p.k;
     let recording = s.mercury.recording;
-    #[cfg(target_os = "macos")]
-    {
-        let m = &s.mercury;
-        let compact = _size.1 < 740.0;
-        m.compact.set(compact);
-        let width = _size.0 - sidebar_width(s);
-        let available = (_size.1 - 108.0).max(0.0);
-        if let Some(r) = recording.filter(|_| s.mic.mode.is_none()) {
-            let words = m
-                .feedback
-                .as_ref()
-                .filter(|note| {
-                    note.partial
-                        && !r.command
-                        && s.settings.pill.listening != haste_core::storage::ListeningStyle::Matrix
-                })
-                .map(|note| note.body.as_str());
-            let transcript = if r.command {
-                Some(
-                    text("Command")
-                        .role("heading")
-                        .font(TextStyle::new(21.0, 610.0))
-                        .color(k.c.text_base),
-                )
-            } else {
-                words.map(|words| {
-                    text(words)
-                        .key("live-dictation")
-                        .w_full()
-                        .font(TextStyle::new(18.0, 440.0).lh(26.0))
-                        .color(k.c.text_base)
-                        .align(rune::Align::Center)
-                        .wrap_anywhere()
-                })
-            }
-            .map(|line| {
-                col()
-                    .key("home-listening")
-                    .max_h(184.0)
-                    .min_h(0.0)
-                    .scroll(rune::ScrollSpec { stick_bottom: true })
-                    .child(col().items_center().py(20.0).child(line))
-            });
-            return connected(
-                s,
-                p,
-                _reduced,
-                560.0,
-                available,
-                transcript,
-                "Escape to cancel",
-            );
-        }
-        if !m.controls
-            && m.feedback.is_none()
-            && s.tasks.is_empty()
-            && s.activity.is_empty()
-            && s.voice_ready()
-            && s.hotkey_error.is_none()
-            && s.permission_needed().is_none()
-        {
-            if let Some((width, height, content)) =
-                crate::activity::home_card(s, p, width, available, compact)
-            {
-                return connected(s, p, _reduced, width, height, Some(content), &shortcuts(s));
-            }
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
     let (pill, label) = home_pill(s, p);
-    #[cfg(target_os = "macos")]
-    let (pill, label) = (mercury(s, p, _reduced), mercury_label(s));
     let mut content = col()
         .key("home-content")
         .grow(1.0)
@@ -467,7 +398,6 @@ pub(super) fn page(s: &SettingsState, p: Paint, _reduced: bool, _size: (f32, f32
             stick_bottom: false,
         })
         .child(spacer());
-    #[cfg(not(target_os = "macos"))]
     if let Some(task) = s
         .tasks
         .iter()
@@ -495,10 +425,24 @@ pub(super) fn page(s: &SettingsState, p: Paint, _reduced: bool, _size: (f32, f32
         || (s.voice_ready() && s.hotkey_error.is_none() && s.permission_needed().is_none())
     {
         let hint = match recording {
-            Some(_) => "Escape to cancel".to_string(),
-            None => shortcuts(s),
+            Some(r) => {
+                let mode = if r.command { "Command" } else { "Dictation" };
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .child(p.value(mode))
+                    .child(p.keycap("Esc"))
+                    .child(p.caption("Cancel"))
+            }
+            None => shortcuts(s, p),
         };
-        content = content.child(text(hint).pt(9.0).font(k.ty.ui).color(k.c.text_muted));
+        content = content.child(hint.pt(12.0));
+        if recording.is_none() && !s.settings.tap_to_talk {
+            content = content.child(
+                p.caption("Double-tap either shortcut for hands-free recording.")
+                    .pt(10.0),
+            );
+        }
     } else if s.activity.is_empty() {
         content = content
             .child(el().h(12.0))
@@ -507,71 +451,383 @@ pub(super) fn page(s: &SettingsState, p: Paint, _reduced: bool, _size: (f32, f32
     content.w_full().pb(48.0).child(spacer())
 }
 
-fn shortcuts(s: &SettingsState) -> String {
-    format!(
-        "{} to dictate in a text field   ·   {} for commands",
-        shortcut_label(&s.settings.talk_hotkey),
-        shortcut_label(&s.settings.command_hotkey)
-    )
+#[cfg(not(target_os = "macos"))]
+fn shortcuts(s: &SettingsState, p: Paint) -> El {
+    let shortcut = |binding: &str, label: &str| {
+        let mut keys = row().center_y().gap(4.0);
+        for key in shortcut_label(binding).split('+') {
+            keys = keys.child(p.keycap(key));
+        }
+        keys.child(text(label).pl(4.0).font(p.k.ty.ui).color(p.k.c.text_muted))
+    };
+    row()
+        .center()
+        .gap(22.0)
+        .flex_wrap()
+        .child(shortcut(&s.settings.talk_hotkey, "Dictate"))
+        .child(shortcut(&s.settings.command_hotkey, "Command"))
 }
 
 #[cfg(target_os = "macos")]
-fn connected(
-    s: &SettingsState,
-    p: Paint,
-    reduced: bool,
-    width: f32,
-    height: f32,
-    content: Option<El>,
-    hint: &str,
-) -> El {
-    let compact = s.mercury.compact.get();
-    let (_, _, cap) = dimensions(Tab::Home, compact);
-    let inset = if compact { 28.0 } else { 39.0 };
-    let mut panel = col()
-        .key("home-card")
-        .drawn_rect_into(&s.mercury.card)
-        .w(width)
-        .min_h(0.0)
-        .px(inset)
-        .child(
-            col()
-                .h(if compact { 54.0 } else { 66.0 })
-                .items_center()
-                .child(
-                    text(mercury_label(s))
-                        .font(TextStyle::new(if compact { 16.0 } else { 19.0 }, 610.0))
-                        .color(p.k.c.text_base),
-                )
-                .child(
-                    text(hint)
-                        .pt(4.0)
-                        .font(p.k.ty.ui)
-                        .color(p.k.c.text_muted)
-                        .align(rune::Align::Center),
-                ),
-        );
-    if let Some(content) = content {
-        panel = panel
-            .child(el().h(p.hair).fill(p.k.c.border_base))
-            .child(content);
+pub(super) fn target(s: &SettingsState, p: Paint, layer: &mut Vec<El>) -> El {
+    use rune_kit::{Select, SelectOption};
+    if s.workspace.focused_task() {
+        return crate::activity::home_target(s, p);
     }
-    if s.mercury.recording.is_none() {
-        panel = panel.h((height - cap).max(0.0));
+    let m = &s.mercury;
+    let mut line = row()
+        .center_y()
+        .gap(8.0)
+        .child(icon(&MONITOR, 17.0).color(p.k.c.icon_base).a11y_hidden());
+    if m.task.is_some()
+        || m.recording.is_some()
+        || m.speech.is_some()
+        || (m.project.is_none() && s.workspace.home_projects().next().is_none())
+    {
+        line = line.child(p.value("This Mac"));
+        if let Some(project) = &m.project {
+            line = line.child(p.caption("/")).child(p.value(project));
+        }
+        return line;
     }
-    col()
-        .key("home-content")
-        .min_h(0.0)
-        .grow(1.0)
-        .w_full()
+    let projects = s
+        .workspace
+        .home_projects()
+        .chain(m.project.as_deref())
+        .collect::<std::collections::BTreeSet<_>>();
+    let options = std::iter::once(SelectOption::new("", "This Mac")).chain(
+        projects
+            .into_iter()
+            .map(|name| SelectOption::new(name, format!("This Mac  /  {name}"))),
+    );
+    let picker = Select::options("home-project", options)
+        .label("Task destination")
+        .current(Some(m.project.as_deref().unwrap_or("")))
+        .placeholder(m.project.as_deref().unwrap_or("This Mac"))
+        .open(s.menu == Some("home-project"))
+        .on_toggle(|s: &mut SettingsState| {
+            s.menu = (s.menu != Some("home-project")).then_some("home-project");
+        })
+        .on_close(|s: &mut SettingsState| s.menu = None)
+        .on_choose(|s: &mut SettingsState, value: &str, _: &mut Tx| {
+            s.menu = None;
+            if s.tab == Tab::Home
+                && s.mercury.recording.is_none()
+                && s.mercury.task.is_none()
+                && (value.is_empty() || s.workspace.home_projects().any(|p| p == value))
+            {
+                s.mercury.project = (!value.is_empty()).then(|| value.to_owned());
+            }
+        })
+        .build(p.k, layer)
+        .max_w(320.0);
+    line.child(picker)
+}
+
+#[cfg(target_os = "macos")]
+fn home_button(p: Paint, key: &str, label: &str) -> El {
+    row()
+        .key(key)
+        .label(label)
+        .role("button")
+        .focusable(true)
+        .focus_ring(1.5, 2.0, p.k.c.border_focus)
+        .cursor(rune::Cursor::Pointer)
         .center()
-        .pb(if compact { 16.0 } else { 40.0 })
-        .child(mercury(s, p, reduced))
-        .child(panel)
+        .h(36.0)
+        .px(12.0)
+        .gap(8.0)
+        .radius(10.0)
+        .hover(p.k.c.hover)
+        .press(p.k.c.pressed)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn new_task(s: &mut SettingsState, tx: &mut Tx) {
+    if s.tab == Tab::Home && s.mercury.recording.is_none() && s.workspace.close_task() {
+        compose(s, tx, "");
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn compose(s: &mut SettingsState, tx: &mut Tx, words: &str) {
+    // A project name is a suggestion, not an instruction. Show the entire
+    // request, including that name, in the editable draft before sending it.
+    s.mercury.dispatching = false;
+    s.mercury.task = Some(match &s.mercury.project {
+        Some(project) => TextEdit::new(format!("In {project}, {words}")),
+        None => TextEdit::new(words),
+    });
+    s.mercury.close_controls();
+    s.mercury.clear_feedback();
+    tx.focus("home-task", true);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn review_speech(
+    s: &mut SettingsState,
+    tx: &mut Tx,
+    ticket: Arc<()>,
+    words: Option<Result<String, String>>,
+) {
+    if s.tab != Tab::Home
+        || !s
+            .mercury
+            .speech
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(t, &ticket))
+    {
+        return;
+    }
+    s.mercury.speech = None;
+    match words {
+        Some(Ok(words)) => compose(s, tx, &words),
+        Some(Err(error)) => s.notice = Some(error),
+        None => {}
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn start_task(s: &mut SettingsState) {
+    let m = &mut s.mercury;
+    m.clear_feedback();
+    if m.project.is_none() || s.preview {
+        m.dispatching = m
+            .commands
+            .as_ref()
+            .is_some_and(|tx| tx.send(SessionCommand::RecordTask(Source::Home)).is_ok());
+        if !m.dispatching {
+            s.notice = Some("Voice is unavailable. Type the task instead.".into());
+        }
+        return;
+    }
+    let (result, words) = tokio::sync::oneshot::channel();
+    let ticket = Arc::new(());
+    m.speech = Some(ticket.clone());
+    m.send(SessionCommand::MachineSpeech { result });
+    s.emit(UiAction::HomeSpeech { ticket, words });
+}
+
+#[cfg(target_os = "macos")]
+fn composer(s: &SettingsState, p: Paint, edit: &TextEdit) -> El {
+    let c = &p.k.c;
+    let field = rune_kit::TextArea::new(edit)
+        .label("Task")
+        .placeholder("What should I do?")
+        .width(None)
+        .rows(3)
+        .return_inserts_newline(true)
+        .on_edit_opt(|s: &mut SettingsState| s.mercury.task.as_mut())
+        .build(p.k)
+        .key("home-task");
+    let mut form = col().w_full().max_w(532.0).gap(14.0).child(field);
+    let cancel = home_button(p, "home-cancel", "Cancel")
+        .child(text("Cancel").font(p.k.ty.ui_medium).color(c.text_muted))
+        .on_press(|s: &mut SettingsState, tx: &mut Tx| {
+            s.mercury.task = None;
+            tx.return_focus("home-type", true);
+        });
+    let mut send = home_button(p, "home-send", "Send task")
+        .h(42.0)
+        .px(17.0)
+        .fill(c.text_accent)
+        .child(
+            text("Send task")
+                .font(TextStyle::new(15.0, 570.0))
+                .color(c.bg_base),
+        );
+    let words = edit.text.trim();
+    let only_project = s.mercury.project.as_ref().is_some_and(|project| {
+        words.strip_prefix("In ").and_then(|w| w.strip_suffix(',')) == Some(project.as_str())
+    });
+    if words.len() > 4096 {
+        form = form.child(
+            p.caption("Shorten the task to 4,096 bytes or fewer.")
+                .role("status"),
+        );
+    }
+    let mut actions = row().center_y().child(cancel).child(spacer());
+    if (words.is_empty() || only_project) && s.mercury.previous_task.is_some() {
+        actions = actions.child(
+            home_button(p, "home-restore", "Restore last draft")
+                .child(
+                    text("Restore last draft")
+                        .font(p.k.ty.ui_medium)
+                        .color(c.text_muted),
+                )
+                .on_press(|s: &mut SettingsState, tx: &mut Tx| {
+                    if let Some(last) = s.mercury.previous_task.take() {
+                        s.mercury.task = Some(last);
+                        tx.focus("home-task", true);
+                    }
+                }),
+        );
+    }
+    if words.is_empty()
+        || only_project
+        || words.len() > 4096
+        || waiting(s)
+        || (!s.activity.is_empty() && s.tasks.is_empty())
+    {
+        send = send.inert().opacity(0.46);
+    } else {
+        let reviewed = edit.text.clone();
+        send = send.on_press(move |s: &mut SettingsState, _: &mut Tx| {
+            let m = &mut s.mercury;
+            if s.tab != Tab::Home
+                || m.recording.is_some()
+                || m.dispatching
+                || (!s.activity.is_empty() && s.tasks.is_empty())
+                || !m.task.as_ref().is_some_and(|e| e.text == reviewed)
+            {
+                return;
+            }
+            let command = SessionCommand::Dispatch(reviewed.trim().to_owned());
+            if m.commands
+                .as_ref()
+                .is_some_and(|tx| tx.send(command).is_ok())
+            {
+                m.previous_task = m.task.take();
+                m.dispatching = true;
+            } else {
+                s.notice = Some("Haste couldn’t send the task. Your draft is still here.".into());
+            }
+        });
+    }
+    form.child(actions.gap(8.0).child(send))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn page(s: &SettingsState, p: Paint, reduced: bool, size: (f32, f32)) -> El {
+    let m = &s.mercury;
+    let compact = size.1 < 740.0;
+    m.compact.set(compact);
+    if s.workspace.focused_task() && m.recording.is_none() {
+        let width = (size.0 - sidebar_width(s) - 64.0).min(628.0);
+        let task = crate::activity::current_task(s, p, width, compact);
+        let body = col()
+            .key("home-current")
+            .w_full()
+            .min_h(0.0)
+            .grow(1.0)
+            .items_center()
+            .pt(if compact { 14.0 } else { 44.0 })
+            .pb(16.0)
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_edge_fade(9.0)
+            .child(task);
+        return col()
+            .key("home-content")
+            .w_full()
+            .min_h(0.0)
+            .grow(1.0)
+            .items_center()
+            .child(body)
+            .child(mercury(s, p, reduced))
+            .pb(if compact { 15.0 } else { 24.0 });
+    }
+    let mut body = col()
+        .key("home-content")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(32.0)
+        .pb(if compact { 20.0 } else { 32.0 })
+        .items_center()
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(spacer());
+    if m.recording.is_none() {
+        if let Some(edit) = &m.task {
+            return body.child(composer(s, p, edit)).child(spacer());
+        }
+    }
+    if m.recording.is_some_and(|r| !r.command)
+        && s.settings.pill.listening != haste_core::storage::ListeningStyle::Matrix
+    {
+        if let Some(note) = m.feedback.as_ref().filter(|f| f.partial) {
+            body = body
+                .child(
+                    col()
+                        .max_w(560.0)
+                        .max_h(142.0)
+                        .min_h(0.0)
+                        .scroll(rune::ScrollSpec { stick_bottom: true })
+                        .child(
+                            text(&note.body)
+                                .key("live-dictation")
+                                .w_full()
+                                .font(TextStyle::new(18.0, 440.0).lh(26.0))
+                                .color(p.k.c.text_base)
+                                .align(rune::Align::Center)
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(el().h(22.0));
+        }
+    }
+    let label = mercury_label(s);
+    body = body.child(mercury(s, p, reduced)).child(
+        text(label)
+            .pt(if compact { 17.0 } else { 23.0 })
+            .font(TextStyle::new(18.0, 590.0).tracking(-0.4).lh(24.0))
+            .color(p.k.c.text_base),
+    );
+    if m.recording.is_some() {
+        body = body.child(
+            home_button(p, "home-cancel", "Cancel")
+                .mt(7.0)
+                .child(
+                    text("Cancel")
+                        .font(p.k.ty.ui_medium)
+                        .color(p.k.c.text_muted),
+                )
+                .on_press(|s: &mut SettingsState, _: &mut Tx| {
+                    dismiss(s);
+                }),
+        );
+    } else if !m.controls && !waiting(s) {
+        body = body.child(
+            home_button(p, "home-type", "Type instead")
+                .mt(7.0)
+                .child(icon(&KEYS, 18.0).color(p.k.c.icon_muted).a11y_hidden())
+                .child(
+                    text("Type instead")
+                        .font(TextStyle::new(14.0, 470.0))
+                        .color(p.k.c.text_muted),
+                )
+                .on_press(|s: &mut SettingsState, tx: &mut Tx| {
+                    if s.tab == Tab::Home
+                        && s.mercury.recording.is_none()
+                        && s.mercury.task.is_none()
+                    {
+                        compose(s, tx, "");
+                    }
+                }),
+        );
+        if (s.activity.is_empty() || !s.tasks.is_empty())
+            && (!s.voice_ready() || s.hotkey_error.is_some() || s.permission_needed().is_some())
+        {
+            body = body.child(pages::voice_card(s, p).w_full().max_w(600.0).mt(16.0));
+        }
+        if let Some(decision) = crate::activity::home_decision(s, p) {
+            body = body.child(decision.mt(if compact { 28.0 } else { 52.0 }));
+        }
+    }
+    body.child(spacer())
 }
 
 #[cfg(target_os = "macos")]
 impl Mercury {
+    pub(crate) fn leave_home(&mut self) {
+        self.speech = None;
+        self.dispatching = false;
+        self.close_controls();
+    }
+
     fn clear_feedback(&mut self) {
         if let (Some(pill), Some(note)) = (&self.floating, self.feedback.take()) {
             let revision = note.revision;
@@ -595,6 +851,8 @@ impl Mercury {
 pub(crate) fn dismiss(s: &mut SettingsState) -> bool {
     let m = &mut s.mercury;
     if m.recording.is_some() {
+        m.speech = None;
+        m.dispatching = false;
         // Use the global shortcut's discard path, not SessionCommand::Cancel:
         // the latter also cancels all live tasks.
         if s.mic.mode.is_some() {
@@ -608,6 +866,9 @@ pub(crate) fn dismiss(s: &mut SettingsState) -> bool {
         }
         return true;
     }
+    if s.tab == Tab::Home && m.task.take().is_some() {
+        return true;
+    }
     if m.stopping.take().is_some() {
         return true;
     }
@@ -618,11 +879,19 @@ pub(crate) fn dismiss(s: &mut SettingsState) -> bool {
         m.controls = false;
         return true;
     }
+    if s.tab == Tab::Home && s.workspace.close_task() {
+        return true;
+    }
     if m.feedback.is_some() {
         m.clear_feedback();
         return true;
     }
     false
+}
+
+#[cfg(target_os = "macos")]
+fn waiting(s: &SettingsState) -> bool {
+    s.mercury.speech.is_some() || (s.mercury.dispatching && s.tasks.is_empty())
 }
 
 #[cfg(target_os = "macos")]
@@ -632,9 +901,13 @@ fn mercury_label(s: &SettingsState) -> &'static str {
         Some(Recording { locked: true, .. }) => "Click to finish",
         Some(_) => "Release to finish",
         None if s.mercury.controls => "Hide controls",
-        None if !s.tasks.is_empty() => "Show tasks",
+        None if s.tab == Tab::Home && waiting(s) => "Reviewing request…",
+        None if (s.tab != Tab::Home || s.workspace.focused_task()) && !s.tasks.is_empty() => {
+            "Show tasks"
+        }
         None if s.paused => "Resume voice",
         None if !s.voice_ready() => s.voice_status(),
+        None if s.tab == Tab::Home => "Click to start a task",
         None => "Click to speak",
     }
 }
@@ -663,8 +936,9 @@ pub(crate) fn mercury(s: &SettingsState, p: Paint, reduced: bool) -> El {
     } else {
         mercury_label(s)
     };
-    m.card.set([0.0; 4]);
-    let (idle, listening, height) = dimensions(s.tab, m.compact.get());
+    let home = s.tab == Tab::Home;
+    let docked = home && s.workspace.focused_task() && recording.is_none();
+    let (idle, listening, height) = dimensions(s.tab, m.compact.get(), docked);
     let mut pill = rune::effect(crate::pill::HOLO_EFFECT_MARK)
         .key(if recording.is_some() {
             "home-stop"
@@ -680,7 +954,10 @@ pub(crate) fn mercury(s: &SettingsState, p: Paint, reduced: bool) -> El {
             tx.live_only();
             tx.request_poll();
         });
-    if !m.visible() || reduced {
+    if home && !reduced && !m.system_reduce_motion && !config.reduce_motion {
+        pill = pill.frame_motion(Curve::tween(0.28, Easing::cubic(0.19, 0.82, 0.28, 1.0)));
+    }
+    if !m.visible() || reduced || config.reduce_motion || m.system_reduce_motion {
         // The first layout and offscreen renderer have no animation clock.
         m.transfer
             .width
@@ -715,7 +992,8 @@ pub(crate) fn mercury(s: &SettingsState, p: Paint, reduced: bool) -> El {
     }
     if recording.is_some_and(|r| r.locked)
         || (recording.is_none()
-            && (tasks || s.activity.is_empty())
+            && (s.activity.is_empty() || (tasks && (!home || docked || s.voice_ready())))
+            && (!home || !waiting(s))
             && (!remote || s.machine_online()))
     {
         pill = pill
@@ -727,21 +1005,29 @@ pub(crate) fn mercury(s: &SettingsState, p: Paint, reduced: bool) -> El {
                 if s.mercury.recording != recording
                     || s.recording_shortcut()
                     || s.remote_machine() != remote
+                    || (s.tab == Tab::Home) != home
+                    || (home && recording.is_none() && waiting(s))
                 {
                     return;
                 }
                 if recording.is_some() {
                     s.mercury.send(SessionCommand::StopListening);
-                } else if !remote && (s.mercury.controls || tasks || !s.tasks.is_empty()) {
+                } else if s.mercury.controls
+                    || ((!home || docked) && !remote && (tasks || !s.tasks.is_empty()))
+                {
                     s.mercury.toggle_controls();
                 } else if s.paused {
                     s.pause_voice(false);
+                } else if home && s.voice_ready() {
+                    s.workspace.close_task();
+                    start_task(s);
                 } else if s.voice_ready() && remote {
                     s.machine_speech();
                 } else if s.voice_ready() {
                     // A companion click never targets an editor behind it.
-                    s.mercury
-                        .send(SessionCommand::StartListening { command: true });
+                    s.mercury.send(SessionCommand::StartListening {
+                        source: Source::Companion,
+                    });
                 } else if s.activity.is_empty() {
                     s.navigate(Tab::Voice);
                 }
@@ -754,7 +1040,7 @@ pub(crate) fn mercury(s: &SettingsState, p: Paint, reduced: bool) -> El {
                 .as_ref()
                 .filter(|f| f.partial)
                 .map(|f| f.body.as_str());
-            let label = words.unwrap_or(if r.command { "Command" } else { "Listening…" });
+            let label = words.unwrap_or(if r.command { "Command" } else { "Dictating…" });
             pill = pill.child(
                 row()
                     .h_full()
@@ -808,11 +1094,17 @@ pub(crate) fn mercury(s: &SettingsState, p: Paint, reduced: bool) -> El {
                     .color(p.k.c.text_base),
             ),
         )
-    } else if let Some(note) = m.feedback.as_ref().filter(|f| !f.partial) {
+    } else if let Some(note) = m
+        .feedback
+        .as_ref()
+        .filter(|f| !f.partial && (!docked || !f.completion || !s.workspace.retained_current()))
+    {
         Some(response(note, p))
-    } else if tasks {
+    } else if tasks && !home {
         Some(p.button(
-            if s.tasks.iter().any(|t| t.approval.is_some()) {
+            if s.tasks.iter().any(|t| !t.choices.is_empty()) {
+                "Review question"
+            } else if s.tasks.iter().any(|t| t.approval.is_some()) {
                 "Review approval"
             } else {
                 "Show tasks"
@@ -983,13 +1275,100 @@ fn follow_up(s: &SettingsState, p: Paint, id: u64, edit: &TextEdit) -> El {
 }
 
 #[cfg(target_os = "macos")]
+fn live_decisions(p: Paint, task: &haste_core::overlay::TaskView, prompt: &str) -> El {
+    let id = task.id;
+    if !task.choices.is_empty() {
+        return p.button("View in Activity", move |s| {
+            if !s
+                .tasks
+                .iter()
+                .any(|t| t.id == id && !t.stopping && !t.choices.is_empty())
+            {
+                return;
+            }
+            if let Some(target) = haste_core::daemon::feed::task_id(id) {
+                s.mercury.close_controls();
+                s.navigate(Tab::Activity);
+                s.workspace.show_task(Some(target));
+            } else {
+                s.notice = Some("This question is no longer available in Activity.".into());
+            }
+        });
+    }
+    let mut actions = row().gap(8.0);
+    for yes in [false, true] {
+        let label = crate::pill::decision_label(prompt, yes);
+        let ink = if yes { p.k.c.bg_base } else { p.k.c.text_base };
+        let fill = if yes {
+            p.k.c.text_accent
+        } else {
+            p.k.c.layer_02
+        };
+        let mut action = home_button(p, &format!("decision-{id}-{yes}"), label)
+            .fill(fill)
+            .child(crate::pill::decision_icon(yes, ink))
+            .child(text(label).font(p.k.ty.ui_medium).color(ink))
+            .on_press(move |s: &mut SettingsState| {
+                if !s.preview
+                    && s.tasks.iter().any(|t| {
+                        t.id == id && !t.stopping && t.approval.is_some() && t.choices.is_empty()
+                    })
+                {
+                    s.mercury.send(SessionCommand::Decide(id, yes));
+                }
+            });
+        if yes {
+            action = action.hover(fill.alpha(0.90)).press(fill.alpha(0.80));
+        }
+        actions = actions.child(action);
+    }
+    actions
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn live_controls(
+    s: &SettingsState,
+    p: Paint,
+    task: &haste_core::overlay::TaskView,
+) -> El {
+    if task.stopping {
+        return p.caption("Stopping…");
+    }
+    let id = task.id;
+    if let Some(prompt) = &task.approval {
+        if task.choices.is_empty() {
+            return live_decisions(p, task, prompt);
+        }
+    }
+    if s.mercury.stopping == Some(id) {
+        return row()
+            .gap(8.0)
+            .child(p.button("Keep running", |s| s.mercury.stopping = None))
+            .child(p.button("Confirm stop", move |s| {
+                if !s.preview
+                    && s.mercury.stopping == Some(id)
+                    && s.tasks.iter().any(|t| t.id == id && !t.stopping)
+                {
+                    s.mercury.send(SessionCommand::StopTask(id));
+                    s.mercury.stopping = None;
+                }
+            }));
+    }
+    p.button("Stop task", move |s| {
+        if s.tasks.iter().any(|t| t.id == id && !t.stopping) {
+            s.mercury.stopping = Some(id);
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn controls(s: &SettingsState, p: Paint) -> El {
     let mut content = col().w_full().gap(10.0);
     if s.tasks.is_empty() {
         content = content
             .child(p.value(s.voice_status()))
             .child(p.caption(&format!(
-                "{} to dictate in a text field · {} for commands",
+                "{} to dictate · {} for commands",
                 shortcut_label(&s.settings.talk_hotkey),
                 shortcut_label(&s.settings.command_hotkey),
             )))
@@ -1063,16 +1442,7 @@ fn controls(s: &SettingsState, p: Paint) -> El {
                         .color(p.k.c.text_base)
                         .wrap_anywhere(),
                 )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(p.button("Deny", move |s| {
-                            s.mercury.send(SessionCommand::Decide(id, false))
-                        }))
-                        .child(p.button("Approve", move |s| {
-                            s.mercury.send(SessionCommand::Decide(id, true))
-                        })),
-                );
+                .child(live_decisions(p, task, prompt));
         }
         if task.stopping {
             content = content.child(item.inert());
@@ -1166,7 +1536,8 @@ pub(super) fn discover(s: &SettingsState, p: Paint) -> El {
                         .hover(p.k.c.hover)
                         .press(p.k.c.pressed)
                         .on_press(move |s: &mut SettingsState, _: &mut Tx| {
-                            s.mercury.send(SessionCommand::Example(phrase))
+                            s.mercury
+                                .send(SessionCommand::Example(Source::Discover, phrase))
                         })
                         .child(icon(&SPEECH, 18.0).color(p.k.c.text_accent))
                         .child(p.value(phrase))
@@ -1221,9 +1592,8 @@ mod tests {
         assert!(actions.try_recv().is_err());
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn home_starts_a_command_and_activity_keeps_one_themed_pill() {
+    fn home_starts_a_command_and_stops_the_recording() {
         let (tx, mut commands) = mpsc::unbounded_channel();
         let mut state = SettingsState::new(
             Settings {
@@ -1239,6 +1609,7 @@ mod tests {
         state.preview = false;
         state.speech_checking = false;
         state.speech_model.installed = true;
+        #[cfg(target_os = "macos")]
         state.snapshot_voice_ready();
         state.mercury.commands = Some(tx);
         let mut rt = rune::Runtime::with_text(
@@ -1250,12 +1621,26 @@ mod tests {
         );
         rt.frame(0.0);
         assert_eq!(rt.state.tab, Tab::Home);
-        assert!(rt.state.mercury.appearance.get().0);
-        assert_eq!(rt.find_all_by_role("button", "Click to speak").len(), 1);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(rt.state.mercury.appearance.get().0);
+            assert_eq!(
+                rt.find_all_by_role("button", "Click to start a task").len(),
+                1
+            );
+        }
         rt.click("home-talk");
+        #[cfg(target_os = "macos")]
         assert!(matches!(
             commands.try_recv(),
-            Ok(SessionCommand::StartListening { command: true })
+            Ok(SessionCommand::RecordTask(Source::Home))
+        ));
+        #[cfg(not(target_os = "macos"))]
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::StartListening {
+                source: Source::Home,
+            })
         ));
         rt.update(|s, _| {
             s.mercury.recording = Some(Recording {
@@ -1269,17 +1654,73 @@ mod tests {
             commands.try_recv(),
             Ok(SessionCommand::StopListening)
         ));
-        rt.update(|s, _| {
-            s.mercury.recording = None;
-            s.settings.theme = Theme::Dark;
-        });
+        #[cfg(target_os = "macos")]
+        {
+            rt.update(|s, _| {
+                s.mercury.recording = None;
+                s.settings.theme = Theme::Dark;
+            });
+            rt.frame(0.0);
+            rt.click("Activity");
+            assert_eq!(rt.state.tab, Tab::Activity);
+            assert_eq!(rt.find_all_by_role("button", "Click to speak").len(), 1);
+            rt.click("Home");
+            assert!(!rt.state.mercury.appearance.get().0);
+            assert_eq!(
+                rt.find_all_by_role("button", "Click to start a task").len(),
+                1
+            );
+        }
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn typed_tasks_require_an_explicit_send_even_without_voice_setup() {
+        let (tx, mut commands) = mpsc::unbounded_channel();
+        let mut state = SettingsState::new(
+            Settings {
+                first_run_complete: true,
+                ..Default::default()
+            },
+            vec![],
+            UiActions {
+                dispatch: Arc::new(|_| unreachable!()),
+            },
+        );
+        state.preview = false;
+        state.mercury.commands = Some(tx);
+        state.mercury.project = Some("Compi".into());
+        let mut rt = rune::Runtime::with_text(
+            state,
+            view,
+            WINDOW_MIN_SIZE,
+            rune::Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
         rt.frame(0.0);
-        rt.click("Activity");
-        assert_eq!(rt.state.tab, Tab::Activity);
-        assert_eq!(rt.find_all_by_role("button", "Click to speak").len(), 1);
-        rt.click("Home");
-        assert!(!rt.state.mercury.appearance.get().0);
-        assert_eq!(rt.find_all_by_role("button", "Click to speak").len(), 1);
+        rt.click("home-type");
+        rt.frame(0.0);
+        assert_eq!(rt.state.mercury.task.as_ref().unwrap().text, "In Compi, ");
+        assert!(rt.find("home-talk").is_none());
+        rt.click("home-cancel");
+        assert!(commands.try_recv().is_err());
+        rt.click("home-type");
+        rt.update(|s, _| s.mercury.task = Some(TextEdit::new("  Check the layout  ")));
+        rt.frame(0.0);
+        rt.click("home-send");
+        assert!(
+            matches!(commands.try_recv(), Ok(SessionCommand::Dispatch(text)) if text == "Check the layout")
+        );
+        assert!(rt.state.mercury.task.is_none());
+        rt.update(|s, _| s.mercury.dispatching = false);
+        rt.frame(0.0);
+        rt.click("home-type");
+        rt.click("home-restore");
+        assert_eq!(
+            rt.state.mercury.task.as_ref().unwrap().text,
+            "  Check the layout  "
+        );
         assert!(commands.try_recv().is_err());
     }
 
@@ -1314,7 +1755,7 @@ mod tests {
         rt.frame(0.0);
         rt.frame(0.2);
         let running = rt.state.mercury.playback.frame();
-        assert!((72.0..96.0).contains(&running[0]));
+        assert_eq!(running, crate::hare::Pose::Working.sample(0.2, false));
         rt.window_focus(false);
         rt.frame(0.0);
         assert!(!rt.state.mercury.playback.animating());
@@ -1336,7 +1777,7 @@ mod tests {
         rt.update(|s, _| s.navigate(Tab::Home));
         rt.frame(0.0);
         rt.frame(0.1);
-        assert_eq!(rt.state.mercury.playback.frame(), [0.0; 4]);
+        assert_eq!(rt.state.mercury.playback.frame(), [0.0; 8]);
         assert!(!rt.state.mercury.playback.animating());
     }
 }

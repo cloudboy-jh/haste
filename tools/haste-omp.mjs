@@ -1,13 +1,15 @@
 // Opt in for one terminal session: omp -e /path/to/tools/haste-omp.mjs
 // Only the current macOS user can reach the socket. No transcript, prompt,
 // command arguments or permission decisions cross it. Independently opt in
-// at launch with HASTE_ALLOW_STOP=1 and/or HASTE_SHARE_PR=1.
+// at launch with HASTE_ALLOW_STOP=1, HASTE_SHARE_PR=1 or HASTE_SHARE_FILES=1.
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { basename } from 'node:path';
+import { basename, resolve } from 'node:path';
 
-const workers = new Map();
+// OMP binds a separate extension factory to each subagent. Route its events
+// only to the live parent; never share turn state across sessions.
+const parents = new Map();
 const label = value => typeof value === 'string' && /^[\p{L}\p{N} ._+@()-]{1,80}$/u.test(value) ? value : null;
 const model = ctx => label(ctx.model?.id?.split('/').pop());
 const safeQuestion = (value, max) => typeof value === 'string' && value.trim() === value && value.length > 0 &&
@@ -18,6 +20,103 @@ function validArtifact(url) {
   if (typeof url !== 'string') return false;
   const match = /^https:\/\/github\.com\/([a-zA-Z0-9-]{1,39})\/([a-zA-Z0-9_.-]{1,100})\/pull\/[1-9][0-9]{0,9}$/.exec(url);
   return !!match && !/^-|--|-$/.test(match[1]) && !['.', '..'].includes(match[2]);
+}
+
+// Accept local paths only. Never take the last segment of an internal URL,
+// archive member, query, or list of targets as a filename.
+function localPath(path, read) {
+  if (typeof path !== 'string' || !path || path.length > 4096 || /^www\./i.test(path) ||
+      /[\\;?#\p{C}]/u.test(path)) return;
+  const colon = path.indexOf(':');
+  if (colon !== -1) {
+    if (!read) return;
+    const selector = path.slice(colon + 1);
+    if (!/^(raw|img|conflicts)$/.test(selector)) {
+      const ranges = selector.replace(/^raw:|:raw$/, '');
+      if (!ranges.split(/,:?/).every(s => /^(?:-[1-9]\d*|L?[1-9]\d*(?:(?:-|\.\.)(?:L?[1-9]\d*)?|\+L?[1-9]\d*)?)$/.test(s))) return;
+    }
+    path = path.slice(0, colon);
+  }
+  if (path && !path.endsWith('/') && !path.includes(',') && !/(?:^|\/)\.{1,2}$/.test(path)) return path;
+}
+
+function shareable(name) {
+  return /^[A-Za-z0-9_-][A-Za-z0-9 _.-]{0,95}$/.test(name) && !name.endsWith(' ') && !name.includes('..') &&
+    !/credential|secret|password|token|private|id_(?:rsa|dsa|ecdsa|ed25519)|sk-|ghp_|github_pat_|xoxb-|\.env|api[-_ ]?key/i.test(name) &&
+    !/(?:^|[ ._-])(?:env|passwd|shadow|keys?|pem|p8|p12|pfx|jks|keychain|kdbx|ppk|keystore)(?:[ ._-]|$)/i.test(name);
+}
+
+// Keep full path identities local, including when two files have the same
+// basename. Once full, only displace reads, never lose an edit's earlier rows.
+function observeFile(changes, key, edited, added, removed) {
+  const { activity } = changes;
+  const name = basename(key);
+  if (!shareable(name)) return false;
+  let row = activity.get(key);
+  if (!row) {
+    if (activity.size === 24) {
+      const changed = !changes.moreFiles;
+      changes.moreFiles = true;
+      if (!edited) return changed;
+      let read;
+      for (const [id, file] of activity) if (!file.edited) read = id;
+      if (!read) return changed;
+      activity.delete(read);
+    }
+    row = { name, edited };
+    activity.set(key, row);
+  } else if (!edited) return false;
+  else row.edited = true;
+  if (added || removed) {
+    row.added = (row.added ?? 0) + added;
+    row.removed = (row.removed ?? 0) + removed;
+  }
+  return true;
+}
+
+function observeRead(changes, { details, input }, cwd) {
+  if (details?.isDirectory || details?.kind === 'url' || details?.url || details?.displayReadTargets) return false;
+  const requested = localPath(input?.path, true);
+  if (input?.path !== undefined && !requested) return false;
+  const source = details?.meta?.source;
+  const backing = typeof source === 'string' ? localPath(source, true) : requested;
+  if (typeof source === 'string' && !backing) return false;
+  const reported = details?.resolvedPath ?? details?.path;
+  const file = reported === undefined ? backing : localPath(reported, true);
+  return !!file && observeFile(changes, resolve(cwd, file), false);
+}
+
+// Count the edit engine's numbered diff rows, not previews, tool inputs
+// or command output. These are observed edits, not a git working-tree diff.
+function observeEdits(changes, { details = {}, input, toolName }, cwd) {
+  if (!details || (changes.overflow && !changes.activity)) return;
+  const files = details.perFileResults ?? [details];
+  if (!Array.isArray(files)) return;
+  for (const file of files) {
+    if (!file || file.rejected || file.errorKind || file.applied === false) continue;
+    const path = file.path ?? file.resolvedPath ??
+      (file === details && (toolName === 'write' || toolName === 'edit') ? input?.path : undefined);
+    if (typeof path !== 'string' || !path || path.length > 4096 || path.includes('://')) continue;
+    let added = 0, removed = 0;
+    if (typeof file.diff === 'string') {
+      for (const [marker] of file.diff.matchAll(/^[+-](?=[1-9]\d*\|)/gm)) {
+        if (marker === '+') added++; else removed++;
+      }
+    }
+    const share = changes.activity && localPath(path) && (input?.path === undefined || localPath(input.path));
+    const count = !changes.overflow && (added || removed);
+    if (!share && !count) continue;
+    const key = resolve(cwd, path);
+    if (share) observeFile(changes, key, true, added, removed);
+    if (!count) continue;
+    changes.files.add(key);
+    changes.added += added;
+    changes.removed += removed;
+    if (changes.files.size > 10_000 || changes.added > 1_000_000 || changes.removed > 1_000_000) {
+      changes.overflow = true;
+      changes.files.clear();
+    }
+  }
 }
 
 function serve(path, snapshot, deliver) {
@@ -52,6 +151,10 @@ export default function haste(pi) {
   const allowStop = process.env.HASTE_ALLOW_STOP === '1';
   const sharePR = process.env.HASTE_SHARE_PR === '1';
   let detail, selectedChild, sending, stopping, passed, failed, artifact;
+  const workers = new Map();
+  const reportingWorkers = new Set();
+  const changes = { files: new Set(), added: 0, removed: 0, overflow: false,
+    activity: process.env.HASTE_SHARE_FILES === '1' ? new Map() : null, moreFiles: false };
   const approvals = new Set();
   const questions = new Set();
   const steps = [];
@@ -60,6 +163,12 @@ export default function haste(pi) {
     session === who.sessionManager.getSessionId() && session === ctx.sessionManager.getSessionId();
   const clearEvidence = () => {
     steps.length = 0;
+    reportingWorkers.clear();
+    changes.activity?.clear();
+    changes.moreFiles = false;
+    changes.files.clear();
+    changes.added = changes.removed = 0;
+    changes.overflow = false;
     passed = failed = artifact = null;
   };
   const milestone = step => {
@@ -67,9 +176,9 @@ export default function haste(pi) {
     if (steps.length === 3) steps.shift();
     steps.push(step);
   };
-  const worker = (who, state) => {
-    const { id, parentId, name } = who.agent;
-    if (!parentId) return;
+  const worker = (who, state, start) => parents.get(who.agent.parentId)?.update(who, state, start);
+  const update = (who, state, start) => {
+    const { id, name } = who.agent;
     const previous = workers.get(id);
     // Keep a terminal result observable after the child exits. Never infer
     // completion from a vanished socket or reuse an earlier run's identity.
@@ -83,16 +192,17 @@ export default function haste(pi) {
         if (!done) return;
         workers.delete(done[0]);
       }
-      workers.set(id, { parentId, run, name: label(name) || 'Worker', model: model(who), state });
+      workers.set(id, { run, name: label(name) || 'Worker', model: model(who), state });
     }
-    if (previous?.state !== state && active && !pending) touch();
+    // A worker still running across a prompt boundary can update its status,
+    // but only a new run may supply evidence for the new prompt.
+    if (state !== 'working') reportingWorkers.delete(id);
+    else if (start && active) reportingWorkers.add(id);
+    if (previous?.state !== state && !pending) touch();
   };
   function snapshot() {
     if (!current()) throw Error('Session changed');
-    const children = [];
-    for (const { parentId, ...child } of workers.values()) {
-      if (parentId === ctx.agent.id && children.length < 12) children.push(child);
-    }
+    const children = [...workers.values()];
     const blocked = approvals.size > 0 || ctx.getPendingToolApprovals?.().length > 0 || ctx.getPendingPlanReview?.();
     const idle = ctx.isIdle();
     const queued = ctx.hasPendingMessages();
@@ -106,7 +216,22 @@ export default function haste(pi) {
       ({ reading: 'Reading', editing: 'Editing', stopping: 'Stopping' }[progress] ?? 'Working') :
       ({ waiting: 'Waiting', finished: 'Finished', failed: 'Failed', cancelled: 'Stopped', unknown: 'Unknown' }[state]);
     const evidence = phase ? { steps: [...steps, phase], passed, failed, artifact } : null;
-    return { v: 1, instance, revision, updated_ms: updated, model: model(ctx), project: label(basename(ctx.cwd)),
+    if (evidence && changes.files.size) {
+      evidence.changes = { files: changes.files.size, added: changes.added, removed: changes.removed };
+    }
+    if (evidence && changes.activity?.size) {
+      evidence.files = [];
+      for (const row of changes.activity.values()) {
+        evidence.files.push(row.added > 1_000_000 || row.removed > 1_000_000 ? { name: row.name, edited: true } : row);
+      }
+      evidence.files.sort((a, b) => b.edited - a.edited);
+      if (changes.moreFiles) evidence.more_files = true;
+    }
+    // Read the live session name, not the picker label (which can be a prompt).
+    // A rename alone does not change the question or invalidate its reply.
+    const name = label(pi.getSessionName?.());
+    const title = name && !/[@]|www\.|\b(?:bearer\b|sk-|ghp_|github_pat_|xoxb-)|\S{49}/iu.test(name) ? name : null;
+    return { v: 1, instance, revision, updated_ms: updated, title, model: model(ctx), project: label(basename(ctx.cwd)),
       state, action, workers: children, progress, evidence,
       question: action === 'answer' ? pending.question : null,
       choices: action === 'answer' ? pending.choices : [] };
@@ -149,7 +274,9 @@ export default function haste(pi) {
     pending?.finish();
     approvals.clear();
     workers.clear();
+    if (ctx) parents.delete(ctx.agent.id);
     ctx = who;
+    parents.set(ctx.agent.id, { update, observeWorkerResult });
     session = ctx.sessionManager.getSessionId();
     instance = randomUUID();
     active = selectedChild = sending = stopping = false;
@@ -174,6 +301,7 @@ export default function haste(pi) {
   pi.on('session_shutdown', (_, who) => {
     if (who.agent.kind === 'sub') { worker(who); return; }
     pending?.finish();
+    if (ctx) parents.delete(ctx.agent.id);
     ctx = undefined;
     server?.close();
     server = undefined;
@@ -185,7 +313,7 @@ export default function haste(pi) {
     touch();
   });
   pi.on('agent_start', (_, who) => {
-    if (who.agent.kind === 'sub') { worker(who, 'working'); return; }
+    if (who.agent.kind === 'sub') { worker(who, 'working', true); return; }
     if (!current(who)) return;
     for (const [id, child] of workers) {
       if (child.state !== 'working') workers.delete(id);
@@ -206,13 +334,18 @@ export default function haste(pi) {
     if (!current(who)) return;
     pending?.finish();
     active = false;
+    approvals.clear();
     result = stopping && !['stop', 'aborted', 'error'].includes(stop) ? 'unknown' : state;
     sending = stopping = false;
     questions.clear();
     detail = null;
     touch();
   });
-  pi.on('agent_view_changed', event => { selectedChild = !!event.agentId; touch(); });
+  pi.on('agent_view_changed', (event, who) => {
+    if (!current(who) || selectedChild === !!event.agentId) return;
+    selectedChild = !!event.agentId;
+    touch();
+  });
   pi.on('before_provider_request', (_, who) => {
     if (who.agent.kind === 'sub') { worker(who, 'working'); return; }
     if (current(who) && active) {
@@ -227,13 +360,15 @@ export default function haste(pi) {
   });
   for (const [name, open] of [['tool_approval_requested', true], ['tool_approval_resolved', false],
     ['plan_review_requested', true], ['plan_review_resolved', false]]) {
-    pi.on(name, event => {
+    pi.on(name, (event, who) => {
+      if (!current(who)) return;
       const key = event.approvalId ?? event.reviewId;
+      if (approvals.has(key) === open) return;
       if (open) approvals.add(key); else approvals.delete(key);
       touch();
     });
   }
-  const editing = name => ['edit', 'write', 'ast_edit'].includes(name);
+  const editing = name => ['edit', 'apply_patch', 'write', 'ast_edit'].includes(name);
   const reading = name => ['read', 'find', 'grep', 'glob'].includes(name);
   pi.on('tool_call', (event, who) => {
     if (!current(who) || !active) return;
@@ -241,18 +376,37 @@ export default function haste(pi) {
     detail = editing(event.toolName) ? 'editing' : reading(event.toolName) ? 'reading' : 'tool';
     touch();
   });
-  pi.on('tool_result', (event, who) => {
-    if (!current(who) || !active) return;
-    questions.delete(event.toolCallId);
+  function observeWorkerResult(event, who) {
+    if (!current() || !reportingWorkers.has(who.agent.id)) return;
+    if (observeResult(event, who) && !pending) touch();
+  }
+  function observeResult(event, who) {
+    if (changes.activity && event.toolName === 'read' && event.isError === false) {
+      return observeRead(changes, event, who.cwd);
+    }
     if (editing(event.toolName) || ['bash', 'eval', 'task'].includes(event.toolName)) {
       // A later write or arbitrary command can invalidate a reported result.
       // Never inspect command text or parse test summaries out of tool output.
       passed = failed = null;
+      if (event.isError === false && editing(event.toolName) && !event.details?.rejected &&
+          !event.details?.errorKind && event.details?.applied !== false &&
+          (event.toolName !== 'ast_edit' || event.details?.applied === true)) {
+        milestone('Edited');
+        observeEdits(changes, event, who.cwd);
+      }
+      return true;
     }
-    if (event.isError === false) {
-      if (editing(event.toolName)) milestone('Edited');
-      if (reading(event.toolName)) milestone('Read');
+    return false;
+  }
+  pi.on('tool_result', (event, who) => {
+    if (who.agent.kind === 'sub') {
+      parents.get(who.agent.parentId)?.observeWorkerResult(event, who);
+      return;
     }
+    if (!current(who) || !active) return;
+    questions.delete(event.toolCallId);
+    observeResult(event, who);
+    if (event.isError === false && reading(event.toolName)) milestone('Read');
     detail = null;
     touch();
   });

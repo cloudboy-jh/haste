@@ -69,7 +69,7 @@ struct MachineRemote: View {
             }
             if !remote.connected {
                 HStack {
-                    Label("Mac disconnected", systemImage: "wifi.slash").foregroundStyle(.secondary)
+                    Label("\(remote.hostKind) disconnected", systemImage: "wifi.slash").foregroundStyle(.secondary)
                     Spacer()
                     if compact && remote.paired {
                         Button("Reconnect", action: remote.reconnect)
@@ -78,8 +78,10 @@ struct MachineRemote: View {
                     }
                 }
                 .font(.subheadline.weight(.medium)).padding(.vertical, 10)
+            } else if remote.isPC {
+                pcCommands
             } else if !remote.expanded {
-                Label("Turn on Remote controls in Mac Settings → iPhone.", systemImage: "lock")
+                Label("Turn on Remote controls in Mac Settings → Devices.", systemImage: "lock")
                     .font(.subheadline).foregroundStyle(.secondary).padding(.vertical, 16)
             } else if let error = remote.snapshotError {
                 Button(action: remote.refresh) { Label(error, systemImage: "arrow.clockwise") }
@@ -94,7 +96,7 @@ struct MachineRemote: View {
                 shortcuts(groups)
                     .padding(.top, compact ? 9 : 10).padding(.bottom, compact ? 12 : 20)
             }
-            if remote.connected && (compact || remote.canOpenBraveTab || groups.contains { $0.id == "brave browser" || $0.id == "brave" }) {
+            if !remote.isPC && remote.connected && (compact || remote.canOpenBraveTab || groups.contains { $0.id == "brave browser" || $0.id == "brave" }) {
                 Divider()
                 actions.padding(.top, 4)
             }
@@ -110,15 +112,37 @@ struct MachineRemote: View {
         }
     }
 
+    @ViewBuilder private var pcCommands: some View {
+        let commands = remote.pcControls.suggestions
+        if commands.isEmpty {
+            Notice(message: PCControls.help)
+        } else {
+            ForEach(commands, id: \.self) { command in
+                Button { runCommand(command.command) } label: {
+                    Label(command.title, systemImage: command.symbol)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(.rect)
+                }
+                .disabled(remote.busy)
+                .accessibilityHint("Run on your PC")
+            }
+        }
+        if compact {
+            Divider()
+            Button(action: typeRequest) { actionLabel("Type", symbol: "keyboard") }
+                .accessibilityLabel("Type a request")
+                .accessibilityIdentifier("keyboard")
+        }
+    }
+
     private var machine: some View {
         HStack(spacing: 10) {
-            Image(systemName: "laptopcomputer")
+            Image(systemName: remote.hostSymbol)
                 .overlay(alignment: .bottomTrailing) {
                     Circle().fill(remote.connected ? Color.mint : .orange).frame(width: 8, height: 8)
                         .offset(x: 3, y: 2)
                 }
                 .accessibilityHidden(true)
-            Text(remote.computer ?? "Mac").truncationMode(.middle).privacySensitive()
+            Text(remote.hostName).truncationMode(.middle).privacySensitive()
         }
         .font(.headline)
         .accessibilityElement(children: .combine)
@@ -156,7 +180,7 @@ struct MachineRemote: View {
         }
         .disabled(remote.busy)
         .accessibilityLabel("More commands")
-        .accessibilityValue(compact ? (remote.computer ?? "Mac") : "")
+        .accessibilityValue(compact ? remote.hostName : "")
         .accessibilityIdentifier("moreCommands")
     }
 

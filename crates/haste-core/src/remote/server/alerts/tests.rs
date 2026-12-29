@@ -64,8 +64,20 @@ fn task_threads_survive_revisions_but_action_categories_respect_direct_access() 
     feed.items[0].state = "waiting".into();
     tracker.observe(&store, &feed).unwrap();
     let question = tracker.queue.pop_front().unwrap();
-    assert!(matches!(question.payload(false), Payload::Alert { category: Category::Mac, .. }));
-    assert!(matches!(question.payload(true), Payload::Alert { category: Category::Question, .. }));
+    assert!(matches!(
+        question.payload(false, false),
+        Payload::Alert {
+            category: Category::Mac,
+            ..
+        }
+    ));
+    assert!(matches!(
+        question.payload(true, false),
+        Payload::Alert {
+            category: Category::Question,
+            ..
+        }
+    ));
     feed.items[0].state = "finished".into();
     feed.items[0].revision = "new".into();
     feed.items[0].action = Some("follow_up".into());
@@ -74,11 +86,60 @@ fn task_threads_survive_revisions_but_action_categories_respect_direct_access() 
     let finished = tracker.queue.pop_front().unwrap();
     assert_eq!(question.group, finished.group);
     assert_ne!(question.reference, finished.reference);
-    assert!(matches!(finished.payload(false), Payload::Alert { category: Category::Finished, .. }));
-    assert!(matches!(finished.payload(true), Payload::Alert { category: Category::FollowUp, .. }));
+    assert!(matches!(
+        finished.payload(false, false),
+        Payload::Alert {
+            category: Category::Finished,
+            ..
+        }
+    ));
+    assert!(matches!(
+        finished.payload(true, false),
+        Payload::Alert {
+            category: Category::FollowUp,
+            ..
+        }
+    ));
     feed.items[1].state = "failed".into();
     tracker.observe(&store, &feed).unwrap();
     assert_ne!(tracker.queue[0].group, finished.group);
+}
+
+#[test]
+fn only_a_confirmed_haste_plan_with_live_grants_offers_decision_actions() {
+    let store = Store::ephemeral();
+    store.load().unwrap();
+    let mut tracker = Tracker::new([7; 32], Watches::new());
+    let mut feed = feed();
+    feed.items[0].source = "Haste".into();
+    feed.items[0].state = "working".into();
+    tracker.observe(&store, &feed).unwrap();
+    feed.items[0].state = "waiting".into();
+    feed.items[0].detail = "Plan: private work".into();
+    feed.items[0].choices = vec!["No, cancel".into(), "Yes, run plan".into()];
+    tracker.observe(&store, &feed).unwrap();
+    let notice = tracker.queue.pop_front().unwrap();
+    for (direct, plans, expected) in [
+        (true, true, Category::Plan),
+        (true, false, Category::Mac),
+        (false, true, Category::Mac),
+    ] {
+        let Payload::Alert { category, .. } = notice.payload(direct, plans) else {
+            panic!("expected task alert");
+        };
+        assert_eq!(category, expected);
+    }
+    feed.items[0].revision = "next-plan".into();
+    tracker.observe(&store, &feed).unwrap();
+    let replacement = tracker.queue.pop_front().unwrap();
+    assert_eq!(replacement.group, notice.group);
+    assert_ne!(replacement.reference, notice.reference);
+    assert_eq!(replacement.category, Category::Plan);
+    for choices in [["Deny", "Approve"], ["Apply", "Skip"]] {
+        feed.items[0].choices = choices.map(String::from).into();
+        tracker.observe(&store, &feed).unwrap();
+        assert_eq!(tracker.queue.pop_front().unwrap().category, Category::Mac);
+    }
 }
 
 #[tokio::test]
@@ -98,6 +159,7 @@ async fn live_registration_requires_a_current_view_and_rotation_never_rebinds_a_
         tracker: Tracker::new([9; 32], Watches::new()),
         live: HashMap::new(),
         direct: false,
+        plans: false,
         provider: crate::remote::push::tests::provider(),
         sending: None,
     });
@@ -113,25 +175,46 @@ async fn live_registration_requires_a_current_view_and_rotation_never_rebinds_a_
         )
     };
     assert!(start(&mut server).is_err());
-    server.activity = Some(activity::Subscription::new(updates));
+    server.activity = Some(activity::Subscription::new(updates, false));
     assert!(start(&mut server).is_err());
-    server.activity.as_mut().unwrap().snapshot(false).unwrap();
-    assert!(server.work_live(LIVE_VERSION, &id, "cd".repeat(48), None, None).is_err());
+    server
+        .activity
+        .as_mut()
+        .unwrap()
+        .snapshot(false, false)
+        .unwrap();
+    assert!(server
+        .work_live(LIVE_VERSION, &id, "cd".repeat(48), None, None)
+        .is_err());
     start(&mut server).unwrap();
     assert!(start(&mut server).is_err());
     server.drop_peer_state();
-    server.work_live(LIVE_VERSION, &id, "ef".repeat(48), None, None).unwrap();
+    server
+        .work_live(LIVE_VERSION, &id, "ef".repeat(48), None, None)
+        .unwrap();
     let monitor = server.alerts.as_mut().unwrap();
     assert_eq!(monitor.live[&nonce].token, "ef".repeat(48));
     monitor.reconcile(&[]);
-    assert!(server.work_live(LIVE_VERSION, &id, "cd".repeat(48), None, None).is_err());
-    server.activity = Some(activity::Subscription::new(source.subscribe()));
-    server.activity.as_mut().unwrap().snapshot(false).unwrap();
+    assert!(server
+        .work_live(LIVE_VERSION, &id, "cd".repeat(48), None, None)
+        .is_err());
+    server.activity = Some(activity::Subscription::new(source.subscribe(), false));
+    server
+        .activity
+        .as_mut()
+        .unwrap()
+        .snapshot(false, false)
+        .unwrap();
     let mut next = feed();
     next.items[0].revision = "r2".into();
     source.send_replace(Some(Ok(next)));
     assert!(start(&mut server).is_err());
-    server.activity.as_mut().unwrap().snapshot(false).unwrap();
+    server
+        .activity
+        .as_mut()
+        .unwrap()
+        .snapshot(false, false)
+        .unwrap();
     assert!(start(&mut server).is_err());
 }
 

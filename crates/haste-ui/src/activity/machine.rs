@@ -1,15 +1,15 @@
 //! One live destination. Selection changes invalidate both in-flight reads and voice reviews.
 use super::*;
+#[cfg(target_os = "macos")]
+use haste_core::machines::mac as desktop;
+#[cfg(windows)]
+use haste_core::machines::win as desktop;
 use haste_core::{
     daemon::inventory::{ProcessId, Terminal, Window},
-    machines::{
-        self, files, mac,
-        ssh::Host,
-        terminal::{self, Pane},
-        System,
-    },
-    session::SessionCommand,
+    machines::{self, files, ssh::Host, terminal::Pane, System},
 };
+#[cfg(target_os = "macos")]
+use haste_core::{machines::terminal, session::SessionCommand};
 use rune::Pixels;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -71,7 +71,7 @@ pub(super) struct Computer {
     pub sessions: Vec<Item>,
     pub system: System,
     pub displays: Vec<String>,
-    pub playback: Option<mac::Playback>,
+    pub playback: Option<desktop::Playback>,
 }
 
 impl Computer {
@@ -130,6 +130,7 @@ impl Computer {
 #[derive(Default)]
 struct LocalCache {
     identity: Option<(String, String)>,
+    #[cfg(target_os = "macos")]
     icons: HashMap<ProcessId, Pixels>,
 }
 impl LocalCache {
@@ -138,34 +139,38 @@ impl LocalCache {
         let mut data = Computer::local(&inv);
         (data.name, data.description) =
             self.identity.get_or_insert_with(machines::identity).clone();
-        self.icons
-            .retain(|id, _| inv.apps.iter().any(|app| app.process == *id));
-        let missing: Vec<_> = inv
-            .apps
-            .iter()
-            .filter(|a| !self.icons.contains_key(&a.process))
-            .cloned()
-            .collect();
-        if !missing.is_empty() {
-            let mut icons = mac::icons(&missing);
-            for app in missing {
-                if let Some(image) = icons
-                    .remove(&app.process.pid)
-                    .and_then(|bytes| rune::image::png_rgba8(&bytes).ok())
-                {
-                    self.icons.insert(
-                        app.process,
-                        Pixels::from_rgba(image.width(), image.height(), image.into_raw()),
-                    );
+        #[cfg(target_os = "macos")]
+        {
+            self.icons
+                .retain(|id, _| inv.apps.iter().any(|app| app.process == *id));
+            let missing: Vec<_> = inv
+                .apps
+                .iter()
+                .filter(|a| !self.icons.contains_key(&a.process))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                let mut icons = desktop::icons(&missing);
+                for app in missing {
+                    if let Some(image) = icons
+                        .remove(&app.process.pid)
+                        .and_then(|bytes| rune::image::png_rgba8(&bytes).ok())
+                    {
+                        self.icons.insert(
+                            app.process,
+                            Pixels::from_rgba(image.width(), image.height(), image.into_raw()),
+                        );
+                    }
                 }
             }
+            for app in &mut data.apps {
+                app.icon = app.process.and_then(|id| self.icons.get(&id).cloned());
+            }
         }
-        for app in &mut data.apps {
-            app.icon = app.process.and_then(|id| self.icons.get(&id).cloned());
-        }
-        data.displays = mac::displays();
+        data.displays = desktop::displays();
         match page {
-            InventoryPage::Overview => data.playback = mac::playback(),
+            InventoryPage::Overview => data.playback = desktop::playback(),
+            #[cfg(target_os = "macos")]
             InventoryPage::Terminals => data.panes = terminal::panes(&inv),
             InventoryPage::System => data.system = machines::local_system(&inv),
             _ => (),
@@ -174,8 +179,9 @@ impl LocalCache {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn known_icon(name: &str, excluded: &[String]) -> Option<Pixels> {
-    let bytes = mac::known_app_icon(name, excluded)?;
+    let bytes = desktop::known_app_icon(name, excluded)?;
     let image = rune::image::png_rgba8(&bytes).ok()?;
     Some(Pixels::from_rgba(
         image.width(),
@@ -190,6 +196,9 @@ fn remote(host: &Host, excluded: &[String]) -> Result<Computer, String> {
         .apps
         .into_iter()
         .map(|name| Application {
+            #[cfg(windows)]
+            icon: None,
+            #[cfg(target_os = "macos")]
             icon: known_icon(&name, excluded),
             name,
             process: None,
@@ -222,6 +231,9 @@ fn remote(host: &Host, excluded: &[String]) -> Result<Computer, String> {
     Ok(Computer {
         name: snap.name,
         description: format!("{} · SSH: {}", snap.description, host.alias),
+        #[cfg(windows)]
+        compi_icon: None,
+        #[cfg(target_os = "macos")]
         compi_icon: if snap.panes.iter().any(|pane| pane.app == "Compi") {
             known_icon("Compi", excluded)
         } else {
@@ -246,7 +258,7 @@ impl Dashboard {
         if let Some(host) = &self.target {
             self.names.get(&host.alias).unwrap_or(&host.alias)
         } else if self.local_name.is_empty() {
-            "This Mac"
+            crate::activity::this_computer()
         } else {
             &self.local_name
         }
@@ -324,6 +336,7 @@ pub enum MachineRequest {
         ticket: u64,
         control: Control,
     },
+    #[cfg(target_os = "macos")]
     Speech {
         epoch: u64,
         ticket: u64,
@@ -419,6 +432,9 @@ impl MachineRequest {
                             host.capture(&pane, &settings.excluded_apps)
                         }
                         Some(_) => Err("Computer removed.".into()),
+                        #[cfg(windows)]
+                        None => Err("Local terminal previews are unavailable on Windows.".into()),
+                        #[cfg(target_os = "macos")]
                         None => terminal::capture(&pane),
                     })
                 },
@@ -438,8 +454,8 @@ impl MachineRequest {
                 app,
                 activity,
                 move || match control {
-                    Control::Minimize(id, win) => mac::minimize(id, win),
-                    Control::Media(player, action) => mac::media(&player, action),
+                    Control::Minimize(id, win) => desktop::minimize(id, win),
+                    Control::Media(player, action) => desktop::media(&player, action),
                 },
                 move |s, res| {
                     if let Some(d) = s.machine_reply(epoch, ticket) {
@@ -453,6 +469,7 @@ impl MachineRequest {
                     }
                 },
             ),
+            #[cfg(target_os = "macos")]
             Self::Speech {
                 epoch,
                 ticket,
@@ -529,8 +546,11 @@ impl SettingsState {
         if w.machine.target == target && w.machine.computer().is_some() {
             return;
         }
-        self.mercury.close_controls();
-        self.mercury.feedback = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.mercury.close_controls();
+            self.mercury.feedback = None;
+        }
         let d = &mut w.machine;
         *d = Dashboard {
             target,
@@ -544,12 +564,14 @@ impl SettingsState {
     }
     pub(crate) fn sync_machine_voice(&mut self, active: bool) {
         let d = &mut self.workspace.machine;
+        #[cfg(target_os = "macos")]
         if !active && self.mercury.embedded && self.tab == Tab::Machines {
             d.clear_private();
         }
         let block = active && self.tab == Tab::Machines && d.target.is_some();
         if block != d.voice_blocked {
             d.voice_blocked = block;
+            #[cfg(target_os = "macos")]
             if let Some(tx) = &self.mercury.commands {
                 let _ = tx.send(SessionCommand::MachineTarget(block));
             }
@@ -558,10 +580,12 @@ impl SettingsState {
     pub(crate) fn remote_machine(&self) -> bool {
         self.tab == Tab::Machines && self.workspace.machine.target.is_some()
     }
+    #[cfg(target_os = "macos")]
     pub(crate) fn machine_online(&self) -> bool {
         let d = &self.workspace.machine;
         d.computer().is_some() && !d.busy && d.review.is_none() && !d.picking
     }
+    #[cfg(target_os = "macos")]
     pub(crate) fn machine_speech(&mut self) {
         let Some(tx) = &self.mercury.commands else {
             return;

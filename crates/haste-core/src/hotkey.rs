@@ -41,7 +41,10 @@ pub fn shortcut_label(key: &str) -> std::borrow::Cow<'_, str> {
     if let Some(label) = solo_label(key) {
         return label.into();
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(windows)]
+    if key.eq_ignore_ascii_case("alt+win") {
+        return "Left Alt+Win".into();
+    }
     {
         let mut label = String::with_capacity(key.len() + 8);
         for token in key.split('+').map(str::trim).filter(|s| !s.is_empty()) {
@@ -52,10 +55,28 @@ pub fn shortcut_label(key: &str) -> std::borrow::Cow<'_, str> {
             label.push_str(token);
             label[start..].make_ascii_lowercase();
             let name = match &label[start..] {
-                "ctrl" | "control" => "Control",
-                "alt" | "option" => "Option",
+                "ctrl" | "control" => {
+                    if cfg!(target_os = "macos") {
+                        "Control"
+                    } else {
+                        "Ctrl"
+                    }
+                }
+                "alt" | "option" => {
+                    if cfg!(target_os = "macos") {
+                        "Option"
+                    } else {
+                        "Alt"
+                    }
+                }
                 "shift" => "Shift",
-                "cmd" | "command" | "win" | "meta" | "super" => "Command",
+                "cmd" | "command" | "win" | "meta" | "super" => {
+                    if cfg!(target_os = "macos") {
+                        "Command"
+                    } else {
+                        "Win"
+                    }
+                }
                 _ => {
                     label[start..].make_ascii_uppercase();
                     continue;
@@ -66,8 +87,6 @@ pub fn shortcut_label(key: &str) -> std::borrow::Cow<'_, str> {
         }
         label.into()
     }
-    #[cfg(not(target_os = "macos"))]
-    key.into()
 }
 
 // Odd while Settings owns the keyboard. A generation change also invalidates
@@ -142,7 +161,7 @@ impl Chord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Talk {
-    Agent,
+    Dictation,
     Command,
 }
 
@@ -150,7 +169,7 @@ pub enum Talk {
 pub enum HotkeyEvent {
     Down(Talk),
     /// Begin listening, but don't commit a lock or stop until a clean Up.
-    /// A Command edge during a held Agent gesture promotes the same capture.
+    /// Adding the command modifier promotes the same held recording.
     SoloDown(Talk),
     /// The provisional press became a chord. Leave any running task alone.
     Discard(Talk),
@@ -170,9 +189,9 @@ pub fn parse_chord(s: &str) -> Result<Chord> {
     parse(s, false)
 }
 
-/// The command shortcut also accepts Option+Command on macOS, in either order.
+/// Only Command accepts the Alt+Win or Option+Command modifier pair.
 pub fn parse_command_chord(s: &str) -> Result<Chord> {
-    parse(s, cfg!(target_os = "macos"))
+    parse(s, cfg!(any(windows, target_os = "macos")))
 }
 
 fn parse(s: &str, allow_option_command: bool) -> Result<Chord> {
@@ -319,7 +338,7 @@ enum Role {
 impl Role {
     fn name(self) -> &'static str {
         match self {
-            Self::Voice(Talk::Agent) => "talk",
+            Self::Voice(Talk::Dictation) => "talk",
             Self::Voice(Talk::Command) => "command",
             Self::Kill => "kill",
             Self::Paste => "paste last",
@@ -352,7 +371,7 @@ fn configured(
 ) -> Result<()> {
     let keys = [
         (
-            Role::Voice(Talk::Agent),
+            Role::Voice(Talk::Dictation),
             &parse_chord(&settings.talk_hotkey)?,
         ),
         (
@@ -448,13 +467,17 @@ mod tests {
     fn modifiers_are_voice_only_and_aliases_cannot_shadow_another_role() {
         let ctrl = parse_chord("RightCtrl").unwrap();
         assert!(parse_chord("alt+rightctrl").is_err());
-        assert!(validate(&[(Role::Voice(Talk::Agent), &ctrl)]).is_ok());
+        assert!(validate(&[(Role::Voice(Talk::Dictation), &ctrl)]).is_ok());
         for role in [Role::Kill, Role::Paste] {
             assert!(validate(&[(role, &ctrl)]).is_err());
         }
         let first = parse_chord("ctrl+return").unwrap();
         let second = parse_chord("control+enter").unwrap();
-        assert!(validate(&[(Role::Voice(Talk::Agent), &first), (Role::Kill, &second)]).is_err());
+        assert!(validate(&[
+            (Role::Voice(Talk::Dictation), &first),
+            (Role::Kill, &second)
+        ])
+        .is_err());
     }
 
     #[test]
@@ -474,7 +497,7 @@ mod tests {
                 .iter()
                 .filter(|(role, _)| matches!(role, Role::Voice(_)));
             let (role, key) = voice.next().unwrap();
-            assert!(*role == Role::Voice(Talk::Agent));
+            assert!(*role == Role::Voice(Talk::Dictation));
             assert_eq!(key.label(), "ctrl+alt+shift+a");
             let (role, key) = voice.next().unwrap();
             assert!(*role == Role::Voice(Talk::Command));
@@ -511,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn only_command_accepts_the_mac_modifier_pair() {
+    fn only_command_accepts_the_platform_modifier_pair() {
         for alias in [
             "alt+cmd",
             "Command + Option",
@@ -526,7 +549,13 @@ mod tests {
                 assert_eq!(chord.label(), "alt+cmd");
                 assert_eq!(parse_command_chord(&chord.label()).unwrap(), chord);
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            {
+                let chord = parse_command_chord(alias).unwrap();
+                assert_eq!(chord.label(), "alt+win");
+                assert_eq!(shortcut_label(&chord.label()), "Left Alt+Win");
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             assert!(parse_command_chord(alias).is_err());
         }
         for invalid in [

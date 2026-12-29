@@ -21,6 +21,7 @@
     <CommandLineArguments>
       <CommandLineArgument argument="-preview-paired" isEnabled="YES"/>
       <CommandLineArgument argument="-preview-activity" isEnabled="YES"/>
+      <CommandLineArgument argument="-preview-fleet" isEnabled="YES"/>
     </CommandLineArguments>
   </LaunchAction>
   <ProfileAction buildConfiguration="Release" shouldUseLaunchSchemeArgsEnv="YES">

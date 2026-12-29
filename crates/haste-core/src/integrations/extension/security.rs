@@ -1,12 +1,12 @@
-//! A pipe name is not authentication. Only this user can open the server, and
-//! clients check its owner before disclosing even the requested URL.
+//! Shared by the tab bridge and local host. A pipe name is not authentication:
+//! check both peers before trusting any command or disclosing request data.
 use super::{Error, Result};
 use std::ffi::c_void;
 use std::mem::{size_of, size_of_val};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{addr_of_mut, null_mut};
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{LocalFree, HANDLE, WAIT_TIMEOUT};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
     SDDL_REVISION_1, SE_KERNEL_OBJECT,
@@ -15,11 +15,15 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenSessionId, TokenUser, OWNER_SECURITY_INFORMATION,
     SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
-use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Pipes::{
+    GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PeekNamedPipe,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
+};
 
 fn security_error() -> Error {
-    Error::new("could not verify the local Haste tab bridge identity")
+    Error::new("could not verify the local Haste pipe identity")
 }
 
 fn sid_text(sid: *mut c_void) -> Result<String> {
@@ -39,18 +43,23 @@ fn sid_text(sid: *mut c_void) -> Result<String> {
     }
 }
 
-pub(super) struct Identity {
+#[derive(PartialEq, Eq)]
+pub(crate) struct Identity {
     sid: String,
     session: u32,
 }
 
 impl Identity {
-    pub(super) fn current() -> Result<Self> {
+    pub(crate) fn current() -> Result<Self> {
+        Self::from_process(unsafe { GetCurrentProcess() })
+    }
+
+    fn from_process(process: HANDLE) -> Result<Self> {
         // SAFETY: TOKEN_USER includes a pointer to a SID in the same aligned
         // buffer. Keep both it and the token alive through the conversion.
         unsafe {
             let mut token = null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
                 return Err(security_error());
             }
             let token = OwnedHandle::from_raw_handle(token);
@@ -80,13 +89,17 @@ impl Identity {
     }
 
     pub(super) fn pipe_name(&self, browser: &str, id: &str) -> String {
+        self.scoped_name("tabs-v2", format_args!("{browser}-{id}"))
+    }
+
+    pub(crate) fn scoped_name(&self, kind: &str, scope: impl std::fmt::Display) -> String {
         format!(
-            r"\\.\pipe\haste-tabs-v2-{}-{}-{browser}-{id}",
+            r"\\.\pipe\haste-{kind}-{}-{}-{scope}",
             self.sid, self.session
         )
     }
 
-    pub(super) fn listen(&self, name: &str) -> Result<NamedPipeServer> {
+    pub(crate) fn listen(&self, name: &str) -> Result<NamedPipeServer> {
         let sddl: Vec<u16> = format!("O:{0}D:P(A;;GA;;;{0})", self.sid)
             .encode_utf16()
             .chain([0])
@@ -114,25 +127,49 @@ impl Identity {
                 .reject_remote_clients(true)
                 .create_with_security_attributes_raw(name, addr_of_mut!(attributes).cast());
             LocalFree(descriptor);
-            server.map_err(|err| Error::new(format!("could not start the local tab bridge: {err}")))
+            server.map_err(|err| Error::new(format!("could not start the local Haste pipe: {err}")))
         }
     }
 
-    pub(super) fn verify_client(server: &NamedPipeServer) -> Result<()> {
+    fn verify_peer(
+        &self,
+        pipe: &impl AsRawHandle,
+        get_pid: unsafe extern "system" fn(HANDLE, *mut u32) -> i32,
+    ) -> Result<()> {
+        let handle = pipe.as_raw_handle();
         let mut pid = 0;
-        if unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut pid) } == 0 {
+        if unsafe { get_pid(handle, &mut pid) } == 0 || pid == 0 {
             return Err(security_error());
         }
-        crate::integrations::browser::verify_bridge_process(pid).map_err(|_| security_error())
+        // Pin the process through the image, logon, user and session checks.
+        let process = crate::integrations::browser::verify_bridge_process(pid)
+            .map_err(|_| security_error())?;
+        if Self::from_process(process.as_raw_handle())? != *self {
+            return Err(security_error());
+        }
+        // A pipe can retain its peer PID after a disconnect. Require the same
+        // endpoint and a live process without consuming any protocol bytes.
+        let mut actual = 0;
+        // SAFETY: both handles remain open; PeekNamedPipe permits a null
+        // buffer with zero size, and all three output counts are optional.
+        unsafe {
+            if get_pid(handle, &mut actual) == 0
+                || actual != pid
+                || PeekNamedPipe(handle, null_mut(), 0, null_mut(), null_mut(), null_mut()) == 0
+                || WaitForSingleObject(process.as_raw_handle(), 0) != WAIT_TIMEOUT
+            {
+                return Err(security_error());
+            }
+        }
+        Ok(())
     }
 
-    pub(super) fn verify(&self, client: &NamedPipeClient) -> Result<()> {
+    pub(crate) fn verify_client(server: &NamedPipeServer) -> Result<()> {
+        Self::current()?.verify_peer(server, GetNamedPipeClientProcessId)
+    }
+
+    pub(crate) fn verify(&self, client: &NamedPipeClient) -> Result<()> {
         // SAFETY: owner points into descriptor until it is released below.
-        let mut pid = 0;
-        if unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) } == 0 {
-            return Err(security_error());
-        }
-        crate::integrations::browser::verify_bridge_process(pid).map_err(|_| security_error())?;
         unsafe {
             let mut owner = null_mut();
             let mut descriptor = null_mut();
@@ -154,8 +191,8 @@ impl Identity {
             if actual? != self.sid {
                 return Err(security_error());
             }
-            Ok(())
         }
+        self.verify_peer(client, GetNamedPipeServerProcessId)
     }
 }
 
@@ -172,4 +209,11 @@ async fn local_pipe_verifies_both_peers_and_allows_only_one_profile() {
     server.connect().await.unwrap();
     identity.verify(&client).unwrap();
     Identity::verify_client(&server).unwrap();
+    let other_session = Identity {
+        session: identity.session.wrapping_add(1),
+        ..identity
+    };
+    assert!(other_session.verify(&client).is_err());
+    server.disconnect().unwrap();
+    assert!(Identity::verify_client(&server).is_err());
 }

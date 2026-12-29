@@ -1,14 +1,18 @@
 //! In-memory data only for `snap` and the headless input tests.
 use super::*;
 use daemon::inventory::{Agent, App, Process, ProcessId, Terminal, Window};
-use feed::{Evidence, Worker};
-use haste_core::machines::{files, mac, ssh::Host, terminal::Pane};
+use feed::{Evidence, FileActivity, Worker};
+use haste_core::machines::{self, files, ssh::Host, terminal::Pane};
 
 impl Workspace {
     pub(crate) fn sample_inventory(&mut self, case: &str) {
         use InventoryPage::*;
         let d = &mut self.machine;
-        d.local_name = "MacBook Pro".into();
+        d.local_name = if cfg!(windows) {
+            "This PC".into()
+        } else {
+            "MacBook Pro".into()
+        };
         d.names.insert("desktop".into(), "Windows PC".into());
         d.names.insert("server".into(), "Ubuntu VPS".into());
         let windows = case.starts_with("windows");
@@ -32,6 +36,8 @@ impl Workspace {
             "Windows 11 Pro · 64 GB · SSH: desktop"
         } else if ubuntu {
             "Ubuntu 24.04 LTS · 4 vCPU · 8 GB · SSH: server"
+        } else if cfg!(windows) {
+            "Windows"
         } else {
             "macOS · Apple M4 Pro · 48 GB"
         }
@@ -57,7 +63,13 @@ impl Workspace {
             data.terminals.clear();
             data.panes.clear();
             data.displays.clear();
-            let mut task = self.feed.as_ref().unwrap().as_ref().unwrap().items[1].clone();
+            let feed = self.feed.as_ref().unwrap().as_ref().unwrap();
+            let mut task = feed
+                .items
+                .iter()
+                .find(|item| item.id == "tests")
+                .unwrap()
+                .clone();
             task.id = "remote-job".into();
             task.action = None;
             if windows {
@@ -100,7 +112,7 @@ impl Workspace {
             }
             data.sessions = vec![task];
         } else {
-            data.playback = Some(mac::Playback {
+            data.playback = Some(machines::Playback {
                 player: "Spotify".into(),
                 title: "Midnight City".into(),
                 artist: "M83".into(),
@@ -108,6 +120,7 @@ impl Workspace {
                 volume: Some(58),
             });
         }
+        #[cfg(target_os = "macos")]
         for app in &mut data.apps {
             app.icon = machine::known_icon(&app.name, &[]);
         }
@@ -152,6 +165,7 @@ impl Workspace {
             _ => Overview,
         };
         if ubuntu || d.page == Terminals {
+            #[cfg(target_os = "macos")]
             if windows {
                 data.compi_icon = machine::known_icon("Compi", &[]);
             }
@@ -207,7 +221,7 @@ impl Workspace {
         d.data = Some(Ok(data));
     }
 
-    pub(crate) fn sample(&mut self, machines: bool) {
+    pub(crate) fn sample(&mut self, machines: bool, selection: &str) {
         let item =
             |id: &str, title: &str, harness: &str, project: &str, state: &str, detail: &str| Item {
                 id: id.into(),
@@ -225,20 +239,48 @@ impl Workspace {
                 action: None,
                 choices: vec![],
             };
-        let mut question = item(
-            "split",
-            "Restore split panes",
-            "OMP",
-            "Compi",
-            "waiting",
-            "Restore each pane’s working folder too?\nThe split layout is ready. All 42 layout tests passed.",
-        );
-        question.action = Some("answer".into());
-        question.choices = vec![
-            "Layout only\nOpen every pane in the project folder.".into(),
-            "Layout and folders\nReopen each pane where you left it.".into(),
-        ];
-        question.model = Some("GPT-6.3 Astra".into());
+        let question = if selection == "haste:choice" {
+            let mut question = item(
+                "haste:choice",
+                "Restore split panes",
+                "Haste",
+                "Compi",
+                "waiting",
+                "Which folder should reopen in each pane?",
+            );
+            question.action = Some("answer".into());
+            question.revision = "4-choice".into();
+            question.choices = vec!["Project folder".into(), "Last working folder".into()];
+            question
+        } else if selection == "split" {
+            let mut question = item(
+                "split",
+                "Restore split panes",
+                "OMP",
+                "Compi",
+                "waiting",
+                "Restore each pane’s working folder too?\nThe split layout is ready. All 42 layout tests passed.",
+            );
+            question.action = Some("answer".into());
+            question.choices = vec![
+                "Layout only\nOpen every pane in the project folder.".into(),
+                "Layout and folders\nReopen each pane where you left it.".into(),
+            ];
+            question.model = Some("GPT-6.3 Astra".into());
+            question
+        } else {
+            let mut plan = item(
+                "haste:plan",
+                "Restore split panes",
+                "Haste",
+                "Compi",
+                "waiting",
+                "Plan: Restore the layout when Compi reopens?\nI’ll update the workspace in Compi and test it locally. Nothing will be pushed.\nSave the size and folder of each pane when Compi closes.\nReopen the same layout. If a folder is missing, use the project folder.\nTest reopening with two and three panes.",
+            );
+            plan.action = Some("answer".into());
+            plan.choices = vec!["No, cancel".into(), "Yes, run plan".into()];
+            plan
+        };
         let workers = || {
             [
                 ("Shortcut bindings", "OMP", "GPT-6.3 Astra", "finished"),
@@ -260,26 +302,73 @@ impl Workspace {
                 steps: steps.iter().map(|s| (*s).to_owned()).collect(),
                 passed,
                 failed,
+                changes: None,
+                files: vec![],
+                more_files: false,
                 artifact: None,
             })
         };
-        question.evidence = Some(Evidence {
-            artifact: Some("https://github.com/example/compi/pull/248".into()),
-            ..report(&["Plan", "Build", "Test", "Question"], None, None).unwrap()
-        });
         let now = haste_core::storage::now_unix_ms();
+        let mut tabs = item(
+            "haste:tabs",
+            "Close duplicate tabs",
+            "Haste",
+            "Brave",
+            "waiting",
+            "Close these four tabs?\nEach has another copy open in Brave. The active tab stays open.\nSign in to GitHub  ·  github.com\nLinear  ·  Inbox  ·  linear.app\nCompi  ·  Pull requests  ·  github.com\nHaste  ·  Getting started  ·  haste.dev",
+        );
+        tabs.action = Some("answer".into());
+        tabs.choices = vec!["Deny".into(), "Approve".into()];
+        tabs.updated_ms = now - 300_000;
         let mut tests = item(
             "tests",
             "Voice shortcuts",
             "Claude Code",
             "Haste",
             "working",
-            "Running regression tests",
+            "Running regression tests\nBranch: fix/voice-shortcuts",
         );
         tests.model = Some("Opus 4.6".into());
         tests.updated_ms = now - 272_000;
         tests.workers = workers();
-        tests.evidence = report(&["Plan", "Edit", "Test"], Some(18), None);
+        tests.evidence = Some(Evidence {
+            steps: ["Plan", "Edit", "Test"].map(String::from).into(),
+            passed: Some(18),
+            failed: None,
+            changes: Some(feed::Changes {
+                files: 2,
+                added: 39,
+                removed: 12,
+            }),
+            files: vec![
+                FileActivity {
+                    name: "hotkey.rs".into(),
+                    edited: true,
+                    added: Some(25),
+                    removed: Some(8),
+                },
+                FileActivity {
+                    name: "VoiceShortcuts.swift".into(),
+                    edited: true,
+                    added: Some(14),
+                    removed: Some(4),
+                },
+                FileActivity {
+                    name: "Cargo.toml".into(),
+                    edited: false,
+                    added: None,
+                    removed: None,
+                },
+                FileActivity {
+                    name: "shortcuts.json".into(),
+                    edited: false,
+                    added: None,
+                    removed: None,
+                },
+            ],
+            more_files: false,
+            artifact: None,
+        });
         let mut reconnect = item(
             "omp:reconnect",
             "Fix reconnects",
@@ -301,17 +390,21 @@ impl Workspace {
             None,
         );
         reconnect.action = Some("stop".into());
-        let mut search = item(
-            "search",
-            "Rebuild the search index",
-            "OpenCode",
-            "Mimir",
-            "working",
-            "Indexing files",
-        );
-        search.model = Some("Kimi K2.5".into());
-        search.updated_ms = now - 540_000;
-        search.evidence = report(&["Indexing"], None, None);
+        let mut items = vec![question, tabs, tests, reconnect];
+        if selection == "search" {
+            let mut search = item(
+                "search",
+                "Rebuild the search index",
+                "OpenCode",
+                "Mimir",
+                "working",
+                "Indexing files",
+            );
+            search.model = Some("Kimi K2.5".into());
+            search.updated_ms = now - 540_000;
+            search.evidence = report(&["Indexing"], None, None);
+            items.push(search);
+        }
         let mut paused = item(
             "haste:pause",
             "Command",
@@ -320,7 +413,7 @@ impl Workspace {
             "finished",
             "Completed · Mac",
         );
-        paused.updated_ms = now;
+        paused.updated_ms = now - 1_080_000;
         self.links.insert(paused.id.clone(), "paused".into());
         let mut review = item(
             "review",
@@ -336,9 +429,25 @@ impl Workspace {
         review.evidence = Some(Evidence {
             steps: ["Plan", "Build", "Test", "Done"].map(String::from).into(),
             passed: Some(42),
+            changes: Some(feed::Changes {
+                files: 2,
+                added: 26,
+                removed: 12,
+            }),
             failed: Some(0),
+            files: vec![],
+            more_files: false,
             artifact: Some("https://github.com/example/compi/pull/482".into()),
         });
+        let mut expired = item(
+            "haste:expired",
+            "Last changes",
+            "Haste",
+            "",
+            "unknown",
+            "This request expired. There’s no longer a question to answer.",
+        );
+        expired.updated_ms = now - 3_600_000;
         let mut idle = item(
             "idle",
             "Voice shortcuts",
@@ -348,12 +457,14 @@ impl Workspace {
             "Available for a follow-up in this live session.",
         );
         idle.action = Some("follow_up".into());
+        items.extend([review, paused, expired, idle]);
         self.machines = machines;
         self.update(Ok(Feed {
             machine: "local".into(),
             sources: vec!["Compi".into(), "Haste".into()],
             unavailable: vec![],
-            items: vec![question, tests, reconnect, search, paused, review, idle],
+            history: vec![],
+            items,
         }));
         let process = |pid| ProcessId {
             boot: Default::default(),
@@ -452,8 +563,57 @@ mod tests {
         state.preview = false;
         state.settings.first_run_complete = true;
         state.tab = Tab::Activity;
-        state.workspace.sample(false);
+        state.workspace.sample(false, "split");
         (state, received)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn machines_opens_devices_without_enabling_sharing_until_requested() {
+        let (mut state, received) = desktop();
+        state.navigate(Tab::Machines);
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            WINDOW_MIN_SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.);
+        rt.click("iPhone sharing");
+        rt.frame(0.);
+        assert_eq!(rt.state.tab, Tab::Devices);
+        assert!(received.try_recv().is_err());
+        rt.click("Share this PC");
+        assert!(matches!(
+            received.try_recv(),
+            Ok(UiAction::Remote(haste_core::remote::Control::Enable))
+        ));
+    }
+
+    #[test]
+    fn activity_opens_on_an_answerable_task_and_keeps_it_when_another_moves_ahead() {
+        let (mut state, received) = desktop();
+        let mut feed = state.workspace.snapshot().unwrap().clone();
+        feed.items[0].action = None;
+        state.workspace = Workspace::default();
+        state.workspace.update(Ok(feed.clone()));
+        assert_eq!(state.workspace.id(), Some("haste:tabs"));
+        feed.items[0].action = Some("answer".into());
+        state.workspace.update(Ok(feed));
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.);
+        assert!(rt.find("work-split").is_some());
+        assert_eq!(rt.state.workspace.id(), Some("haste:tabs"));
+        assert_eq!(rt.find_all_by_role("button", "Approve").len(), 1);
+        assert_eq!(rt.find_all_by_role("button", "Deny").len(), 1);
+        assert!(received.try_recv().is_err());
     }
 
     #[test]
@@ -473,14 +633,14 @@ mod tests {
         assert!(rt.state.workspace.machines);
         rt.click("Activity");
         rt.click("Search activity");
-        rt.update(|s, _| s.workspace.search = Some(TextEdit::new("KIMI")));
+        rt.update(|s, _| s.workspace.search = Some(TextEdit::new("OPUS")));
         rt.frame(0.0);
-        assert!(rt.find("work-search").is_some());
+        assert!(rt.find("work-tests").is_some());
         assert!(rt.find("work-omp:reconnect").is_none());
         rt.click("Filter activity");
         rt.click_by_role("button", "Results");
         rt.frame(0.0);
-        assert!(rt.find("work-search").is_none());
+        assert!(rt.find("work-tests").is_none());
         assert_eq!(rt.state.workspace.id(), Some("omp:reconnect"));
         assert!(received.try_recv().is_err());
     }
@@ -530,6 +690,9 @@ mod tests {
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         state.mercury.commands = Some(tx);
         state.sync_machine_voice(true);
+        #[cfg(windows)]
+        assert!(commands.try_recv().is_err());
+        #[cfg(target_os = "macos")]
         assert!(matches!(
             commands.try_recv(),
             Ok(haste_core::session::SessionCommand::MachineTarget(true))
@@ -644,6 +807,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn home_dictation_temporarily_replaces_a_decision_without_answering_it() {
         let (mut state, received) = desktop();
@@ -659,7 +823,8 @@ mod tests {
             rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.frame(0.0);
-        rt.click("choice-1");
+        assert!(rt.find("home-review").is_some());
+        assert!(rt.find("choice-1").is_none());
         rt.update(|s, _| {
             s.mercury.recording = Some(crate::settings::home::Recording {
                 locked: false,
@@ -669,6 +834,7 @@ mod tests {
                 revision: 1,
                 body: "Private words ".repeat(80),
                 partial: true,
+                completion: false,
                 deadline: None,
                 usage: false,
                 copied: None,
@@ -677,6 +843,7 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("live-dictation").is_some());
         assert!(rt.find("send-answer").is_none());
+        assert!(rt.find("home-review").is_none());
         rt.update(|s, _| s.settings.pill.listening = haste_core::storage::ListeningStyle::Matrix);
         rt.frame(0.0);
         assert!(rt.find("live-dictation").is_none());
@@ -687,6 +854,14 @@ mod tests {
         rt.frame(0.0);
         assert!(received.try_recv().is_err());
         assert!(rt.state.dictated.is_empty());
+        rt.click("home-review");
+        assert_eq!(rt.state.tab, Tab::Activity);
+        assert_eq!(rt.state.workspace.id(), Some("split"));
+        rt.update(|_, tx| tx.scroll_into_view_in("detail-split", "choice-1"));
+        rt.frame(0.0);
+        rt.click("choice-1");
+        assert!(received.try_recv().is_err());
+        rt.update(|_, tx| tx.scroll_into_view_in("detail-split", "send-answer"));
         rt.click_by_role("button", "Send answer");
         assert!(
             matches!(received.try_recv(), Ok(UiAction::Respond { id, revision, text, .. })
@@ -694,14 +869,15 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn home_switches_tasks_and_opens_the_same_result_after_resize() {
+    fn reviewing_a_plan_from_home_does_not_run_it() {
         let (mut state, received) = desktop();
+        state.workspace.sample(false, "haste:plan");
         state.tab = Tab::Home;
         state.speech_model.installed = true;
         state.speech_checking = false;
         state.snapshot_voice_ready();
-        state.history.push(pause_entry());
         let mut rt = Runtime::with_text(
             state,
             view,
@@ -710,24 +886,102 @@ mod tests {
             rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
         );
         rt.frame(0.0);
-        rt.click_by_role("button", "Next task");
-        assert_eq!(rt.state.workspace.id(), Some("tests"));
-        rt.frame(0.0);
-        assert!(rt.find("milestones").is_some());
-        rt.wheel_xy(700.0, 360.0, -70.0, 0.0);
-        rt.frame(0.0);
-        assert_eq!(rt.state.workspace.id(), Some("omp:reconnect"));
-        rt.click("home-task-haste:pause");
+        rt.click("home-review");
         rt.set_viewport(WINDOW_MIN_SIZE, 1.0);
         rt.frame(0.0);
-        rt.click_by_role("button", "Resume");
-        assert!(
-            matches!(received.try_recv(), Ok(UiAction::ResumePlayback { id, player: "Spotify" }) if id == "haste:pause")
-        );
-        rt.click_by_role("button", "Open in Activity");
         assert_eq!(rt.state.tab, Tab::Activity);
-        assert_eq!(rt.state.workspace.id(), Some("haste:pause"));
+        assert_eq!(rt.state.workspace.id(), Some("haste:plan"));
         assert!(received.try_recv().is_err());
+        rt.update(|_, tx| tx.scroll_into_view_in("detail-haste:plan", "decision-1"));
+        rt.click_by_role("button", "Accept");
+        assert!(matches!(
+            received.try_recv(),
+            Ok(UiAction::Respond { id, revision, action, text })
+                if id == "haste:plan" && revision == "v1" && action == "answer" && text == "Yes, run plan"
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn home_tracks_the_dispatched_receipt_without_redirecting_or_stopping_other_tasks() {
+        let (mut state, received) = desktop();
+        state.tab = Tab::Home;
+        state.workspace.focus_home(Some("omp:reconnect".into()), 8);
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.);
+        rt.click("request-stop");
+        rt.click("close-task");
+        assert!(!rt.state.workspace.focused_task());
+        assert_eq!(rt.state.workspace.id(), Some("split"));
+        assert!(received.try_recv().is_err());
+        rt.update(|s, _| s.workspace.focus_home(Some("omp:reconnect".into()), 8));
+        rt.frame(0.);
+        rt.click("new-task");
+        assert!(rt.state.mercury.task.is_some());
+        assert!(received.try_recv().is_err());
+        rt.click("home-cancel");
+        rt.update(|s, _| s.workspace.focus_home(Some("omp:reconnect".into()), 8));
+        rt.frame(0.);
+        rt.click("request-stop");
+        rt.click("confirm-stop");
+        assert!(matches!(received.try_recv(),
+            Ok(UiAction::Respond { id, revision, action, .. })
+            if id == "omp:reconnect" && revision == "v1" && action == "stop"));
+        rt.click("view-activity");
+        assert_eq!(rt.state.tab, Tab::Activity);
+        assert_eq!(rt.state.workspace.id(), Some("omp:reconnect"));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn home_distinguishes_plan_decisions_from_questions_and_preserves_wire_answers() {
+        let (mut state, received) = desktop();
+        state.tab = Tab::Home;
+        state.workspace.sample(false, "haste:plan");
+        state.workspace.focus_home(Some("haste:plan".into()), 3);
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.);
+        rt.click_by_role("button", "Decline");
+        assert!(
+            matches!(received.try_recv(), Ok(UiAction::Respond { id, text, .. })
+            if id == "haste:plan" && text == "No, cancel")
+        );
+        rt.update(|s, _| {
+            s.workspace.finish(
+                "haste:plan".into(),
+                "v1".into(),
+                Ok("Decision sent.".into()),
+            );
+            let mut feed = s.workspace.snapshot().unwrap().clone();
+            let item = &mut feed.items[0];
+            item.revision = "4-choice".into();
+            item.detail = "Which folders?".into();
+            item.choices = vec!["Project folder".into(), "Last folder".into()];
+            s.workspace.update(Ok(feed));
+        });
+        rt.frame(0.);
+        assert!(rt.find("decision-1").is_none());
+        rt.click_by_role("button", "Review updated actions");
+        rt.click("choice-1");
+        assert!(received.try_recv().is_err());
+        rt.click("send-answer");
+        assert!(
+            matches!(received.try_recv(), Ok(UiAction::Respond { id, revision, text, .. })
+            if id == "haste:plan" && revision == "4-choice" && text == "Last folder")
+        );
     }
 
     #[test]
@@ -756,7 +1010,10 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find_all_by_role("button", "Resume").is_empty());
-        rt.update(|s, _| s.workspace.select(Some("search".into())));
+        rt.update(|s, _| {
+            s.workspace.sample(false, "search");
+            s.workspace.select(Some("search".into()));
+        });
         rt.frame(0.0);
         assert!(rt.find("milestones").is_none());
         assert!(rt.find("request-stop").is_none());
@@ -773,31 +1030,63 @@ mod tests {
         let old_key = result_key(failed);
         failed.revision = "newer".into();
         state.workspace.update(Ok(feed));
-        assert_eq!(state.workspace.attention(), 1);
+        assert_eq!(state.workspace.attention(), 2);
         state.workspace.select(Some("review".into()));
-        state.dismiss_results(&[old_key]);
+        state.dismiss_activity(&[old_key], false);
         assert!(state.workspace.item().is_some());
-        let keys: Vec<_> = state
-            .workspace
-            .snapshot()
-            .unwrap()
-            .items
-            .iter()
-            .map(result_key)
-            .collect();
-        state.dismiss_results(&keys);
-        let items = &state.workspace.snapshot().unwrap().items;
-        assert!(items.iter().any(|i| can_stop(i)));
-        assert!(items.iter().any(|i| i.id == "split"));
-        assert!(!items.iter().any(|i| dismissible(i)));
-        assert_eq!(state.history[0].summary, "Spotify is paused.");
-        assert!(matches!(received.try_recv(), Ok(UiAction::SaveSettings(_))));
+        assert!(received.try_recv().is_err());
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.0);
+        rt.click("clear-results");
+        let Ok(UiAction::DismissActivity(keys)) = received.try_recv() else {
+            panic!("Expected a shared dismissal");
+        };
+        let items = &rt.state.workspace.snapshot().unwrap().items;
+        for item in items {
+            assert_eq!(
+                keys.contains(&result_key(item)),
+                matches!(item.id.as_str(), "review" | "haste:pause" | "haste:expired")
+            );
+        }
+        assert_eq!(rt.state.history[0].summary, "Spotify is paused.");
+        assert_eq!(rt.state.workspace.id(), Some("split"));
         assert!(received.try_recv().is_err());
     }
 
     #[test]
-    fn changed_question_needs_review_and_unknown_outcome_is_not_retried() {
+    fn dismissing_a_live_revision_does_not_stop_or_answer_it() {
         let (state, received) = desktop();
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        for id in ["haste:tabs", "omp:reconnect"] {
+            rt.frame(0.0);
+            rt.click(&format!("work-{id}"));
+            rt.frame(0.0);
+            let key = result_key(rt.state.workspace.item().unwrap());
+            rt.click("dismiss-activity");
+            assert!(
+                matches!(received.try_recv(), Ok(UiAction::DismissActivity(keys)) if keys == [key])
+            );
+            assert!(received.try_recv().is_err());
+            assert_eq!(rt.state.workspace.id(), Some("split"));
+        }
+    }
+
+    #[test]
+    fn changed_question_needs_review_and_unknown_outcome_is_not_retried() {
+        let (mut state, received) = desktop();
+        state.workspace.select(Some("split".into()));
         let mut rt = Runtime::with_text(
             state,
             view,
