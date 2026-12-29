@@ -19,7 +19,7 @@ mod commands;
 mod plan_tests;
 use crate::actions::launch;
 use crate::error::{Error, Result};
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use commands::playback;
 pub(crate) use commands::Command;
 pub(crate) use commands::{measurement, report, task_status, Layout, Media, Report};

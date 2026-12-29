@@ -1,10 +1,16 @@
-//! A paired phone can request a native reading, not start a desktop session.
-//! No model, daemon, foreground context or input driver is available here.
+//! A paired phone can request local Windows readings or media controls, not start
+//! a desktop session. No model, daemon, foreground context or input driver runs here.
 use super::*;
-use crate::brain::{self, Report};
+use crate::brain::{self, Command, Media, Report};
 use crate::storage::{events::Attempt, Settings};
 use crate::trace::{self, Intent, Route, Source, Verification};
 use std::sync::RwLock;
+
+#[derive(Debug, PartialEq, Eq)]
+enum WindowsCommand {
+    Report(Report),
+    Playback(Media, Option<String>),
+}
 
 impl Server {
     pub(super) fn new(store: Store, settings: Arc<RwLock<Settings>>) -> Result<Self> {
@@ -124,63 +130,124 @@ impl Server {
             .with_input(trace::Activation::Submit, trace::Input::Unknown);
         request.trace.id = id.to_string();
         request.route(Route::Native);
-        if automatic || !uptime_request(text) {
+        let Some(command) = (!automatic).then(|| parse_request(text)).flatten() else {
             request.finish(trace::Status::Blocked, Verification::NotRun);
             return (
                 false,
-                "This PC only supports uptime commands. Try “Check uptime”.".into(),
-            );
-        }
-        request.trace.intents.push(Intent::Uptime);
-        if !self
-            .status
-            .device
-            .as_ref()
-            .is_some_and(|phone| phone.uptime)
-        {
-            request.finish(trace::Status::Access, Verification::NotRun);
-            return (
-                false,
-                "Allow System uptime for this iPhone in Haste → Settings → Devices on the PC."
+                "This PC supports local system readings (uptime, CPU, memory, storage, network, apps, displays) and media or volume controls."
                     .into(),
             );
-        }
-        let started = std::time::Instant::now();
-        request.trace.timing.first_action_ms = Some(request.offset(started));
-        let reading = crate::actions::report::read(Report::Uptime, &self.settings.read().unwrap());
-        request.trace.report.attempts.push(Attempt {
-            action: "desktop_report".into(),
-            strategy: "win32".into(),
-            requested: 1,
-            completed: u32::from(reading.is_ok()),
-            ms: started.elapsed().as_millis() as u64,
-            code: if reading.is_ok() { "ok" } else { "unavailable" }.into(),
-        });
-        match reading {
-            Ok(message) => {
-                request.finish(trace::Status::Completed, Verification::Read);
-                (true, message)
+        };
+        let device = self.status.device.as_ref();
+        match command {
+            WindowsCommand::Report(about) => {
+                request.trace.intents.push(Intent::from_report(about));
+                let allowed = match about {
+                    Report::Uptime => device.is_some_and(|p| p.uptime || p.system_info),
+                    _ => device.is_some_and(|p| p.system_info),
+                };
+                if !allowed {
+                    request.finish(trace::Status::Access, Verification::NotRun);
+                    let toggle = if about == Report::Uptime {
+                        "System uptime or System readings"
+                    } else {
+                        "System readings"
+                    };
+                    return (
+                        false,
+                        format!(
+                            "Allow {toggle} for this iPhone in Haste → Settings → Devices on the PC."
+                        ),
+                    );
+                }
+                let started = std::time::Instant::now();
+                request.trace.timing.first_action_ms = Some(request.offset(started));
+                let reading = crate::actions::report::read(about, &self.settings.read().unwrap());
+                request.trace.report.attempts.push(Attempt {
+                    action: "desktop_report".into(),
+                    strategy: "win32".into(),
+                    requested: 1,
+                    completed: u32::from(reading.is_ok()),
+                    ms: started.elapsed().as_millis() as u64,
+                    code: if reading.is_ok() { "ok" } else { "unavailable" }.into(),
+                });
+                match reading {
+                    Ok(message) => {
+                        let verification = request.trace.evidence(trace::Status::Completed);
+                        request.finish(trace::Status::Completed, verification);
+                        (true, message)
+                    }
+                    Err(error) => {
+                        request.finish(trace::Status::Failed, Verification::Unconfirmed);
+                        (false, error.message)
+                    }
+                }
             }
-            Err(_) => {
-                request.finish(trace::Status::Failed, Verification::Unconfirmed);
-                (false, "This PC could not read system uptime.".into())
+            WindowsCommand::Playback(action, target) => {
+                request.trace.intents.push(Intent::Playback);
+                if !device.is_some_and(|p| p.media) {
+                    request.finish(trace::Status::Access, Verification::NotRun);
+                    return (
+                        false,
+                        "Allow Media and volume for this iPhone in Haste → Settings → Devices on the PC."
+                            .into(),
+                    );
+                }
+                let started = std::time::Instant::now();
+                request.trace.timing.first_action_ms = Some(request.offset(started));
+                let outcome = crate::actions::machine_media(
+                    action,
+                    target.as_deref(),
+                    &self.settings.read().unwrap(),
+                );
+                request.trace.report.attempts.push(Attempt {
+                    action: "media_control".into(),
+                    strategy: "media".into(),
+                    requested: 1,
+                    completed: u32::from(outcome.is_ok()),
+                    ms: started.elapsed().as_millis() as u64,
+                    code: if outcome.is_ok() { "ok" } else { "failed" }.into(),
+                });
+                match outcome {
+                    Ok(message) => {
+                        let verification = request.trace.evidence(trace::Status::Completed);
+                        request.finish(trace::Status::Completed, verification);
+                        (true, message)
+                    }
+                    Err(error) => {
+                        request.finish(trace::Status::Failed, Verification::Unconfirmed);
+                        (false, error.message)
+                    }
+                }
             }
         }
     }
 }
 
-fn uptime_request(text: &str) -> bool {
+fn parse_request(text: &str) -> Option<WindowsCommand> {
+    if crate::session::dictated(text).is_some() {
+        return None;
+    }
     let text = text.trim().to_ascii_lowercase();
     let command = text
         .strip_prefix("haste, ")
         .or_else(|| text.strip_prefix("haste "))
         .unwrap_or(&text);
     let command = brain::request(command.trim_end_matches(['.', '?', '!']));
-    // The shared desktop grammar also recognizes explicitly Mac-targeted questions.
-    brain::report(command) == Some(Report::Uptime)
-        && !command
+    if command.is_empty()
+        || command
             .split(|c: char| !c.is_ascii_alphabetic())
             .any(|word| matches!(word, "mac" | "macs" | "macbook" | "macbooks"))
+    {
+        return None;
+    }
+    if let Some(report) = brain::report(command) {
+        return Some(WindowsCommand::Report(report));
+    }
+    if let Some(Command::Playback(action, target)) = brain::playback(command) {
+        return Some(WindowsCommand::Playback(action, target));
+    }
+    None
 }
 
 #[cfg(test)]

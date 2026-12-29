@@ -139,19 +139,23 @@ labels!(Intent {
 });
 
 impl Intent {
+    pub(crate) fn from_report(about: Reading) -> Self {
+        match about {
+            Reading::Apps => Self::Apps,
+            Reading::Displays => Self::Displays,
+            Reading::Playing => Self::Playing,
+            Reading::Uptime => Self::Uptime,
+            Reading::Cpu => Self::Cpu,
+            Reading::Memory => Self::Memory,
+            Reading::Storage => Self::Storage,
+            Reading::Network => Self::Network,
+            Reading::Battery => Self::Battery,
+        }
+    }
+
     fn from_step(step: &Direct) -> Self {
         match step {
-            Direct::Local(Command::Report(about)) => match about {
-                Reading::Apps => Self::Apps,
-                Reading::Displays => Self::Displays,
-                Reading::Playing => Self::Playing,
-                Reading::Uptime => Self::Uptime,
-                Reading::Cpu => Self::Cpu,
-                Reading::Memory => Self::Memory,
-                Reading::Storage => Self::Storage,
-                Reading::Network => Self::Network,
-                Reading::Battery => Self::Battery,
-            },
+            Direct::Local(Command::Report(about)) => Self::from_report(*about),
             Direct::Local(Command::Arrange { .. }) => Self::Window,
             Direct::Local(Command::Playback(..)) => Self::Playback,
             Direct::Local(Command::Settings(_)) => Self::Settings,

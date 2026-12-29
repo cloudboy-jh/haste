@@ -42,9 +42,9 @@ struct DeviceHeader<Actions: View>: View {
                         .disabled(remote.commandBusy)
                     }
                     #if DEBUG
-                    if !fleet.previewing { Button("Pair another Mac", systemImage: "plus", action: add) }
+                    if !fleet.previewing { Button("Pair another computer", systemImage: "plus", action: add) }
                     #else
-                    Button("Pair another Mac", systemImage: "plus", action: add)
+                    Button("Pair another computer", systemImage: "plus", action: add)
                     #endif
                     Button("Machines", systemImage: "laptopcomputer", action: machine)
                     Button("Settings", systemImage: "gearshape", action: settings)
@@ -57,7 +57,7 @@ struct DeviceHeader<Actions: View>: View {
                     .contentShape(Rectangle().inset(by: -12))
                 }
                 .frame(minHeight: 26)
-                .accessibilityHint("Choose where new tasks go or pair another Mac")
+                .accessibilityHint("Choose where new tasks go or pair another computer")
                 .accessibilityIdentifier("computer")
                 HStack(spacing: 5) {
                     Circle().fill(remote.connected ? Color.mint : .orange).frame(width: 6, height: 6)
@@ -400,7 +400,7 @@ struct VoiceSettings: View {
             }
         }
         if !remote.paired {
-            hint("Open Haste → Settings → Devices on your Mac. Turn on Share this Mac and choose Pair iPhone.")
+            hint("Open Haste → Settings → Devices on your Mac or PC. Turn on sharing and choose Pair iPhone.")
         } else if !remote.connected {
             hint(Remote.sharingHelp)
         }

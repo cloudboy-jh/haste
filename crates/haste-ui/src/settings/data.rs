@@ -509,6 +509,7 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
     };
     page = page.child(
         row()
+            .key("profile-header")
             .center_y()
             .gap(8.0)
             .child(p.caption(&status).grow(1.0).min_w(0.0))
@@ -523,8 +524,8 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
     match &s.system.profile {
         Some(Ok(profile)) if profile.tasks == 0 && profile.dictations == 0 => {
             page = page
-                .child(p.caption("No activity recorded. With usage statistics enabled, try a command or say “hello” in a text field."))
-                .child(stats_actions(s, p));
+                .child(p.caption("No activity recorded. With usage statistics enabled, try a command or say “hello” in a text field.").key("profile-empty"))
+                .child(stats_actions(s, p).key("profile-actions"));
         }
         Some(Ok(profile)) => {
             let usage = p.group("activity", [
@@ -534,7 +535,7 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
                 p.item(&CURSOR, "Actions completed", "Includes completed parts of interrupted tasks.", p.value(&profile.actions.to_string())),
                 p.item(&icons::CUBE, "Tasks without cloud calls", "Includes local model use.", p.value(&profile.local_tasks.to_string())),
             ]);
-            page = page.child(p.section("Activity", usage));
+            page = page.child(p.section("Activity", usage).key("profile-activity"));
             let calls = profile.model_calls;
             let mut model = vec![p.item(
                 &icons::CUBE,
@@ -569,7 +570,10 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
                         p.value(&success_count(*ok, *total)),
                     )
                 });
-                page = page.child(p.section("Successful tasks by app", p.group("apps", apps)));
+                page = page.child(
+                    p.section("Successful tasks by app", p.group("apps", apps))
+                        .key("profile-apps"),
+                );
             }
             if !profile.strategies.is_empty() {
                 let rows = profile.strategies.iter().map(|row| {
@@ -580,19 +584,23 @@ pub(super) fn profile(s: &SettingsState, p: Paint) -> El {
                         p.value(&success_count(row.verified, row.attempts)),
                     )
                 });
-                page = page
-                    .child(p.section("Verified attempts by strategy", p.group("strategies", rows)));
+                page = page.child(
+                    p.section("Verified attempts by strategy", p.group("strategies", rows))
+                        .key("profile-strategies"),
+                );
             }
-            page = page.child(stats_actions(s, p));
+            page = page.child(stats_actions(s, p).key("profile-actions"));
         }
         Some(Err(e)) => {
-            page = page.child(p.caption(&e.message)).child(stats_actions(s, p));
+            page = page
+                .child(p.caption(&e.message).key("profile-error"))
+                .child(stats_actions(s, p).key("profile-actions"));
         }
         None => {
             page = page.child(p.caption("Refresh to load local statistics."));
         }
     }
-    page.child(system_details(s, p))
+    page.child(system_details(s, p).key("profile-system"))
 }
 
 #[cfg(test)]

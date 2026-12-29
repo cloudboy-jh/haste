@@ -298,7 +298,7 @@ pub(crate) fn report(text: &str) -> Option<Report> {
         | "now playing"
         | "what song is playing"
         | "what song is this"
-            if cfg!(target_os = "macos") =>
+            if cfg!(any(windows, target_os = "macos")) =>
         {
             Some(Report::Playing)
         }

@@ -62,8 +62,8 @@ struct Track: Codable, Equatable {
 
 @MainActor
 final class Remote: ObservableObject {
-    static let sharingHelp = "On your Mac, open the copy of Haste you paired with. Go to Settings → Devices and turn on “Share this Mac”."
-    static let networkHelp = "Use the same Wi-Fi and allow Local Network for Haste on iPhone. On your Mac, check System Settings → Network → Firewall → Options. Allow incoming connections for the copy of Haste you’re using."
+    static let sharingHelp = "On your computer, open the copy of Haste you paired with. Go to Settings → Devices and turn on sharing."
+    static let networkHelp = "Use the same Wi-Fi and allow Local Network for Haste on iPhone. Check your Mac or Windows firewall so incoming connections are allowed for the copy of Haste you’re using."
 
     let pairingID: UUID
     let legacyPairing: Bool

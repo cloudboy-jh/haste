@@ -478,8 +478,11 @@ impl Server {
                 };
                 let mut next = device.clone();
                 #[cfg(windows)]
-                if let Control::SetUptime(allow) = grant {
-                    next.uptime = allow;
+                match grant {
+                    Control::SetUptime(allow) => next.uptime = allow,
+                    Control::SetSystemInfo(allow) => next.system_info = allow,
+                    Control::SetMedia(allow) => next.media = allow,
+                    _ => unreachable!(),
                 }
                 #[cfg(target_os = "macos")]
                 match grant {
@@ -1297,7 +1300,8 @@ impl Server {
 fn capabilities(kind: &str, device: &Device) -> Value {
     // `expanded` implies inventory, speakers and layout on v1 phones.
     json!({"type":kind, "expanded":false, "intelligence":false, "apps":false,
-        "dictation":false, "profileAccess":false, "uptime":device.uptime})
+        "dictation":false, "profileAccess":false, "uptime":device.uptime,
+        "systemInfo":device.system_info, "media":device.media})
 }
 
 #[cfg(target_os = "macos")]

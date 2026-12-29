@@ -155,6 +155,8 @@ async fn pairing_reconnect_uptime_and_revocation() {
         "dictation",
         "intelligence",
         "profileAccess",
+        "systemInfo",
+        "media",
     ] {
         assert_eq!(ready[flag], false);
     }
@@ -169,7 +171,7 @@ async fn pairing_reconnect_uptime_and_revocation() {
     assert_eq!(phone.ask(json!({"type":"lookup", "id":ID})).await, result);
     assert_eq!(phone.ask(command.clone()).await, result);
     let entries = trace::list().unwrap();
-    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.len(), 4);
     let trace = &entries[0];
     assert_eq!(trace.id, ID.to_ascii_lowercase());
     assert_eq!(trace.source, Source::Phone);
@@ -280,17 +282,18 @@ fn uptime_only_accepts_whole_local_requests() {
         "How long has this PC been running?",
         "What's the uptime on my machine?",
     ] {
-        assert!(uptime_request(text), "{text}");
+        assert_eq!(parse_request(text), Some(expected), "{text}");
     }
     for text in [
         "Dictate uptime",
+        "Dictate mute speakers",
         "uptime and open Notepad",
         "check uptime on my Mac",
         "my Mac’s uptime",
         "uptime on a server",
+        "What is RAM?",
         "",
-        "mute speakers",
     ] {
-        assert!(!uptime_request(text), "{text}");
+        assert_eq!(parse_request(text), None, "{text}");
     }
 }

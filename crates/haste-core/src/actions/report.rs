@@ -77,7 +77,27 @@ fn playing(settings: &Settings) -> Result<String> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn playing(settings: &Settings) -> Result<String> {
+    Ok(match super::media::media_observe(settings) {
+        Some(track) if !track.artist.is_empty() => format!(
+            "{} — {} by {} ({})",
+            track.player,
+            track.title,
+            track.artist,
+            if track.playing { "playing" } else { "paused" }
+        ),
+        Some(track) => format!(
+            "{} — {} ({})",
+            track.player,
+            track.title,
+            if track.playing { "playing" } else { "paused" }
+        ),
+        None => "No track found in a supported music player.".into(),
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn playing(_: &Settings) -> Result<String> {
-    Err(Error::new("Track details require macOS."))
+    Err(Error::new("Track details require macOS or Windows."))
 }

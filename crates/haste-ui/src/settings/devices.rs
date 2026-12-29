@@ -77,7 +77,7 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
                     if cfg!(windows) {
                         "Connect both devices to the same local network."
                     } else {
-                        "Use the same Wi-Fi, then choose Pair a Mac in Haste on iPhone."
+                        "Use the same Wi-Fi, then choose Pair a computer in Haste on iPhone."
                     },
                     p.button("Pair iPhone", |s| {
                         s.emit(UiAction::Remote(Control::StartPairing))
@@ -115,17 +115,47 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
 
 #[cfg(windows)]
 fn permissions(_: &SettingsState, p: Paint, device: &Device) -> El {
-    p.section("iPhone access", p.surface("device-access").child(p.action_switch(
-        &MONITOR,
-        "System uptime",
-        "Let this iPhone ask “How long has this PC been running?” Haste reads the answer locally.",
-        device.uptime,
-        |s| {
-            if let Some(phone) = &s.remote.device {
-                s.emit(UiAction::Remote(Control::SetUptime(!phone.uptime)));
-            }
-        },
-    )))
+    p.section(
+        "iPhone access",
+        p.group(
+            "device-access",
+            [
+                p.action_switch(
+                    &MONITOR,
+                    "System uptime",
+                    "Let this iPhone ask “How long has this PC been running?” Haste reads the answer locally.",
+                    device.uptime,
+                    |s| {
+                        if let Some(phone) = &s.remote.device {
+                            s.emit(UiAction::Remote(Control::SetUptime(!phone.uptime)));
+                        }
+                    },
+                ),
+                p.action_switch(
+                    &SLIDERS,
+                    "System readings",
+                    "Let this iPhone check CPU, memory, storage, network, displays, running apps, and what’s playing locally. Zero model calls.",
+                    device.system_info,
+                    |s| {
+                        if let Some(phone) = &s.remote.device {
+                            s.emit(UiAction::Remote(Control::SetSystemInfo(!phone.system_info)));
+                        }
+                    },
+                ),
+                p.action_switch(
+                    &SPEAKER,
+                    "Media and volume",
+                    "Let this iPhone adjust PC speaker volume, mute, or control supported music players like Spotify.",
+                    device.media,
+                    |s| {
+                        if let Some(phone) = &s.remote.device {
+                            s.emit(UiAction::Remote(Control::SetMedia(!phone.media)));
+                        }
+                    },
+                ),
+            ],
+        ),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -506,6 +536,16 @@ mod tests {
             assert!(matches!(
                 rx.try_recv(),
                 Ok(UiAction::Remote(Control::SetUptime(true)))
+            ));
+            rt.click_by_role("switch", "System readings");
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UiAction::Remote(Control::SetSystemInfo(true)))
+            ));
+            rt.click_by_role("switch", "Media and volume");
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UiAction::Remote(Control::SetMedia(true)))
             ));
         }
         #[cfg(target_os = "macos")]

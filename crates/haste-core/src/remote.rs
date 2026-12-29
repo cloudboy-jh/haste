@@ -41,6 +41,10 @@ pub struct Device {
     pub connected: bool,
     #[cfg(windows)]
     pub uptime: bool,
+    #[cfg(windows)]
+    pub system_info: bool,
+    #[cfg(windows)]
+    pub media: bool,
     pub expanded: bool,
     pub intelligence: bool,
     pub apps: bool,
@@ -61,6 +65,10 @@ pub enum Control {
     Confirm(String),
     #[cfg(windows)]
     SetUptime(bool),
+    #[cfg(windows)]
+    SetSystemInfo(bool),
+    #[cfg(windows)]
+    SetMedia(bool),
     #[cfg(target_os = "macos")]
     SetAccess(bool),
     #[cfg(target_os = "macos")]
