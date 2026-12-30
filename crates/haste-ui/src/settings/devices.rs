@@ -161,6 +161,21 @@ fn permissions(_: &SettingsState, p: Paint, device: &Device) -> El {
                 activity,
                 file_names,
                 direct,
+                if device.direct {
+                    p.action_switch(
+                        &CURSOR,
+                        "OMP replies",
+                        "Send follow-ups, answer preference questions and stop supported turns in linked OMP terminals. Approvals stay in OMP.",
+                        device.omp_replies,
+                        |s| {
+                            if let Some(phone) = s.remote.device.as_ref().filter(|d| d.direct) {
+                                s.emit(UiAction::Remote(Control::SetOmpReplies(!phone.omp_replies)));
+                            }
+                        },
+                    )
+                } else {
+                    p.item(&CURSOR, "OMP replies", "Turn on Direct work first.", p.value("Off"))
+                },
             ],
         ),
     )
@@ -252,7 +267,7 @@ fn activity_access(p: Paint, device: &Device) -> [El; 3] {
             &ACTIVITY,
             "View Activity",
             if cfg!(windows) {
-                "Share task titles, projects, models, workers, progress and results. Turning this off also turns off File names and Direct work."
+                "Share task titles, projects, models, workers, progress and results, including linked OMP terminals. Turning this off clears all Activity permissions."
             } else {
                 "Share titles, projects, models, workers, progress and test counts. Turning this off also turns off File names, Direct work and Review plans."
             },
@@ -285,7 +300,7 @@ fn activity_access(p: Paint, device: &Device) -> [El; 3] {
                 &CURSOR,
                 "Direct work",
                 if cfg!(windows) {
-                    "Send follow-ups to Compi, stop Haste tasks, and dismiss or clear results. Approvals and decisions stay on this PC."
+                    "Send follow-ups to Compi, stop Haste tasks and clear results. Turning this off also turns off OMP replies."
                 } else {
                     "Reply, dismiss items, clear results and stop supported tasks. Turning this off also turns off Review plans."
                 },
@@ -656,6 +671,16 @@ mod tests {
             rx.try_recv(),
             Ok(UiAction::Remote(Control::SetDirect(true)))
         ));
+        #[cfg(windows)]
+        {
+            assert!(rt.find_all_by_role("switch", "OMP replies").is_empty());
+            rt.update(|s, _| s.remote.device.as_mut().unwrap().direct = true);
+            rt.frame(0.0);
+            rt.update(|_, tx| tx.scroll_into_view("OMP replies"));
+            rt.frame(0.0);
+            rt.click_by_role("switch", "OMP replies");
+            assert!(matches!(rx.try_recv(), Ok(UiAction::Remote(Control::SetOmpReplies(true)))));
+        }
         #[cfg(target_os = "macos")]
         {
             rt.update(|_, tx| tx.scroll_into_view("App control"));

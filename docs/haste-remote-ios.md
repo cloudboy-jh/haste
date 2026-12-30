@@ -17,9 +17,22 @@ With **Share this PC** on, quitting the desktop app stops voice input and deskto
 3. On the PC, enable **View Activity**. Start work in Haste or Compi. Check **Activity** on iPhone for live updates and **Machines** for idle sessions. **File names** optionally adds reported file names, not folders or contents.
 4. Enable **Direct work** to follow up in a ready Compi session. Type or record a reply, check the PC, session and words, then tap **Send**. Folding Duo, changing the Home destination or reconnecting must not redirect or repeat a reply. If confirmation is lost, check Compi before sending again.
 
-Direct work also allows stopping supported Haste work and dismissing results without deleting History. Answer questions and approvals on the PC. Turning off **View Activity** clears both dependent permissions and disconnects the stream. **Forget iPhone** ends only this pairing.
+Direct work also allows stopping supported Haste work and dismissing results without deleting History. Answer Compi questions and approvals on the PC. Turning off **View Activity** clears the dependent permissions and disconnects the stream. **Forget iPhone** ends only this pairing.
 
 **System uptime**, **System readings** (including uptime) and **Media and volume** work independently of Activity. Try “How long has this PC been running?” with uptime enabled. Check `haste trace list --source phone` and `haste trace show <id>` in the same desktop profile for the Windows destination and zero model calls. Remote dictation into PC fields is not available.
+
+### Link a standalone OMP terminal on Windows
+
+With the Windows host running, use PowerShell in your project. Set the first path to the **same** `haste.exe` as the host and the second to the extension in this checkout.
+
+```powershell
+$env:HASTE_OMP_BRIDGE = 'C:\\Apps\\Haste\\haste.exe'
+omp -e C:\\src\\haste\\tools\\haste-omp.mjs
+```
+
+Use OMP’s `--resume <session-id>` to reopen a saved session with the extension. `haste work --json` shows the live sessions this profile can see. A terminal without the extension is not a reply target.
+
+**View Activity** shares the linked session’s status. To send follow-ups or answer `haste_choice` preferences, enable **Direct work** and **OMP replies** for that iPhone. Turning off Direct work clears OMP replies. Tool approvals and sign-in stay in the terminal. To allow stopping an active turn, set `$env:HASTE_ALLOW_STOP = '1'` before launching OMP. Exit the linked terminal before replacing the Windows executable.
 
 ## Try Haste for iPhone (development)
 

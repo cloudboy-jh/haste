@@ -164,12 +164,18 @@ pub(super) struct Subscription {
     heartbeat: Instant,
     visible: bool,
     file_names: bool,
+    #[cfg(windows)]
+    omp_replies: bool,
     direct: bool,
     plans: bool,
 }
 
 impl Subscription {
-    pub(super) fn new(mut updates: Updates, file_names: bool) -> Self {
+    pub(super) fn new(
+        mut updates: Updates,
+        file_names: bool,
+        #[cfg(windows)] omp_replies: bool,
+    ) -> Self {
         // The owner may already have a snapshot when a new viewer joins.
         if updates.borrow().is_some() {
             updates.mark_changed();
@@ -179,6 +185,8 @@ impl Subscription {
             heartbeat: Instant::now() + HEARTBEAT,
             visible: false,
             file_names,
+            #[cfg(windows)]
+            omp_replies,
             direct: false,
             plans: false,
         }
@@ -208,7 +216,11 @@ impl Subscription {
         frame["feed"]["items"] = Value::Array(
             feed.items
                 .iter()
-                .map(|item| project(item, direct, plans))
+                .map(|item| {
+                    #[cfg(windows)]
+                    let direct = direct && (item.source != "OMP" || self.omp_replies);
+                    project(item, direct, plans)
+                })
                 .collect(),
         );
         // Never resolve a direction against this list, even with Direct Work.
@@ -300,6 +312,10 @@ impl Subscription {
         self.current(&direction.work, &direction.revision, |_, item| {
             if direction.action == "dismiss" && direction.text == "dismiss" {
                 return Ok(vec![feed::claim_key(&item.id, &item.revision)]);
+            }
+            #[cfg(windows)]
+            if item.source == "OMP" && !self.omp_replies {
+                return Err(STALE);
             }
             let choice = if self.plans && plans {
                 crate::session::live::shared_choice(item)

@@ -28,7 +28,7 @@ fn profile_name(identity: &Identity, dir: &Path, service: &str) -> Result<String
     Ok(identity.scoped_name("host-v1", digest))
 }
 
-fn endpoint() -> Result<(Identity, String)> {
+pub(super) fn endpoint() -> Result<(Identity, String)> {
     let identity = Identity::current()?;
     let name = profile_name(
         &identity,
@@ -48,7 +48,7 @@ pub(super) fn connect() -> Result<Option<NamedPipeClient>> {
     connect_to(&identity, &name)
 }
 
-fn connect_to(identity: &Identity, name: &str) -> Result<Option<NamedPipeClient>> {
+pub(super) fn connect_to(identity: &Identity, name: &str) -> Result<Option<NamedPipeClient>> {
     let client = match ClientOptions::new().open(name) {
         Ok(client) => client,
         Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => return Ok(None),

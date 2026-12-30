@@ -47,6 +47,8 @@ pub struct Device {
     pub system_info: bool,
     #[cfg(windows)]
     pub media: bool,
+    #[cfg(windows)]
+    pub omp_replies: bool,
     pub expanded: bool,
     pub intelligence: bool,
     pub apps: bool,
@@ -72,6 +74,8 @@ pub enum Control {
     SetSystemInfo(bool),
     #[cfg(windows)]
     SetMedia(bool),
+    #[cfg(windows)]
+    SetOmpReplies(bool),
     #[cfg(target_os = "macos")]
     SetAccess(bool),
     #[cfg(target_os = "macos")]

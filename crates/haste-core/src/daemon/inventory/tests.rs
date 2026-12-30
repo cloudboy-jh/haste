@@ -53,6 +53,23 @@ fn recycled_pid_or_exec_drops_the_app_windows_and_child_observations() {
     assert!(stale.processes.is_empty() && stale.terminals.is_empty() && stale.agents.is_empty());
 }
 
+#[cfg(windows)]
+#[test]
+fn an_opted_in_terminal_cannot_bypass_a_live_excluded_or_replaced_parent() {
+    let pid = std::process::id();
+    let agent = record("omp.exe", pid, 200);
+    let mut records = Records::new();
+    assert!(!agent.permitted_extension(&records));
+    let mut parent = record("terminal.exe", 1, 100);
+    parent.app_allowed = Some(false);
+    records.insert(pid, parent);
+    assert!(!agent.permitted_extension(&records));
+    records.get_mut(&pid).unwrap().app_allowed = Some(true);
+    assert!(agent.permitted_extension(&records));
+    records.get_mut(&pid).unwrap().stamp.started_us = 300;
+    assert!(!agent.permitted_extension(&records));
+}
+
 #[test]
 fn a_replacement_parent_cannot_adopt_an_old_agent_or_its_identity() {
     let mut records = Records::from([

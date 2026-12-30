@@ -1,11 +1,14 @@
 // Opt in for one terminal session: omp -e /path/to/tools/haste-omp.mjs
-// Only the current macOS user can reach the socket. No transcript, prompt,
+// On Windows set HASTE_OMP_BRIDGE to the absolute path of the running haste.exe.
+// Only the current user can reach the bridge. No transcript, prompt,
 // command arguments or permission decisions cross it. Independently opt in
 // at launch with HASTE_ALLOW_STOP=1, HASTE_SHARE_PR=1 or HASTE_SHARE_FILES=1.
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { basename, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 
 // OMP binds a separate extension factory to each subagent. Route its events
 // only to the live parent; never share turn state across sessions.
@@ -25,9 +28,13 @@ function validArtifact(url) {
 // Accept local paths only. Never take the last segment of an internal URL,
 // archive member, query, or list of targets as a filename.
 function localPath(path, read) {
-  if (typeof path !== 'string' || !path || path.length > 4096 || /^www\./i.test(path) ||
-      /[\\;?#\p{C}]/u.test(path)) return;
-  const colon = path.indexOf(':');
+  if (typeof path !== 'string' || !path || path.length > 4096 || /^www\./i.test(path)) return;
+  if (process.platform === 'win32') {
+    path = path.replaceAll('\\', '/');
+    if (path.startsWith('//') || /^[a-z]:(?!\/)/i.test(path)) return;
+  }
+  if (/[\\;?#\p{C}]/u.test(path)) return;
+  const colon = path.indexOf(':', /^[a-z]:\//i.test(path) && process.platform === 'win32' ? 2 : 0);
   if (colon !== -1) {
     if (!read) return;
     const selector = path.slice(colon + 1);
@@ -145,8 +152,51 @@ function serve(path, snapshot, deliver) {
   return server;
 }
 
+// Node's net server does not authenticate Windows pipe clients. Use private
+// stdio to the native bridge; never expose an unauthenticated TCP listener.
+function windowsBridge(snapshot, deliver, warn) {
+  const exe = process.env.HASTE_OMP_BRIDGE;
+  if (!/^[a-z]:[\\/].*[\\/]haste\.exe$/i.test(exe ?? '')) throw Error('Missing HASTE_OMP_BRIDGE');
+  const child = spawn(exe, ['omp-bridge'], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  let closed = false;
+  const bridge = {
+    listening: false,
+    close() {
+      if (closed) return;
+      closed = true;
+      bridge.listening = false;
+      child.stdin.end();
+    },
+  };
+  function failed() {
+    if (closed) return;
+    bridge.close();
+    warn();
+  }
+  child.on('error', failed);
+  child.on('exit', failed);
+  child.stdin.on('error', failed);
+  child.stdout.on('error', failed);
+  child.stdout.setEncoding('utf8');
+  createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', async line => {
+    if (closed) return;
+    if (!bridge.listening) {
+      if (line !== 'ready') return failed();
+      bridge.listening = true;
+      return;
+    }
+    try {
+      const request = JSON.parse(line);
+      if (request.v !== 1) return failed();
+      const reply = request.op === 'read' ? snapshot() : { status: await deliver(request) };
+      if (!closed) child.stdin.write(JSON.stringify(reply) + '\n');
+    } catch { failed(); }
+  });
+  return bridge;
+}
+
 export default function haste(pi) {
-  if (process.platform !== 'darwin') return;
+  if (!['darwin', 'win32'].includes(process.platform)) return;
   let server, ctx, session, instance, revision, updated, active, result, pending;
   const allowStop = process.env.HASTE_ALLOW_STOP === '1';
   const sharePR = process.env.HASTE_SHARE_PR === '1';
@@ -286,16 +336,21 @@ export default function haste(pi) {
     detail = null;
     touch();
     if (server) return;
-    const uid = process.getuid();
-    const dir = `/private/tmp/haste-omp-${uid}`;
+    const warn = () => who.ui.notify('Haste could not connect to this session.', 'warning');
     try {
+      if (process.platform === 'win32') {
+        server = windowsBridge(snapshot, deliver, warn);
+        return;
+      }
+      const uid = process.getuid();
+      const dir = `/private/tmp/haste-omp-${uid}`;
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       const info = lstatSync(dir);
       if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o077)) throw Error();
       const path = `${dir}/${process.pid}.sock`;
       try { unlinkSync(path); } catch (e) { if (e.code !== 'ENOENT') throw e; }
       server = serve(path, snapshot, deliver);
-    } catch { who.ui.notify('Haste could not connect to this session.', 'warning'); }
+    } catch { warn(); }
   }
   for (const name of ['session_start', 'session_switch', 'session_branch', 'session_tree', 'session_clear']) pi.on(name, reset);
   pi.on('session_shutdown', (_, who) => {

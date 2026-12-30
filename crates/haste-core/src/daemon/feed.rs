@@ -1,6 +1,5 @@
 //! One latest-value stream for visible Activity views. Only live adapters can
 //! offer a reply. Receipts and process discovery are never reply targets.
-#[cfg(not(windows))]
 use super::omp;
 use super::{inventory, journal, Message, Record, Request, State, OWNER};
 use crate::integrations::compi::work;
@@ -518,17 +517,10 @@ async fn capture() -> Result<Feed, String> {
         )
     };
     let omp = async {
-        #[cfg(windows)]
-        {
+        if !policy("OMP", excluded) {
             return None;
         }
-        #[cfg(not(windows))]
-        {
-            if !policy("OMP", excluded) {
-                return None;
-            }
-            Some(omp::snapshot().await)
-        }
+        Some(omp::snapshot().await)
     };
     let (compi, omp) = tokio::join!(compi, omp);
     tokio::task::spawn_blocking(move || {
@@ -806,19 +798,7 @@ async fn respond_inner(
     let result = if source == "Compi" {
         work::respond(&id, &revision, &action, &text).await
     } else {
-        {
-            #[cfg(windows)]
-            {
-                Err(
-                    "OMP replies need the Haste extension. A running process is not a session."
-                        .into(),
-                )
-            }
-            #[cfg(not(windows))]
-            {
-                omp::respond(&id, &revision, &action, &text).await
-            }
-        }
+        omp::respond(&id, &revision, &action, &text).await
     };
     if let Some(receipt) = local {
         receipt.finish(match &result {

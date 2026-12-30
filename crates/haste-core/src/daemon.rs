@@ -5,8 +5,9 @@ pub mod feed;
 pub mod host;
 pub mod inventory;
 mod journal;
-#[cfg(not(windows))]
 mod omp;
+#[cfg(windows)]
+pub use omp::bridge as omp_bridge;
 #[cfg(windows)]
 mod pipe;
 

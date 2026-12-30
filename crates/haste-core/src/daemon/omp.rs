@@ -8,17 +8,27 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::{stream, StreamExt};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::bridge;
+#[cfg(windows)]
+use windows::{connect, owners};
 
 const OFFLINE: &str = "Couldn't reach the OMP session.";
 const STALE: &str = "This OMP session changed. Check Activity before trying again.";
@@ -157,7 +167,15 @@ impl Snapshot {
             ("unknown", None) => "Check the outcome in OMP".into(),
             _ => return Err(OFFLINE.into()),
         };
+        #[cfg(unix)]
         let key = Sha256::digest(format!("{process}:{}", self.instance));
+        // Windows estimates boot time independently in each observer. Bind the
+        // same turn across CLI, desktop and host to its actual creation time.
+        #[cfg(windows)]
+        let key = Sha256::digest(format!(
+            "{}:{}:{}",
+            process.pid, process.started_us, self.instance
+        ));
         let id = format!("omp:{}", URL_SAFE_NO_PAD.encode(key));
         Ok(Item {
             title: self
@@ -185,12 +203,14 @@ impl Snapshot {
     }
 }
 
+#[cfg(unix)]
 fn directory() -> PathBuf {
     PathBuf::from(format!("/private/tmp/haste-omp-{}", unsafe {
         libc::geteuid()
     }))
 }
 
+#[cfg(unix)]
 fn owners() -> Result<Vec<ProcessId>, String> {
     let dir = directory();
     let info = match dir.symlink_metadata() {
@@ -223,6 +243,7 @@ async fn sessions() -> Result<Vec<ProcessId>, String> {
         .map_err(|_| OFFLINE)?
 }
 
+#[cfg(unix)]
 fn peer(socket: &UnixStream, process: ProcessId) -> bool {
     let mut pid: libc::pid_t = 0;
     let mut len = size_of_val(&pid) as libc::socklen_t;
@@ -243,13 +264,19 @@ fn peer(socket: &UnixStream, process: ProcessId) -> bool {
             .is_some_and(|path| path.ends_with("/omp"))
 }
 
-async fn exchange(process: ProcessId, request: Option<&[u8]>) -> Result<Vec<u8>, String> {
-    let mut socket = UnixStream::connect(directory().join(format!("{}.sock", process.pid)))
+#[cfg(unix)]
+async fn connect(process: ProcessId) -> Result<UnixStream, String> {
+    let socket = UnixStream::connect(directory().join(format!("{}.sock", process.pid)))
         .await
         .map_err(|_| OFFLINE)?;
     if !peer(&socket, process) {
         return Err(STALE.into());
     }
+    Ok(socket)
+}
+
+async fn exchange(process: ProcessId, request: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let mut socket = connect(process).await?;
     let (bytes, failure) = match request {
         Some(bytes) => {
             feed::validate_access("OMP")?;

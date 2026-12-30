@@ -105,6 +105,16 @@ pub(crate) fn process_start_us(pid: u32) -> Option<u64> {
     process::stamp(pid).map(|stamp| stamp.started_us)
 }
 
+#[cfg(windows)]
+pub(super) fn omp_parent(bridge: u32) -> Option<(u32, u64)> {
+    let child = process::stamp(bridge)?;
+    let parent = process::stamp(child.parent)?;
+    let image = process::image_path(child.parent)?;
+    (parent.started_us < child.started_us
+        && process::executable(&image).eq_ignore_ascii_case("omp.exe"))
+    .then_some((child.parent, parent.started_us))
+}
+
 // Check the extension's parent chain without enumerating windows, displays
 // or terminal panes on every Activity refresh.
 pub(super) fn omp_processes() -> Result<Vec<ProcessId>, String> {
@@ -116,13 +126,18 @@ pub(super) fn omp_processes() -> Result<Vec<ProcessId>, String> {
     let owners = records
         .iter()
         .filter_map(|(&pid, record)| {
-            (process::stem(&record.path) == "omp" && record.permitted(&records)).then_some(
-                ProcessId {
-                    boot,
-                    pid,
-                    started_us: record.stamp.started_us,
-                },
-            )
+            if process::stem(&record.path) != "omp" {
+                return None;
+            }
+            #[cfg(windows)]
+            let allowed = record.permitted_extension(&records);
+            #[cfg(unix)]
+            let allowed = record.permitted(&records);
+            allowed.then_some(ProcessId {
+                boot,
+                pid,
+                started_us: record.stamp.started_us,
+            })
         })
         .collect();
     revalidate(&excluded)?;

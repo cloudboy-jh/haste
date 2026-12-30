@@ -295,6 +295,7 @@ async fn activity_is_scoped_to_the_grant_connection_and_visible_turn() {
         .unwrap();
     pc.enable(false).await.unwrap();
     assert!(pc.control(Control::SetDirect(true)).await.is_err());
+    assert!(pc.control(Control::SetOmpReplies(true)).await.is_err());
     assert!(pc.control(Control::SetFileNames(true)).await.is_err());
 
     let session = Item {
@@ -337,11 +338,19 @@ async fn activity_is_scoped_to_the_grant_connection_and_visible_turn() {
         choices: vec!["No, cancel".into(), "Yes, run plan".into()],
         ..session.clone()
     };
+    let choice = Item {
+        id: "omp:standalone".into(),
+        source: "OMP".into(),
+        harness: "OMP".into(),
+        detail: "Which layout?".into(),
+        choices: vec!["Inline".into(), "Split".into()],
+        ..plan.clone()
+    };
     let mut feed = Feed {
         machine: "PC".into(),
-        items: vec![session, plan],
+        items: vec![session, plan, choice],
         history: vec![],
-        sources: vec!["Haste".into(), "Compi".into()],
+        sources: vec!["Haste".into(), "Compi".into(), "OMP".into()],
         unavailable: vec![],
     };
     let (source, _) = watch::channel(Some(Ok(feed.clone())));
@@ -349,6 +358,12 @@ async fn activity_is_scoped_to_the_grant_connection_and_visible_turn() {
     pc.subscribe_activity = Box::new(move || publisher.subscribe());
     pc.respond = |work, revision, action, text| {
         Box::pin(async move {
+            if work == "omp:standalone" {
+                assert_eq!(revision, "turn-1");
+                assert_eq!(action, "answer");
+                assert_eq!(text, "Split");
+                return Ok("Preference received".into());
+            }
             assert_eq!(work, "compi:session");
             assert_eq!(revision, "turn-2");
             assert_eq!(action, "follow_up");
@@ -409,6 +424,14 @@ async fn activity_is_scoped_to_the_grant_connection_and_visible_turn() {
     assert_eq!(view["feed"]["items"][0]["action"], "follow_up");
     assert!(!view.to_string().contains("Private plan"));
     assert!(view["feed"]["items"][1]["action"].is_null());
+    assert!(!view.to_string().contains("Which layout?"));
+    let answer = |id: u128| {
+        json!({
+            "type":"direct_work", "id":Uuid::from_u128(id).to_string(), "work":"omp:standalone",
+            "revision":"turn-1", "action":"answer", "text":"Split"
+        })
+    };
+    assert_eq!(phone.ask(answer(7)).await["status"], "blocked");
     assert_eq!(phone.ask(follow(1, "turn-1")).await["status"], "unknown");
     feed.items[0].revision = "turn-2".into();
     source.send_replace(Some(Ok(feed)));
@@ -434,9 +457,33 @@ async fn activity_is_scoped_to_the_grant_connection_and_visible_turn() {
         replacement.ask(follow(6, "turn-2")).await["status"],
         "blocked"
     );
-    replacement.ask(watch.clone()).await;
-    control.send(Control::SetActivity(false)).unwrap();
+    control.send(Control::SetOmpReplies(true)).unwrap();
     replacement.disconnected().await;
+    let mut phone = connect().await;
+    phone.ask(auth.clone()).await;
+    let view = phone.ask(watch.clone()).await;
+    assert_eq!(view["feed"]["items"][2]["detail"], "Which layout?");
+    assert_eq!(view["feed"]["items"][2]["action"], "answer");
+    assert_eq!(phone.ask(answer(8)).await["status"], "pending");
+    assert_eq!(
+        phone
+            .ask(json!({"type":"lookup","id":answer(8)["id"]}))
+            .await["status"],
+        "verified"
+    );
+    control.send(Control::SetDirect(false)).unwrap();
+    phone.disconnected().await;
+    control.send(Control::SetDirect(true)).unwrap();
+    let mut phone = connect().await;
+    assert_eq!(phone.ask(auth.clone()).await["direct"], true);
+    assert!(!phone
+        .ask(watch.clone())
+        .await
+        .to_string()
+        .contains("Which layout?"));
+    assert_eq!(phone.ask(answer(9)).await["status"], "blocked");
+    control.send(Control::SetActivity(false)).unwrap();
+    phone.disconnected().await;
     let mut phone = connect().await;
     let ready = phone.ask(auth.clone()).await;
     assert_eq!(ready["activity"], false);
@@ -477,6 +524,7 @@ async fn restore_requires_credentials_and_never_replays_an_interrupted_id() {
     phone.activity = true;
     phone.file_names = true;
     phone.direct = true;
+    phone.omp_replies = true;
     pc.store.pair(&[42; 32], &phone).await.unwrap();
     pc.enable(false).await.unwrap();
     assert!(pc.store.reserve(Uuid::parse_str(ID).unwrap()).unwrap());

@@ -506,6 +506,12 @@ impl Server {
                     Control::SetSystemInfo(allow) => next.system_info = allow,
                     #[cfg(windows)]
                     Control::SetMedia(allow) => next.media = allow,
+                    #[cfg(windows)]
+                    Control::SetOmpReplies(true) if !next.direct => {
+                        return Err("Enable Direct work before OMP replies.");
+                    }
+                    #[cfg(windows)]
+                    Control::SetOmpReplies(allow) => next.omp_replies = allow,
                     #[cfg(target_os = "macos")]
                     Control::SetAccess(grant) => next.expanded = grant,
                     #[cfg(target_os = "macos")]
@@ -546,6 +552,10 @@ impl Server {
                         next.review_plans = true;
                     }
                     _ => unreachable!(),
+                }
+                #[cfg(windows)]
+                if !next.direct {
+                    next.omp_replies = false;
                 }
                 if next != *device {
                     if let Err(error) = self.store.remember(&next) {
@@ -929,6 +939,8 @@ impl Server {
                         self.activity = Some(activity::Subscription::new(
                             (self.subscribe_activity)(),
                             self.status.device.as_ref().is_some_and(|d| d.file_names),
+                            #[cfg(windows)]
+                            self.status.device.as_ref().is_some_and(|d| d.omp_replies),
                         ));
                     }
                     return Ok(());

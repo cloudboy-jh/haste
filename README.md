@@ -46,9 +46,9 @@ Haste Dev gives dictation and commands separate shortcuts. Hold **Left Alt** (**
 
 **Windows and Mac:** With **Direct work** enabled, open a ready Compi session in Activity, speak or type your follow-up, check the computer, session and text, then tap **Send**. Replies stay with the original session even if you switch computers on Home. Compi questions and approvals stay in Compi.
 
-**Mac only:** [Connect an Oh My Pi (OMP) terminal](docs/haste-remote-ios.md#test-activity-and-machines) to answer a shared choice like the one pictured above. Select **Layout and folder** and tap **Send answer**. Tool approvals stay in the terminal. The separate **Review plans** permission lets you accept or decline Haste plans on iPhone.
+**On Mac:** [Connect an Oh My Pi (OMP) terminal](docs/haste-remote-ios.md#test-activity-and-machines) to answer a shared choice like the one pictured above. Select **Layout and folder** and tap **Send answer**. Tool approvals stay in the terminal. The Mac-only **Review plans** permission lets you accept or decline Haste plans on iPhone.
 
-On Windows, system readings and media controls have their own permissions. Answer decisions on the PC. Dictating from iPhone into a desktop text field is Mac only.
+On Windows, you can also [link an OMP terminal without Compi](docs/haste-remote-ios.md#link-a-standalone-omp-terminal-on-windows). **OMP replies** is a separate phone permission. Approvals stay in the terminal. System readings and media controls have their own permissions. Dictating from iPhone into a desktop text field is Mac only.
 
 **Share this PC** keeps the phone connected after you quit the desktop app. The background host runs without the microphone or hotkeys. Turn sharing off in Devices to disconnect. The `cargo dev` host exits with the app so the runner can replace the build.
 

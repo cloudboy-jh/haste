@@ -129,6 +129,8 @@ impl Store {
             "system_info",
             #[cfg(windows)]
             "media",
+            #[cfg(windows)]
+            "omp_replies",
         ] {
             if !self
                 .db
@@ -165,7 +167,8 @@ impl Store {
             .query_row(
                 "SELECT name, model, last_seen, uptime = 1, system_info = 1, media = 1,
                         activity = 1, activity = 1 AND direct = 1,
-                        activity = 1 AND file_names = 1 FROM phone WHERE id=1",
+                        activity = 1 AND file_names = 1,
+                        activity = 1 AND direct = 1 AND omp_replies = 1 FROM phone WHERE id=1",
                 [],
                 |r| {
                     Ok(Device {
@@ -178,6 +181,7 @@ impl Store {
                         activity: r.get(6)?,
                         direct: r.get(7)?,
                         file_names: r.get(8)?,
+                        omp_replies: r.get(9)?,
                         ..Device::default()
                     })
                 },
@@ -233,8 +237,8 @@ impl Store {
     pub fn remember(&self, device: &Device) -> Result<()> {
         #[cfg(windows)]
         let result = self.db.execute(
-            "INSERT OR REPLACE INTO phone (id,name,model,last_seen,uptime,system_info,media,activity,direct,file_names)
-             VALUES (1,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO phone (id,name,model,last_seen,uptime,system_info,media,activity,direct,file_names,omp_replies)
+             VALUES (1,?,?,?,?,?,?,?,?,?,?)",
             (
                 &device.name,
                 &device.model,
@@ -245,6 +249,7 @@ impl Store {
                 device.activity,
                 device.activity && device.direct,
                 device.activity && device.file_names,
+                device.activity && device.direct && device.omp_replies,
             ),
         );
         #[cfg(target_os = "macos")]

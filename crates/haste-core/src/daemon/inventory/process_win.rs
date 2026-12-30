@@ -52,6 +52,13 @@ fn open(pid: u32) -> Option<OwnedHandle> {
     Some(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
+// Windows retains an exited launcher's PID in the child. Distinguish that
+// case from a live process omitted by exclusions or denied process access.
+pub(super) fn exited(pid: u32) -> bool {
+    open(pid).is_none()
+        && unsafe { GetLastError() } == windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER
+}
+
 pub(super) fn foreign_parent(pid: u32) -> bool {
     if pid <= 4 {
         return true;

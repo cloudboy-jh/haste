@@ -67,6 +67,17 @@ impl Record {
     // A protected app must not leak through its children. No attribution is
     // made from parentage: missing or recycled parents only remove evidence.
     pub(super) fn permitted(&self, records: &Records) -> bool {
+        self.check_chain(records, |_| false)
+    }
+
+    // An opted-in OMP instance proves its identity through the native
+    // bridge, not its launcher. All live ancestors must still be permitted.
+    #[cfg(windows)]
+    pub(super) fn permitted_extension(&self, records: &Records) -> bool {
+        self.check_chain(records, platform::exited)
+    }
+
+    fn check_chain(&self, records: &Records, missing: impl Fn(u32) -> bool) -> bool {
         let mut record = self;
         loop {
             if !record
@@ -80,7 +91,7 @@ impl Record {
                 return true;
             }
             let Some(parent) = records.get(&record.stamp.parent) else {
-                return false;
+                return missing(record.stamp.parent);
             };
             if parent.stamp.started_us >= record.stamp.started_us {
                 return false;

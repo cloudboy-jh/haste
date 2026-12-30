@@ -50,6 +50,9 @@ enum Cmd {
         #[arg(long, hide = true, conflicts_with = "stop")]
         auto: bool,
     },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    OmpBridge,
     /// Register the native messaging host for the specified browser extension.
     ExtensionInstall {
         #[arg(long)]
@@ -117,7 +120,7 @@ enum Cmd {
         watch: bool,
     },
     /// Read the same Activity and idle sessions as the desktop, without directing work.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     Work {
         /// Stream changes until interrupted.
         #[arg(long)]
@@ -296,7 +299,9 @@ fn main() {
                     Cmd::Doctor => doctor::run(cli.json).await,
                     #[cfg(target_os = "macos")]
                     Cmd::Machine { watch } => cmd_machine(cli.json, watch).await,
-                    #[cfg(target_os = "macos")]
+                    #[cfg(windows)]
+                    Cmd::OmpBridge => haste_core::daemon::omp_bridge().await,
+                    #[cfg(any(windows, target_os = "macos"))]
                     Cmd::Work { watch } => cmd_work(cli.json, watch).await,
                     #[cfg(target_os = "macos")]
                     Cmd::Activity => unreachable!(),
@@ -350,7 +355,7 @@ async fn cmd_machine(json: bool, watch: bool) -> Result<()> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 async fn cmd_work(json: bool, watch: bool) -> Result<()> {
     let mut updates = haste_core::daemon::feed::subscribe();
     loop {
