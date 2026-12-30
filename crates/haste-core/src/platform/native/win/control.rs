@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use windows::core::{implement, Ref, BSTR};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, IsIconic};
 
 const VERIFY: Duration = Duration::from_millis(500);
 
@@ -50,7 +50,23 @@ pub(super) fn run(uia: &Automation, req: Request, cancelled: impl Fn() -> bool) 
     };
     let foreground = unsafe { GetForegroundWindow() };
     let check = || {
-        window.bound(uia, &element)?;
+        let handle = window.bound(uia, &element)?;
+        // The Win32 BUTTON provider can focus the control during its click,
+        // even with UIA AutoSetFocus disabled. A post-check is too late.
+        if !handle.0.is_null()
+            && matches!(req.op, Op::Toggle | Op::Invoke | Op::Shortcut | Op::Select)
+        {
+            let mut name = [0u16; 256];
+            let len = unsafe { GetClassNameW(handle, &mut name) } as usize;
+            if len == 0 {
+                return Err(stale());
+            }
+            if name[..len].iter().copied().eq("Button".encode_utf16()) {
+                return Err(Error::new(
+                    "Blocked: this Windows control can take keyboard focus. Use it directly.",
+                ));
+            }
+        }
         if !unsafe { element.CurrentIsEnabled() }
             .map_err(|_| stale())?
             .as_bool()

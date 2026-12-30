@@ -90,6 +90,8 @@ Use CDP for unambiguous inactive creation. [Chromium chooses an eligible window]
 
 Use macOS Accessibility or Windows UI Automation for supported controls. A background driver may help locate or invoke a control only within the authorized window. Screenshots never authorize system input. Recheck identity and read back control state. Verify a launch against the intended process, not the existence of a new foreground window. Verify a layout against the resulting frame and display.
 
+On Windows, use standard Win32 buttons, checkboxes and radio buttons yourself. Haste can identify these controls but declines background clicks on them because they can take keyboard focus.
+
 Translate shortcuts to semantic operations or decline. Clipboard changes require explicit intent. With permission, Mac dictation can temporarily stage text for the verified app’s Paste command. In Chromium, send Command-V only to that browser process, never globally. Allow time for the app to read the clipboard. Once it reads the text, treat the paste as delivered, even if the editor reformats it. If nothing reads it, report a failure without retrying. Preserve previous clipboard formats, never overwrite a newer copy, and stop if the original contents cannot be safely preserved. Leave secure desktops, password entry, arbitrary global shortcuts, raw-input games and manual dialogs to the user.
 
 ### Prior art and techniques to avoid
