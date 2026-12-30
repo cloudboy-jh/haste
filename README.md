@@ -99,4 +99,4 @@ cargo dev --stop       # Stop this checkout’s instance
 
 Haste Dev has separate settings, history and iPhone pairing. For sample work without a computer connection, run **Haste Preview** in Xcode. For real commands in Simulator, pair the **Haste** scheme with **Haste Dev (Simulator)**. [Simulator and device checks](docs/haste-remote-ios.md#testing)
 
-[Contributor guide](AGENTS.md) · [Product spec](spec.md) · [Activity design](docs/activity.md) · [Release runbook](docs/release-runbook.md)
+[Contributor guide](AGENTS.md) · [Product spec](spec.md) · [Activity design](docs/activity.md) · [Decision triage queue](docs/decision-triage-queue.md) · [Release runbook](docs/release-runbook.md)
