@@ -12,6 +12,7 @@ mod focus;
 
 fn passive_native_fixture() {
     assert_eq!(std::env::var("HASTE_UIA_FIXTURE").as_deref(), Ok("child"));
+    let _physical = crate::platform::workspace::Physical::enter().unwrap();
     use std::ptr::null_mut;
     use windows_sys::w;
     // A layered, click-through window. Prefer a left display when available,
@@ -46,7 +47,7 @@ fn passive_native_fixture() {
         );
         assert!(!root.is_null());
         assert_ne!(wm::SetLayeredWindowAttributes(root, 0, 1, wm::LWA_ALPHA), 0);
-        let control = |class, text, style, y| {
+        let control = |id: usize, class, text, style, y| {
             let handle = wm::CreateWindowExW(
                 0,
                 class,
@@ -57,7 +58,7 @@ fn passive_native_fixture() {
                 200,
                 28,
                 root,
-                null_mut(),
+                id as wm::HMENU,
                 null_mut(),
                 null_mut(),
             );
@@ -65,26 +66,30 @@ fn passive_native_fixture() {
             handle
         };
         let check = control(
+            1,
             w!("BUTTON"),
             w!("Haste fixture option"),
             wm::BS_AUTOCHECKBOX as u32,
             0,
         );
         control(
+            2,
             w!("EDIT"),
             w!("private-fixture-value"),
             wm::ES_PASSWORD as u32,
             30,
         );
-        control(w!("STATIC"), w!("Fixture text"), 0, 60);
-        control(w!("EDIT"), w!(""), wm::WS_TABSTOP, 90);
+        control(3, w!("STATIC"), w!("Fixture text"), 0, 60);
+        control(4, w!("EDIT"), w!(""), wm::WS_TABSTOP, 90);
         control(
+            5,
             w!("BUTTON"),
             w!("Test action"),
             wm::BS_PUSHBUTTON as u32,
             120,
         );
         control(
+            6,
             w!("BUTTON"),
             w!("Test choice"),
             wm::BS_AUTORADIOBUTTON as u32,
@@ -122,6 +127,38 @@ fn report(operation: &str, times: &mut [Duration]) {
     );
 }
 
+// This fixture deliberately passes hit tests through to the user's desktop.
+// Bind the exact child HWND instead of calling ElementFromPoint on another app.
+fn fixture_points(pid: u32, id: u64) {
+    use crate::platform::workspace::Physical;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let _physical = Physical::enter().unwrap();
+    let mut settings = Settings::default();
+    let window = Window::open(pid, id, &settings).unwrap();
+    settings
+        .excluded_apps
+        .push(crate::context::process_name_for_pid(pid).unwrap());
+    assert!(Window::open(pid, id, &settings).is_err());
+    apartment(|uia| unsafe {
+        let mut frame = RECT::default();
+        GetWindowRect(window.hwnd, &mut frame).unwrap();
+        for (id, role) in [(1, Some("checkbox")), (2, None), (4, Some("text field"))] {
+            let handle = HWND(wm::GetDlgItem(window.hwnd.0, id));
+            assert!(window.contains(handle));
+            let mut bounds = RECT::default();
+            GetWindowRect(handle, &mut bounds).unwrap();
+            let point = (bounds.left + 5, bounds.top + 5);
+            let element = uia.ElementFromHandle(handle).unwrap();
+            let hit = point::describe(uia, window, &element, point, frame);
+            assert_eq!(hit.map(|(_, role)| role), role);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 // WinEvents are delivered to the installing thread. Stay on that thread
 // while execute() does its actual UIA work in the production MTA worker.
 #[tokio::test(flavor = "current_thread")]
@@ -154,6 +191,10 @@ async fn background_window_receipts() {
         .find_map(|line| line.strip_prefix("fixture=")?.parse::<u64>().ok())
         .expect("child failed to create fixture");
     watch.shown(hwnd);
+    thread::spawn(move || fixture_points(pid, hwnd))
+        .join()
+        .unwrap();
+    watch.check("point", 1);
     for (op, label) in [("invoke", "Test action"), ("select", "Test choice")] {
         let result = execute(&json!({"pid":pid,"window_id":hwnd,"op":op,"label":label})).await;
         watch.check(op, 1);

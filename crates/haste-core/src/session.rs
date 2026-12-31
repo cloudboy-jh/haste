@@ -527,6 +527,8 @@ pub async fn run(
     tokio::task::spawn_blocking(crate::actions::launch::count);
     loop {
         let listening = session.mic.listening();
+        #[cfg(windows)]
+        let held = session.mic.command_held();
         let deadline = session.mic.deadline().or(session.notice);
         tokio::select! {
             // Queued releases, kill and a second tap precede the tap timer.
@@ -626,6 +628,10 @@ pub async fn run(
             session.notice = None;
         }
         crate::hotkey::set_listening(session.mic.recording());
+        #[cfg(windows)]
+        if held != session.mic.command_held() {
+            session.deps.overlay.command_held(!held);
+        }
         match (listening, session.mic.listening()) {
             (false, true) => session.cue(Cue::Listen),
             (true, false) if session.mic.owns_pill() => session.cue(Cue::Release),
@@ -645,6 +651,10 @@ pub async fn run(
     }
 
     crate::hotkey::set_listening(false);
+    #[cfg(windows)]
+    if session.mic.command_held() {
+        session.deps.overlay.command_held(false);
+    }
     session.shutdown().await;
     Ok(())
 }

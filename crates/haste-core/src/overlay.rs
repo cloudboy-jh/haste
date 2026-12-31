@@ -121,6 +121,9 @@ pub trait Overlay: Send + Sync {
     }
     /// Audio-driven display update, independent of transcript delivery.
     fn set_level(&self, _level: crate::voice::VoiceLevel) {}
+    /// Physical command holds only, including promotion from dictation.
+    #[cfg(windows)]
+    fn command_held(&self, _held: bool) {}
     /// The agent cursor glides along an eased arc to target pixel coordinates.
     fn cursor_to(&self, x: i64, y: i64);
     /// A click was delivered successfully. Movement alone never implies a click.

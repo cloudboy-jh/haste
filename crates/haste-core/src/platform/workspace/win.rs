@@ -32,10 +32,10 @@ use windows_sys::Win32::{
 
 // DPI awareness is a property of the calling thread. Never change the process
 // default or leave an executor/overlay thread in another awareness context.
-struct Physical(DPI_AWARENESS_CONTEXT);
+pub(crate) struct Physical(DPI_AWARENESS_CONTEXT);
 
 impl Physical {
-    fn enter() -> Option<Self> {
+    pub(crate) fn enter() -> Option<Self> {
         let old =
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         (!old.is_null()).then(|| Self(old))

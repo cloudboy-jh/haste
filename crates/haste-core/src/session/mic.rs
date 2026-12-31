@@ -483,6 +483,17 @@ impl Mic {
         self.capture.as_ref().is_some_and(|c| c.submit.is_some())
     }
 
+    #[cfg(windows)]
+    pub(super) fn command_held(&self) -> bool {
+        self.capture.as_ref().is_some_and(|c| {
+            c.route == Route::Command
+                && !c.machine.tap_to_talk
+                && c.machine.mode == Mode::Listening
+                && c.submit.is_some()
+                && c.provisional_failure.is_none()
+        })
+    }
+
     pub(super) fn listening(&self) -> bool {
         self.capture.as_ref().is_some_and(|capture| {
             capture.submit.is_some()

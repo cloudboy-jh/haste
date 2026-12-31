@@ -904,6 +904,36 @@ fn pausing_stops_preview_and_refuses_both_microphone_tests() {
     ));
 }
 
+#[cfg(windows)]
+#[test]
+fn pointing_only_lasts_for_the_physical_command_hold() {
+    for end in [
+        HotkeyEvent::Up(Talk::Command),
+        HotkeyEvent::Discard(Talk::Command),
+        HotkeyEvent::Cancel,
+        HotkeyEvent::Kill,
+    ] {
+        let mut s = session(Arc::new(Display::default()), HistoryStore::default_store());
+        s.deps.settings.write().unwrap().tap_to_talk = false;
+        s.hotkey(HotkeyEvent::SoloDown(Talk::Dictation), None);
+        assert!(!s.mic.command_held());
+        s.hotkey(HotkeyEvent::SoloDown(Talk::Command), None);
+        assert!(s.mic.command_held());
+        s.hotkey(end, None);
+        assert!(!s.mic.command_held());
+    }
+
+    let mut s = session(Arc::new(Display::default()), HistoryStore::default_store());
+    s.hotkey(HotkeyEvent::Down(Talk::Command), None);
+    assert!(s.mic.command_held());
+    s.command(PauseVoice(true));
+    assert!(!s.mic.command_held());
+    s.command(PauseVoice(false));
+    s.deps.settings.write().unwrap().tap_to_talk = true;
+    s.hotkey(HotkeyEvent::Down(Talk::Command), None);
+    assert!(s.mic.listening() && !s.mic.command_held());
+}
+
 #[test]
 fn command_promotion_hides_live_words_and_escape_only_cancels_recording() {
     let overlay = Arc::new(Display::default());
@@ -974,6 +1004,8 @@ fn double_tap_locks_the_selected_mode_and_alt_finishes_it() {
                 s.hotkey(HotkeyEvent::SoloDown(talk), None);
             }
             s.hotkey(HotkeyEvent::Up(talk), None);
+            #[cfg(windows)]
+            assert!(!s.mic.command_held());
         }
         assert!(matches!(overlay.states.lock().unwrap().last(),
             Some(PillState::Listening { locked: true, command, .. }) if *command == (talk == Talk::Command)));
@@ -1039,6 +1071,8 @@ fn pill_clicks_lock_and_submit_without_changing_the_shortcut_gesture() {
         s.start_from_surface(Source::Pill, None);
         s.hotkey(HotkeyEvent::Up(Talk::Dictation), None);
         assert!(s.mic.listening() && s.mic.deadline().is_none());
+        #[cfg(windows)]
+        assert!(!s.mic.command_held());
         assert!(matches!(
             overlay.states.lock().unwrap().last(),
             Some(PillState::Listening { locked: true, .. })

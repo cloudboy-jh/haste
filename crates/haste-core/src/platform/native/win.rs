@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 mod control;
 mod edit;
 mod field;
+pub(super) mod point;
 #[cfg(test)]
 mod tests;
 pub use field::{focused_with, insert};

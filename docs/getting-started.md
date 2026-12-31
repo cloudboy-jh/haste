@@ -21,6 +21,8 @@ In Haste Dev, your shortcut selects the mode. You can change both in **General �
 
 Release to finish, or click again if you started by clicking. Double-tap either shortcut for hands-free recording, then tap **Left Alt** (**Left Option** on Mac) to finish. **Escape** discards the recording. **Ctrl+Alt+K** stops all work.
 
+**Windows pointing preview in Haste Dev:** Hold the Command shortcut, move the pointer to a control and pause briefly. A highlight shows the app and control type if Windows can identify them. Release the shortcut to hide it. The highlight is visual only: it doesn't click, send the control to an agent or change what your command does. Dictation, hands-free recording and a parked pointer don't trigger it.
+
 ![Use the dictation shortcut to type a sentence or the command shortcut to open a background tab.](../assets/haste-smart-mode.svg)
 
 To hide live words, choose **Appearance → While dictating → Voice matrix**. Only the final text goes into the draft.

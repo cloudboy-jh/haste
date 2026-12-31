@@ -31,6 +31,8 @@ pub mod icons;
 mod macos_permissions;
 pub mod palette;
 pub mod pill;
+#[cfg(windows)]
+mod pointing;
 mod preview;
 pub mod settings;
 mod startup;
@@ -70,9 +72,17 @@ pub struct RuneOverlay {
     app: AppHandle<SettingsState>,
     pill: OverlayHandle<PillOverlayState>,
     cursor: OverlayHandle<CursorOverlayState>,
+    #[cfg(windows)]
+    command_hold: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Overlay for RuneOverlay {
+    #[cfg(windows)]
+    fn command_held(&self, held: bool) {
+        if let Some(signal) = &self.command_hold {
+            signal.send_replace(held);
+        }
+    }
     fn set(&self, state: PillState) {
         let activity = match &state {
             PillState::Listening { command: true, .. } => "Recording a command",
@@ -410,12 +420,21 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     let (remote_tasks, task_state) = tokio::sync::watch::channel(Vec::new());
+    #[cfg(windows)]
+    let (command_hold, picker) = (*DEV && !preview)
+        .then(|| {
+            let (send, receive) = tokio::sync::watch::channel(false);
+            (send, (receive, pointing::install(&mut app)))
+        })
+        .unzip();
     let overlay: Arc<dyn Overlay> = Arc::new(RuneOverlay {
         #[cfg(target_os = "macos")]
         remote_tasks,
         app: app_handle.clone(),
         pill: pill_handle.clone(),
         cursor: cursor_handle.clone(),
+        #[cfg(windows)]
+        command_hold,
     });
 
     if preview {
@@ -454,6 +473,14 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
             rt.block_on(async move {
                 #[cfg(windows)]
                 tokio::spawn(tray::windows::watch(runtime.app.clone()));
+                #[cfg(windows)]
+                if let Some((holds, handle)) = picker {
+                    tokio::spawn(haste_core::platform::native::pointing::track(
+                        holds,
+                        runtime.settings.clone(),
+                        move |target, foil, reduced| pointing::show(&handle, target, foil, reduced),
+                    ));
+                }
                 if !preview {
                     #[cfg(any(target_os = "macos", windows))]
                     {

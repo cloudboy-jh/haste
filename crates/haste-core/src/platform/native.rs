@@ -2,6 +2,8 @@
 use crate::error::Result;
 use crate::storage::Settings;
 
+#[cfg(windows)]
+pub mod pointing;
 #[cfg(any(windows, target_os = "macos", test))]
 mod request;
 #[cfg(any(windows, target_os = "macos", test))]

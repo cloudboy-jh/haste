@@ -20,7 +20,7 @@ pub(crate) use mac::{
 #[cfg(windows)]
 pub(crate) use shell::{command_press, interactive, voice_press};
 #[cfg(windows)]
-pub(crate) use win::{arrange, control_window, display_for, move_window};
+pub(crate) use win::{arrange, control_window, display_for, move_window, Physical};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowCommand {
