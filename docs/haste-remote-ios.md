@@ -6,11 +6,15 @@
 
 [Product spec](../spec.md) · [Getting started](getting-started.md) · [Desktop control rules](control-layer-plan.md) · [Roadmap](next-steps.md#iphone-remote)
 
+## Keep sharing after quitting
+
+With **Share this Mac** or **Share this PC** on, quitting Haste stops desktop recording, shortcuts and desktop tasks. Keep the computer awake and unlocked. You can still see Activity and reply to supported Compi and OMP sessions with the permissions you already granted. Reopen the Mac app to use its dictation, app controls or desktop intelligence. A draft tied to a Mac text field needs a fresh recording after you quit.
+
+Turn sharing off in **Settings → Devices** to disconnect. `haste host` runs the host without opening the desktop. After quitting the app, `haste host --stop` from the same build and profile stops sharing without changing permissions. The `cargo dev` runner stops its host on exit or rebuild.
+
 ## Add a Windows PC
 
 Sharing and all phone permissions start off. You can view work without granting control or sharing file names.
-
-With **Share this PC** on, quitting the desktop app stops voice input and desktop tasks, not the phone connection or Compi sessions. Turn sharing off in Devices to disconnect. `haste host` runs the host without starting voice input. After quitting the desktop app, `haste host --stop` stops the host without changing your permissions. The `cargo dev` runner stops its host on exit or rebuild.
 
 1. On the PC, open **Settings → Devices**, turn on **Share this PC** and choose **Pair iPhone**. Use the same private network as the iPhone. Allow Haste on private networks if Windows prompts.
 2. On iPhone Home, start pairing. If you already have a computer, tap its name to add another. Select the PC by name and confirm only if the codes match on both screens.
@@ -50,13 +54,21 @@ With no active work, Home suggests shortcuts based on what you use on that Mac a
 
 When work is active, swipe below Mercury. Decisions come first. Tap a task to review it without leaving Home, or choose **View in Activity**. Filter Activity by machine to focus on one computer. **Clear results** asks which computer when needed and leaves History intact.
 
+On an open Duo, select a task in **Activity** and tap the sidebar icon to give it the whole screen. Tap again to bring back the list without losing your choice or draft. Use **… → Close task** for the full list. **Answer sent** and **Follow-up sent** appear briefly after the original session accepts your reply. They don’t mean the work finished.
+
+**Try again** reloads the selected answer without resending your request. **Copy answer** copies it on this iPhone only. Type or speak a follow-up below the answer. After a disconnect, check the restored draft and tap Send. If the session changed, Haste keeps your draft but won’t send it to another turn.
+
+On Mac or Windows, turn on **View Activity → Agent answers** for this iPhone to read the latest completed response in an open task. It starts off, doesn’t require **Direct work** and turns off with **View Activity**. An answer can contain private details, including code or file names the agent mentions. Grant access only to a trusted phone. The **File names** switch controls the separate file list.
+
+Look under **Recently finished**. The answer comes from a linked OMP terminal running the current extension or a compatible Compi daemon. Older versions, ended sessions and responses over 24 KiB may require checking the original session. Haste doesn’t fetch a transcript, put the answer in History or send it in a notification.
+
 Tap the pill to start a recording that can continue outside Haste. Long-press the Dynamic Island or use the Lock Screen to stop or cancel. You’ll see microphone levels and status there, not your words or the reply.
 
 The Brave tab shortcut appears when [Haste Tabs](browser-setup.md#pair-a-browser) is ready in one Brave profile and the Mac allows the action. Check its status in the iPhone’s **Settings → Devices**. Choose what else to allow in **Settings → Devices** on the Mac:
 
 - **View Activity** shares session labels, projects, models, workers, milestones, reported test counts, optional pull request links and Haste request status while connected. It doesn't share dictation, chat history or the Mac process list.
 - **File names** under **Advanced access** adds the names of files read or edited and reported line changes to task details. It starts off and requires View Activity. Turning off View Activity clears this permission. No folders, file contents or diffs are shared. Names stay out of History, notifications and the Lock Screen.
-- **Direct work** adds follow-ups, answers, Dismiss, Clear results and Stop where the source allows it. It requires View Activity.
+- **Direct work** lets you send follow-ups, answer shared questions, dismiss updates, clear results and stop work where the source allows it. It requires View Activity.
 - **Review plans** lets this iPhone accept or decline plans and answer shared questions. Confirm to enable View Activity and Direct work together. Unlock to answer a plan from a notification or Live Activity. If the plan changed, review it again. Tool permissions, website messages and Strict approvals stay on Mac.
 - **App control** lets you open, show and minimize apps.
 - **Profile** shares your Mac’s activity totals, most-used apps and personal vocabulary when you open **More → Profile**. It’s off by default.
@@ -127,7 +139,7 @@ Keep the SwiftUI and Metal project in `ios/` in this repository. Build with the 
 | Duo closed · 466 × 678 pt | Open a task to review it. Drafts, Send and Cancel stay reachable with the keyboard visible. |
 | Duo open · 951 × 669 pt | In Activity, scroll the list beside the selected task. Machines puts controls beside sessions and displays. |
 
-**Automatic** places navigation below the clock on closed Duo and at the bottom on open Duo and standard iPhone. Choose **More → Settings → Navigation** to keep it on the **Side** or **Bottom** instead. Tap **Machines** for playback, volume, running apps, Brave controls and **Type**. Tap outside to close. Swipe up on **Machines** or tap **Machines ↗** in the remote for the full view.
+**Automatic** places navigation on the right on iPhone Duo, open or closed, and at the bottom on standard iPhone. Choose **More → Settings → Navigation** to keep it on the **Side** or **Bottom** instead. Tap **Machines** for playback, volume, running apps, Brave controls and **Type**. Tap outside to close. Swipe up on **Machines** or tap **Machines ↗** in the remote for the full view.
 
 Home shows up to two workers on a running task. For a two-choice question, select an option and tap **Send answer**. Folding Duo never sends your selection. Tap the task title for the full review. After dictation, **Copy** is available on the result when **Show live words** is on.
 
@@ -156,9 +168,9 @@ Pair locally first. If both devices already use Tailscale, save your Mac’s Tai
 1. Enable **Push Notifications** for the explicit App ID `dev.haste.iphone`. Create a [sandbox APNs key](https://developer.apple.com/account/resources/keys/list) restricted to that topic. Keep its `.p8` file outside the repository and never include it in either app.
 2. Run `haste push configure --key /path/to/AuthKey.p8 --key-id KEY_ID --team-id TEAM_ID` using the same Mac build and instance as your pairing. Restart that copy of Haste after changing or clearing the key. Use `haste push status` to check setup and `haste push clear` to remove it from Keychain.
 3. Set `HASTE_PUSH=YES` on the Haste app target for a development-signed phone build. Default builds don’t need a push entitlement. Enable **View Activity** on Mac, then opt in to push alerts on iPhone and allow notifications.
-4. Leave Haste running on an awake, unlocked Mac. Its window can be closed. Lock your iPhone and wait for an observed job to finish, fail or need input. You can also ask to be notified when a working group of identified workers finishes. A watch expires after 24 hours. A missing worker doesn’t count as finished.
+4. Leave sharing on and your Mac awake and unlocked. Lock your iPhone and wait for an observed job to finish, fail or need input. You can also ask to be notified when a working group of identified workers finishes. A watch expires after 24 hours. A missing worker doesn’t count as finished.
 5. Alerts group by task. They tell you what changed without including titles, questions, answers, models or machine names. Long-press and unlock to **Review**. **Follow up** opens an unsent draft only when the same session still accepts a reply. Try an old notification, revoke View Activity and disable notifications separately. Reopen the phone app to sync changes.
-6. Track a working or waiting task from Activity to see status and counts on the Lock Screen and Dynamic Island. Tap to review after unlocking. If the status goes stale, reopen Haste to check the latest update. Stopping tracking does not stop the work.
+6. Open a working or waiting task in Activity and choose **••• → Track on Lock Screen** to see status and counts on the Lock Screen and Dynamic Island. Tap to review after unlocking. If the status goes stale, reopen Haste to check the latest update. **••• → End Live Activity** stops tracking without stopping the work.
 
 ## Testing
 
@@ -184,8 +196,8 @@ Use Haste Dev and Xcode Simulator for daily checks. Pair a standard iPhone and t
 ## Test Activity and Machines
 
 1. Start work in Compi on the Mac. Check that Activity shows the same project and agent. A terminal alone isn't a task. Look under Machines for idle sessions.
-2. Enable **View Activity** for your paired phone. Open Haste on iPhone. Compare the same work on both devices. Without **Direct work**, you can see status but can't reply.
-3. Enable **Direct work**. Select a ready session, record a follow-up and check the destination and text before sending. Fold Duo and reconnect. Check that the original session received one message. If the result is unknown, check the source before sending anything else. Compi questions and approvals stay in Compi.
+2. Enable **View Activity** for your paired phone. Compare the same work on both devices. Turn on **Agent answers**, open a finished turn and compare its text with the original. Turn it off and confirm the text disappears. Without **Direct work**, you can read a shared answer but can’t reply.
+3. Enable **Direct work**. In Activity, open a ready session. Tap the hare to record a follow-up or **Follow up** to type. Check the destination and text before tapping **Send**. Fold Duo and reconnect. Check that the original session received one message. If the result is unknown, check the source before sending anything else. **Open Compi** means the question or approval must be handled in Compi.
 4. To connect a standalone Mac terminal, start OMP with `omp -e /absolute/path/to/haste/tools/haste-omp.mjs`. Only use this on a trusted account: the extension accepts local requests from the same Mac user. Ask OMP to “Use haste_choice to ask whether I prefer Split or Inline.” Answer from one device and confirm the other can't answer again. Quit that OMP session to disconnect. Normal OMP permission prompts still require the terminal.
 5. Open a task and expand its workers. The silver thread shows observed steps, not a percentage or a predicted plan. A violet ring means the task needs you, amber means it failed and a check means the turn finished. A check doesn't mean tests passed or anything shipped.
    To see files, turn on **File names** on the Mac and expand **Files** in a code task. Standalone OMP also needs `HASTE_SHARE_FILES=1` before the `omp` command. [How to read the counts](activity.md).

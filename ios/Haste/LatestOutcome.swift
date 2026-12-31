@@ -1,5 +1,27 @@
 import SwiftUI
 
+struct CopyResult: View {
+    let text: String
+    let dictation: Bool
+    var expanded = false
+    @State private var copied = false
+
+    var body: some View {
+        Button(copied ? "Copied" : expanded ? "Copy answer" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
+            UIPasteboard.general.setItems([["public.utf8-plain-text": text]], options: [.localOnly: true])
+            copied = true
+        }
+        .frame(minHeight: 44)
+        .accessibilityLabel(copied ? "Copied" : dictation ? "Copy dictation" : "Copy answer")
+        .accessibilityIdentifier(dictation ? "copyDictation" : "copyAnswer")
+        .task(id: copied) {
+            guard copied else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            copied = false
+        }
+    }
+}
+
 extension Remote {
     // A result can arrive before the next Activity snapshot. Never infer its
     // task from the title, feed position, or another device's pending work.
@@ -19,7 +41,7 @@ struct LatestOutcome: View {
     @AppStorage("showLiveWords") private var showLiveWords = true
     @Environment(\.scenePhase) private var scenePhase
     @State private var collapsed = false
-    @State private var copied = false
+    @State private var choice: Int?
     @State private var stopping: WorkRef?
     @State private var decision: WorkRef?
     @AccessibilityFocusState private var focused: Bool
@@ -73,7 +95,7 @@ struct LatestOutcome: View {
                 WorkDetail(item: command.item, machine: remote.hostName,
                            ref: pendingDecision == nil ? command.ref : decision ?? command.ref,
                            locked: false, compact: compact, select: { decision = $0 }, surface: .home,
-                           stop: { stopping = command.ref }, newTask: dismiss, runCommand: runCommand)
+                           stop: { stopping = command.ref }, newTask: dismiss, runCommand: runCommand, choice: $choice)
                 if command.item.group == .finished, let result = remote.result,
                    result != command.item.title && result != command.item.detail {
                     resultText(result)
@@ -98,7 +120,7 @@ struct LatestOutcome: View {
         .onChange(of: remote.commandBusy, initial: true) { _, busy in
             if busy {
                 collapsed = false
-                copied = false
+                choice = nil
             }
         }
         .onAppear { focused = true }
@@ -208,7 +230,7 @@ struct LatestOutcome: View {
                 if remote.status == "verified", showLiveWords, scenePhase == .active {
                     Text(verbatim: request).font(.body).textSelection(.enabled)
                         .accessibilityIdentifier("insertedText")
-                    copyButton(request, dictation: true)
+                    CopyResult(text: request, dictation: true).foregroundStyle(Color.lilac)
                 }
             } else {
                 if !expandable || targetedPlayback {
@@ -227,7 +249,9 @@ struct LatestOutcome: View {
                 }
                 if expandable {
                     HStack(spacing: 12) {
-                        if remote.status == "answer", let result = remote.result { copyButton(result, dictation: false) }
+                        if remote.status == "answer", let result = remote.result {
+                            CopyResult(text: result, dictation: false).foregroundStyle(Color.lilac)
+                        }
                         Spacer(minLength: 0)
                         Button(expanded ? "Collapse" : "Expand", systemImage: expanded ? "chevron.up" : "chevron.down") {
                             withAnimation(reduced ? nil : .smooth(duration: 0.24)) { collapsed.toggle() }
@@ -256,16 +280,6 @@ struct LatestOutcome: View {
     private func resultText(_ result: String) -> some View {
         Text(verbatim: result).font(.body).lineSpacing(3).textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("result")
-    }
-
-    private func copyButton(_ text: String, dictation: Bool) -> some View {
-        Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
-            UIPasteboard.general.setItems([["public.utf8-plain-text": text]], options: [.localOnly: true])
-            copied = true
-        }
-        .frame(minHeight: 44).foregroundStyle(Color.lilac)
-        .accessibilityLabel(copied ? "Copied" : dictation ? "Copy dictation" : "Copy answer")
-        .accessibilityIdentifier(dictation ? "copyDictation" : "copyAnswer")
     }
 
     @ViewBuilder private var contents: some View {

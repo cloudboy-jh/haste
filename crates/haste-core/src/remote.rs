@@ -2,6 +2,8 @@
 //! and snapshot renders never touch the network or read paired credentials.
 
 #[cfg(target_os = "macos")]
+pub(crate) mod bridge;
+#[cfg(target_os = "macos")]
 mod command;
 #[cfg(target_os = "macos")]
 mod desktop;
@@ -21,11 +23,12 @@ use crate::agent::model::ModelClient;
 #[cfg(target_os = "macos")]
 use crate::session::SessionCommand;
 use crate::storage::Settings;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::RwLock;
 use tokio::sync::{mpsc, watch};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Status {
     pub enabled: bool,
     pub pairing: bool,
@@ -34,8 +37,7 @@ pub struct Status {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Device {
     pub name: String,
     pub model: String,
@@ -55,13 +57,14 @@ pub struct Device {
     pub dictation: bool,
     pub profile: bool,
     pub activity: bool,
+    #[serde(default)]
+    pub agent_answers: bool,
     pub file_names: bool,
     pub direct: bool,
     pub review_plans: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Control {
     Enable,
     Disable,
@@ -87,6 +90,7 @@ pub enum Control {
     #[cfg(target_os = "macos")]
     SetProfile(bool),
     SetActivity(bool),
+    SetAgentAnswers(bool),
     SetFileNames(bool),
     SetDirect(bool),
     #[cfg(target_os = "macos")]
@@ -96,7 +100,7 @@ pub enum Control {
     Revoke,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Outcome {
     #[cfg(target_os = "macos")]
     Reply(String),
@@ -117,7 +121,7 @@ enum Outcome {
 }
 
 #[cfg(target_os = "macos")]
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Card {
     Apps,
@@ -130,10 +134,10 @@ enum Card {
 }
 
 #[cfg(target_os = "macos")]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Example {
-    group: &'static str,
-    phrase: &'static str,
+    group: std::borrow::Cow<'static, str>,
+    phrase: std::borrow::Cow<'static, str>,
 }
 
 #[cfg(target_os = "macos")]
@@ -163,31 +167,19 @@ impl From<&crate::overlay::TaskView> for TaskInfo {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub fn start(
-    tasks: watch::Receiver<Vec<TaskInfo>>,
-    commands: mpsc::UnboundedSender<SessionCommand>,
-    model: Arc<RwLock<Option<Arc<dyn ModelClient>>>>,
-    settings: Arc<RwLock<Settings>>,
+pub(crate) fn start(
+    #[cfg(windows)] settings: Arc<RwLock<Settings>>,
+    #[cfg(target_os = "macos")] desktop: Arc<bridge::Desktop>,
 ) -> (mpsc::UnboundedSender<Control>, watch::Receiver<Status>) {
     let (controls, rx) = mpsc::unbounded_channel();
     let (state, updates) = watch::channel(Status::default());
-    let desktop = desktop::Desktop {
-        tasks,
-        commands,
-        model,
+    tokio::spawn(server::run(
+        rx,
+        state,
+        #[cfg(windows)]
         settings,
-    };
-    tokio::spawn(server::run(rx, state, desktop));
-    (controls, updates)
-}
-
-#[cfg(windows)]
-pub fn start(
-    settings: Arc<RwLock<Settings>>,
-) -> (mpsc::UnboundedSender<Control>, watch::Receiver<Status>) {
-    let (controls, rx) = mpsc::unbounded_channel();
-    let (state, updates) = watch::channel(Status::default());
-    tokio::spawn(server::run(rx, state, settings));
+        #[cfg(target_os = "macos")]
+        desktop,
+    ));
     (controls, updates)
 }

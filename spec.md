@@ -18,15 +18,15 @@ tags:
 # Haste spec
 
 > [!info] Status
-> Haste 0.4.2 development build. Desktop builds run on Windows x64 and Apple silicon Macs. The separately installed iPhone app can pair with multiple Macs and Windows PCs on the same network. Speech stays on the recording device. ChatGPT and OpenRouter are optional.
+> Haste 0.5.0 Agent Remote development build. Desktop builds run on Windows x64 and Apple silicon Macs. The separately installed iPhone app can pair with multiple Macs and Windows PCs on the same network. Speech stays on the recording device. ChatGPT and OpenRouter are optional.
 
 ## Pitch
 
 **Haste** is a voice remote for your computers. It transcribes speech on the recording device. Dictation goes to the field you’re editing, and built-in commands run without a remote model. For tasks that need reasoning, Haste’s agent uses your chosen provider and background tools while you keep working.
 
-**In development: [Activity and Machines](docs/activity.md).** See work already running in Compi and connected OMP terminals. Send a follow-up to the original session without moving the project or starting another chat. Keep active work separate from idle sessions. A finished turn alone doesn't verify a result.
-+
-+**Proposed: [Layer 2, dictation and an agent remote](docs/layer-2.md).** Ask an agent a question, start a session or continue one from desktop or iPhone. The harness owns the conversation. Local dictation works independently.
+**In development: [Activity and Machines](docs/activity.md).** Group work by **Needs you**, **Working** and **Recently finished**. Keep idle sessions in Machines. Open the latest finished turn to read the agent’s answer before reported checks, files and workers. A finished turn alone doesn't verify a result. Follow up in the original session without moving the project or starting another chat.
+
+**Proposed: [Layer 2](docs/layer-2.md).** Ask for an agent by name, choose between matching projects or start a new session. The harness owns the conversation. Local dictation works independently.
 
 - **Built for dev surfaces.** The browser (including devtools and dev dashboards), Compi, the editor, terminals and the file explorer. Disappears when idle unless pinned.
 - **Its own agent.** Haste runs a small, tight agent loop of its own, with a system prompt built around dev tasks. There is no bundled general-purpose coding agent.
@@ -57,7 +57,7 @@ Coding agents work in your repository and terminal. Haste handles the work aroun
 
 ## Haste for iPhone (development)
 
-An iPhone can select a Windows PC alongside a Mac. Windows sharing and each permission start off. Pair with matching codes. **System uptime**, **System readings** and **Media and volume** run locally without a provider. **View Activity** streams Windows Haste and Compi status. **File names** and **Direct work** require View Activity and turn off with it. Direct work permits explicit voice or typed follow-ups to ready Compi sessions, stopping supported Haste work and dismissing results. Questions and approvals stay on the PC. Reconnecting or looking up a request must not repeat it. Record the phone source and Windows destination without the submitted words or result.
+An iPhone can select a Windows PC alongside a Mac. Windows sharing and each permission start off. Pair with matching codes. **System uptime**, **System readings** and **Media and volume** run locally without a provider. **View Activity** streams Windows Haste, Compi and linked OMP status. **File names**, **Agent answers** and **Direct work** require View Activity and turn off with it. Windows also requires **OMP replies** to send a follow-up or answer a shared OMP choice. Compi decisions and tool approvals stay on the PC. Reconnecting or looking up a request must not repeat it. Record the phone source and Windows destination without the submitted words or result.
 
 The phone is another way to use Haste across apps, not a Compi client or a switch for the desktop microphone. The user chooses a computer, speaks or types and sees the response. The desktop owns execution, permissions and approvals.
 
@@ -70,6 +70,8 @@ The paired phone uses desktop Haste’s greetings, microphone checks and Discove
 **App control** allows opening, showing and minimizing named apps. **Dictation** inserts literal text into the field selected on the Mac when dictation starts. Recheck the field, contents, available selection and permissions before inserting. Editors that require Paste can use temporary Mac clipboard access with permission, without a browser connection. Never submit the field, execute the words or send them to a provider. Each permission is independent and starts off.
 
 **View Activity** shares permitted session labels, workers, observed milestones and reported results while connected. Only share a GitHub pull request link when enabled for that session. **Direct work** allows replies, exact choices, dismissal, clearing results and stopping Haste or an opted-in OMP turn. **Review plans** separately shares proposed Haste plans and lets the paired phone approve or decline the current proposal. All three permissions start off. Strict mode keeps approvals on Mac. Never turn a stale reply into a new command or a dictation. Private alerts and tracked Live Activities show status and counts, not session labels. Unlock and check the latest version before reviewing or starting a draft.
+
+**Agent answers** is off by default per phone, independent of sending replies. Fetch only the selected live OMP or Compi session’s exact finished turn while reviewing it. Never substitute an older answer, infer one from status or read terminal output. If unavailable, point to the original session. Keep answers out of alerts, receipts and History. Remove the answer when the task changes, the review closes or access ends. Keep the selected task, reading position and unsent draft through Duo folds. A spoken or typed follow-up requires explicit Send to that same session.
 
 **Profile** is a separate, off-by-default Mac permission. Show the paired devices under More → Profile on iPhone and Duo. Only while viewing Profile, read retained word and task totals, the most-used allowed apps by task count and personal vocabulary. Never share task history, dictated text or provider details. Keep vocabulary editing on the Mac.
 
@@ -265,7 +267,7 @@ Dispatch opens the task on Home. Close or start a new task without cancelling wo
 - **Install Blender on BruisedPear** uses the configured machine, never a guessed substitute. Show the source, destination and permission before writing. Check the result. Trusted SSH connections remain read-only outside individually approved operations.
 - **Use Oh My Pi to update sign-in across all three repos on BruisedPear** requires an exact match. Review each checkout and agent before sharing selected clean, tracked source. Report observed file and line changes separately from test results. No push, commit or project commands. Remote writes require one-time approval on Mac.
 
-On iPhone, More → Settings → Navigation offers Automatic, Bottom and Side. Automatic uses side icons below the clock on closed Duo and centered bottom navigation on open Duo and standard iPhone. Show Home, Activity, Machines and More. Mark Activity when an item needs attention. Tap Machines for the compact remote, tap outside to close, or swipe up on Machines to see controls, sessions and displays. More contains History, Discover, Profile and Settings. Use Pearl glass in light mode and Obsidian in dark mode. Only show connected progress for multiple reported steps. Keep workers separate from steps. Home can show up to two worker updates or a short decision. Only Send answer submits a choice.
+On iPhone, More → Settings → Navigation offers Automatic, Bottom and Side. Automatic uses right-side icons below the clock on open and closed Duo and centered bottom navigation on standard iPhone. Show Home, Activity, Machines and More. Mark Activity when an item needs attention. Tap Machines for the compact remote, tap outside to close, or swipe up on Machines to see controls, sessions and displays. More contains History, Discover, Profile and Settings. Use Pearl glass in light mode and Obsidian in dark mode. Only show connected progress for multiple reported steps. Keep workers separate from steps. Home can show up to two worker updates or a short decision. Only Send answer submits a choice.
 
 ### 5. First-run onboarding
 

@@ -163,7 +163,7 @@ final class WorkLiveController: ObservableObject {
 
     func status(_ ref: WorkRef) -> String? {
         if let lease = lease(for: ref) {
-            return lease.confirmed ? "Task details stay private. Unlock to review or respond to a plan." : "Connecting Live Activity…"
+            return lease.confirmed ? "Tracking on Lock Screen" : "Connecting Live Activity…"
         }
         if let issue, remote.workKey(ref) == issue.scope { return issue.message }
         return nil
@@ -299,29 +299,26 @@ final class WorkLiveController: ObservableObject {
 
 struct WorkLiveControl: View {
     @EnvironmentObject private var push: ActivityPush
-    @EnvironmentObject private var remote: Remote
     @EnvironmentObject private var live: WorkLiveController
     let ref: WorkRef
-    let locked: Bool
 
     var body: some View {
-        if remote.supportsWorkLive, let item = remote.feed?.item(ref), item.state == "working" || item.state == "waiting" {
-            let tracking = live.tracking(ref)
-            VStack(alignment: .leading, spacing: 7) {
-                if tracking || push.enabled {
-                    Button(tracking ? "End Live Activity" : "Track on Lock Screen", systemImage: tracking ? "eye.slash" : "lock.iphone") {
-                        live.toggle(ref)
-                    }
-                    .buttonStyle(.glass)
-                    .disabled(locked || (!tracking && item.revision != ref.revision))
-                    .accessibilityIdentifier("trackWorkLive")
-                    Text(live.status(ref) ?? "Show task status, progress and counts without names or text.")
-                } else {
-                    Text("Enable Lock Screen notifications in Haste Settings to track this task with a Live Activity.")
-                }
-            }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
+        let tracking = live.tracking(ref)
+        Button(tracking ? "End Live Activity" : "Track on Lock Screen", systemImage: tracking ? "eye.slash" : "lock.iphone") {
+            live.toggle(ref)
+        }
+        .disabled(!tracking && !push.enabled)
+        .accessibilityIdentifier("trackWorkLive")
+    }
+}
+
+struct WorkLiveStatus: View {
+    @EnvironmentObject private var live: WorkLiveController
+    let ref: WorkRef
+
+    var body: some View {
+        if let status = live.status(ref) {
+            Text(status).font(.footnote).foregroundStyle(.secondary)
         }
     }
 }

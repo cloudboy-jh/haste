@@ -119,7 +119,7 @@ pub(super) fn page(s: &SettingsState, p: Paint) -> El {
 
 #[cfg(windows)]
 fn permissions(_: &SettingsState, p: Paint, device: &Device) -> El {
-    let [activity, file_names, direct] = activity_access(p, device);
+    let [activity, agent_answers, file_names, direct] = activity_access(p, device);
     p.section(
         "iPhone access",
         p.group(
@@ -159,6 +159,7 @@ fn permissions(_: &SettingsState, p: Paint, device: &Device) -> El {
                     },
                 ),
                 activity,
+                agent_answers,
                 file_names,
                 direct,
                 if device.direct {
@@ -251,7 +252,7 @@ fn permissions(s: &SettingsState, p: Paint, device: &Device) -> El {
         .child(p.item(
             &SLIDERS,
             "Advanced access",
-            "Activity, Direct work, apps, dictation, intelligence and profile.",
+            "Activity, Agent answers, Direct work, apps, dictation, intelligence and profile.",
             p.button(if advanced { "Hide" } else { "Show" }, |s| s.device_options.advanced ^= true)
                 .label(if advanced { "Hide advanced access" } else { "Show advanced access" }),
         ));
@@ -261,7 +262,7 @@ fn permissions(s: &SettingsState, p: Paint, device: &Device) -> El {
     access
 }
 
-fn activity_access(p: Paint, device: &Device) -> [El; 3] {
+fn activity_access(p: Paint, device: &Device) -> [El; 4] {
     [
         p.action_switch(
             &ACTIVITY,
@@ -269,7 +270,7 @@ fn activity_access(p: Paint, device: &Device) -> [El; 3] {
             if cfg!(windows) {
                 "Share task titles, projects, models, workers, progress and results, including linked OMP terminals. Turning this off clears all Activity permissions."
             } else {
-                "Share titles, projects, models, workers, progress and test counts. Turning this off also turns off File names, Direct work and Review plans."
+                "Share titles, projects, models, workers, progress and test counts. Turning this off clears all Activity permissions, including Review plans."
             },
             device.activity,
             |s| {
@@ -278,6 +279,21 @@ fn activity_access(p: Paint, device: &Device) -> [El; 3] {
                 }
             },
         ),
+        if device.activity {
+            p.action_switch(
+                &SPARKLES,
+                "Agent answers",
+                "Show the final answer when you open a finished task on this iPhone. Answers can include code and file names even when File names is off.",
+                device.agent_answers,
+                |s| {
+                    if let Some(phone) = s.remote.device.as_ref().filter(|d| d.activity) {
+                        s.emit(UiAction::Remote(Control::SetAgentAnswers(!phone.agent_answers)));
+                    }
+                },
+            )
+        } else {
+            p.item(&SPARKLES, "Agent answers", "Turn on View Activity first.", p.value("Off"))
+        },
         if device.activity {
             p.action_switch(
                 &icons::FILE_DOCUMENT,
@@ -320,7 +336,7 @@ fn activity_access(p: Paint, device: &Device) -> [El; 3] {
                 if cfg!(windows) {
                     "Turn on View Activity first to send Compi follow-ups, stop Haste tasks or clear results."
                 } else {
-                    "Turn on View Activity first to allow follow-ups, answers and supported stop requests. Approvals stay on this Mac."
+                    "Turn on View Activity first to reply, follow up or stop supported tasks. Approvals stay on this Mac."
                 },
                 p.value("Off"),
             )
@@ -330,9 +346,10 @@ fn activity_access(p: Paint, device: &Device) -> [El; 3] {
 
 #[cfg(target_os = "macos")]
 fn advanced_access(p: Paint, device: &Device) -> El {
-    let [activity, file_names, direct] = activity_access(p, device);
+    let [activity, agent_answers, file_names, direct] = activity_access(p, device);
     p.group("advanced-access", [
         activity,
+        agent_answers,
         file_names,
         direct,
         p.action_switch(
@@ -652,11 +669,26 @@ mod tests {
             rx.try_recv(),
             Ok(UiAction::Remote(Control::SetActivity(true)))
         ));
-        // Wait for the host to confirm access before exposing either grant.
+        // Wait for the host to confirm access before exposing dependent grants.
+        assert!(rt.find_all_by_role("switch", "Agent answers").is_empty());
         assert!(rt.find_all_by_role("switch", "File names").is_empty());
         assert!(rt.find_all_by_role("switch", "Direct work").is_empty());
         rt.update(|s, _| s.remote.device.as_mut().unwrap().activity = true);
         rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_into_view("Agent answers"));
+        rt.frame(0.0);
+        rt.click_by_role("switch", "Agent answers");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(Control::SetAgentAnswers(true)))
+        ));
+        rt.update(|s, _| s.remote.device.as_mut().unwrap().agent_answers = true);
+        rt.frame(0.0);
+        rt.click_by_role("switch", "Agent answers");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiAction::Remote(Control::SetAgentAnswers(false)))
+        ));
         rt.update(|_, tx| tx.scroll_into_view("File names"));
         rt.frame(0.0);
         rt.click_by_role("switch", "File names");

@@ -458,11 +458,6 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
         preview,
     };
 
-    #[cfg(target_os = "macos")]
-    if !preview {
-        haste_core::daemon::start(runtime.settings.clone())?;
-    }
-
     std::thread::Builder::new()
         .name("haste-runtime".into())
         .spawn(move || {
@@ -484,13 +479,14 @@ pub fn run_desktop_app(page: Option<Tab>) -> Result<()> {
                 if !preview {
                     #[cfg(any(target_os = "macos", windows))]
                     {
-                        #[cfg(windows)]
-                        let (controls, mut updates) = haste_core::daemon::host::attach();
-                        #[cfg(target_os = "macos")]
-                        let (controls, mut updates) = haste_core::remote::start(
+                        let (controls, mut updates) = haste_core::daemon::host::attach(
+                            #[cfg(target_os = "macos")]
                             task_state,
+                            #[cfg(target_os = "macos")]
                             runtime.commands.clone(),
+                            #[cfg(target_os = "macos")]
                             runtime.model.clone(),
+                            #[cfg(target_os = "macos")]
                             runtime.settings.clone(),
                         );
                         runtime.remote = Some(controls);
@@ -594,9 +590,7 @@ struct Desktop {
     dictations: Arc<DictationStore>,
     voice: Arc<LocalVoiceEngine>,
     hotkeys: Arc<Mutex<Option<Hotkeys>>>,
-    #[cfg(target_os = "macos")]
-    remote: Option<mpsc::UnboundedSender<haste_core::remote::Control>>,
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     remote: Option<haste_core::daemon::host::Controls>,
     commands: mpsc::UnboundedSender<SessionCommand>,
     preview: bool,
@@ -783,7 +777,7 @@ impl Desktop {
         }
         self.gate.sync_from_settings(&next);
         *current = next;
-        #[cfg(windows)]
+        #[cfg(any(target_os = "macos", windows))]
         if !self.preview {
             haste_core::daemon::prune();
         }
@@ -810,10 +804,6 @@ impl Desktop {
                         s.sync_tray();
                     });
                 } else {
-                    #[cfg(target_os = "macos")]
-                    if refresh {
-                        haste_core::daemon::prune();
-                    }
                     self.app.update_if(move |s, _| {
                         s.sync_tray();
                         if refresh {
@@ -894,6 +884,8 @@ impl Desktop {
             }
             #[cfg(any(windows, target_os = "macos"))]
             UiAction::DismissActivity(keys) => activity::dismiss(app.clone(), keys),
+            #[cfg(any(windows, target_os = "macos"))]
+            UiAction::ReadAnswer(request) => request.run(app.clone()),
             #[cfg(target_os = "macos")]
             UiAction::HomeSpeech { ticket, words } => {
                 let app = app.clone();

@@ -123,6 +123,7 @@ impl Store {
             "direct",
             "review_plans",
             "file_names",
+            "agent_answers",
             #[cfg(windows)]
             "uptime",
             #[cfg(windows)]
@@ -168,7 +169,8 @@ impl Store {
                 "SELECT name, model, last_seen, uptime = 1, system_info = 1, media = 1,
                         activity = 1, activity = 1 AND direct = 1,
                         activity = 1 AND file_names = 1,
-                        activity = 1 AND direct = 1 AND omp_replies = 1 FROM phone WHERE id=1",
+                        activity = 1 AND direct = 1 AND omp_replies = 1,
+                        activity = 1 AND agent_answers = 1 FROM phone WHERE id=1",
                 [],
                 |r| {
                     Ok(Device {
@@ -182,6 +184,7 @@ impl Store {
                         direct: r.get(7)?,
                         file_names: r.get(8)?,
                         omp_replies: r.get(9)?,
+                        agent_answers: r.get(10)?,
                         ..Device::default()
                     })
                 },
@@ -195,7 +198,8 @@ impl Store {
                 "SELECT name, model, last_seen, expanded, intelligence, apps, dictation, profile,
                         activity = 1, activity = 1 AND direct = 1,
                         activity = 1 AND direct = 1 AND review_plans = 1,
-                        activity = 1 AND file_names = 1 FROM phone WHERE id=1",
+                        activity = 1 AND file_names = 1,
+                        activity = 1 AND agent_answers = 1 FROM phone WHERE id=1",
                 [],
                 |r| {
                     Ok(Device {
@@ -212,6 +216,7 @@ impl Store {
                         direct: r.get(9)?,
                         review_plans: r.get(10)?,
                         file_names: r.get(11)?,
+                        agent_answers: r.get(12)?,
                     })
                 },
             )
@@ -237,8 +242,9 @@ impl Store {
     pub fn remember(&self, device: &Device) -> Result<()> {
         #[cfg(windows)]
         let result = self.db.execute(
-            "INSERT OR REPLACE INTO phone (id,name,model,last_seen,uptime,system_info,media,activity,direct,file_names,omp_replies)
-             VALUES (1,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO phone (id,name,model,last_seen,uptime,system_info,media,
+                 activity,direct,file_names,omp_replies,agent_answers)
+             VALUES (1,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 &device.name,
                 &device.model,
@@ -250,18 +256,30 @@ impl Store {
                 device.activity && device.direct,
                 device.activity && device.file_names,
                 device.activity && device.direct && device.omp_replies,
+                device.activity && device.agent_answers,
             ),
         );
         #[cfg(target_os = "macos")]
-         let result =
-        self.db
-            .execute(
-                "INSERT OR REPLACE INTO phone (id,name,model,last_seen,expanded,intelligence,apps,dictation,profile,activity,direct,review_plans,file_names)
-                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (&device.name, &device.model, device.last_seen, device.expanded, device.intelligence,
-                    device.apps, device.dictation, device.profile, device.activity, device.activity && device.direct,
-                     device.activity && device.direct && device.review_plans, device.activity && device.file_names),
-             );
+        let result = self.db.execute(
+            "INSERT OR REPLACE INTO phone (id,name,model,last_seen,expanded,intelligence,apps,
+                 dictation,profile,activity,direct,review_plans,file_names,agent_answers)
+             VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            rusqlite::params![
+                device.name,
+                device.model,
+                device.last_seen,
+                device.expanded,
+                device.intelligence,
+                device.apps,
+                device.dictation,
+                device.profile,
+                device.activity,
+                device.activity && device.direct,
+                device.activity && device.direct && device.review_plans,
+                device.activity && device.file_names,
+                device.activity && device.agent_answers,
+            ],
+        );
         result.map(|_| ()).map_err(|_| DB_ERROR)
     }
 
@@ -463,6 +481,38 @@ pub(in crate::remote) async fn keychain<T: Send + 'static>(
     })
     .await
     .map_err(|_| KEY_ERROR)?
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+
+    #[test]
+    fn agent_answers_require_separate_consent_even_for_existing_activity_users() {
+        let store = Store::ephemeral();
+        store.db.execute_batch(
+            "CREATE TABLE phone(id INTEGER PRIMARY KEY, name TEXT, model TEXT, last_seen INTEGER,
+                 activity INTEGER, direct INTEGER, file_names INTEGER);
+             INSERT INTO phone VALUES (1, 'Phone', 'iPhone', 42, 1, 1, 1);",
+        ).unwrap();
+        let mut phone = store.load().unwrap().device.unwrap();
+        assert!(phone.activity && phone.direct && phone.file_names);
+        assert!(!phone.agent_answers);
+
+        phone.direct = false;
+        phone.file_names = false;
+        phone.agent_answers = true;
+        store.remember(&phone).unwrap();
+        assert_eq!(store.load().unwrap().device.as_ref(), Some(&phone));
+
+        // Neither stale flags on write nor a stale row on read can restore access.
+        phone.activity = false;
+        store.remember(&phone).unwrap();
+        store.db.execute("UPDATE phone SET activity=1", []).unwrap();
+        assert!(!store.load().unwrap().device.unwrap().agent_answers);
+        store.db.execute("UPDATE phone SET activity=0, agent_answers=1", []).unwrap();
+        assert!(!store.load().unwrap().device.unwrap().agent_answers);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

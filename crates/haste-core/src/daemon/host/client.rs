@@ -1,7 +1,12 @@
 use super::*;
 use crate::session::live;
 use std::process::{Command, Stdio};
-use tokio::net::windows::named_pipe::NamedPipeClient;
+#[cfg(target_os = "macos")]
+use std::sync::{Arc, RwLock};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeClient as Stream;
+#[cfg(target_os = "macos")]
+use tokio::net::UnixStream as Stream;
 use tokio::time::{sleep, Instant};
 
 enum Request {
@@ -12,6 +17,8 @@ enum Request {
 pub(in crate::daemon) struct Client {
     connection: Mutex<Option<mpsc::Sender<Request>>>,
     feed: watch::Sender<feed::Update>,
+    #[cfg(target_os = "macos")]
+    desktop: bridge::Client,
 }
 
 pub struct Controls(&'static Client);
@@ -49,10 +56,19 @@ impl Client {
 
 /// Start only the bridge, not a listener. Synchronous Activity callers can wait
 /// for a receipt without tying up the executor that must deliver it.
-pub fn attach() -> (Controls, watch::Receiver<Status>) {
+pub fn attach(
+    #[cfg(target_os = "macos")] tasks: watch::Receiver<Vec<crate::remote::TaskInfo>>,
+    #[cfg(target_os = "macos")] commands: mpsc::UnboundedSender<crate::session::SessionCommand>,
+    #[cfg(target_os = "macos")] model: Arc<
+        RwLock<Option<Arc<dyn crate::agent::model::ModelClient>>>,
+    >,
+    #[cfg(target_os = "macos")] settings: Arc<RwLock<crate::storage::Settings>>,
+) -> (Controls, watch::Receiver<Status>) {
     let client = Client {
         connection: Mutex::new(None),
         feed: watch::channel(None).0,
+        #[cfg(target_os = "macos")]
+        desktop: bridge::Client::new(tasks, commands, model, settings),
     };
     let Owner::Desktop(client) = OWNER.get_or_init(|| Owner::Desktop(client)) else {
         unreachable!("the background host cannot attach to itself")
@@ -110,13 +126,30 @@ async fn reconnect(client: &Client, status: watch::Sender<Status>) {
     }
 }
 
-async fn connect() -> Result<NamedPipeClient> {
+pub(super) async fn open() -> Result<Option<Stream>> {
+    #[cfg(windows)]
+    {
+        pipe::connect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        pipe::connect().await
+    }
+}
+
+async fn connect() -> Result<Stream> {
     std::fs::create_dir_all(crate::storage::data_dir()).map_err(offline)?;
-    if let Some(pipe) = pipe::connect()? {
+    if let Some(pipe) = open().await? {
         return Ok(pipe);
     }
     // Spawn only for a missing endpoint, never on a busy or unverified one.
-    let mut child = Command::new(std::env::current_exe().map_err(offline)?)
+    let mut command = Command::new(std::env::current_exe().map_err(offline)?);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
         .args(["host", "--auto"])
         .env_remove("OPENROUTER_API_KEY")
         .stdin(Stdio::null())
@@ -127,7 +160,7 @@ async fn connect() -> Result<NamedPipeClient> {
     let end = Instant::now() + LIMIT;
     loop {
         sleep(Duration::from_millis(50)).await;
-        if let Some(pipe) = pipe::connect()? {
+        if let Some(pipe) = open().await? {
             return Ok(pipe);
         }
         if child.try_wait().map_err(offline)?.is_some() || Instant::now() >= end {
@@ -143,13 +176,26 @@ enum Reply {
     Write(std::sync::mpsc::Sender<Result<()>>),
 }
 
+async fn control(id: &str, revision: &str, action: &str, text: &str) -> ToHost {
+    let result = if crate::platform::workspace::interactive() {
+        timeout(LIMIT, live::respond(id, revision, action, text))
+            .await
+            .unwrap_or_else(|_| Err(UNKNOWN.into()))
+    } else {
+        Err("Unlock the computer to control work.".into())
+    };
+    ToHost::TaskResult(result)
+}
+
 async fn session(
-    pipe: NamedPipeClient,
+    pipe: Stream,
     client: &Client,
     status: &watch::Sender<Status>,
     mut rx: mpsc::Receiver<Request>,
 ) -> Result<()> {
     let mut link = Link::new(pipe);
+    #[cfg(target_os = "macos")]
+    let mut worker = client.desktop.worker();
     link.send(&Hello::Desktop).await?;
     link.send(&ToHost::Refresh).await?;
     let mut pending: Option<Reply> = None;
@@ -185,6 +231,12 @@ async fn session(
                 client.feed.send_replace(None);
                 ToHost::Watch(false)
             }
+            Some(frame) = async {
+                #[cfg(target_os = "macos")]
+                { worker.responses.recv().await.map(ToHost::Response) }
+                #[cfg(windows)]
+                { std::future::pending::<Option<ToHost>>().await }
+            } => frame,
             frame = link.read::<ToDesktop>() => match frame? {
                 ToDesktop::Status(s) => { status.send_replace(s); continue; }
                 ToDesktop::Activity(mut snapshot, labels) => {
@@ -201,12 +253,15 @@ async fn session(
                     }
                     continue;
                 }
-                ToDesktop::Stop(id, revision) => {
-                    let result = if crate::platform::workspace::interactive() {
-                        timeout(LIMIT, live::respond(&id, &revision, "stop", "stop")).await.unwrap_or_else(|_| Err(UNKNOWN.into()))
-                    } else { Err("Unlock this PC to stop work.".into()) };
-                    ToHost::Stopped(result)
+                #[cfg(target_os = "macos")]
+                ToDesktop::Request(request) => {
+                    worker.dispatch(request);
+                    continue;
                 }
+                #[cfg(target_os = "macos")]
+                ToDesktop::TaskControl(id, revision, action, text) => control(&id, &revision, &action, &text).await,
+                #[cfg(windows)]
+                ToDesktop::Stop(id, revision) => control(&id, &revision, "stop", "stop").await,
                 ToDesktop::Receipt(result) => {
                     let result = result.map_err(Error::new);
                     match pending.take().ok_or_else(|| Error::new(OFFLINE))? {

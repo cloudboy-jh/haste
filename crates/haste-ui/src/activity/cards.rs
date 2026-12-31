@@ -155,6 +155,14 @@ impl<'a> Card<'a> {
             .unwrap_or(&self.item.title)
     }
 
+    pub fn byline(&self) -> Cow<'_, str> {
+        if self.item.source == "Compi" && self.app != "Compi" {
+            format!("{} in Compi", self.app).into()
+        } else {
+            self.app.into()
+        }
+    }
+
     pub fn matches(&self, query: &str) -> bool {
         let i = self.item;
         query.is_empty()
@@ -209,6 +217,9 @@ impl<'a> Card<'a> {
                 .unwrap_or("Mac");
             return format!("Paused on {host}").into();
         }
+        if matches!(item.state.as_str(), "failed" | "cancelled" | "unknown") {
+            return item.detail.lines().next().unwrap_or_else(|| self.status()).into();
+        }
         if item.state == "working" && item.source == "Compi" {
             if let Some(step) = item.detail.lines().next() {
                 return step.into();
@@ -233,35 +244,31 @@ impl<'a> Card<'a> {
             .into()
     }
 
-    pub fn row(&self, w: &Workspace, p: Paint, active: bool) -> El {
+    pub fn row(&self, w: &Workspace, p: Paint, active: bool, wide: bool) -> El {
         let item = self.item;
         let c = &p.k.c;
         let ink = panes::ink(p, &item.state);
         let waiting = item.state == "waiting";
         let title = self.title();
-        let project = item
-            .project
-            .as_deref()
-            .filter(|name| !name.is_empty() && *name != self.app);
-        let location = project.unwrap_or(crate::activity::this_computer());
-        let status = self.status();
-        let changes = item.evidence.as_ref().and_then(|e| {
-            e.changes
-                .as_ref()
-                .filter(|_| item.state == "finished" && !e.failed.is_some_and(|n| n > 0))
-        });
-        let proof = changes.map_or_else(
-            || self.proof(),
-            |d| Cow::Owned(format!("{} files, +{}, −{}", d.files, d.added, d.removed)),
-        );
+        let machine = this_computer();
+        let age = age(item);
+        let proof = self.proof();
+        let question =
+            waiting && item.available_action() == Some("answer") && approval(item).is_none();
+        let (subject, fact) = if question {
+            (proof.as_ref(), title)
+        } else {
+            (title, proof.as_ref())
+        };
         let (id, revision) = (item.id.clone(), item.revision.clone());
         let mut card = row()
             .key(format!("work-{id}"))
             .role("button")
             .checked(active)
             .label(format!(
-                "{title}, {}, {location}, {status}, {proof}",
-                self.app
+                "{subject}, {}, {machine}, {}, {fact}, {age}",
+                self.byline(),
+                self.status()
             ))
             .focusable(true)
             .focus_ring(1.5, -1.0, c.border_focus)
@@ -274,7 +281,7 @@ impl<'a> Card<'a> {
             .on_press(move |s: &mut SettingsState, _: &mut Tx| {
                 s.workspace.select_presented(&id, &revision)
             })
-            .child(panes::app_tile(w, self.app, 30.0));
+            .child(panes::app_tile(w, self.app, 36.0));
         if active {
             card = card
                 .fill(c.bg_accent.alpha(0.17))
@@ -282,37 +289,54 @@ impl<'a> Card<'a> {
         }
 
         let heading = line(
-            title.lines().next().unwrap_or_default(),
+            subject.lines().next().unwrap_or_default(),
             15.5,
-            585.0,
+            595.0,
             c.text_base,
         );
-        let mark = icon(glyph(&item.state), 16.0).color(ink).a11y_hidden();
-        let size = 12.5;
-        let evidence = match changes {
-            Some(d) => diff(p, d, size),
-            None => line(
-                &proof,
-                size,
-                440.0,
-                if waiting { ink } else { c.text_muted },
-            ),
-        };
-        let age = line(&age(item), size, 435.0, c.text_muted);
-        let info = col().grow(1.0).min_w(0.0).gap(4.0);
-        let mut subtitle = row().center_y().gap(6.0).child(mark).child(evidence);
-        if let Some(project) = project {
-            subtitle = subtitle.child(line(&format!("·  {project}"), size, 440.0, c.text_muted));
+        let size = 13.0;
+        let color = if waiting { ink } else { c.text_muted };
+        let mut subtitle = row().center_y().gap(6.0);
+        let project = item.project.as_deref().filter(|s| !s.is_empty()).unwrap_or(self.app);
+        if wide && project != fact {
+            subtitle = subtitle
+                .child(line(project, size, 500.0, color).max_w(94.0))
+                .child(line("·", size, 450.0, color));
         }
-        card.h(73.0).child(
-            info.child(
-                row()
-                    .center_y()
-                    .gap(6.0)
-                    .child(heading.grow(1.0))
-                    .child(age),
-            )
-            .child(subtitle),
+        let changes = item.evidence.as_ref().and_then(|e| {
+            e.changes.as_ref().filter(|_| {
+                item.state == "finished" && e.passed.is_none() && e.failed.is_none()
+            })
+        });
+        subtitle = subtitle.child(match changes {
+            Some(d) => diff(p, d, size),
+            None => line(fact, size, 450.0, color),
+        });
+        let time = row()
+            .center_y()
+            .gap(5.0)
+            .child(icon(glyph(&item.state), 15.0).color(ink).a11y_hidden())
+            .child(line(&age, size, 435.0, c.text_muted));
+        let mut top = row().center_y().gap(8.0).child(heading.grow(1.0));
+        if wide {
+            top = top
+                .child(
+                    icon(panes::computer_icon(), 15.0)
+                        .color(c.icon_muted)
+                        .a11y_hidden(),
+                )
+                .child(line(machine, size, 435.0, c.text_muted));
+            subtitle = subtitle.child(rune::spacer()).child(time);
+        } else {
+            top = top.child(time);
+        }
+        card.h(70.0).child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(top)
+                .child(subtitle),
         )
     }
 }

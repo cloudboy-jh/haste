@@ -35,6 +35,11 @@ pub(super) struct Direction {
 }
 
 impl Direction {
+    #[cfg(target_os = "macos")]
+    pub(super) fn follow_up(&self) -> Option<(String, String)> {
+        (self.action == "follow_up").then(|| (self.work.clone(), self.revision.clone()))
+    }
+
     pub(super) async fn execute(self, respond: Respond, keys: Vec<[u8; 32]>) -> Outcome {
         if !keys.is_empty() {
             return match tokio::task::spawn_blocking(move || feed::dismiss(keys)).await {
@@ -159,8 +164,57 @@ fn attach_files(frame: &mut Value, items: &[Item]) {
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct AnswerTarget {
+    id: String,
+    work: String,
+    revision: String,
+}
+
+impl AnswerTarget {
+    pub(super) fn frame(self, text: Option<String>) -> Value {
+        let mut frame = json!({"type":"agent_answer", "activityVersion":VERSION});
+        frame["id"] = self.id.into();
+        frame["work"] = self.work.into();
+        frame["revision"] = self.revision.into();
+        frame["text"] = text.into();
+        frame
+    }
+
+    fn visible(&self, subscription: &Subscription) -> bool {
+        subscription.current(&self.work, &self.revision, |_, item| {
+            Ok(item.state == "finished"
+                && item.harness != "Terminal"
+                // Compi pane reports have no turn timestamp, even if the
+                // program identifies itself as a known agent.
+                && (item.source == "OMP" || (item.source == "Compi" && item.updated_ms > 0)))
+        }) == Ok(true)
+    }
+}
+
+pub(super) enum Event {
+    Snapshot(bool),
+    Answer(Value),
+}
+
+pub(super) type AnswerRead = BoxFuture<'static, (AnswerTarget, Option<String>)>;
+
+pub(super) fn read_answer(target: AnswerTarget) -> AnswerRead {
+    Box::pin(async move {
+        let text = tokio::time::timeout(
+            Duration::from_secs(5),
+            feed::answer(&target.work, &target.revision),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        (target, text)
+    })
+}
+
 pub(super) struct Subscription {
     updates: Updates,
+    answer: Option<AnswerRead>,
     heartbeat: Instant,
     visible: bool,
     file_names: bool,
@@ -182,6 +236,7 @@ impl Subscription {
         }
         Self {
             updates,
+            answer: None,
             heartbeat: Instant::now() + HEARTBEAT,
             visible: false,
             file_names,
@@ -192,13 +247,37 @@ impl Subscription {
         }
     }
 
-    pub(super) async fn next(&mut self) -> bool {
+    // One selection per connection. Replacing the selection, unwatching or
+    // disconnecting drops the read, even if a source is still responding.
+    pub(super) fn read_answer(
+        &mut self,
+        target: AnswerTarget,
+        read: fn(AnswerTarget) -> AnswerRead,
+    ) -> Option<Value> {
+        self.answer = None;
+        if uuid::Uuid::parse_str(&target.id).is_err()
+            || !valid_id(&target.work)
+            || !valid_id(&target.revision)
+            || !target.visible(self)
+        {
+            return Some(target.frame(None));
+        }
+        self.answer = Some(read(target));
+        None
+    }
+
+    pub(super) async fn next(&mut self) -> Event {
         tokio::select! {
             biased;
             _ = self.updates.changed() => (),
             _ = sleep_until(self.heartbeat) => (),
+            (target, text) = async { self.answer.as_mut().unwrap().await }, if self.answer.is_some() => {
+                self.answer = None;
+                let text = text.filter(|_| target.visible(self));
+                return Event::Answer(target.frame(text));
+            }
         }
-        self.updates.has_changed().is_ok()
+        Event::Snapshot(self.updates.has_changed().is_ok())
     }
 
     // Never hold a watch lock over a socket write or queue intermediate frames.

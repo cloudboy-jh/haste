@@ -6,6 +6,90 @@ final class WorkFeedTests: XCTestCase {
         return try JSONDecoder().decode(WorkFeed.self, from: Data(json.utf8))
     }
 
+    func testAgentAnswerRequiresAnAuthorizedCurrentAgentTurnNotHistoryOrAPane() {
+        let pairing = UUID()
+        let ref = WorkRef(machine: "Mac", id: "task", revision: "one", pairingID: pairing)
+        func source(_ state: String = "finished", owner: UUID? = nil, revision: String = "one",
+                    source: String = "Compi", harness: String = "OMP", allowed: Bool? = true,
+                    unavailable: [String] = [], historyOnly: Bool = false, updated: UInt64 = 1) -> String? {
+            let item = WorkItem(id: ref.id, revision: revision, title: "Same title", source: source, harness: harness,
+                                model: nil, project: nil, state: state, detail: "", updated_ms: updated, workers: [], choices: [])
+            let feed = WorkFeed(machine: ref.machine, items: historyOnly ? [] : [item], sources: [source],
+                                unavailable: unavailable, history: [item], pairingID: owner ?? pairing)
+            return AgentAnswer.source(for: ref, in: feed, allowed: allowed)
+        }
+        XCTAssertEqual(source(), "Compi") // No Direct work or follow-up needed.
+        XCTAssertEqual(source(source: "OMP"), "OMP")
+        XCTAssertNil(source(allowed: nil))
+        XCTAssertNil(source(allowed: false))
+        XCTAssertNil(source(owner: UUID()))
+        XCTAssertNil(source(revision: "two"))
+        XCTAssertNil(source(source: "Haste"))
+        XCTAssertNil(source(source: "Unknown"))
+        XCTAssertNil(source(harness: "Terminal"))
+        XCTAssertNil(source(harness: "OMP", updated: 0))
+        XCTAssertNil(source(unavailable: ["Compi"]))
+        XCTAssertNil(source(historyOnly: true))
+        for state in ["idle", "waiting", "working", "failed", "cancelled", "unknown"] {
+            XCTAssertNil(source(state), state)
+        }
+        XCTAssertNil(AgentAnswer.source(for: ref, in: nil, allowed: true))
+    }
+
+    func testAnswerRepliesAreSingleUseAndCannotOutliveTheirRead() {
+        let ref = WorkRef(machine: "Mac", id: "task", revision: "one", pairingID: UUID())
+        var read = AgentAnswer(ref: ref, source: "OMP")
+        let id = read.id
+        read.receive(version: 2, id: id, work: ref.id, revision: ref.revision, text: "wrong version")
+        read.receive(version: 1, id: id, work: "other", revision: ref.revision, text: "other task")
+        read.receive(version: 1, id: id, work: ref.id, revision: "two", text: "new turn")
+        XCTAssertEqual(read.state, .loading)
+        read.expire()
+        read.receive(version: 1, id: id, work: ref.id, revision: ref.revision, text: "too late")
+        XCTAssertEqual(read.state, .unavailable)
+
+        var reopened = AgentAnswer(ref: ref, source: "OMP")
+        reopened.receive(version: 1, id: id, work: ref.id, revision: ref.revision, text: "previous read")
+        XCTAssertEqual(reopened.state, .loading)
+        let current = reopened.id
+        reopened.receive(version: 1, id: current, work: ref.id, revision: ref.revision, text: "new read")
+        reopened.receive(version: 1, id: current, work: ref.id, revision: ref.revision, text: "duplicate")
+        XCTAssertEqual(reopened.state, .received("new read"))
+    }
+
+    func testAnswerRejectsMissingBlankNULAndExcessUTF8WithoutTruncating() {
+        let ref = WorkRef(machine: "Mac", id: "task", revision: "one", pairingID: UUID())
+        func result(_ text: String?) -> AgentAnswer.State {
+            var read = AgentAnswer(ref: ref, source: "Compi")
+            let id = read.id
+            read.receive(version: 1, id: id, work: ref.id, revision: ref.revision, text: text)
+            return read.state
+        }
+        let limit = String(repeating: "é", count: 12 * 1024)
+        XCTAssertEqual(result(limit), .received(limit))
+        for text in [nil, "", " \t\n\u{2003}", "answer\0tail", limit + "x"] {
+            XCTAssertEqual(result(text), .unavailable)
+        }
+        let plain = "  Example:\n[link](example:untrusted)\n"
+        XCTAssertEqual(result(plain), .received(plain))
+    }
+
+    func testNotificationOpeningRejectsRevocationNewTurnsAndOtherPairings() {
+        let ref = WorkRef(machine: "Mac", id: "task", revision: "one", pairingID: UUID())
+        func open(_ current: WorkRef?, view: Bool = true, followUp: Bool = true, canReply: Bool = true) -> WorkOpening {
+            WorkOpening.resolve(ref, current: current, viewingAllowed: view, followUp: followUp, canFollowUp: canReply)
+        }
+        XCTAssertEqual(open(ref, followUp: false), .review)
+        XCTAssertEqual(open(ref), .draft)
+        XCTAssertEqual(open(nil), .changed)
+        XCTAssertEqual(open(ref, view: false), .revoked)
+        XCTAssertEqual(open(ref, view: false, followUp: false), .revoked)
+        XCTAssertEqual(open(ref, canReply: false), .cannotReply)
+        XCTAssertEqual(open(ref, followUp: false, canReply: false), .review)
+        XCTAssertEqual(open(WorkRef(machine: "Mac", id: "task", revision: "two", pairingID: ref.pairingID)), .changed)
+        XCTAssertEqual(open(WorkRef(machine: "Mac", id: "task", revision: "one", pairingID: UUID())), .changed)
+    }
+
     func testAnswerRequiresExactSessionRevisionAndChoice() throws {
         var feed = try snapshot()
         let ref = feed.items[0].ref(on: feed.machine)

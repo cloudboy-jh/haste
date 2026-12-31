@@ -33,6 +33,11 @@ use windows::{connect, owners};
 const OFFLINE: &str = "Couldn't reach the OMP session.";
 const STALE: &str = "This OMP session changed. Check Activity before trying again.";
 const UNKNOWN: &str = "unknown: Check OMP before sending another request.";
+const NO_ANSWER: &str = "This answer isn't available. Check the original OMP session.";
+const MAX_ANSWER: usize = 24 * 1024;
+// A JSON control escape can occupy six bytes per byte of UTF-8. Allow room
+// for the version, the two UUIDs and framing without relaxing request limits.
+const MAX_ANSWER_LINE: u64 = (6 * MAX_ANSWER + 256) as u64;
 
 #[derive(Deserialize)]
 struct Snapshot {
@@ -275,18 +280,28 @@ async fn connect(process: ProcessId) -> Result<UnixStream, String> {
     Ok(socket)
 }
 
-async fn exchange(process: ProcessId, request: Option<&[u8]>) -> Result<Vec<u8>, String> {
+enum Request<'a> {
+    Snapshot,
+    Answer(&'a [u8], &'a [String]),
+    Respond(&'a [u8]),
+}
+
+async fn exchange(process: ProcessId, request: Request<'_>) -> Result<Vec<u8>, String> {
     let mut socket = connect(process).await?;
-    let (bytes, failure) = match request {
-        Some(bytes) => {
-            feed::validate_access("OMP")?;
-            (bytes, UNKNOWN)
+    let (bytes, failure, limit) = match request {
+        Request::Snapshot => (&b"{\"v\":1,\"op\":\"read\"}\n"[..], OFFLINE, 32 * 1024),
+        Request::Answer(bytes, excluded) => {
+            inventory::revalidate(excluded)?;
+            (bytes, OFFLINE, MAX_ANSWER_LINE)
         }
-        None => (&b"{\"v\":1,\"op\":\"read\"}\n"[..], OFFLINE),
+        Request::Respond(bytes) => {
+            feed::validate_access("OMP")?;
+            (bytes, UNKNOWN, 32 * 1024)
+        }
     };
     socket.write_all(bytes).await.map_err(|_| failure)?;
     let mut line = Vec::new();
-    BufReader::new(socket.take(32 * 1024))
+    BufReader::new(socket.take(limit))
         .read_until(b'\n', &mut line)
         .await
         .map_err(|_| failure)?;
@@ -297,9 +312,12 @@ async fn exchange(process: ProcessId, request: Option<&[u8]>) -> Result<Vec<u8>,
 }
 
 async fn read(process: ProcessId) -> Result<(ProcessId, String, Item), String> {
-    let line = timeout(Duration::from_millis(600), exchange(process, None))
-        .await
-        .map_err(|_| OFFLINE)??;
+    let line = timeout(
+        Duration::from_millis(600),
+        exchange(process, Request::Snapshot),
+    )
+    .await
+    .map_err(|_| OFFLINE)??;
     let snapshot: Snapshot = serde_json::from_slice(&line).map_err(|_| OFFLINE)?;
     Ok((
         process,
@@ -325,12 +343,7 @@ pub(super) async fn snapshot() -> Result<Vec<Item>, String> {
     Ok(items)
 }
 
-pub(super) async fn respond(
-    id: &str,
-    revision: &str,
-    action: &str,
-    text: &str,
-) -> Result<String, String> {
+async fn lookup(id: &str) -> Result<(ProcessId, String, Item), String> {
     let mut updates = stream::iter(sessions().await?)
         .map(read)
         .buffer_unordered(16);
@@ -338,24 +351,85 @@ pub(super) async fn respond(
         let Ok((process, instance, item)) = update else {
             continue;
         };
-        if item.id != id {
-            continue;
+        if item.id == id {
+            return Ok((process, instance, item));
         }
-        if !feed::matches(&item, revision, action, text) {
-            return Err(STALE.into());
-        }
-        let mut bytes = serde_json::to_vec(&serde_json::json!({"v":1,"op":action,"instance":instance,"revision":revision,"text":text})).map_err(|_| STALE)?;
-        bytes.push(b'\n');
-        let line = timeout(Duration::from_secs(2), exchange(process, Some(&bytes)))
-            .await
-            .map_err(|_| UNKNOWN)??;
-        let reply: serde_json::Value = serde_json::from_slice(&line).map_err(|_| UNKNOWN)?;
-        return match reply["status"].as_str() {
-            Some("accepted") if action == "stop" => Ok("OMP received your stop request.".into()),
-            Some("accepted") => Ok("OMP received your reply.".into()),
-            Some("stale") => Err(STALE.into()),
-            _ => Err(UNKNOWN.into()),
-        };
     }
     Err(STALE.into())
+}
+
+fn decode_answer(line: &[u8], instance: &str, revision: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply<'a> {
+        v: u8,
+        instance: &'a str,
+        revision: &'a str,
+        answer: String,
+    }
+    let reply: Reply<'_> = serde_json::from_slice(line).map_err(|_| NO_ANSWER)?;
+    if reply.v != 1 || reply.instance != instance || reply.revision != revision {
+        return Err(STALE.into());
+    }
+    let text = reply.answer;
+    if text.len() > MAX_ANSWER || text.contains('\0') || text.trim().is_empty() {
+        return Err(NO_ANSWER.into());
+    }
+    Ok(text)
+}
+
+pub(super) async fn answer(id: &str, revision: &str) -> Result<String, String> {
+    // Check exclusions and lock state, not the mutation approval policy. The
+    // owner lookup also checks the terminal's parent chain on both platforms.
+    let excluded = inventory::settings()?.excluded_apps;
+    if !inventory::allowed_name("OMP", &excluded) {
+        return Err(NO_ANSWER.into());
+    }
+    let (process, instance, item) = lookup(id).await?;
+    if item.state != "finished" || item.revision != revision {
+        return Err(STALE.into());
+    }
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "v": 1, "op": "read_answer", "instance": instance, "revision": revision
+    }))
+    .map_err(|_| NO_ANSWER)?;
+    bytes.push(b'\n');
+    let line = timeout(
+        Duration::from_secs(2),
+        exchange(process, Request::Answer(&bytes, &excluded)),
+    )
+    .await
+    .map_err(|_| OFFLINE)??;
+    inventory::revalidate(&excluded)?;
+    decode_answer(&line, &instance, revision)
+}
+
+pub(super) async fn respond(
+    id: &str,
+    revision: &str,
+    action: &str,
+    text: &str,
+) -> Result<String, String> {
+    let (process, instance, item) = lookup(id).await?;
+    if !feed::matches(&item, revision, action, text) {
+        return Err(STALE.into());
+    }
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "v": 1, "op": action, "instance": instance, "revision": revision, "text": text
+    }))
+    .map_err(|_| STALE)?;
+    bytes.push(b'\n');
+    let line = timeout(
+        Duration::from_secs(2),
+        exchange(process, Request::Respond(&bytes)),
+    )
+    .await
+    .map_err(|_| UNKNOWN)??;
+    let reply: serde_json::Value = serde_json::from_slice(&line).map_err(|_| UNKNOWN)?;
+    match reply["status"].as_str() {
+        Some("accepted") if action == "stop" => Ok("OMP received your stop request.".into()),
+        Some("accepted") => Ok("OMP received your reply.".into()),
+        Some("stale") => Err(STALE.into()),
+        _ => Err(UNKNOWN.into()),
+    }
 }

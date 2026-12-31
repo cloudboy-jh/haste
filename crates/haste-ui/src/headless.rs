@@ -320,6 +320,7 @@ fn demo_settings_state(tab: Tab, first_run: bool) -> SettingsState {
                 dictation: false,
                 profile: false,
                 activity: true,
+                agent_answers: false,
                 direct: false,
                 review_plans: false,
                 file_names: false,

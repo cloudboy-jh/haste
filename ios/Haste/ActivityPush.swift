@@ -33,7 +33,7 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
 
     @Published private(set) var review: WorkRef?
     private weak var reviewClient: ActivityPush?
-    private(set) var followUpRequested = false
+    private var followUpRequested = false
     @Published var notice: String?
     private var pendingTap: String?
     private var pendingPlan: PlanTap?
@@ -84,12 +84,14 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         let actionOptions: UNNotificationActionOptions = [.authenticationRequired, .foreground]
-        let review = UNNotificationAction(identifier: Self.reviewAction, title: "Review", options: actionOptions)
-        let draft = UNNotificationAction(identifier: Self.draftAction, title: "Follow up", options: actionOptions)
+        let review = UNNotificationAction(identifier: Self.reviewAction, title: "Review", options: actionOptions,
+                                          icon: .init(systemImageName: "doc.text.magnifyingglass"))
+        let draft = UNNotificationAction(identifier: Self.draftAction, title: "Follow up", options: actionOptions,
+                                         icon: .init(systemImageName: "arrowshape.turn.up.left"))
         let ids = ["HASTE_QUESTION", "HASTE_MAC", "HASTE_FAILED", "HASTE_FINISHED", "HASTE_WORKERS", Self.draftCategory]
         var categories = Set(ids.map { id in
             UNNotificationCategory(identifier: id, actions: id == Self.draftCategory ? [review, draft] : [review],
-                                   intentIdentifiers: [], options: [])
+                                   intentIdentifiers: [], hiddenPreviewsBodyPlaceholder: "Unlock to review", options: [])
         })
         let decisions = [PlanAnswer.decline, .accept].map {
             UNNotificationAction(identifier: $0.rawValue, title: $0.title, options: actionOptions)
@@ -293,7 +295,8 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
         let content = response.notification.request.content
         let key = content.userInfo["haste"] as? String
         let action = response.actionIdentifier
-        let draft = action == Self.draftAction && content.categoryIdentifier == Self.draftCategory
+        let draft = action == Self.draftAction && content.categoryIdentifier == Self.draftCategory &&
+            response.notification.request.trigger is UNPushNotificationTrigger
         let delivered = response.notification.date
         let plan = PlanAnswer.notification(action: action, category: content.categoryIdentifier,
                                            remote: response.notification.request.trigger is UNPushNotificationTrigger,
@@ -396,7 +399,14 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
                     finishTap(nil)
                     owner.openCommandReview(key)
                 } else {
-                    finishTap("Couldn’t verify this update. Reconnect to your Mac and check Activity.")
+                    let paired = clients.values.filter { $0.remote.paired }
+                    if paired.isEmpty || paired.allSatisfy({ $0.remote.connected && $0.remote.activityAccess == false }) {
+                        finishTap(WorkOpening.revoked.problem)
+                    } else if paired.allSatisfy({ $0.remote.feed != nil }) {
+                        finishTap(WorkOpening.changed.problem)
+                    } else {
+                        finishTap("Couldn’t verify this update. Reconnect to the original computer and check Activity.")
+                    }
                 }
             }
         }
@@ -427,17 +437,24 @@ final class ActivityPush: NSObject, UIApplicationDelegate, ObservableObject, UNU
         }
         guard fresh, client.authorized, owner.supportsPush else { return }
         guard let ref = owner.notificationTarget(key) else {
-            finishTap("This work changed or is no longer shared. Check Activity for the latest update.")
+            finishTap(WorkOpening.changed.problem)
             return
         }
         guard !client.awaitingRegistration(pendingPlan, ref: ref) else { return }
-        if followUpRequested, !owner.canRespond(ref) || owner.feed?.item(ref)?.operation != .followUp {
-            finishTap("Follow-up is no longer available. Review the latest task in Activity.")
-            return
-        }
         deadline?.cancel()
         deadline = nil
         review = ref
+    }
+
+    // A grant, session or even the pending tap can change between publishing
+    // review and SwiftUI presenting the screen. Re-resolve the opaque locator.
+    func opening(_ ref: WorkRef) -> WorkOpening {
+        guard let client = reviewClient, let key = pendingTap, fresh, review == ref else { return .changed }
+        let owner = client.remote
+        return .resolve(ref, current: owner.notificationTarget(key),
+                        viewingAllowed: client.optedIn && client.authorized && owner.supportsPush,
+                        followUp: followUpRequested,
+                        canFollowUp: owner.feed?.item(ref)?.operation == .followUp && owner.canRespond(ref))
     }
 
     // Home calls this only after checking the scene, drafts and exact target.

@@ -11,15 +11,13 @@ mod transport;
 mod windows;
 
 #[cfg(target_os = "macos")]
-use super::command::{self, BraveTabs};
+use super::bridge::{Call, Conversation, Desktop};
 #[cfg(target_os = "macos")]
-use super::desktop::{Access, Desktop};
+use super::command::BraveTabs;
 #[cfg(target_os = "macos")]
-use super::{dictation, snapshot};
+use super::desktop::Access;
 use super::{Control, Device, Outcome, Status};
 use crate::daemon::{self, State};
-#[cfg(target_os = "macos")]
-use crate::session::PhoneConversation;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -78,14 +76,14 @@ impl Input {
 #[cfg(target_os = "macos")]
 struct Preparing {
     id: Uuid,
-    capture: BoxFuture<'static, Result<Option<dictation::Target>, String>>,
+    capture: BoxFuture<'static, Result<Option<Call>, String>>,
 }
 
 #[cfg(target_os = "macos")]
 struct Prepared {
     id: Uuid,
     expires: Instant,
-    target: dictation::Target,
+    target: Call,
 }
 
 #[cfg(target_os = "macos")]
@@ -98,6 +96,8 @@ struct ProfileRead {
 // pending. Each request owns a distinct replay ID, future and receipt.
 struct Direct {
     id: Uuid,
+    #[cfg(target_os = "macos")]
+    follow_up: Option<(String, String)>,
     activity: Option<daemon::Request>,
     execution: BoxFuture<'static, Outcome>,
 }
@@ -108,13 +108,13 @@ struct Running {
     activity: Option<daemon::Request>,
     approval: watch::Receiver<bool>,
     plan_updates: Option<activity::Updates>,
-    execution: BoxFuture<'static, (Outcome, PhoneConversation)>,
+    execution: BoxFuture<'static, (Outcome, Conversation)>,
 }
 
 pub(super) async fn run(
     controls: mpsc::UnboundedReceiver<Control>,
     state: watch::Sender<Status>,
-    #[cfg(target_os = "macos")] desktop: Desktop,
+    #[cfg(target_os = "macos")] desktop: Arc<Desktop>,
     #[cfg(windows)] desktop: Arc<std::sync::RwLock<crate::storage::Settings>>,
 ) {
     if std::env::var_os("HASTE_PREVIEW").is_some() {
@@ -160,6 +160,7 @@ struct Server {
     activity: Option<activity::Subscription>,
     subscribe_activity: Box<dyn Fn() -> activity::Updates + Send>,
     respond: activity::Respond,
+    read_answer: fn(activity::AnswerTarget) -> activity::AnswerRead,
     directing: Option<Direct>,
     last_direction: Option<(Uuid, Outcome)>,
     latest: Option<(Uuid, Outcome)>,
@@ -168,7 +169,7 @@ struct Server {
     #[cfg(target_os = "macos")]
     desktop: Arc<Desktop>,
     #[cfg(target_os = "macos")]
-    conversation: PhoneConversation,
+    conversation: Conversation,
     #[cfg(target_os = "macos")]
     tabs: Option<watch::Receiver<BraveTabs>>,
     #[cfg(target_os = "macos")]
@@ -193,7 +194,7 @@ struct Server {
 
 #[cfg(target_os = "macos")]
 impl Server {
-    fn new(store: Store, desktop: Desktop) -> Result<Self> {
+    fn new(store: Store, desktop: Arc<Desktop>) -> Result<Self> {
         Ok(Self {
             status: store.load()?,
             store,
@@ -208,13 +209,14 @@ impl Server {
             deadline: None,
             candidate: None,
             trust: None,
-            desktop: Arc::new(desktop),
-            conversation: PhoneConversation::default(),
+            desktop,
+            conversation: Conversation::default(),
             tabs: None,
             activity: None,
             alerts: None,
             subscribe_activity: Box::new(daemon::feed::subscribe),
             respond,
+            read_answer: activity::read_answer,
             inventory: None,
             read_profile: profile::read,
             profile: None,
@@ -259,7 +261,7 @@ impl Server {
                     Err("Pairing expired. Start pairing again on the Mac.")
                 }
                 _ = async { sleep_until(expires.unwrap().into()).await }, if expires.is_some() => {
-                    self.conversation = PhoneConversation::default();
+                    self.conversation = Conversation::default();
                     if matches!(self.latest, Some((_, Outcome::Answer(_) | Outcome::Chat { .. }))) {
                         self.latest = None;
                     }
@@ -337,8 +339,8 @@ impl Server {
                         None => self.disconnect(),
                     }
                 }
-                open = async { self.activity.as_mut().unwrap().next().await }, if self.activity.is_some() => {
-                    self.send_activity(open, &mut controls).await
+                event = async { self.activity.as_mut().unwrap().next().await }, if self.activity.is_some() => {
+                    self.send_activity(event, &mut controls).await
                 }
                 result = async { self.alerts.as_mut().unwrap().next(&mut self.store, review_plans).await }, if self.alerts.is_some() => {
                     match result {
@@ -365,11 +367,7 @@ impl Server {
         }
     }
 
-    fn finish_preparation(
-        &mut self,
-        id: Uuid,
-        capture: Result<Option<dictation::Target>, String>,
-    ) -> Value {
+    fn finish_preparation(&mut self, id: Uuid, capture: Result<Option<Call>, String>) -> Value {
         let mut reply = json!({"type":"prepared","id":id.to_string()});
         match capture {
             Ok(Some(target)) => {
@@ -393,6 +391,12 @@ impl Server {
 impl Server {
     fn finish_direction(&mut self, outcome: Outcome) {
         let direction = self.directing.take().unwrap();
+        #[cfg(target_os = "macos")]
+        if let (Outcome::Verified(_), Some((work, revision)), Some(monitor)) =
+            (&outcome, direction.follow_up, &mut self.alerts)
+        {
+            monitor.followed(&work, &revision);
+        }
         let state = match outcome {
             Outcome::Verified(_) => State::Completed,
             Outcome::Blocked(_) => State::Blocked,
@@ -404,11 +408,16 @@ impl Server {
 
     async fn send_activity(
         &mut self,
-        open: bool,
+        event: activity::Event,
         controls: &mut mpsc::UnboundedReceiver<Control>,
     ) -> Result<()> {
-        let snapshot = match &self.status.device {
-            Some(device) if open && device.activity => {
+        let snapshot = match (event, &self.status.device) {
+            (activity::Event::Answer(frame), Some(device))
+                if device.activity && device.agent_answers =>
+            {
+                Peer::encode(frame).ok_or(activity::UNAVAILABLE)
+            }
+            (activity::Event::Snapshot(true), Some(device)) if device.activity => {
                 let plans = self.review_plans();
                 self.activity
                     .as_mut()
@@ -525,6 +534,7 @@ impl Server {
                     Control::SetActivity(grant) => {
                         next.activity = grant;
                         next.file_names &= grant;
+                        next.agent_answers &= grant;
                         next.direct &= grant;
                         next.review_plans &= grant;
                     }
@@ -532,6 +542,10 @@ impl Server {
                         return Err("Enable View Activity before sharing file names.");
                     }
                     Control::SetFileNames(grant) => next.file_names = grant,
+                    Control::SetAgentAnswers(true) if !next.activity => {
+                        return Err("Enable View Activity before sharing agent answers.");
+                    }
+                    Control::SetAgentAnswers(grant) => next.agent_answers = grant,
                     Control::SetDirect(true) if !next.activity => {
                         return Err("Enable View Activity before Direct work.");
                     }
@@ -615,7 +629,7 @@ impl Server {
             if let Some(running) = self.running.take() {
                 self.record(running.id, running.activity, State::Cancelled);
             }
-            self.conversation = PhoneConversation::default();
+            self.conversation = Conversation::default();
         }
     }
 
@@ -956,6 +970,21 @@ impl Server {
                 let Some(id) = id else { return Ok(()) };
                 Some(json!({"type":"unwatch_activity","id":id}))
             }
+            Request::ReadAnswer { version, target } => {
+                let allowed = version == activity::VERSION
+                    && self
+                        .status
+                        .device
+                        .as_ref()
+                        .is_some_and(|d| d.activity && d.agent_answers);
+                match self.activity.as_mut() {
+                    Some(stream) if allowed => match stream.read_answer(target, self.read_answer) {
+                        Some(frame) => Some(frame),
+                        None => return Ok(()),
+                    },
+                    _ => Some(target.frame(None)),
+                }
+            }
             Request::DirectWork { id, direction } => {
                 self.answer(&id, Some(Input::DirectWork(direction)))
             }
@@ -983,10 +1012,11 @@ impl Server {
                     };
                     Some(json!({"type":"prepared","id":id,"message":message}))
                 } else {
+                    let desktop = self.desktop.clone();
                     self.preparing = Some(Preparing {
                         id: key,
-                        capture: Box::pin(async {
-                            tokio::time::timeout(Duration::from_secs(5), dictation::prepare())
+                        capture: Box::pin(async move {
+                            tokio::time::timeout(Duration::from_secs(5), desktop.prepare())
                                 .await
                                 .unwrap_or_else(|_| {
                                     Err("The Mac took too long to check the text field.".into())
@@ -1033,17 +1063,12 @@ impl Server {
                 read_speakers,
             } if self.access().expanded => {
                 if self.inventory.is_none() {
-                    let tasks = self.desktop.tasks.clone();
+                    let desktop = self.desktop.clone();
                     let earliest = self.next_capture;
                     self.next_capture = Instant::now().max(earliest) + Duration::from_secs(1);
                     self.inventory = Some(tokio::spawn(async move {
                         sleep_until(earliest).await;
-                        let tasks = tasks.borrow().clone();
-                        tokio::task::spawn_blocking(move || {
-                            snapshot::frames(tasks, icons, players, read_speakers)
-                        })
-                        .await
-                        .unwrap_or_else(|_| Err("Could not read the Mac.".into()))
+                        desktop.snapshot(icons, players, read_speakers).await
                     }));
                 }
                 return Ok(());
@@ -1068,7 +1093,7 @@ impl Server {
 
 impl Server {
     #[cfg(target_os = "macos")]
-    fn complete(&mut self, outcome: Outcome, conversation: PhoneConversation) {
+    fn complete(&mut self, outcome: Outcome, conversation: Conversation) {
         let running = self.running.take().unwrap();
         if let (
             Some(request),
@@ -1243,10 +1268,14 @@ impl Server {
                         if let Some(request) = &activity {
                             request.executing();
                         }
+                        #[cfg(target_os = "macos")]
+                        let follow_up = self.alerts.as_ref().and_then(|_| direction.follow_up());
                         let execution =
                             daemon::scope(activity.as_ref(), direction.execute(self.respond, keys));
                         self.directing = Some(Direct {
                             id,
+                            #[cfg(target_os = "macos")]
+                            follow_up,
                             activity,
                             execution: Box::pin(execution),
                         });
@@ -1315,23 +1344,13 @@ impl Server {
                                         unreachable!("handled independently above")
                                     }
                                     Input::Speakers { volume, muted } => {
-                                        match command::Request::speakers(volume, muted) {
-                                            Some(request) if request.allowed(access) => {
-                                                command::execute(request).await
-                                            }
-                                            Some(_) => Outcome::Blocked(
-                                                "Enable Remote controls on your Mac.".into(),
-                                            ),
-                                            None => Outcome::Blocked(
-                                                "Invalid speaker adjustment.".into(),
-                                            ),
-                                        }
+                                        desktop.speakers(volume, muted, access).await
                                     }
                                     Input::Dictate(text) => {
-                                        conversation = PhoneConversation::default();
+                                        conversation = Conversation::default();
                                         match prepared {
                                         Some(field) if access.dictation && field.id == id && Instant::now() < field.expires =>
-                                            dictation::insert(field.target, text).await,
+                                            desktop.insert(field.target, text).await,
                                         _ => Outcome::Blocked("Start dictation again with a text field selected on your Mac.".into()),
                                     }
                                     }
@@ -1380,6 +1399,7 @@ fn capabilities(kind: &str, device: &Device) -> Value {
     json!({"type":kind, "platform":"windows", "expanded":false, "intelligence":false, "apps":false,
         "dictation":false, "profileAccess":false, "uptime":device.uptime,
         "systemInfo":device.system_info, "media":device.media, "activityVersion":activity::VERSION,
+        "agentAnswers":device.activity && device.agent_answers,
         "activity":device.activity, "direct":device.activity && device.direct, "reviewPlans":false})
 }
 
@@ -1389,6 +1409,7 @@ fn capabilities(kind: &str, device: &Device, review_plans: bool) -> Value {
         "apps":device.apps, "dictation":device.dictation, "profileAccess":device.profile,
         "braveTabs":"checking", "activityVersion":activity::VERSION,
         "pushVersion":alerts::VERSION, "liveVersion":alerts::LIVE_VERSION,
+        "agentAnswers":device.activity && device.agent_answers,
         "activity":device.activity, "direct":device.activity && device.direct,
         "reviewPlans":review_plans})
 }

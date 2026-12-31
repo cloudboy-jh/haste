@@ -636,7 +636,7 @@ fn output_address(mute: bool) -> Address {
 }
 
 // An external display may expose mute but no adjustable volume, or vice versa.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Speakers {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume: Option<u8>,

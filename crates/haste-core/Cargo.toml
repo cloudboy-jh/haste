@@ -76,8 +76,10 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[target.'cfg(windows)'.dev-dependencies]
+[target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.101", features = ["Win32_UI_Accessibility"] }
  
 [build-dependencies]

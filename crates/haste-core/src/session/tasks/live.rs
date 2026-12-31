@@ -1,10 +1,10 @@
 //! The session actor is the only writer. A receipt alone never grants control.
 //! Keep titles and native approval text out of the shared Activity stream.
 use super::*;
-use crate::daemon::feed::{Item, CHANGED};
+use crate::daemon::feed::{Item, TaskState, CHANGED};
 
 const STALE: &str = "This task changed. Review it again in Activity.";
-const PLAN: [&str; 2] = ["No, cancel", "Yes, run plan"];
+pub(crate) const PLAN: [&str; 2] = ["No, cancel", "Yes, run plan"];
 const APPROVAL: [&str; 2] = ["Deny", "Approve"];
 
 struct Current {
@@ -92,20 +92,14 @@ impl Tasks {
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn host_tasks() -> Vec<crate::daemon::host::Task> {
+    use crate::daemon::host::Task;
     REGISTRY
         .lock()
         .unwrap()
         .rows
         .iter()
-        .map(|row| crate::daemon::host::Task {
-            id: row.id.clone(),
-            revision: row.revision.clone(),
-            waiting: row.view.approval.is_some() && !row.view.stopping,
-            stopping: row.view.stopping,
-            paused: row.view.paused,
-        })
+        .map(|row| Task::from_view(&row.id, &row.revision, &row.view, row.plan))
         .collect()
 }
 
@@ -128,9 +122,13 @@ pub(crate) fn decorate(items: &mut [Item]) {
             .find(|r| r.id == item.id && r.revision == item.revision)
         {
             item.title.clone_from(&row.view.title);
-            if !row.view.choices.is_empty() {
+            if row.view.approval.is_some() && !row.view.stopping && item.action.is_none() {
                 item.action = Some("answer".into());
-                item.choices.clone_from(&row.view.choices);
+                if row.view.choices.is_empty() {
+                    item.choices = row.choices().map(String::from).into();
+                } else {
+                    item.choices.clone_from(&row.view.choices);
+                }
             }
             item.detail
                 .clone_from(row.view.approval.as_ref().unwrap_or(&row.view.activity));
@@ -138,25 +136,34 @@ pub(crate) fn decorate(items: &mut [Item]) {
     }
 }
 
-// Folder names, account identifiers and device codes are transient. Keep them
-// out of the public daemon snapshot and obtain them only for a live review.
+// Obtain review text, folder names, account identifiers and device codes only
+// for an authorized live review. Never substitute another copy for a stale row.
 pub(crate) fn shared_choice(item: &Item) -> Option<Item> {
-    if item.source != "Haste" || !item.revision.ends_with("-choice") || item.state != "waiting" {
+    if item.source != "Haste"
+        || item.state != "waiting"
+        || !(item.revision.ends_with("-choice")
+            || (item.revision.ends_with("-approval") && item.choices == PLAN))
+    {
         return None;
     }
     let registry = REGISTRY.lock().unwrap();
-    let row = registry.rows.iter().find(|row| {
-        row.plan
-            && row.id == item.id
-            && row.revision == item.revision
-            && !row.view.stopping
-            && !row.view.choices.is_empty()
-    })?;
-    let mut choice = item.clone();
-    choice.detail.clone_from(row.view.approval.as_ref()?);
-    choice.action = Some("answer".into());
-    choice.choices.clone_from(&row.view.choices);
-    Some(choice)
+    if let Some(row) = registry.rows.iter().find(|row| row.id == item.id) {
+        if !row.plan || row.revision != item.revision || row.view.stopping {
+            return None;
+        }
+        let mut choice = item.clone();
+        choice.detail.clone_from(row.view.approval.as_ref()?);
+        if !row.view.choices.is_empty() {
+            choice.action = Some("answer".into());
+            choice.choices.clone_from(&row.view.choices);
+        }
+        return Some(choice);
+    }
+    drop(registry);
+    #[cfg(target_os = "macos")]
+    return crate::daemon::host::shared_choice(item);
+    #[cfg(windows)]
+    None
 }
 
 impl Current {
@@ -169,39 +176,18 @@ impl Current {
     }
 
     fn project(&self, item: &mut Item) {
-        item.revision.clone_from(&self.revision);
-        if let Some(action) = self.view.approval.as_ref().filter(|_| !self.view.stopping) {
-            item.state = "waiting".into();
-            if !self.view.choices.is_empty() {
-                item.detail = if cfg!(windows) {
-                    "Review on your PC.".into()
-                } else {
-                    "Review on your Mac.".into()
-                };
-                return;
+        let state = if self.view.stopping {
+            TaskState::Stopping
+        } else if self.view.approval.is_some() {
+            TaskState::Waiting {
+                plan: self.plan && self.view.choices.is_empty(),
             }
-            item.action = Some("answer".into());
-            item.choices = self.choices().map(String::from).into();
-            item.detail = if self.plan {
-                action.clone()
-            } else {
-                if cfg!(windows) {
-                    "Review on your PC.".into()
-                } else {
-                    "Review on your Mac.".into()
-                }
-            };
         } else {
-            item.state = "working".into();
-            if self.view.stopping {
-                item.detail = "Stopping…".into();
-            } else {
-                item.action = Some("stop".into());
-                if self.view.paused {
-                    item.detail = "Paused".into();
-                }
+            TaskState::Working {
+                paused: self.view.paused,
             }
-        }
+        };
+        item.project_task(&self.revision, state);
     }
 
     fn control(&self, action: &str, text: &str, reply: oneshot::Sender<bool>) -> Option<Control> {

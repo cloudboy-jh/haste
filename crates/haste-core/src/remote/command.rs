@@ -225,7 +225,7 @@ fn authorize(settings: &Settings, tool: &str, args: &Value) -> Result<()> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum BraveTabs {
     Disabled,

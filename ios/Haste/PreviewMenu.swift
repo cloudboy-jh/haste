@@ -5,6 +5,9 @@ import SwiftUI
 enum PreviewScene: String, CaseIterable {
     case idle = "Idle"
     case activity = "Activity"
+    case coffee = "Coffee varieties"
+    case answersOff = "Agent answers off"
+    case disconnect = "Disconnect"
     case followUp = "Voice follow-up"
     case changed = "Session changed"
     case viewOnly = "View only"
@@ -75,6 +78,46 @@ enum PreviewStep: String, CaseIterable {
     }
 }
 
+// The walkthrough has its own ephemeral answers, not fields on sample tasks.
+enum PreviewAnswer {
+    static func coffee(_ revision: String) -> WorkItem {
+        WorkItem(id: "coffee", revision: revision, title: "Coffee guide", source: "OMP", harness: "OMP",
+                 model: "GPT-6.3 Astra", project: "Field notes", state: "finished", detail: "Turn finished",
+                 updated_ms: UInt64(Date.now.timeIntervalSince1970 * 1000), workers: [], action: "follow_up", choices: [])
+    }
+
+    static func text(for ref: WorkRef) -> String? {
+        guard ref.machine == "sample-mac" else { return nil }
+        switch (ref.id, ref.revision) {
+        case ("coffee", "coffee-1"):
+            return """
+            Coffee beans are the seeds of a fruit called a coffee cherry. Most of the coffee you’ll find in a café comes from two species: Arabica and Robusta.
+
+            Arabica tends to taste sweeter and more aromatic. Robusta usually has more caffeine, a heavier body and a bitter finish.
+            """
+        case ("coffee", "coffee-2"):
+            return """
+            Bourbon, Typica and Gesha are all varieties of Arabica. Here’s how I’d choose between them for a pour-over.
+
+            Bourbon often tastes sweet and rounded, with notes of caramel and ripe fruit. It’s a good first bag if you like a gentle cup.
+
+            Typica tends to have a clean, balanced flavor. Look for a washed coffee if you’d like to pick out the acidity without a lot of fruit on top.
+
+            Gesha can taste like jasmine, bergamot and stone fruit. Try it black and let the cup cool a little before you judge it.
+
+            The farm, processing method and roast can change the flavor as much as the variety. For a fair comparison, try two light roasts from the same producer and brew them side by side.
+            """
+        case ("coffee", "coffee-3"):
+            return "I’d start with Bourbon. Try 15 g of coffee to 250 g of water, a medium grind and a three-minute pour-over. If it tastes sharp, grind a little finer next time."
+        case ("layout", "layout-3"):
+            return "Sign-in now restores your last workspace. If you no longer have access, the workspace picker opens instead. I haven’t tested account switching on a second Mac."
+        case ("restore", PreviewStep.finished.rawValue):
+            return "Reopening Compi now restores the size and working folder of each split pane. If a folder is missing, that pane opens in the project folder. I tested two- and three-pane layouts."
+        default: return nil
+        }
+    }
+}
+
 extension WorkFeed {
     static var sample: WorkFeed {
         let now = UInt64(Date.now.timeIntervalSince1970 * 1000)
@@ -111,7 +154,7 @@ extension WorkFeed {
                                .init(name: "Update retry logic", model: "Kimi K2.5", state: "working", harness: "OpenCode")],
                      action: "stop", choices: [], evidence: .init(steps: ["Read", "Edit"])),
             WorkItem(id: "layout", revision: "layout-3", title: "Review sign-in flow", source: "Compi", harness: "OMP",
-                     model: "GPT-6.3 Astra", project: "Compi", state: "finished", detail: "Sign-in now restores your last workspace.",
+                     model: "GPT-6.3 Astra", project: "Compi", state: "finished", detail: "Turn finished",
                      updated_ms: now - 840_000, workers: restore.workers, action: "follow_up", choices: [],
                      evidence: .init(steps: ["Plan", "Build", "Test", "Done"], passed: 42, failed: 0,
                                      changes: .init(files: 2, added: 26, removed: 12))),

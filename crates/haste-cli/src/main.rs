@@ -41,8 +41,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the Windows background host without the desktop or microphone
-    #[cfg(windows)]
+    /// Run the background host without the desktop or microphone
+    #[cfg(any(windows, target_os = "macos"))]
     Host {
         /// Stop the host after quitting the desktop app
         #[arg(long)]
@@ -273,7 +273,7 @@ fn main() {
                 .expect("tokio runtime");
             rt.block_on(async move {
                 match other {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     Cmd::Host { stop, auto } => {
                         if stop {
                             haste_core::daemon::host::shutdown().await?;

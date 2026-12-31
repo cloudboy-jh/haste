@@ -102,6 +102,13 @@ pub(super) enum Request {
         version: u32,
         id: Option<String>,
     },
+    #[serde(rename = "read_answer")]
+    ReadAnswer {
+        #[serde(rename = "activityVersion")]
+        version: u32,
+        #[serde(flatten)]
+        target: super::activity::AnswerTarget,
+    },
     #[serde(rename = "direct_work")]
     DirectWork {
         id: String,
@@ -315,6 +322,10 @@ impl Peer {
         if bytes.len() > REPLY_LIMIT {
             // Escaping control characters can expand even a bounded answer.
             // Don't force a reconnect loop looking up the same oversized result.
+            if frame["type"] == "agent_answer" {
+                frame["text"] = Value::Null;
+                return serde_json::to_vec(&frame).ok();
+            }
             if frame["type"] != "result" {
                 return None;
             }

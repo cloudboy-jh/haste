@@ -74,6 +74,57 @@ fn direct(id: u128, action: &str, text: &str) -> Value {
         "revision":"r1", "action":action, "text":text})
 }
 
+#[tokio::test]
+async fn detached_mac_keeps_omp_replies_but_never_replays_desktop_commands() {
+    let mut work = feed();
+    work.items[1].source = "OMP".into();
+    work.items[1].id = "omp:idle".into();
+    let (source, _) = watch::channel(Some(Ok(work)));
+    let mut mac = Mac::launch_with(|server| {
+        server.desktop = Desktop::new(Default::default());
+        server.subscribe_activity = Box::new(move || source.subscribe());
+        server.respond = |id, revision, action, text| {
+            Box::pin(async move {
+                assert_eq!(id, "omp:idle");
+                assert_eq!(revision, "r1");
+                assert_eq!(action, "follow_up");
+                assert_eq!(text, FOLLOW_UP);
+                Ok("accepted".into())
+            })
+        };
+    })
+    .await;
+    let mut phone = mac.compare().await;
+    mac.controls
+        .send(Control::Confirm(mac.code.clone()))
+        .unwrap();
+    phone.send(json!({"type":"confirm"})).await;
+    let auth = json!({"type":"auth","token":phone.receive().await["token"]});
+    mac.controls.send(Control::SetActivity(true)).unwrap();
+    mac.controls.send(Control::SetDirect(true)).unwrap();
+    phone.ended().await;
+    mac.wait(|s| s.device.as_ref().is_some_and(|d| d.direct))
+        .await;
+    let (mut phone, _) = mac.reconnect(&auth).await;
+    let blocked = phone.ask("Open Calendar").await;
+    assert_eq!(blocked["status"], "blocked");
+    assert!(blocked["message"].as_str().unwrap().contains("Open Haste"));
+    phone.send(watch_request()).await;
+    assert_eq!(
+        phone.receive().await["feed"]["items"][1]["action"],
+        "follow_up"
+    );
+    let mut follow = direct(706, "follow_up", FOLLOW_UP);
+    follow["work"] = json!("omp:idle");
+    phone.send(follow.clone()).await;
+    assert_eq!(phone.receive().await["status"], "pending");
+    drop(phone);
+    let (mut phone, _) = mac.reconnect(&auth).await;
+    phone.send(follow).await;
+    assert_eq!(phone.receive().await["status"], "verified");
+    assert!(mac.commands.try_recv().is_err());
+}
+
 async fn pair_mac() -> (Mac, Phone, Value, Source) {
     let (source, _) = watch::channel(Some(Ok(feed())));
     let mut mac = Mac::launch_with(|server| {
@@ -103,6 +154,7 @@ async fn pair_mac() -> (Mac, Phone, Value, Source) {
     let paired = phone.receive().await;
     assert_eq!(paired["activityVersion"], 1);
     assert_eq!(paired["activity"], false);
+    assert_eq!(paired["agentAnswers"], false);
     assert_eq!(paired["direct"], false);
     let auth = json!({"type":"auth", "token":paired["token"]});
     (mac, phone, auth, source)
@@ -415,6 +467,119 @@ async fn tls_subscription_is_per_connection_and_viewing_does_not_grant_answers()
     phone.send(direct(103, "answer", CHOICE)).await;
     assert_eq!(phone.receive().await["status"], "blocked");
     assert!(mac.commands.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn answers_require_live_view_and_separate_grant_and_never_create_a_receipt() {
+    let mut latest = feed();
+    latest.items[1].state = "finished".into();
+    latest.items[1].id = "omp:coffee".into();
+    latest.items[1].source = "OMP".into();
+    let (source, _) = watch::channel(Some(Ok(latest)));
+    let mut mac = Mac::launch_with(|server| {
+        server.subscribe_activity = Box::new(move || source.subscribe());
+        server.read_answer =
+            |target| Box::pin(async { (target, Some("You chose coffee.".into())) });
+    })
+    .await;
+    let mut phone = mac.compare().await;
+    mac.controls
+        .send(Control::Confirm(mac.code.clone()))
+        .unwrap();
+    phone.send(json!({"type":"confirm"})).await;
+    let auth = json!({"type":"auth","token":phone.receive().await["token"]});
+    let read = json!({"type":"read_answer","activityVersion":1,"id":ID,
+        "work":"omp:coffee","revision":"r1"});
+
+    mac.controls.send(Control::SetAgentAnswers(true)).unwrap();
+    mac.wait(|s| s.error.is_some()).await;
+    mac.controls.send(Control::SetActivity(true)).unwrap();
+    phone.ended().await;
+    let (mut phone, ready) = mac.reconnect(&auth).await;
+    assert_eq!(ready["agentAnswers"], false);
+    phone.send(watch_request()).await;
+    assert_eq!(phone.receive().await["type"], "activity");
+    phone.send(read.clone()).await;
+    assert!(phone.receive().await["text"].is_null());
+
+    mac.controls.send(Control::SetAgentAnswers(true)).unwrap();
+    phone.ended().await;
+    let (mut phone, ready) = mac.reconnect(&auth).await;
+    assert_eq!(ready["agentAnswers"], true);
+    assert_eq!(ready["direct"], false);
+    phone.send(read.clone()).await;
+    assert!(phone.receive().await["text"].is_null());
+    phone.send(watch_request()).await;
+    assert!(!phone.receive().await.to_string().contains("coffee."));
+    for (key, value) in [
+        ("revision", json!("old")),
+        ("work", json!("question")),
+        ("activityVersion", json!(2)),
+    ] {
+        let mut invalid = read.clone();
+        invalid[key] = value;
+        phone.send(invalid).await;
+        assert!(phone.receive().await["text"].is_null());
+    }
+    phone.send(read.clone()).await;
+    let result = phone.receive().await;
+    assert_eq!(result["type"], "agent_answer");
+    for key in ["activityVersion", "id", "work", "revision"] {
+        assert_eq!(result[key], read[key]);
+    }
+    assert_eq!(result["text"], "You chose coffee.");
+    assert_eq!(phone.result(ID).await["status"], "unknown");
+    mac.controls.send(Control::SetActivity(false)).unwrap();
+    phone.ended().await;
+    mac.controls.send(Control::SetActivity(true)).unwrap();
+    mac.wait(|s| {
+        s.device
+            .as_ref()
+            .is_some_and(|d| d.activity && !d.agent_answers)
+    })
+    .await;
+    let (mut phone, _) = mac.reconnect(&auth).await;
+    phone.send(watch_request()).await;
+    assert_eq!(phone.receive().await["type"], "activity");
+    phone.send(read).await;
+    assert!(phone.receive().await["text"].is_null());
+}
+
+#[tokio::test]
+async fn newer_activity_invalidates_an_inflight_answer_and_oversize_never_truncates() {
+    use super::super::activity::{AnswerTarget, Event, Subscription};
+    let mut latest = feed();
+    latest.items[1].state = "finished".into();
+    latest.items[1].updated_ms = 0;
+    let (source, updates) = watch::channel(Some(Ok(latest.clone())));
+    let mut stream = Subscription::new(updates, false);
+    let target = || {
+        serde_json::from_value::<AnswerTarget>(json!({"work":"idle","revision":"r1","id":ID}))
+            .unwrap()
+    };
+    stream.snapshot(false, false).unwrap();
+    let pane = stream.read_answer(target(), |_| panic!("pane has no native answer"));
+    assert!(pane.unwrap()["text"].is_null());
+    latest.items[1].updated_ms = 42;
+    source.send_replace(Some(Ok(latest.clone())));
+    stream.snapshot(false, false).unwrap();
+    assert!(stream
+        .read_answer(target(), |t| Box::pin(async {
+            (t, Some("Previous turn".into()))
+        }))
+        .is_none());
+    latest.items[1].revision = "r2".into();
+    source.send_replace(Some(Ok(latest)));
+    assert!(matches!(stream.next().await, Event::Snapshot(true)));
+    stream.snapshot(false, false).unwrap();
+    let Event::Answer(frame) = stream.next().await else {
+        panic!("missing read result")
+    };
+    assert!(frame["text"].is_null());
+    let bytes = Peer::encode(target().frame(Some("\u{1}".repeat(24 * 1024)))).unwrap();
+    let frame: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(frame["text"].is_null());
+    assert_eq!(frame["id"], ID);
 }
 
 #[tokio::test]

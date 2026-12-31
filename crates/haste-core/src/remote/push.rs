@@ -157,15 +157,43 @@ pub(super) enum Category {
 }
 
 impl Category {
-    fn alert(self) -> (&'static str, &'static str) {
+    fn alert(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Plan => ("HASTE_PLAN", "Plan ready. Unlock to review or respond."),
-            Self::Question => ("HASTE_QUESTION", "A question needs your attention."),
-            Self::Mac => ("HASTE_MAC", "Review a task on your Mac."),
-            Self::Failed => ("HASTE_FAILED", "A task failed. Unlock to review."),
-            Self::Finished => ("HASTE_FINISHED", "A task finished. Unlock to review."),
-            Self::FollowUp => ("HASTE_FOLLOW_UP", "Ready for review."),
-            Self::Workers => ("HASTE_WORKERS", "Your tracked workers finished."),
+            Self::Plan => (
+                "HASTE_PLAN",
+                "Plan ready",
+                "Unlock to review the steps and decide.",
+            ),
+            Self::Question => (
+                "HASTE_QUESTION",
+                "Your agent has a question",
+                "Unlock to choose an answer.",
+            ),
+            Self::Mac => (
+                "HASTE_MAC",
+                "Your Mac needs you",
+                "Review the request on your Mac to continue.",
+            ),
+            Self::Failed => (
+                "HASTE_FAILED",
+                "Task failed",
+                "Unlock to see what went wrong.",
+            ),
+            Self::Finished => (
+                "HASTE_FINISHED",
+                "Task finished",
+                "Unlock to review the result.",
+            ),
+            Self::FollowUp => (
+                "HASTE_FOLLOW_UP",
+                "Your agent finished",
+                "Unlock to review the result or ask a follow-up.",
+            ),
+            Self::Workers => (
+                "HASTE_WORKERS",
+                "Workers finished",
+                "Unlock to check the main task.",
+            ),
         }
     }
 }
@@ -297,7 +325,7 @@ impl Provider {
                 if !locator(reference) || !locator(group) {
                     return Err(SendError::Unavailable);
                 }
-                let (category, body) = category.alert();
+                let (category, title, body) = category.alert();
                 request
                     .header("apns-topic", TOPIC)
                     .header("apns-push-type", "alert")
@@ -305,7 +333,7 @@ impl Provider {
                     .header("apns-expiration", "0")
                     .header("apns-collapse-id", group)
                     .json(&json!({
-                        "aps": {"alert": {"title": "Haste", "body": body},
+                        "aps": {"alert": {"title": title, "body": body},
                                 "thread-id":group, "category":category},
                         "haste": reference,
                     }))
@@ -465,7 +493,7 @@ pub(super) mod tests {
                 request.body().unwrap().as_bytes().unwrap()
             )
             .unwrap(),
-            json!({"aps":{"alert":{"title":"Haste","body":"Ready for review."},
+            json!({"aps":{"alert":{"title":"Your agent finished","body":"Unlock to review the result or ask a follow-up."},
                 "thread-id":collapse,"category":"HASTE_FOLLOW_UP"},"haste":reference})
         );
         let plan = provider
@@ -483,7 +511,7 @@ pub(super) mod tests {
             serde_json::from_slice(plan.body().unwrap().as_bytes().unwrap()).unwrap();
         assert_eq!(
             body,
-            json!({"aps":{"alert":{"title":"Haste","body":"Plan ready. Unlock to review or respond."},
+            json!({"aps":{"alert":{"title":"Plan ready","body":"Unlock to review the steps and decide."},
                 "thread-id":collapse,"category":"HASTE_PLAN"},"haste":reference})
         );
         assert!(matches!(

@@ -192,6 +192,38 @@ struct WorkAlert: Equatable {
     let ref: WorkRef
     let state: String
     var needsAttention: Bool { state == "waiting" || state == "failed" }
+
+    var summary: String {
+        switch state {
+        case "waiting": "A task needs you"
+        case "failed": "A task failed"
+        case "working": "Workers finished"
+        case "finished": "A task finished"
+        default: "Activity changed"
+        }
+    }
+}
+
+// A tap can open an exact task or an empty draft. It has no send path.
+enum WorkOpening: Equatable {
+    case review, draft, changed, revoked, cannotReply
+
+    static func resolve(_ original: WorkRef, current: WorkRef?, viewingAllowed: Bool,
+                        followUp: Bool, canFollowUp: Bool) -> Self {
+        guard viewingAllowed else { return .revoked }
+        guard original.pairingID != nil, current == original else { return .changed }
+        guard followUp else { return .review }
+        return canFollowUp ? .draft : .cannotReply
+    }
+
+    var problem: String? {
+        switch self {
+        case .changed: "This task changed or ended. Check Activity for the latest update."
+        case .revoked: "This task is no longer shared. Check View Activity on the original computer."
+        case .cannotReply: "Follow-up is unavailable. Check Direct work and the original session."
+        case .review, .draft: nil
+        }
+    }
 }
 
 struct WorkEvidence: Codable, Equatable {
@@ -281,7 +313,7 @@ struct WorkItem: Codable, Equatable, Identifiable {
     enum Group: String, CaseIterable {
         case needsYou = "Needs you"
         case working = "Working"
-        case finished = "Recent results"
+        case finished = "Recently finished"
         case unknown = "Status unknown"
         case idle = "Idle sessions"
     }
@@ -300,6 +332,13 @@ struct WorkItem: Codable, Equatable, Identifiable {
     var isPlan: Bool { !isChoice && state == "waiting" && source == "Haste" && detail.hasPrefix("Plan: ") }
 
     var isApp: Bool { source == "Haste" && evidence?.changes == nil && evidence?.hasFiles != true && !isPlan }
+
+    var finishedAgentTurn: Bool {
+        // A Compi pane can report completion under a real harness name.
+        // Its v1 status has no turn timestamp, unlike a chat.
+        state == "finished" && harness != "Terminal" &&
+            (source == "OMP" || (source == "Compi" && updated_ms > 0))
+    }
 
     var canWatchWorkers: Bool {
         source != "Haste" && state == "working" && workers.contains { $0.state == "working" }
@@ -352,6 +391,44 @@ enum WorkAction: String {
 struct WorkRef: Equatable {
     let machine, id, revision: String
     var pairingID: UUID? = nil
+}
+
+// One read on one authenticated stream. Neither this value nor its content
+// belongs to a Codable snapshot, receipt, notification or command.
+struct AgentAnswer {
+    enum State: Equatable {
+        case loading, unavailable
+        case received(String)
+    }
+
+    let id = UUID()
+    let ref: WorkRef
+    let source: String
+    private(set) var state = State.loading
+
+    static func source(for ref: WorkRef, in feed: WorkFeed?, allowed: Bool?) -> String? {
+        guard allowed == true, ref.pairingID != nil, let feed, feed.pairingID == ref.pairingID,
+              let item = feed.item(ref), item.revision.utf8.elementsEqual(ref.revision.utf8),
+              item.id.utf8.elementsEqual(ref.id.utf8), item.finishedAgentTurn,
+              !feed.unavailable.contains(item.source) else { return nil }
+        return item.source
+    }
+
+    mutating func receive(version: Int?, id: UUID?, work: String?, revision: String?, text: String?) {
+        guard state == .loading, version == WorkFeed.version, id == self.id,
+              let work, work.utf8.elementsEqual(ref.id.utf8),
+              let revision, revision.utf8.elementsEqual(ref.revision.utf8) else { return }
+        guard let text, text.utf8.count <= 24 * 1024, !text.utf8.contains(0),
+              text.contains(where: { !$0.isWhitespace }) else {
+            state = .unavailable
+            return
+        }
+        state = .received(text)
+    }
+
+    mutating func expire() {
+        if state == .loading { state = .unavailable }
+    }
 }
 
 // Deliberately not a PhoneRequest: a lost work target cannot turn this text

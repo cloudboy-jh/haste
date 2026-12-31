@@ -35,8 +35,7 @@ pub(crate) fn session_title(text: &str) -> Option<&str> {
     Some(title)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[cfg_attr(windows, derive(serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Feed {
     pub machine: String,
     pub items: Vec<Item>,
@@ -48,8 +47,7 @@ pub struct Feed {
     pub unavailable: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[cfg_attr(windows, derive(serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Item {
     pub id: String,
     pub revision: String,
@@ -413,7 +411,6 @@ impl Feed {
             if row.finished_ms.is_none() {
                 let mut item = Item::from(row);
                 crate::session::live::project(&mut item);
-                #[cfg(windows)]
                 super::host::project(&mut item);
                 self.items.push(item);
                 continue;
@@ -570,7 +567,6 @@ pub(crate) static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new(
 
 pub fn desktop(feed: &Feed) -> Feed {
     let mut items = feed.items.clone();
-    #[cfg(windows)]
     for item in items
         .iter_mut()
         .filter(|i| i.source == "Haste" && !i.is_result())
@@ -611,7 +607,6 @@ pub fn dismiss(keys: Vec<[u8; 32]>) -> Result<(), String> {
 }
 
 pub fn subscribe() -> watch::Receiver<Update> {
-    #[cfg(windows)]
     if let Some(super::Owner::Desktop(client)) = OWNER.get() {
         return client.subscribe();
     }
@@ -656,7 +651,49 @@ pub fn claim_key(id: &str, revision: &str) -> [u8; 32] {
         .into()
 }
 
+pub(crate) enum TaskState {
+    Waiting { plan: bool },
+    Working { paused: bool },
+    Stopping,
+}
+
 impl Item {
+    // Use the same public projection for an attached desktop and a standalone
+    // session. A fresh actor revision must also replace any old controls.
+    pub(crate) fn project_task(&mut self, revision: &str, state: TaskState) {
+        revision.clone_into(&mut self.revision);
+        self.action = None;
+        self.choices.clear();
+        match state {
+            TaskState::Waiting { plan } => {
+                self.state = "waiting".into();
+                self.detail = if cfg!(windows) {
+                    "Review on your PC."
+                } else {
+                    "Review on your Mac."
+                }
+                .into();
+                // Alerts recognize binary plans by the fixed button labels.
+                // Review text and user-specific options require a separate grant.
+                if plan {
+                    self.action = Some("answer".into());
+                    self.choices = crate::session::live::PLAN.map(String::from).into();
+                }
+            }
+            TaskState::Working { paused } => {
+                self.state = "working".into();
+                self.action = Some("stop".into());
+                if paused {
+                    self.detail = "Paused".into();
+                }
+            }
+            TaskState::Stopping => {
+                self.state = "working".into();
+                self.detail = "Stopping…".into();
+            }
+        }
+    }
+
     pub(crate) fn is_result(&self) -> bool {
         matches!(
             self.state.as_str(),
@@ -710,6 +747,33 @@ pub(super) fn validate_access(source: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Read only the source's current final answer. This isn't a direction: no
+/// replay claim, request receipt or copy in the shared Activity stream.
+pub async fn answer(id: &str, revision: &str) -> Result<String, String> {
+    const UNAVAILABLE: &str = "Check the answer in the original session.";
+    let source = if id.starts_with("compi:") {
+        "Compi"
+    } else if id.starts_with("omp:") {
+        "OMP"
+    } else {
+        return Err(UNAVAILABLE.into());
+    };
+    let excluded = inventory::settings()?.excluded_apps;
+    if !policy(source, &excluded) {
+        return Err(UNAVAILABLE.into());
+    }
+    let text = if source == "Compi" {
+        work::answer(id, revision).await?
+    } else {
+        omp::answer(id, revision).await?
+    };
+    inventory::revalidate(&excluded)?;
+    if text.len() > 24 * 1024 || text.trim().is_empty() || text.contains('\0') {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(text)
+}
+
 pub async fn respond(
     source: crate::trace::Source,
     id: String,
@@ -739,12 +803,8 @@ async fn respond_inner(
         return Err("Enter a shorter, non-empty reply.".into());
     }
     if id.starts_with("haste:") {
-        #[cfg(windows)]
         if matches!(OWNER.get(), Some(super::Owner::Local(_))) {
-            if action != "stop" || text != "stop" {
-                return Err("Review this task on your PC.".into());
-            }
-            return super::host::stop_task(id, revision).await;
+            return super::host::control_task(id, revision, action, text).await;
         }
         return crate::session::live::respond(&id, &revision, &action, &text).await;
     }

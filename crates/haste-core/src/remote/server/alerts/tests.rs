@@ -54,6 +54,30 @@ fn no_backlog_progress_or_duplicate_alerts_but_a_revised_question_is_new() {
 }
 
 #[test]
+fn a_fast_follow_up_notifies_once_without_a_working_snapshot() {
+    let store = Store::ephemeral();
+    store.load().unwrap();
+    let mut tracker = Tracker::new([4; 32], Watches::new());
+    let mut work = feed();
+    work.items[1].state = "finished".into();
+    tracker.observe(&store, &work).unwrap();
+    tracker.followed("idle", "r1");
+    tracker.observe(&store, &work).unwrap();
+    assert!(tracker.queue.is_empty());
+    work.items[1].revision = "r2".into();
+    tracker.observe(&store, &work).unwrap();
+    assert_eq!(
+        tracker.queue.pop_front().unwrap().category,
+        Category::FollowUp
+    );
+    tracker.observe(&store, &work).unwrap();
+    tracker.followed("idle", "r1");
+    work.items[1].revision = "r3".into();
+    tracker.observe(&store, &work).unwrap();
+    assert!(tracker.queue.is_empty());
+}
+
+#[test]
 fn task_threads_survive_revisions_but_action_categories_respect_direct_access() {
     let store = Store::ephemeral();
     store.load().unwrap();
@@ -144,7 +168,7 @@ fn only_a_confirmed_haste_plan_with_live_grants_offers_decision_actions() {
 
 #[tokio::test]
 async fn live_registration_requires_a_current_view_and_rotation_never_rebinds_a_task() {
-    use crate::remote::server::Desktop;
+    use crate::remote::bridge::Desktop;
     let (desktop, _) = Desktop::test();
     let mut server = Server::new(Store::ephemeral(), desktop).unwrap();
     server.status.enabled = true;

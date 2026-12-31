@@ -29,6 +29,7 @@ struct Home: View {
     @State private var expandedSessions: Set<String> = []
     @State private var destination = Destination.home
     @State private var selectedWork: WorkRef?
+    @State private var sidebarHidden = false
     @State private var historyPairing: UUID?
     @State private var followUp: WorkDraft?
     @State private var draft: PhoneRequest?
@@ -61,6 +62,10 @@ struct Home: View {
     }
 
     private var wide: Bool { horizontalSizeClass == .regular }
+    private let activityColumn: CGFloat = 304
+    private var splitActivity: Bool {
+        wide && destination == .activity && selectedWork != nil && !sidebarHidden
+    }
     private var fullRemote: Bool { destination == .machines && section == .overview && selectedWork == nil && !capturing }
     private var usingRemote: Bool { remoteOpen || fullRemote }
     private var speakerDrawerOpen: Bool { remote.showingSpeakers && !usingRemote }
@@ -72,8 +77,9 @@ struct Home: View {
                 // Duo reserves a column for the clock. Only use it below the
                 // status controls; the header and scrollable lists stay inset.
                 let rail = hasHinge ? proxy.safeAreaInsets.trailing : 0
-                let side = placement == .side || (placement == .automatic && hasHinge && !wide)
-                let inset = showDock && side ? max(rail, 67) : rail
+                let side = placement == .side || (placement == .automatic && hasHinge)
+                let showRail = side && (showDock || (wide && followUp != nil && !editing && !capturing))
+                let inset = showRail ? max(rail, wide ? 76 : 67) : rail
                 let compact = proxy.size.height < 440
                 let inline = wide && !side && proxy.size.width >= 680
                 VStack(spacing: 0) {
@@ -97,8 +103,7 @@ struct Home: View {
                                     .transition(reduced ? .opacity : .opacity.combined(with: .offset(x: side ? 22 : 0, y: side ? 0 : 22)))
                             }
                         }
-                    // The command belongs to the selected computer, not the detail column.
-                    // Reserve its actual height alongside navigation or above it.
+                    // Keep receipts and voice outside the scrolling task.
                     if destination != .home && !remoteOpen {
                         VStack(spacing: 6) {
                             workReceipt
@@ -109,7 +114,7 @@ struct Home: View {
                     }
                     HStack(spacing: 20) {
                         if showDock && inline { navigation(side: false) }
-                        if destination != .home && (!remoteOpen || inline) {
+                        if destination != .home && (!remoteOpen || inline) && !taskReply && showActivityDock {
                             activityDock(compact: compact)
                                 .opacity(remoteOpen ? 0.35 : 1)
                                 .accessibilityHidden(remoteOpen)
@@ -121,22 +126,29 @@ struct Home: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.trailing, side ? inset : 0)
-                    .padding(.top, destination != .home && !compact ? 8 : 0)
+                    .padding(.top, destination != .home && !taskReply && !compact ? 8 : 0)
                     if showDock && !side && !inline {
                         navigation(side: false).padding(.horizontal, 17)
                     }
                 }
                 .padding(.bottom, showDock && !side ? 6 : 0)
-                .overlay(alignment: .trailing) {
-                    if showDock && side {
-                        navigation(side: true).padding(.trailing, (inset - 54) / 2)
+                .overlay(alignment: .bottomTrailing) {
+                    if showRail {
+                        navigation(side: true)
+                            .disabled(locked)
+                            .padding(.trailing, (inset - 54) / 2)
+                            .padding(.bottom, compact ? 0 : 12)
                     }
                 }
                 .padding(.trailing, -rail)
                 .background(backdrop)
                 .animation(reduced ? nil : .smooth(duration: 0.26), value: remoteOpen)
-                .onChange(of: destination) { _, _ in
-                    listPosition = nil
+                .onChange(of: destination) { _, page in
+                    if page == .activity, let selectedWork, let owner {
+                        listPosition = MachineTask.ID(pairing: owner.pairingID, task: selectedWork.id)
+                    } else {
+                        listPosition = nil
+                    }
                     query = ActivityQuery()
                     expandedSessions.removeAll()
                 }
@@ -198,10 +210,7 @@ struct Home: View {
                 if let selectedWork, let owner {
                     taskReview(selectedWork, on: owner, compact: true, home: true)
                     workReceipt
-                    if followUp != nil || capturing {
-                        if let error = speech.error { Notice(message: error, identifier: "speechError") }
-                        activityDock(compact: true).padding(.horizontal, 12)
-                    }
+                    if let error = speech.error { Notice(message: error, identifier: "speechError") }
                 }
             }
             .padding(.top, 12)
@@ -230,6 +239,11 @@ struct Home: View {
         }
         .onChange(of: visibleWork, initial: true) { _, ref in
             for mac in fleet.machines { mac.viewingWork = ref?.pairingID == mac.pairingID ? ref : nil }
+        }
+        .onChange(of: openedDetail, initial: true) { _, ref in
+            for machine in fleet.machines {
+                machine.reviewAnswer(ref?.pairingID == machine.pairingID ? ref : nil)
+            }
         }
         .onChange(of: fleet.machines.compactMap(\.commandReview), initial: true) { _, targets in
             for target in targets {
@@ -323,6 +337,7 @@ struct Home: View {
             speech.cancel()
             liveActivity.endNow()
             remote.discardPreparation()
+            owner?.reviewAnswer(nil)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             speech.interrupt()
@@ -406,18 +421,17 @@ struct Home: View {
     private func reviewNotification() {
         guard let ref = push.review, scenePhase == .active, UIApplication.shared.isProtectedDataAvailable,
               UIApplication.shared.applicationState == .active else { return }
-        guard let remote = fleet.owner(of: ref), remote.feed?.item(ref)?.revision == ref.revision else {
-            push.finishTap("This work changed or is no longer shared. Check Activity for the latest update.")
+        let opening = push.opening(ref)
+        if let problem = opening.problem {
+            push.finishTap(problem)
             return
         }
         guard canOpenReview else {
             push.finishTap("Finish your current review first. Check Activity for the update.")
             return
         }
-        let compose = push.followUpRequested && remote.canRespond(ref) && remote.feed?.item(ref)?.operation == .followUp
         push.finishReview(ref)
-        review(ref)
-        if compose { followUp = WorkDraft(ref: ref) }
+        openReview(ref, compose: opening == .draft)
     }
     #endif
 
@@ -425,32 +439,46 @@ struct Home: View {
         if let remote = alertSource, let alert = remote.workAlert, activityAlerts, canOpenReview, !remoteOpen,
            UIApplication.shared.isProtectedDataAvailable, let item = remote.feed?.item(alert.ref),
            item.revision == alert.ref.revision, item.state == alert.state, visibleWork != alert.ref {
-            Button {
-                review(alert.ref)
-            } label: {
-                VStack(alignment: .leading, spacing: 7) {
-                    WorkByline(item: item, machine: fleet.displayName(remote), size: 22).environmentObject(remote)
-                    Text(item.title).font(.headline).lineLimit(2)
+            HStack(spacing: 12) {
+                Button {
+                    openAlert(alert, from: remote, followUp: false)
+                } label: {
                     HStack(spacing: 8) {
-                        if item.state == "working" {
-                            Label("Workers finished", systemImage: "checkmark.circle")
-                                .font(.footnote.weight(.semibold)).foregroundStyle(.mint)
-                        } else {
-                            WorkState(state: item.state)
-                        }
+                        WorkState(state: alert.state).labelStyle(.iconOnly).accessibilityHidden(true)
+                        Text(alert.summary).font(.headline).multilineTextAlignment(.leading)
                         Spacer(minLength: 0)
-                        Text(alert.needsAttention ? "Review" : "Open")
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(Color.lilac)
+                        Text("Review").foregroundStyle(Color.lilac)
                     }
+                    .frame(minHeight: 44).contentShape(.rect)
                 }
-                .multilineTextAlignment(.leading).padding(14)
-                .background(.regularMaterial, in: .rect(cornerRadius: 20))
-                .contentShape(.rect(cornerRadius: 20))
+                .accessibilityIdentifier("workAlert")
+                if item.operation == .followUp && remote.canRespond(alert.ref) {
+                    Button("Follow up") { openAlert(alert, from: remote, followUp: true) }
+                        .foregroundStyle(Color.lilac).frame(minHeight: 44)
+                        .accessibilityIdentifier("alertFollowUp")
+                }
             }
-            .buttonStyle(.plain)
+            .font(.subheadline.weight(.semibold)).buttonStyle(.plain)
+            .padding(.horizontal, 14).padding(.vertical, 7)
+            .background(.regularMaterial, in: .rect(cornerRadius: 20))
             .frame(maxWidth: 520).padding(.horizontal, 14).privacySensitive()
-            .accessibilityIdentifier("workAlert")
         }
+    }
+
+    private func openAlert(_ alert: WorkAlert, from source: Remote, followUp: Bool) {
+        guard canOpenReview, !remoteOpen, fleet.owner(of: alert.ref) === source else { return }
+        let feed = source.feed
+        let item = feed?.item(alert.ref)
+        let current = item?.state == alert.state && source.workAlert == alert ? item.flatMap { feed?.ref($0) } : nil
+        let opening = WorkOpening.resolve(alert.ref, current: current,
+                                          viewingAllowed: source.connected && source.activityAccess == true,
+                                          followUp: followUp,
+                                          canFollowUp: item?.operation == .followUp && source.canRespond(alert.ref))
+        if let problem = opening.problem {
+            fleet.reviewRouter.notice = problem
+            return
+        }
+        openReview(alert.ref, compose: opening == .draft)
     }
 
     private func continueRequest() {
@@ -470,10 +498,18 @@ struct Home: View {
     }
 
     private func review(_ ref: WorkRef) {
-        guard canOpenReview, let source = fleet.owner(of: ref), source.feed?.item(ref)?.revision == ref.revision else { return }
+        openReview(ref, compose: false)
+    }
+
+    private func openReview(_ ref: WorkRef, compose: Bool) {
+        guard canOpenReview, let source = fleet.owner(of: ref), let item = source.feed?.item(ref),
+              item.revision == ref.revision else { return }
         source.dismissWorkAlert()
         query = ActivityQuery()
         show(.activity, work: ref)
+        if compose, source.canRespond(ref), item.operation == .followUp {
+            followUp = WorkDraft(ref: ref)
+        }
     }
 
     private func startDictation() {
@@ -508,7 +544,10 @@ struct Home: View {
     }
 
     @ViewBuilder private var workReceipt: some View {
-        if let remote = owner ?? fleet.machines.first(where: { $0.workReceipt != nil }), let receipt = remote.workReceipt {
+        let selection = selectedWork ?? visibleWork
+        if followUp == nil, let remote = owner ?? fleet.machines.first(where: { $0.receipt(for: selection) != nil }),
+           let receipt = remote.receipt(for: selection),
+           selectedWork == nil || remote.inlineReceipt(for: selection) == nil {
             HStack {
                 Text(fleet.machines.count > 1 ? "\(fleet.displayName(remote)) · \(receipt)" : receipt)
                     .font(.subheadline.weight(.medium)).accessibilityIdentifier("workReceipt")
@@ -527,22 +566,53 @@ struct Home: View {
                        settings: { showingSettings = true }, dictate: startDictation)
     }
 
+    private var readyToReply: WorkRef? {
+        guard let ref = selectedWork, let owner, owner.canRespond(ref),
+              owner.feed?.item(ref)?.operation == .followUp else { return nil }
+        return ref
+    }
+
+    private var taskReply: Bool {
+        followUp != nil || (!capturing && readyToReply != nil)
+    }
+
+    private var showActivityDock: Bool {
+        guard let ref = selectedWork, !capturing, followUp == nil else { return true }
+        guard let owner, let item = owner.feed?.item(ref), item.revision == ref.revision else { return false }
+        if item.operation == .followUp { return false }
+        if item.state == "waiting" { return false }
+        return item.source == "Haste" || (item.state == "working" && owner.acceptedReply?.id != ref.id)
+    }
+
     private func activityDock(compact: Bool) -> some View {
-        let target = followUp == nil ? remote : owner
+        let reply = followUp?.ref ?? (capturing ? nil : readyToReply)
         let name = fleet.displayName(remote)
-        let offline = followUp == nil && !remote.connected
-        let canFollowUp = followUp.map { draft in
-            target?.canRespond(draft.ref) == true && target?.feed?.item(draft.ref)?.operation == .followUp
-        } ?? false
-        return VStack(spacing: 7) {
-            if let followUp, scenePhase == .active { workComposer(followUp, available: canFollowUp, compact: compact) }
-            HStack(alignment: .top, spacing: 8) {
-                if capturing || followUp != nil {
-                    Button("Cancel", systemImage: "xmark") {
-                        if capturing { speech.cancel() }
-                        else { editing = false; selection = nil; followUp = nil }
+        let offline = reply == nil && !remote.connected
+        let canFollowUp = reply != nil && readyToReply == reply
+        return VStack(spacing: 4) {
+            if let followUp, scenePhase == .active {
+                workComposer(followUp, available: canFollowUp, compact: compact)
+            }
+            // Keep Mercury in the same view while a hold opens the reply editor.
+            HStack(spacing: 8) {
+                if followUp != nil {
+                    if !capturing { keyboardToggle }
+                    Spacer(minLength: 0)
+                } else if capturing {
+                    Button("Cancel", systemImage: "xmark") { speech.cancel() }
+                        .accessibilityIdentifier("cancel")
+                } else if let reply {
+                    Button {
+                        guard readyToReply == reply else { return }
+                        followUp = WorkDraft(ref: reply)
+                        editing = true
+                    } label: {
+                        Label("Follow up…", systemImage: "keyboard")
+                            .labelStyle(.titleAndIcon).font(.body).foregroundStyle(.secondary)
+                            .padding(.leading, 10).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(.rect)
                     }
-                    .accessibilityIdentifier("cancel")
+                    .buttonStyle(.plain).accessibilityIdentifier("followUp")
                 } else {
                     Button(action: typeRequest) {
                         HStack(spacing: 8) {
@@ -559,84 +629,106 @@ struct Home: View {
                     .accessibilityLabel("Type a request for \(name)")
                     .accessibilityIdentifier("keyboard")
                 }
-                VoicePill(speech: speech, status: nil, width: capturing ? 200 : (followUp == nil ? 120 : 156), compact: true,
-                          sendOnStop: followUp == nil && automatic,
+                VoicePill(speech: speech, status: nil, width: capturing ? 200 : reply != nil ? 110 : 120, compact: true,
+                          sendOnStop: reply == nil && automatic,
                           mode: recordingMode, showLiveWords: showLiveWords && scenePhase == .active,
                           haptics: hapticsEnabled,
                           unavailable: offline ? "\(name) · Offline" : nil,
-                          machineTarget: followUp == nil ? name : nil,
-                          prepare: followUp == nil ? prepareCapture : prepareFollowUpCapture,
-                          commandOnly: true, addressed: followUp != nil,
-                          micDisabled: !capturing && (target?.busy != false || offline || (followUp != nil && !canFollowUp)), detailMic: true)
+                          machineTarget: reply == nil ? name : nil,
+                          prepare: { intent in
+                              if let reply { return prepareFollowUpCapture(reply) }
+                              return prepareCapture(intent)
+                          },
+                          commandOnly: true, addressed: reply != nil,
+                          micDisabled: !capturing && (reply != nil ? !canFollowUp : remote.busy || offline), detailMic: true)
                 if let followUp {
-                    Button("Send follow-up", systemImage: "arrow.up") {
-                        guard !capturing, fleet.owner(of: followUp.ref)?.respond(followUp.ref, action: .followUp, text: followUp.text) == true else { return }
-                        editing = false
-                        selection = nil
-                        self.followUp = nil
+                    if !capturing {
+                        Button("Send follow-up", systemImage: "arrow.up") {
+                            guard !capturing, fleet.owner(of: followUp.ref)?.respond(followUp.ref, action: .followUp, text: followUp.text) == true else { return }
+                            closeFollowUp()
+                        }
+                        .tint(Color.lilac).foregroundStyle(Color.obsidian)
+                        .buttonStyle(.glassProminent)
+                        .disabled(!canFollowUp || !WorkFeed.validText(followUp.text))
+                        .accessibilityIdentifier("sendFollowUp")
                     }
-                    .foregroundStyle(Color.obsidian)
-                    .buttonStyle(.glassProminent)
-                    .disabled(capturing || !canFollowUp || !WorkFeed.validText(followUp.text))
-                    .accessibilityIdentifier("sendFollowUp")
                 }
             }
             .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).labelStyle(.iconOnly)
         }
+        .modifier(DraftPanel(active: reply != nil, focused: editing))
         .padding(.vertical, locked || !wide ? 8 : 4)
-        .frame(maxWidth: locked ? 550 : nil)
+        .padding(.horizontal, reply != nil ? (wide && destination == .activity ? 18 : 9) : 0)
+        .frame(maxWidth: reply != nil ? (wide && destination == .activity ? 676 : 658) : nil)
+    }
+
+    private func closeFollowUp() {
+        editing = false
+        selection = nil
+        followUp = nil
     }
 
     private func workComposer(_ draft: WorkDraft, available: Bool, compact: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if available, let remote = owner, let item = remote.feed?.item(draft.ref) {
-                Text("Follow up with \(item.identity) · \(fleet.displayName(remote))")
-                    .foregroundStyle(Color.lilac).font(.subheadline.weight(.medium))
-                    .accessibilityIdentifier("followUpTarget")
-            } else {
-                Text("Session changed or unavailable. This draft hasn’t been sent.")
-                    .foregroundStyle(.orange).font(.subheadline).accessibilityIdentifier("lostTarget")
+        VStack(alignment: .leading, spacing: 0) {
+            if !available {
+                Text(owner?.connected == false ? "Disconnected. Your draft wasn’t sent." :
+                     owner?.activityAccess == false || owner?.direct == false ? "Reply access is off. Your draft wasn’t sent." :
+                     "The session changed. Your draft wasn’t sent.")
+                    .foregroundStyle(Color.workFailed).font(.subheadline).accessibilityIdentifier("lostTarget")
             }
-            if capturing {
-                Text(showLiveWords && !speech.transcript.isEmpty ? speech.transcript : "Recording follow-up…")
-                    .font(.headline).lineLimit(2).privacySensitive()
-            } else {
-                TextField("Follow-up", text: Binding(get: { followUp?.text ?? "" }, set: { text in
-                    if followUp?.ref == draft.ref { followUp?.text = text }
-                }), selection: $selection, prompt: Text("Speak or type, then tap Send"), axis: .vertical)
-                    .lineLimit(compact ? 1...2 : 1...4)
-                    .focused($editing).privacySensitive()
-                    .padding(12).background(Color.porcelain.opacity(0.075), in: .rect(cornerRadius: 16))
+            HStack(alignment: .top, spacing: 4) {
+                if capturing {
+                    Text(showLiveWords && !speech.transcript.isEmpty ? speech.transcript : "Recording follow-up…")
+                        .font(.body).lineLimit(2).privacySensitive()
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                } else {
+                    draftField("Follow-up", prompt: "Follow up…", text: Binding(get: { followUp?.text ?? "" }, set: { text in
+                        if followUp?.ref == draft.ref { followUp?.text = text }
+                    }), lines: compact ? 1...3 : 1...5)
                     .accessibilityIdentifier("workDraft")
-                if draft.text.utf8.count > 4096 {
-                    Text("Shorten your reply before sending.").font(.footnote).foregroundStyle(.orange)
+                }
+                closeButton(capturing ? "Cancel recording" : "Discard follow-up") {
+                    if capturing { speech.cancel() } else { closeFollowUp() }
                 }
             }
-        }.padding(.horizontal, 6)
+            if draft.text.utf8.count > 4096 {
+                Text("Shorten your reply before sending.").font(.footnote).foregroundStyle(Color.workFailed)
+            }
+        }
+        .padding(.leading, 8)
     }
 
-    private func prepareFollowUpCapture(_: PhoneRequest.Intent) -> Bool {
-        guard let followUp, let remote = fleet.owner(of: followUp.ref), scenePhase == .active, UIApplication.shared.applicationState == .active,
-              remote.canRespond(followUp.ref), remote.feed?.item(followUp.ref)?.operation == .followUp else { return false }
+    private func prepareFollowUpCapture(_ ref: WorkRef) -> Bool {
+        guard selectedWork == ref, readyToReply == ref, let owner,
+              scenePhase == .active, UIApplication.shared.applicationState == .active else { return false }
+        if followUp == nil { followUp = WorkDraft(ref: ref) }
         editing = false
         selection = nil
-        remote.stopReading()
+        owner.stopReading()
         return true
     }
 
     private func taskReview(_ ref: WorkRef, on source: Remote, compact: Bool, home: Bool) -> some View {
-        ActivityReview(ref: ref, locked: locked, machines: destination == .machines,
-                       openActivity: home ? { show(.activity, work: ref) } : nil,
-                       compact: compact, selected: $selectedWork, followUp: $followUp,
-                       history: {
-                           historyPairing = source.pairingID
-                           show(.history)
-                       }, newTask: newTask, runCommand: { command in
-                           guard !locked, fleet.owner(of: ref) === source else { return }
-                           if source === remote { runCommand(command) }
-                           else { _ = source.send(PhoneRequest(command, source: .shortcut)) }
-                       }) { if !home { tools } }
-            .environmentObject(source).machinePush(source)
+        VStack(spacing: 0) {
+            ActivityReview(ref: ref, locked: locked, machines: destination == .machines,
+                           openActivity: home ? { show(.activity, work: ref) } : nil,
+                           compact: compact, selected: $selectedWork,
+                           sidebarHidden: wide && destination == .activity ? $sidebarHidden : nil,
+                           history: {
+                               historyPairing = source.pairingID
+                               show(.history)
+                           }, newTask: newTask, runCommand: { command in
+                               guard !locked, fleet.owner(of: ref) === source else { return }
+                               if source === remote { runCommand(command) }
+                               else { _ = source.send(PhoneRequest(command, source: .shortcut)) }
+                           }) { if !home { tools } }
+                .environmentObject(source).machinePush(source)
+            if taskReply {
+                activityDock(compact: compact)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+            }
+        }
     }
 
     private func workIndex(split: Bool) -> some View {
@@ -646,14 +738,14 @@ struct Home: View {
 
     @ViewBuilder private func workspace(wide: Bool, compact: Bool, homeLeadingInset: CGFloat) -> some View {
         if destination == .activity || destination == .machines {
-            let split = wide && destination == .activity && (selectedWork != nil ||
-                fleet.machines.contains { !$0.activeWork.isEmpty || $0.workGroups[.finished] != nil })
             HStack(spacing: 0) {
-                if split {
-                    workIndex(split: true).frame(width: 356)
-                    Divider()
+                if destination == .activity && (selectedWork == nil || splitActivity) {
+                    workIndex(split: splitActivity)
+                        .frame(width: splitActivity ? activityColumn : nil)
+                        .background { if splitActivity { Color.workSurface.opacity(0.55).ignoresSafeArea() } }
+                    if splitActivity { Divider() }
                 }
-                VStack(spacing: 0) {
+                if selectedWork != nil || destination == .machines {
                     if let selectedWork, let owner {
                         taskReview(selectedWork, on: owner, compact: hasHinge || compact, home: false)
                             .transition(.opacity)
@@ -663,13 +755,8 @@ struct Home: View {
                                      openActivity: { show(.activity) }, typeRequest: typeRequest,
                                      runCommand: runCommand) { tools }
                             .disabled(locked)
-                    } else if split {
-                        Text("Select a task").font(.title3.weight(.medium)).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        workIndex(split: false)
                     }
-                }.frame(maxWidth: .infinity)
+                }
             }
             .id(destination)
         } else if destination == .home {
@@ -688,17 +775,7 @@ struct Home: View {
                     if let draft, draft.source == .voice(.dictation) {
                         unsentDictation(draft)
                     } else if let draft, !capturing {
-                        ScrollView {
-                            composer(for: draft, compact: compact)
-                            if draft.intent == .dictation {
-                                dictationHint(for: draft).padding(.horizontal, 20)
-                                if remote.target(for: draft) == nil { checkField(for: draft) }
-                            }
-                            if let notice = remote.notice { Notice(message: notice) }
-                        }
-                        .defaultScrollAnchor(.center, for: .alignment)
-                        .scrollBounceBehavior(.basedOnSize)
-                        .scrollDismissesKeyboard(.interactively)
+                        composer(for: draft, compact: compact)
                     } else {
                         voice(wide: wide, compact: compact)
                         if capturing {
@@ -772,6 +849,8 @@ struct Home: View {
         switch scene {
         case .changed: remote.previewChange(); return
         case .viewOnly: remote.previewReadOnly(); return
+        case .answersOff: (owner ?? remote).previewRevokeAnswers(); return
+        case .disconnect: (owner ?? remote).previewDisconnect(); return
         case .workFinished, .workFailed: remote.previewFinished(failed: scene == .workFailed); return
         default: break
         }
@@ -784,7 +863,13 @@ struct Home: View {
         remote.preview(nil)
         switch scene {
         case .idle: fleet.machines.forEach { $0.previewIdle() }
-        case .changed, .viewOnly, .workFinished, .workFailed: break
+        case .changed, .viewOnly, .answersOff, .disconnect, .workFinished, .workFailed: break
+        case .coffee:
+            var sample = WorkFeed.sample
+            let task = PreviewAnswer.coffee("coffee-1")
+            sample.items.insert(task, at: 0)
+            remote.previewActivity(sample)
+            show(.activity, work: remote.feed?.ref(task))
         case .activity, .followUp:
             if scene == .activity { fleet.machines.forEach { $0.previewActivity() } }
             else { remote.previewActivity() }
@@ -813,6 +898,12 @@ struct Home: View {
 
     private var showOutcome: Bool {
         remote.request != nil && !dismissedResult && !reviewing && !capturing && !speakerDrawerOpen
+    }
+
+    private var openedDetail: WorkRef? {
+        guard scenePhase == .active, !remoteOpen, !showingSettings, !showingProfile, fleet.adding == nil,
+              destination == .activity || destination == .machines || showingReview else { return nil }
+        return selectedWork
     }
 
     private var visibleWork: WorkRef? {
@@ -1000,7 +1091,7 @@ struct Home: View {
                 case .waiting:
                     Label("Checking the text field on your Mac…", systemImage: "clock")
                 case .ready:
-                    Label("Send inserts your words in the selected Mac field.", systemImage: "checkmark.circle")
+                    Label("Ready to insert in the selected Mac field.", systemImage: "checkmark.circle")
                 case .noField(_, let message), .failed(_, let message):
                     Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.orange)
                 case nil:
@@ -1062,39 +1153,102 @@ struct Home: View {
         return true
     }
 
+    private func draftField(_ title: String, prompt: String, text: Binding<String>, lines: ClosedRange<Int>) -> some View {
+        TextField(title, text: text, selection: $selection,
+                  prompt: Text(prompt).foregroundStyle(Color.porcelain.opacity(0.65)), axis: .vertical)
+            .textFieldStyle(.plain)
+            .lineLimit(lines)
+            .focused($editing).tint(Color.lilac)
+            .padding(.vertical, 8).padding(.trailing, 8)
+            .frame(minHeight: 44, alignment: .leading)
+            .contentShape(.rect)
+            .privacySensitive()
+    }
+
+    private func closeButton(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark").font(.body.weight(.medium))
+                .frame(width: 44, height: 44).contentShape(.rect)
+        }
+        .buttonStyle(.plain).foregroundStyle(.secondary)
+        .accessibilityLabel(label).accessibilityIdentifier("cancel")
+    }
+
+    private var keyboardToggle: some View {
+        Button {
+            editing.toggle()
+        } label: {
+            Image(systemName: editing ? "keyboard.chevron.compact.down" : "keyboard")
+                .font(.title3).frame(width: 48, height: 48).contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(editing ? "Hide keyboard" : "Edit draft")
+        .accessibilityIdentifier("draftKeyboard")
+    }
+
     private func composer(for request: PhoneRequest, compact: Bool) -> some View {
-        VStack(spacing: 16) {
-            TextField("Task", text: Binding(get: { draft?.original ?? "" }, set: { text in
-                guard draft != nil else { return }
-                editDraft(text)
-            }), selection: $selection, prompt: Text("What should I do?"), axis: .vertical)
-                .lineLimit(compact ? 2...3 : 2...6)
-                .font(.title3).focused($editing)
-                .padding(16).background(Color.workSurface, in: .rect(cornerRadius: 16))
-                .privacySensitive().accessibilityIdentifier("draft")
-                .onAppear { if request.original.isEmpty { editing = true } }
-            if remote.commandBusy {
-                Text("You can draft a new task now. Send it when the current task ends.")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                    .accessibilityIdentifier("waitingToSend")
-            }
+        let inserting = request.intent == .dictation
+        let ready = remote.target(for: request) != nil
+        return VStack(spacing: 4) {
             HStack {
-                Button("Cancel", action: clearDraft)
-                    .buttonStyle(ShortcutStyle()).foregroundStyle(.secondary).accessibilityIdentifier("cancel")
+                Label(inserting ? "Dictation" : "New task", systemImage: inserting ? "text.cursor" : "square.and.pencil")
+                    .font(.headline).foregroundStyle(Color.lilac)
                 Spacer()
-                if request.intent != .dictation || !remote.isPC {
-                    Button(request.intent == .dictation ? "Insert on Mac" : "Send task", systemImage: "paperplane.fill") {
-                        if let draft { submit(draft) }
+                closeButton("Discard draft", action: clearDraft)
+            }
+            .padding(.leading, 8)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    draftField("Task", prompt: "Ask a question or give a command…", text: Binding(get: { draft?.original ?? "" }, set: { text in
+                        if draft != nil { editDraft(text) }
+                    }), lines: compact ? 2...5 : 4...10)
+                    .font(.title3)
+                    .accessibilityIdentifier("draft")
+                    .onAppear { if request.original.isEmpty { editing = true } }
+                    if inserting {
+                        dictationHint(for: request)
+                        if !ready { checkField(for: request) }
                     }
-                    .buttonStyle(TaskButtonStyle(primary: true))
-                    .disabled(remote.target(for: request) == nil)
-                    .accessibilityHint(request.intent == .dictation ? "Insert this text in the captured Mac field" : "Send this task to the \(remote.hostKind)")
+                    if remote.commandBusy {
+                        Text("Send when the current task finishes.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("waitingToSend")
+                    }
+                    if let notice = remote.notice { Notice(message: notice) }
+                }
+                .padding(.horizontal, 8)
+            }
+            .background { Color.clear.contentShape(.rect).onTapGesture { editing = true } }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollDismissesKeyboard(.interactively)
+
+            HStack {
+                keyboardToggle
+                Spacer()
+                if !inserting || !remote.isPC {
+                    Button {
+                        if let draft { submit(draft) }
+                    } label: {
+                        HStack {
+                            Text(inserting ? "Insert on Mac" : "Send task")
+                            Image(systemName: inserting ? "text.badge.plus" : "arrow.up")
+                        }
+                        .font(.body.weight(.semibold)).frame(minHeight: 32)
+                    }
+                    .buttonStyle(.glassProminent).controlSize(.large)
+                    .tint(Color.lilac).foregroundStyle(Color.obsidian)
+                    .disabled(!ready)
+                    .accessibilityHint(inserting ? "Insert this text in the captured Mac field" : "Send this task to \(fleet.displayName(remote))")
                     .accessibilityIdentifier("send")
                 }
             }
         }
-        .frame(maxWidth: 510)
-        .padding(.horizontal, 20).padding(.vertical, compact ? 6 : 12)
+        .frame(maxHeight: compact ? 260 : 400)
+        .modifier(DraftPanel(active: true, focused: editing))
+        .frame(maxWidth: 550)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: editing ? .bottom : .center)
     }
 
     private func clearDraft() {
@@ -1103,6 +1257,24 @@ struct Home: View {
         draft = nil
         editingDictation = false
         remote.discardPreparation()
+    }
+}
+
+private struct DraftPanel: ViewModifier {
+    let active: Bool
+    let focused: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
+        content
+            .padding(active ? 10 : 0)
+            .background { if active { shape.fill(Color.workSurface) } }
+            .overlay {
+                if active {
+                    shape.strokeBorder(focused ? Color.mercury.opacity(0.65) : Color.porcelain.opacity(0.12))
+                        .allowsHitTesting(false)
+                }
+            }
     }
 }
 

@@ -1,7 +1,11 @@
-//! Local Windows IPC. The endpoint is versioned and authenticated in `pipe`.
+//! Local IPC. The endpoint is versioned and authenticated in `pipe`.
 //! Nothing queued for one connection may be sent on the next one.
 mod client;
 mod server;
+mod tasks;
+#[cfg(target_os = "macos")]
+use crate::remote::bridge;
+pub(crate) use tasks::Task;
 #[cfg(test)]
 mod tests;
 
@@ -19,12 +23,14 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 pub(super) use client::Client;
 pub use client::{attach, Controls};
-pub(super) use server::{project, stop_task};
+#[cfg(target_os = "macos")]
+pub(crate) use server::shared_choice;
+pub(super) use server::{control_task, project};
 pub use server::{run, shutdown};
 
 const LIMIT: Duration = Duration::from_secs(5);
 const OFFLINE: &str = "Haste lost contact with the background host. Reconnecting…";
-const UNKNOWN: &str = "unknown: Check the task on your PC before sending again.";
+const UNKNOWN: &str = "unknown: Check the original task before sending again.";
 
 fn offline(_: impl std::fmt::Display) -> Error {
     Error::new(OFFLINE)
@@ -36,22 +42,15 @@ enum Hello {
     Shutdown,
 }
 
-/// No titles, text, choices, approvals or access to arbitrary session commands.
-#[derive(Serialize, Deserialize, PartialEq)]
-pub(crate) struct Task {
-    pub id: String,
-    pub revision: String,
-    pub waiting: bool,
-    pub stopping: bool,
-    pub paused: bool,
-}
-
 #[derive(Serialize, Deserialize)]
 enum ToHost {
     Control(Control),
     Watch(bool),
     Tasks(Vec<Task>),
-    Stopped(Result<String, String>),
+    #[cfg_attr(windows, serde(rename = "Stopped"))]
+    TaskResult(Result<String, String>),
+    #[cfg(target_os = "macos")]
+    Response(bridge::Response),
     Update(String, u64, Change),
     Claim([u8; 32]),
     Dismiss(Vec<[u8; 32]>),
@@ -67,7 +66,12 @@ type Labels = Vec<(usize, Vec<feed::FileActivity>, bool)>;
 enum ToDesktop {
     Status(Status),
     Activity(feed::Update, Labels),
+    #[cfg(windows)]
     Stop(String, String),
+    #[cfg(target_os = "macos")]
+    TaskControl(String, String, String, String),
+    #[cfg(target_os = "macos")]
+    Request(bridge::Request),
     Receipt(Result<bool, String>),
 }
 

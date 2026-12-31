@@ -228,6 +228,8 @@ impl Notice {
 
 struct Seen {
     state: String,
+    revision: String,
+    followed: bool,
     question: Option<[u8; 32]>,
 }
 
@@ -286,6 +288,14 @@ impl Tracker {
         Ok(())
     }
 
+    fn followed(&mut self, id: &str, revision: &str) {
+        if let Some(old) = self.previous.get_mut(id) {
+            if old.revision == revision {
+                old.followed = true;
+            }
+        }
+    }
+
     fn observe(&mut self, store: &Store, feed: &Feed) -> Result<()> {
         let current = now();
         let before = self.watches.len();
@@ -299,6 +309,9 @@ impl Tracker {
         for item in &feed.items {
             let last = self.previous.get(&item.id);
             let changed = last.is_none_or(|old| old.state != item.state);
+            // A quick follow-up can finish entirely between feed reads. Only
+            // treat revision churn as a new result after a confirmed send.
+            let followed = last.is_some_and(|old| old.followed && old.revision != item.revision);
             let recent = self.started.is_some_and(|start| item.updated_ms > start);
             let question = question(item);
             let notify = self.started.is_some()
@@ -310,10 +323,11 @@ impl Tracker {
                     }
                     "failed" => changed && (last.is_some() || recent),
                     "finished" => {
-                        changed
-                            && (last.is_some_and(|old| {
-                                matches!(old.state.as_str(), "working" | "waiting")
-                            }) || (recent && item.source != "Haste"))
+                        followed
+                            || (changed
+                                && (last.is_some_and(|old| {
+                                    matches!(old.state.as_str(), "working" | "waiting")
+                                }) || (recent && item.source != "Haste")))
                     }
                     _ => false,
                 };
@@ -355,6 +369,8 @@ impl Tracker {
                 item.id.clone(),
                 Seen {
                     state: item.state.clone(),
+                    revision: item.revision.clone(),
+                    followed: last.is_some_and(|old| old.followed) && !followed && !changed,
                     question,
                 },
             );
@@ -386,6 +402,11 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
+    pub(super) fn followed(&mut self, id: &str, revision: &str) {
+        self.tracker.followed(id, revision);
+        crate::daemon::feed::CHANGED.notify_one();
+    }
+
     pub(super) fn set_direct(&mut self, direct: bool) {
         if !direct && self.sending.as_ref().is_some_and(|d| d.live.is_none()) {
             self.sending = None;

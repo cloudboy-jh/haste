@@ -297,6 +297,7 @@ async fn activity_is_scoped_to_the_grant_connection_and_visible_turn() {
     assert!(pc.control(Control::SetDirect(true)).await.is_err());
     assert!(pc.control(Control::SetOmpReplies(true)).await.is_err());
     assert!(pc.control(Control::SetFileNames(true)).await.is_err());
+    assert!(pc.control(Control::SetAgentAnswers(true)).await.is_err());
 
     let session = Item {
         id: "compi:session".into(),
@@ -356,6 +357,7 @@ async fn activity_is_scoped_to_the_grant_connection_and_visible_turn() {
     let (source, _) = watch::channel(Some(Ok(feed.clone())));
     let publisher = source.clone();
     pc.subscribe_activity = Box::new(move || publisher.subscribe());
+    pc.read_answer = |target| Box::pin(async { (target, Some("Layout restored.".into())) });
     pc.respond = |work, revision, action, text| {
         Box::pin(async move {
             if work == "omp:standalone" {
@@ -402,6 +404,23 @@ async fn activity_is_scoped_to_the_grant_connection_and_visible_turn() {
     assert!(view["feed"]["items"][0]["action"].is_null());
     assert!(!view.to_string().contains("Layout.rs"));
     assert_eq!(phone.ask(follow(1, "turn-1")).await["status"], "blocked");
+
+    let read = json!({"type":"read_answer", "activityVersion":1, "work":"compi:session",
+        "revision":"turn-1", "id":ID});
+    assert!(phone.ask(read.clone()).await["text"].is_null());
+    control.send(Control::SetAgentAnswers(true)).unwrap();
+    phone.disconnected().await;
+    let mut phone = connect().await;
+    let ready = phone.ask(auth.clone()).await;
+    assert_eq!(ready["agentAnswers"], true);
+    assert_eq!(ready["direct"], false);
+    assert!(phone.ask(read.clone()).await["text"].is_null());
+    assert!(!phone
+        .ask(watch.clone())
+        .await
+        .to_string()
+        .contains("Layout restored."));
+    assert_eq!(phone.ask(read).await["text"], "Layout restored.");
 
     control.send(Control::SetFileNames(true)).unwrap();
     phone.disconnected().await;
@@ -488,6 +507,7 @@ async fn activity_is_scoped_to_the_grant_connection_and_visible_turn() {
     let ready = phone.ask(auth.clone()).await;
     assert_eq!(ready["activity"], false);
     assert_eq!(ready["direct"], false);
+    assert_eq!(ready["agentAnswers"], false);
     control.send(Control::SetActivity(true)).unwrap();
     phone.disconnected().await;
     let mut phone = connect().await;
@@ -523,6 +543,7 @@ async fn restore_requires_credentials_and_never_replays_an_interrupted_id() {
     phone.uptime = true;
     phone.activity = true;
     phone.file_names = true;
+    phone.agent_answers = true;
     phone.direct = true;
     phone.omp_replies = true;
     pc.store.pair(&[42; 32], &phone).await.unwrap();

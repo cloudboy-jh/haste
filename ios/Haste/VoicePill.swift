@@ -117,7 +117,7 @@ struct VoicePill: View {
     }
 
     @ViewBuilder private var instructions: some View {
-        if !speech.listening, !speech.finalizing, !expanded, !test, !addressed {
+        if !speech.listening, !speech.finalizing, !expanded, !test {
             if !detailMic {
                 Text(label).font(.title3.weight(.semibold)).padding(.top, 22)
             }

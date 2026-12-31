@@ -8,7 +8,7 @@ const mac = { skip: process.platform !== 'darwin' };
 
 // Exercise the extension via the same event handlers and Unix socket as OMP.
 // Invoke tool handlers directly, without relying on provider schema enforcement.
-function terminal(t, { stop = false, share = false, files = false } = {}) {
+function terminal(t, { stop = false, share = false, files = false, send } = {}) {
   const events = new Map();
   const tools = new Map();
   const ctx = {
@@ -29,7 +29,7 @@ function terminal(t, { stop = false, share = false, files = false } = {}) {
       getSessionName: () => ctx.name,
       registerTool: tool => tools.set(tool.name, tool),
       zod: { object: shape => shape, string: () => field(String), number: () => field(Number), array: item => [item] },
-      sendUserMessage: () => assert.fail('Stop must never become a prompt'),
+      sendUserMessage: send ?? (() => assert.fail('A read or stop must never become a prompt')),
     });
   } finally {
     for (const [key, value] of Object.entries(previous)) {
@@ -54,6 +54,156 @@ async function request(fields = { op: 'read' }) {
 }
 
 const abort = ({ instance, revision }, text = 'stop') => request({ instance, revision, op: 'stop', text });
+const readAnswer = ({ instance, revision }) => request({ instance, revision, op: 'read_answer' });
+const assistant = text => ({ role: 'assistant', stopReason: 'stop', timestamp: 121,
+  content: [{ type: 'text', text }] });
+const endTurn = (emit, message, who) => emit('turn_end', { message, toolResults: [] }, who);
+
+test('a read returns only final main text and leaves the exact follow-up usable once', mac, async t => {
+  const sent = [];
+  const { emit, ctx } = terminal(t, { send: text => sent.push(text) });
+  const child = { ...ctx, agent: { kind: 'sub', id: 'child', parentId: 'root' } };
+  emit('agent_start', {}, child);
+  const childResult = assistant('child-only');
+  endTurn(emit, childResult, child);
+  emit('agent_end', { messages: [childResult] }, child);
+  const messages = [{ role: 'user', content: 'prompt-only' }, assistant('earlier-only'),
+    { role: 'toolResult', content: [{ type: 'text', text: 'tool-only' }] }];
+  const phase = (text, phase) => ({ type: 'text', text, textSignature: JSON.stringify({ v: 1, id: 'm', phase }) });
+  const message = { ...assistant(''), credentialId: 145, content: [
+    phase('commentary-only', 'commentary'), { type: 'thinking', thinking: 'thinking-only' },
+    phase('partial-only', 'partial_answer'), { type: 'image', data: 'image-only' },
+    phase('  Line 1', 'final_answer'), phase('Line 2\n', 'final_answer'),
+  ] };
+  endTurn(emit, message);
+  assert.equal((await readAnswer(await request())).status, 'stale');
+  emit('agent_end', { messages: [...messages, structuredClone(message)] });
+  ctx.isIdle = () => true;
+  const done = await request();
+  const { instance, revision } = done;
+  assert.equal(done.action, 'follow_up');
+  assert.doesNotMatch(JSON.stringify(done), /-only|Line 1|Line 2|credential/);
+  for (const bad of [{ instance }, { revision }, { instance: 'other', revision }, { instance, revision: 'old' }]) {
+    assert.deepEqual(await readAnswer(bad), { status: 'stale' });
+  }
+  assert.equal((await request({ instance, revision, op: 'read_answer', automatic: true })).status, 'stale');
+  const expected = { v: 1, instance, revision, answer: '  Line 1\nLine 2\n' };
+  assert.deepEqual(await readAnswer(done), expected);
+  assert.deepEqual(await readAnswer(done), expected);
+  assert.deepEqual(await request(), done);
+  const send = () => request({ instance, revision, op: 'follow_up', text: 'Run it again' });
+  assert.equal((await send()).status, 'accepted');
+  assert.equal((await readAnswer(done)).status, 'stale');
+  assert.equal((await send()).status, 'stale');
+  assert.deepEqual(sent, ['Run it again']);
+});
+
+test('agent_end never searches session history or treats a nonterminal message as final', mac, async t => {
+  const { emit, ctx } = terminal(t);
+  ctx.isIdle = () => true;
+  const previous = assistant('previous');
+  for (const message of [
+    ...['error', 'aborted', 'toolUse', 'length', undefined].map(stopReason => ({ ...previous, stopReason })),
+    { ...previous, role: 'toolResult' }, { ...previous, role: 'user' },
+    { ...previous, stopDetails: { type: 'pause_turn' } },
+    { ...previous, content: [...previous.content, { type: 'toolCall', arguments: { text: 'private' } }] },
+    { ...previous, content: [{ type: 'thinking', text: 'private' }] },
+    { ...previous, content: [{ type: 'text', text: 'partial', textSignature: '{"v":1,"id":"a","phase":"partial_answer"}' }] },
+    { ...previous, content: [{ type: 'text', text: 'unknown', textSignature: '{bad' }] },
+    assistant(''), assistant('\n  '), assistant('no\0data'), assistant('é'.repeat(12289)),
+    assistant('-----BEGIN PRIVATE KEY-----'), assistant('access_token = "abc123abc123"'),
+  ]) {
+    emit('agent_start');
+    endTurn(emit, message);
+    emit('agent_end', { messages: [previous, message] });
+    assert.deepEqual(await readAnswer(await request()), { status: 'stale' });
+  }
+  for (const tail of [previous, { role: 'toolResult', content: 'private' }, { ...assistant('new'), timestamp: 120 }]) {
+    emit('agent_start');
+    endTurn(emit, assistant('new'));
+    emit('agent_end', { messages: [tail] });
+    assert.equal((await readAnswer(await request())).status, 'stale');
+  }
+  emit('agent_start');
+  emit('agent_end', { messages: [previous] });
+  assert.equal((await readAnswer(await request())).status, 'stale');
+});
+
+test('an expired session ending on a follow-up cannot report success or return the prior answer', mac, async t => {
+  const { emit, ctx } = terminal(t);
+  ctx.isIdle = () => true;
+  const previous = assistant('Coffee');
+  endTurn(emit, previous);
+  emit('agent_end', { messages: [previous] });
+  const original = await request();
+  assert.equal((await readAnswer(original)).answer, 'Coffee');
+
+  emit('agent_start');
+  emit('agent_end', { messages: [previous, { role: 'user', content: 'Which varieties?' }] });
+  const expired = await request();
+  assert.equal(expired.state, 'failed');
+  assert.equal(expired.action, null);
+  assert.equal((await readAnswer(expired)).status, 'stale');
+  assert.equal((await readAnswer(original)).status, 'stale');
+});
+
+test('a paused loop is not a final and a new prompt cannot revive its old answer', mac, async t => {
+  const { emit, ctx } = terminal(t);
+  const old = assistant('old');
+  ctx.isIdle = () => true;
+  endTurn(emit, old);
+  emit('agent_end', { messages: [old], willContinue: true, awaitingAsyncWork: true });
+  const paused = await request();
+  assert.equal(paused.state, 'working');
+  assert.equal((await readAnswer(paused)).status, 'stale');
+  emit('before_agent_start', { reason: 'prompt' });
+  emit('agent_end', { messages: [old] });
+  assert.equal((await readAnswer(await request())).status, 'stale');
+  emit('agent_start');
+  endTurn(emit, old);
+  ctx.hasPendingMessages = () => true;
+  emit('agent_end', { messages: [old], willContinue: true });
+  ctx.hasPendingMessages = () => false;
+  emit('agent_end', { messages: [old] });
+  assert.equal((await readAnswer(await request())).status, 'stale');
+  for (const invalidate of [
+    () => emit('input', { source: 'interactive', text: 'private' }),
+    () => emit('before_agent_start', { reason: 'prompt' }),
+    () => emit('agent_start'),
+    () => emit('session_branch', { reason: 'branch' }),
+    () => emit('session_tree'),
+    () => emit('session_switch', { reason: 'resume' }),
+    () => emit('session_clear'),
+    async () => {
+      ctx.hasPendingMessages = () => true;
+      assert.equal((await request()).state, 'working');
+      ctx.hasPendingMessages = () => false;
+    },
+    () => { emit('session_shutdown', { reason: 'reload' }); emit('session_start'); },
+  ]) {
+    emit('agent_start');
+    endTurn(emit, old);
+    emit('agent_end', { messages: [old] });
+    const done = await request();
+    assert.equal((await readAnswer(done)).answer, 'old');
+    await invalidate();
+    emit('agent_end', { messages: [old] });
+    assert.equal((await readAnswer(done)).status, 'stale');
+    assert.equal((await readAnswer(await request())).status, 'stale');
+  }
+});
+
+test('the boundary is UTF-8 bytes, not the encoded frame or the number of characters', mac, async t => {
+  const { emit, ctx } = terminal(t);
+  ctx.isIdle = () => true;
+  for (const text of ['é'.repeat(12288), '\x01'.repeat(24576)]) {
+    emit('agent_start');
+    const message = assistant(text);
+    endTurn(emit, message);
+    emit('agent_end', { messages: [message] });
+    assert.equal((await readAnswer(await request())).answer, text);
+  }
+});
 
 test('live names follow renames without replacing the turn or exposing private labels', mac, async t => {
   const { ctx } = terminal(t);

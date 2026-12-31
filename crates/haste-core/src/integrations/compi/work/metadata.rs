@@ -11,6 +11,8 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 pub(super) const VERSION: u32 = 1;
+const ANSWER_VERSION: u32 = 1;
+const NO_ANSWER: &str = "The answer is unavailable. Review the session in Compi.";
 
 #[derive(Deserialize)]
 struct Frame {
@@ -18,13 +20,17 @@ struct Frame {
     #[serde(rename = "type")]
     kind: String,
     version: Option<u32>,
+    answer_version: Option<u32>,
     threads: Option<Vec<Thread>>,
 }
 
-pub(super) async fn read(client: &mut CompiClient) -> Result<Vec<Thread>, String> {
+pub(super) async fn read(
+    client: &mut CompiClient,
+    include_files: bool,
+) -> Result<(Vec<Thread>, Option<u32>), String> {
     let reply = client
         .exchange(
-            json!({"type":"read_thread_metadata", "version":VERSION, "include_files":true}),
+            json!({"type":"read_thread_metadata", "version":VERSION, "include_files":include_files}),
             |id, frame: Frame| (frame.request_id == Some(id)).then_some(frame),
         )
         .await
@@ -32,7 +38,7 @@ pub(super) async fn read(client: &mut CompiClient) -> Result<Vec<Thread>, String
     if reply.kind != "thread_metadata" || reply.version != Some(VERSION) {
         return Err(UNAVAILABLE.into());
     }
-    reply.threads.ok_or_else(|| UNAVAILABLE.into())
+    Ok((reply.threads.ok_or(UNAVAILABLE)?, reply.answer_version))
 }
 
 #[derive(Deserialize)]
@@ -60,6 +66,7 @@ pub(super) struct Thread {
 #[derive(Deserialize)]
 struct Turn {
     id: String,
+    started_ms: Option<u64>,
     ended_ms: Option<u64>,
     outcome: Option<String>,
 }
@@ -96,6 +103,10 @@ struct Tests {
     passed: u64,
     failed: u64,
     ignored: u64,
+}
+
+fn opaque(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
 impl Thread {
@@ -145,8 +156,6 @@ impl Thread {
         let (Some(session_id), Some(reply_id)) = (&self.session_id, &self.reply_id) else {
             return Target::ReadOnly;
         };
-        let opaque =
-            |s: &str| !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic());
         if !self.follow_up_available
             || self.state != "idle"
             || self.decision.is_some()
@@ -248,12 +257,23 @@ impl Thread {
     }
 }
 
-pub(super) fn project<'a>(
+// Feed projection and review must agree on the exact same identity and
+// revision. Review never needs to construct display labels or evidence.
+struct Identity<'a> {
+    id: String,
+    revision: String,
+    agent: &'static str,
+    state: &'static str,
+    heading: &'static str,
+    target: Target<'a>,
+}
+
+fn identify<'a>(
     rows: &'a [Thread],
     workspace: &Workspace,
     endpoint: &str,
     policy: &Settings,
-    mut visit: impl FnMut(Item, Target<'a>),
+    mut visit: impl FnMut(&'a Thread, Identity<'a>),
 ) -> Result<(), String> {
     let prefix = scope(endpoint);
     let mut native = HashSet::new();
@@ -295,6 +315,38 @@ pub(super) fn project<'a>(
             &row.reply_id,
             actionable,
         ));
+        visit(
+            row,
+            Identity {
+                id,
+                revision,
+                agent,
+                state,
+                heading,
+                target,
+            },
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn project<'a>(
+    rows: &'a [Thread],
+    workspace: &Workspace,
+    endpoint: &str,
+    policy: &Settings,
+    mut visit: impl FnMut(Item, Target<'a>),
+) -> Result<(), String> {
+    identify(rows, workspace, endpoint, policy, |row, identity| {
+        let Identity {
+            id,
+            revision,
+            agent,
+            state,
+            heading,
+            target,
+        } = identity;
+        let actionable = target != Target::ReadOnly;
         let project = row.project.as_deref().and_then(session_title);
         let title = row
             .title
@@ -331,6 +383,121 @@ pub(super) fn project<'a>(
             },
             target,
         );
+    })
+}
+
+pub(super) struct Review {
+    thread_id: String,
+    session_id: String,
+    turn_id: String,
+}
+
+pub(super) async fn review(
+    client: &mut CompiClient,
+    policy: &Settings,
+    id: &str,
+    revision: &str,
+) -> Result<Review, String> {
+    if client.protocol_version != 51 {
+        return Err(NO_ANSWER.into());
     }
-    Ok(())
+    let workspace = super::wire::workspace(client).await?;
+    let (rows, version) = read(client, false).await?;
+    if version != Some(ANSWER_VERSION) {
+        return Err(NO_ANSWER.into());
+    }
+    resolve(&rows, &workspace, client.endpoint(), policy, id, revision)
+}
+
+pub(super) fn resolve(
+    rows: &[Thread],
+    workspace: &Workspace,
+    endpoint: &str,
+    policy: &Settings,
+    id: &str,
+    revision: &str,
+) -> Result<Review, String> {
+    let mut found = None;
+    identify(rows, workspace, endpoint, policy, |row, identity| {
+        if identity.id == id && identity.revision == revision && identity.state == "finished" {
+            found = Some(row);
+        }
+    })?;
+    let row = found.ok_or(STALE)?;
+    let turn = row.turn.as_ref().ok_or(STALE)?;
+    let session_id = row.session_id.as_deref().ok_or(STALE)?;
+    if row.decision.is_some()
+        || row.created_ms == 0
+        || row.updated_ms == 0
+        || !matches!((turn.started_ms, turn.ended_ms), (Some(start), Some(end)) if start > 0 && end >= start)
+        || !opaque(&row.thread_id)
+        || !opaque(session_id)
+        || !opaque(&turn.id)
+        || !workspace.has_host_chat(&row.thread_id, &row.harness)
+    {
+        return Err(STALE.into());
+    }
+    Ok(Review {
+        thread_id: row.thread_id.clone(),
+        session_id: session_id.into(),
+        turn_id: turn.id.clone(),
+    })
+}
+
+// Interleaved workspace notices are allowed. A correlated message must be
+// exactly the narrow answer envelope, never a transcript or diagnostic.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AnswerFrame {
+    Answer(Answer),
+    Other { request_id: Option<u64> },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    request_id: u64,
+    #[serde(rename = "type")]
+    kind: String,
+    version: u32,
+    thread_id: String,
+    session_id: String,
+    turn_id: String,
+    text: String,
+}
+
+impl Review {
+    pub(super) async fn read(&self, client: &mut CompiClient) -> Result<String, String> {
+        let reply = client
+            .exchange(
+                json!({
+                    "type":"read_thread_answer", "version":ANSWER_VERSION,
+                    "thread_id":self.thread_id, "session_id":self.session_id, "turn_id":self.turn_id
+                }),
+                |id, frame: AnswerFrame| {
+                    let request = match &frame {
+                        AnswerFrame::Answer(answer) => Some(answer.request_id),
+                        AnswerFrame::Other { request_id } => *request_id,
+                    };
+                    (request == Some(id)).then_some(frame)
+                },
+            )
+            .await
+            .map_err(|_| NO_ANSWER)?;
+        let AnswerFrame::Answer(reply) = reply else {
+            return Err(NO_ANSWER.into());
+        };
+        if reply.kind != "thread_answer"
+            || reply.version != ANSWER_VERSION
+            || reply.thread_id != self.thread_id
+            || reply.session_id != self.session_id
+            || reply.turn_id != self.turn_id
+            || reply.text.len() > 24 * 1024
+            || reply.text.contains('\0')
+            || reply.text.trim().is_empty()
+        {
+            return Err(NO_ANSWER.into());
+        }
+        Ok(reply.text)
+    }
 }

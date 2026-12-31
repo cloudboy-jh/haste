@@ -17,7 +17,7 @@ pub(super) fn error(e: impl std::fmt::Display) -> Error {
 
 type Label = std::borrow::Cow<'static, str>;
 
-#[cfg_attr(windows, derive(Serialize, serde::Deserialize))]
+#[derive(Serialize, serde::Deserialize)]
 pub(super) enum Change {
     Begin(Label, Label),
     Kind(Label),
@@ -134,7 +134,6 @@ impl Journal {
         tx.commit().map_err(error)
     }
 
-    #[cfg(windows)]
     pub(super) fn detach(&self, days: u32) -> Result<()> {
         let count = self
             .0

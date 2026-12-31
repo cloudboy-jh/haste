@@ -16,7 +16,7 @@ pub(super) struct Desktop {
     pub settings: Arc<RwLock<Settings>>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Access {
     pub expanded: bool,
     pub intelligence: bool,
@@ -143,7 +143,12 @@ impl Desktop {
 
     async fn discover(&self, access: Access) -> Outcome {
         let mut examples = Vec::new();
-        let mut add = |group, phrase| examples.push(Example { group, phrase });
+        let mut add = |group: &'static str, phrase: &'static str| {
+            examples.push(Example {
+                group: group.into(),
+                phrase: phrase.into(),
+            })
+        };
         add("Voice", "Can you hear me?");
         add("Voice", "Who are you?");
         if access.expanded {

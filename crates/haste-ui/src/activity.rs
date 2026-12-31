@@ -1,5 +1,5 @@
-//! Only Machines subscribes to the process inventory. Replies and selection
-//! outlive the window's subscriptions.
+//! Only Machines subscribes to the process inventory. Drafts and selection
+//! outlive the window's subscriptions; an agent answer never does.
 mod cards;
 #[cfg(target_os = "macos")]
 mod history;
@@ -67,6 +67,8 @@ pub(crate) struct Workspace {
     playback: HashMap<String, Option<Result<String, String>>>,
     activity: Subscription,
     inventory: Subscription,
+    reading: Subscription,
+    answer: Option<Answer>,
     feed: Option<Result<Feed, String>>,
     app_icons: HashMap<String, Option<rune::Pixels>>,
     machine: Dashboard,
@@ -79,6 +81,40 @@ pub(crate) struct Workspace {
     open_error: Option<String>,
     drafts: HashMap<String, TextEdit>,
     receipts: HashMap<String, Receipt>,
+}
+
+fn agent_result(item: &Item) -> bool {
+    // A Compi terminal pane has no timestamp or native thread, even if the
+    // process in it happens to be OMP.
+    item.state == "finished"
+        && (item.source == "OMP" || (item.source == "Compi" && item.updated_ms != 0))
+}
+
+// One transient value for the open detail pane. Rune can reuse its storage on
+// redraws, including the elapsed-time ticks. No text goes into the feed or receipts.
+struct Answer {
+    turn: [u8; 32],
+    text: Option<std::rc::Rc<str>>,
+}
+
+pub struct AnswerRequest {
+    id: String,
+    revision: String,
+    epoch: u64,
+    closed: oneshot::Receiver<()>,
+}
+
+impl AnswerRequest {
+    pub(crate) fn run(self, app: AppHandle<SettingsState>) {
+        tokio::spawn(async move {
+            let text = tokio::select! {
+                biased;
+                _ = self.closed => return,
+                result = feed::answer(&self.id, &self.revision) => result.ok(),
+            };
+            app.update_if(move |s, _| s.workspace.receive_answer(self.epoch, text));
+        });
+    }
 }
 
 fn quantity(count: usize, noun: &str) -> String {
@@ -183,7 +219,35 @@ impl Workspace {
         }
     }
 
+    fn clear_answer(&mut self) {
+        self.reading.stop = None;
+        self.answer = None;
+    }
+
+    fn retain_current_answer(&mut self) {
+        if let Some(answer) = &self.answer {
+            if !self
+                .item()
+                .is_some_and(|i| agent_result(i) && result_key(i) == answer.turn)
+            {
+                self.clear_answer();
+            }
+        }
+    }
+
+    fn receive_answer(&mut self, epoch: u64, text: Option<String>) -> bool {
+        // Leaving and reopening the very same turn invalidates a queued
+        // delivery too. Matching the id and revision alone wouldn't catch it.
+        if !self.reading.current(epoch) {
+            return false;
+        }
+        self.reading.stop = None;
+        self.answer.as_mut().unwrap().text = text.map(Into::into);
+        true
+    }
+
     fn review(&mut self) {
+        self.retain_current_answer();
         self.work.reset();
         self.more = false;
         self.confirming_stop = None;
@@ -224,6 +288,7 @@ impl Workspace {
         }
         let previous_state = self.item().map(section);
         self.feed = Some(result);
+        self.retain_current_answer();
         self.ensure_selection();
         // The selected receipt can arrive after the user's click. Present its
         // first real controls immediately, but never re-arm a changed question.
@@ -267,6 +332,13 @@ impl SettingsState {
         w.confirming_stop = None;
         w.more = false;
         let machines = self.tab == Tab::Machines;
+        if !visible
+            || !self.settings.first_run_complete
+            || !matches!(self.tab, Tab::Activity | Tab::Machines)
+            || w.machines != machines
+        {
+            w.clear_answer();
+        }
         let left_task = self.tab != Tab::Home && w.current.take().is_some();
         if w.machines != machines || left_task {
             w.machines = machines;
@@ -301,6 +373,37 @@ impl SettingsState {
         if self.workspace.machines && self.workspace.inventory.stop.is_none() {
             self.watch_machine();
         }
+    }
+
+    // Called by the mounted review, not by selection or the feed subscription:
+    // both can change while another page (or no window at all) is showing.
+    fn read_answer(&mut self) {
+        if self.preview
+            || !matches!(self.tab, Tab::Activity | Tab::Machines)
+            || self.remote_machine()
+        {
+            return;
+        }
+        let w = &mut self.workspace;
+        if !w.visible || w.answer.is_some() {
+            return;
+        }
+        let Some(item) = w.item().filter(|i| agent_result(i)) else {
+            return;
+        };
+        let (id, revision) = (item.id.clone(), item.revision.clone());
+        w.answer = Some(Answer {
+            turn: result_key(item),
+            text: None,
+        });
+        let closed = w.reading.start();
+        let epoch = w.reading.epoch;
+        self.emit(UiAction::ReadAnswer(AnswerRequest {
+            id,
+            revision,
+            epoch,
+            closed,
+        }));
     }
 
     fn request_stop(&mut self, id: &str, revision: &str) {

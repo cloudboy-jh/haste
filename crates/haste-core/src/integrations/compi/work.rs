@@ -141,6 +141,35 @@ pub async fn snapshot() -> Result<Vec<Item>, String> {
     Ok(items)
 }
 
+fn endpoint_for(id: &str, policy: &Settings) -> Result<String, String> {
+    let mut candidates = endpoints(policy)
+        .into_iter()
+        .filter(|p| id.starts_with(&scope(p)));
+    let endpoint = candidates.next().ok_or(STALE)?;
+    if candidates.next().is_some() {
+        return Err(STALE.into());
+    }
+    Ok(endpoint)
+}
+
+/// One explicit review. No status or chat watch, legacy lookup or answer cache.
+pub(crate) async fn answer(id: &str, revision: &str) -> Result<String, String> {
+    let policy = settings()?;
+    let endpoint = endpoint_for(id, &policy)?;
+    tokio::time::timeout(DEADLINE, async {
+        let mut client = CompiClient::negotiate(&endpoint)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        let target = metadata::review(&mut client, &policy, id, revision).await?;
+        revalidate(&policy, &settings()?)?;
+        let text = target.read(&mut client).await?;
+        revalidate(&policy, &settings()?)?;
+        Ok(text)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
+}
+
 pub async fn respond(id: &str, revision: &str, action: &str, text: &str) -> Result<String, String> {
     if action != "follow_up" || text.trim().is_empty() || text.len() > 256 * 1024 {
         return Err("Send a text follow-up to a ready Compi session.".into());
@@ -149,13 +178,7 @@ pub async fn respond(id: &str, revision: &str, action: &str, text: &str) -> Resu
     if policy.approval_policy == ApprovalPolicy::Strict {
         return Err("Strict approval requires sending in Compi.".into());
     }
-    let mut candidates = endpoints(&policy)
-        .into_iter()
-        .filter(|p| id.starts_with(&scope(p)));
-    let endpoint = candidates.next().ok_or(STALE)?;
-    if candidates.next().is_some() {
-        return Err(STALE.into());
-    }
+    let endpoint = endpoint_for(id, &policy)?;
     let (mut client, listing) = inspect(&endpoint).await?;
     let chat = listing.target(&endpoint, &policy, id, revision)?;
     // The explicit Send confirms this text and target only. Never answer a

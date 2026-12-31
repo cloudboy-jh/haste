@@ -421,11 +421,27 @@ impl Workspace {
             "OMP",
             "Compi",
             "finished",
-            "Sign-in now restores the last workspace.",
+            "Turn ended\nBranch: fix/restore-workspace",
         );
         review.model = Some("GPT-6.3 Astra".into());
         review.updated_ms = now - 840_000;
         review.action = Some("follow_up".into());
+        review.workers = vec![
+            Worker {
+                run: None,
+                name: "Session restore".into(),
+                harness: Some("OMP".into()),
+                model: Some("GPT-6.3 Astra".into()),
+                state: "finished".into(),
+            },
+            Worker {
+                run: None,
+                name: "Regression tests".into(),
+                harness: Some("Claude Code".into()),
+                model: Some("Opus 4.6".into()),
+                state: "finished".into(),
+            },
+        ];
         review.evidence = Some(Evidence {
             steps: ["Plan", "Build", "Test", "Done"].map(String::from).into(),
             passed: Some(42),
@@ -435,7 +451,20 @@ impl Workspace {
                 removed: 12,
             }),
             failed: Some(0),
-            files: vec![],
+            files: vec![
+                FileActivity {
+                    name: "sign_in.rs".into(),
+                    edited: true,
+                    added: Some(17),
+                    removed: Some(9),
+                },
+                FileActivity {
+                    name: "workspace.rs".into(),
+                    edited: true,
+                    added: Some(9),
+                    removed: Some(3),
+                },
+            ],
             more_files: false,
             artifact: Some("https://github.com/example/compi/pull/482".into()),
         });
@@ -466,6 +495,16 @@ impl Workspace {
             history: vec![],
             items,
         }));
+        if !machines && selection == "review" {
+            self.select(Some(selection.into()));
+            self.answer = Some(Answer {
+                turn: result_key(self.item().unwrap()),
+                text: Some(
+                    "Signing in now reopens your last workspace. If that folder is gone, Compi opens the project picker instead.\n\nI tested both paths locally. I haven’t checked sign-in on a second computer."
+                        .into(),
+                ),
+            });
+        }
         let process = |pid| ProcessId {
             boot: Default::default(),
             pid,
@@ -1166,6 +1205,95 @@ mod tests {
         rt.state.request_stop("omp:reconnect", "v2");
         rt.state.respond("omp:reconnect", "v2", Reply::Stop);
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn answer_is_private_to_one_open_review_and_never_becomes_the_follow_up() {
+        let (mut state, received) = desktop();
+        state.workspace.visible = true;
+        state.workspace.select(Some("review".into()));
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            SIZE,
+            Env::default(),
+            rune::text::TextSystem::new(crate::pill::FONTS, rune_theme_opencode::FAMILIES),
+        );
+        rt.frame(0.0);
+        let Ok(UiAction::ReadAnswer(old)) = received.try_recv() else {
+            panic!("Expected an answer request for the mounted turn");
+        };
+        assert_eq!(old.id, "review");
+        assert_eq!(old.revision, "v1");
+        rt.click("work-tests");
+        rt.frame(0.0);
+        assert!(received.try_recv().is_err());
+        rt.click("work-review");
+        rt.frame(0.0);
+        let Ok(UiAction::ReadAnswer(current)) = received.try_recv() else {
+            panic!("Reopening the same turn must read it afresh");
+        };
+        rt.update(|s, _| {
+            let w = &mut s.workspace;
+            assert!(!w.receive_answer(old.epoch, Some("Late answer".into())));
+            assert!(w.receive_answer(current.epoch, Some("Private finding".into())));
+            assert!(!cards::Card::new(s, s.workspace.item().unwrap()).matches("private finding"));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("agent-answer").is_some());
+        rt.click_by_role("button", "Follow up");
+        rt.update(|s, _| {
+            let edit = s.workspace.drafts.get_mut("review").unwrap();
+            assert!(edit.text.is_empty());
+            *edit = TextEdit::new("Check the other path");
+        });
+        rt.frame(0.0);
+        rt.click_by_role("button", "Send follow-up");
+        assert!(matches!(
+            received.try_recv(),
+            Ok(UiAction::Respond { id, revision, action, text })
+                if id == "review" && revision == "v1" && action == "follow_up"
+                    && text == "Check the other path"
+        ));
+        rt.update(|s, _| s.observe(false));
+        assert!(rt.state.workspace.answer.is_none());
+    }
+
+    #[test]
+    fn answer_requires_a_finished_thread_and_expires_on_change_or_disappearance() {
+        let (mut state, received) = desktop();
+        state.workspace.select(Some("review".into()));
+        state.read_answer();
+        assert!(received.try_recv().is_err());
+        state.workspace.visible = true;
+        let mut feed = state.workspace.snapshot().unwrap().clone();
+        let index = feed.items.iter().position(|i| i.id == "review").unwrap();
+        feed.items[index].updated_ms = 0;
+        state.workspace.update(Ok(feed.clone()));
+        state.read_answer();
+        assert!(received.try_recv().is_err(), "A Compi pane is not a thread");
+
+        let item = &mut feed.items[index];
+        item.updated_ms = 100;
+        item.source = "OMP".into();
+        state.workspace.update(Ok(feed.clone()));
+        state.read_answer();
+        let Ok(UiAction::ReadAnswer(first)) = received.try_recv() else {
+            panic!("Expected a read for the finished OMP turn");
+        };
+        assert!(state.workspace.receive_answer(first.epoch, Some("First".into())));
+        feed.items[index].revision = "v2".into();
+        state.workspace.update(Ok(feed.clone()));
+        assert!(state.workspace.answer.is_none());
+        state.read_answer();
+        let Ok(UiAction::ReadAnswer(next)) = received.try_recv() else {
+            panic!("Expected a fresh read for the new revision");
+        };
+        assert_eq!(next.revision, "v2");
+        feed.items.remove(index);
+        state.workspace.update(Ok(feed));
+        assert!(!state.workspace.receive_answer(next.epoch, Some("Late".into())));
+        assert!(state.workspace.answer.is_none());
     }
 
     #[test]

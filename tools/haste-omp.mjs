@@ -1,10 +1,11 @@
 // Opt in for one terminal session: omp -e /path/to/tools/haste-omp.mjs
 // On Windows set HASTE_OMP_BRIDGE to the absolute path of the running haste.exe.
-// Only the current user can reach the bridge. No transcript, prompt,
-// command arguments or permission decisions cross it. Independently opt in
-// at launch with HASTE_ALLOW_STOP=1, HASTE_SHARE_PR=1 or HASTE_SHARE_FILES=1.
+// Only the current user can reach the bridge. A separate read can return the
+// current finished answer, never a transcript, prompt or tool payload.
+// Independently opt in at launch with HASTE_ALLOW_STOP=1, HASTE_SHARE_PR=1
+// or HASTE_SHARE_FILES=1.
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { basename, resolve } from 'node:path';
@@ -126,7 +127,46 @@ function observeEdits(changes, { details = {}, input, toolName }, cwd) {
   }
 }
 
-function serve(path, snapshot, deliver) {
+// OMP's Responses providers put the phase in TextSignatureV1. Commentary
+// and partial answers can be in the *same* message as the final answer.
+// Other providers can have plain text blocks with no phase or a legacy id.
+function finalText(message) {
+  if (message?.role !== 'assistant' || message.stopReason !== 'stop' ||
+      message.stopDetails?.type === 'pause_turn' || !Number.isSafeInteger(message.timestamp) ||
+      !Array.isArray(message.content)) return;
+  let text, bytes = 0;
+  for (const block of message.content) {
+    if (block?.type === 'toolCall') return;
+    if (block?.type !== 'text') continue;
+    const { textSignature: signature } = block;
+    if (signature !== undefined && typeof signature !== 'string') return;
+    if (signature?.startsWith('{')) {
+      let meta;
+      try { meta = JSON.parse(signature); } catch { return; }
+      if (meta.v !== 1 || typeof meta.id !== 'string') return;
+      if (meta.phase === 'commentary' || meta.phase === 'partial_answer') continue;
+      if (meta.phase !== undefined && meta.phase !== 'final_answer') return;
+    }
+    if (typeof block.text !== 'string') return;
+    bytes += Buffer.byteLength(block.text) + (text === undefined ? 0 : 1);
+    if (bytes > 24 * 1024) return;
+    text = text === undefined ? block.text : `${text}\n${block.text}`;
+  }
+  if (!text?.trim() || /[\0\p{Cs}]/u.test(text)) return;
+  // Withhold the whole answer for credential forms guarded by the repository
+  // worker. Merely discussing sign-in, passwords or tokens is not a credential.
+  if (/-----BEGIN [^-]*PRIVATE KEY|(?:api[_-]?key|password|access[_-]?token|secret)\s*[:=]\s*['"][^'"]{6}|\b(?:sk-|ghp_|github_pat_|xoxb-|AKIA)[a-z0-9_-]{12}/i.test(text)) return;
+  return text;
+}
+
+// agent_end contains session history, not just the new messages. turn_end
+// and that history carry separate copies. Keep only a witness until the
+// loop really settles; never cache a candidate response or a message object.
+function witness(message, text) {
+  return createHash('sha256').update(`${message.timestamp}\0${message.responseId ?? ''}\0`).update(text).digest('hex');
+}
+
+function serve(path, handle) {
   const server = createServer(socket => {
     socket.on('error', () => socket.destroy());
     socket.setTimeout(3000, () => socket.destroy());
@@ -140,8 +180,7 @@ function serve(path, snapshot, deliver) {
       try {
         const request = JSON.parse(pending);
         if (request.v !== 1) return socket.destroy();
-        if (request.op === 'read') return socket.end(JSON.stringify(snapshot()) + '\n');
-        socket.end(JSON.stringify({ status: await deliver(request) }) + '\n');
+        socket.end(JSON.stringify(await handle(request)) + '\n');
       } catch { socket.destroy(); }
     });
   });
@@ -154,7 +193,7 @@ function serve(path, snapshot, deliver) {
 
 // Node's net server does not authenticate Windows pipe clients. Use private
 // stdio to the native bridge; never expose an unauthenticated TCP listener.
-function windowsBridge(snapshot, deliver, warn) {
+function windowsBridge(handle, warn) {
   const exe = process.env.HASTE_OMP_BRIDGE;
   if (!/^[a-z]:[\\/].*[\\/]haste\.exe$/i.test(exe ?? '')) throw Error('Missing HASTE_OMP_BRIDGE');
   const child = spawn(exe, ['omp-bridge'], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
@@ -188,7 +227,7 @@ function windowsBridge(snapshot, deliver, warn) {
     try {
       const request = JSON.parse(line);
       if (request.v !== 1) return failed();
-      const reply = request.op === 'read' ? snapshot() : { status: await deliver(request) };
+      const reply = await handle(request);
       if (!closed) child.stdin.write(JSON.stringify(reply) + '\n');
     } catch { failed(); }
   });
@@ -198,6 +237,7 @@ function windowsBridge(snapshot, deliver, warn) {
 export default function haste(pi) {
   if (!['darwin', 'win32'].includes(process.platform)) return;
   let server, ctx, session, instance, revision, updated, active, result, pending;
+  let lastTurn, answer;
   const allowStop = process.env.HASTE_ALLOW_STOP === '1';
   const sharePR = process.env.HASTE_SHARE_PR === '1';
   let detail, selectedChild, sending, stopping, passed, failed, artifact;
@@ -208,7 +248,11 @@ export default function haste(pi) {
   const approvals = new Set();
   const questions = new Set();
   const steps = [];
-  const touch = () => { revision = randomUUID(); updated = Date.now(); };
+  const touch = () => { answer = undefined; revision = randomUUID(); updated = Date.now(); };
+  const invalidateAnswer = () => {
+    lastTurn = undefined;
+    if (answer !== undefined) touch();
+  };
   const current = (who = ctx) => ctx && who.agent.kind === 'main' && who.agent.id === ctx.agent.id &&
     session === who.sessionManager.getSessionId() && session === ctx.sessionManager.getSessionId();
   const clearEvidence = () => {
@@ -256,6 +300,8 @@ export default function haste(pi) {
     const blocked = approvals.size > 0 || ctx.getPendingToolApprovals?.().length > 0 || ctx.getPendingPlanReview?.();
     const idle = ctx.isIdle();
     const queued = ctx.hasPendingMessages();
+    // An observed queue invalidates the previous result even if later emptied.
+    if (queued || (!active && !idle)) invalidateAnswer();
     const busy = active || sending || !idle || queued || children.some(w => w.state === 'working');
     const state = blocked || pending || questions.size ? 'waiting' : busy ? 'working' : result;
     const canStop = allowStop && state === 'working' && active && !idle && !queued && typeof ctx.abort === 'function';
@@ -285,6 +331,15 @@ export default function haste(pi) {
       state, action, workers: children, progress, evidence,
       question: action === 'answer' ? pending.question : null,
       choices: action === 'answer' ? pending.choices : [] };
+  }
+  async function handle(request) {
+    if (request.op === 'read') return snapshot();
+    if (request.op === 'read_answer') {
+      if (request.automatic || !current() || request.instance !== instance || request.revision !== revision ||
+          answer === undefined || selectedChild || snapshot().state !== 'finished') return { status: 'stale' };
+      return { v: 1, instance, revision, answer };
+    }
+    return { status: await deliver(request) };
   }
   async function deliver(request) {
     const { instance: target, revision: expected, op, text } = request;
@@ -329,6 +384,7 @@ export default function haste(pi) {
     parents.set(ctx.agent.id, { update, observeWorkerResult });
     session = ctx.sessionManager.getSessionId();
     instance = randomUUID();
+    lastTurn = undefined;
     active = selectedChild = sending = stopping = false;
     questions.clear();
     clearEvidence();
@@ -339,7 +395,7 @@ export default function haste(pi) {
     const warn = () => who.ui.notify('Haste could not connect to this session.', 'warning');
     try {
       if (process.platform === 'win32') {
-        server = windowsBridge(snapshot, deliver, warn);
+        server = windowsBridge(handle, warn);
         return;
       }
       const uid = process.getuid();
@@ -349,7 +405,7 @@ export default function haste(pi) {
       if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o077)) throw Error();
       const path = `${dir}/${process.pid}.sock`;
       try { unlinkSync(path); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-      server = serve(path, snapshot, deliver);
+      server = serve(path, handle);
     } catch { warn(); }
   }
   for (const name of ['session_start', 'session_switch', 'session_branch', 'session_tree', 'session_clear']) pi.on(name, reset);
@@ -357,13 +413,18 @@ export default function haste(pi) {
     if (who.agent.kind === 'sub') { worker(who); return; }
     pending?.finish();
     if (ctx) parents.delete(ctx.agent.id);
-    ctx = undefined;
+    ctx = lastTurn = answer = undefined;
     server?.close();
     server = undefined;
   });
+  pi.on('input', (_, who) => {
+    if (current(who)) invalidateAnswer();
+  });
   pi.on('before_agent_start', (event, who) => {
     // Dequeued user work may start inside a continuing agent loop.
-    if (!current(who) || !active || event.reason !== 'prompt') return;
+    if (!current(who) || event.reason !== 'prompt') return;
+    invalidateAnswer();
+    if (!active) return;
     clearEvidence();
     touch();
   });
@@ -374,6 +435,7 @@ export default function haste(pi) {
       if (child.state !== 'working') workers.delete(id);
     }
     ctx = who;
+    lastTurn = undefined;
     active = true;
     sending = stopping = false;
     questions.clear();
@@ -382,11 +444,28 @@ export default function haste(pi) {
     detail = null;
     touch();
   });
+  pi.on('turn_start', (_, who) => {
+    if (current(who)) invalidateAnswer();
+  });
+  pi.on('turn_end', ({ message, toolResults }, who) => {
+    if (!current(who) || !active) return;
+    const text = !stopping && !toolResults.length && !who.hasPendingMessages() && finalText(message);
+    lastTurn = text ? witness(message, text) : undefined;
+  });
   pi.on('agent_end', (event, who) => {
-    const stop = event.messages.at(-1)?.stopReason;
-    const state = stop === 'aborted' ? 'cancelled' : stop === 'error' ? 'failed' : 'finished';
+    // OMP also emits agent_end when pausing for a retry, queue or worker.
+    if (event.willContinue || event.awaitingAsyncWork) {
+      if (current(who) && who.hasPendingMessages()) invalidateAnswer();
+      return;
+    }
+    const last = event.messages.at(-1);
+    const stop = last?.stopReason;
+    // An expired OMP time limit can end the loop on the user's message
+    // before a provider request. There is no completed turn to review.
+    const state = stop === 'aborted' ? 'cancelled' : stop === 'stop' ? 'finished' : 'failed';
     if (who.agent.kind === 'sub') { worker(who, state); return; }
-    if (!current(who)) return;
+    if (!current(who) || !active) return;
+    const text = lastTurn && !stopping && !who.hasPendingMessages() && finalText(last);
     pending?.finish();
     active = false;
     approvals.clear();
@@ -395,6 +474,8 @@ export default function haste(pi) {
     questions.clear();
     detail = null;
     touch();
+    if (text && witness(last, text) === lastTurn) answer = text;
+    lastTurn = undefined;
   });
   pi.on('agent_view_changed', (event, who) => {
     if (!current(who) || selectedChild === !!event.agentId) return;

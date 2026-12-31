@@ -1,14 +1,13 @@
 //! Per-user Activity owner. Discovery is demand driven; only
 //! operational receipts survive a restart. No audio, prompts or window titles.
 pub mod feed;
-#[cfg(windows)]
 pub mod host;
 pub mod inventory;
 mod journal;
 mod omp;
 #[cfg(windows)]
 pub use omp::bridge as omp_bridge;
-#[cfg(windows)]
+#[cfg_attr(target_os = "macos", path = "daemon/pipe_mac.rs")]
 mod pipe;
 
 use crate::agent::run::RunOutcome;
@@ -86,7 +85,6 @@ static OWNER: OnceLock<Owner> = OnceLock::new();
 
 enum Owner {
     Local(mpsc::SyncSender<Message>),
-    #[cfg(windows)]
     Desktop(host::Client),
 }
 
@@ -94,7 +92,6 @@ impl Owner {
     fn send(&self, message: Message) -> Result<()> {
         match self {
             Self::Local(tx) => tx.send(message).map_err(journal::error),
-            #[cfg(windows)]
             Self::Desktop(client) => client.send(message),
         }
     }
@@ -102,7 +99,6 @@ impl Owner {
     fn try_send(&self, message: Message) -> Result<()> {
         match self {
             Self::Local(tx) => tx.try_send(message).map_err(journal::error),
-            #[cfg(windows)]
             Self::Desktop(client) => client.send(message),
         }
     }
@@ -114,7 +110,6 @@ enum Message {
     Dismiss(Vec<[u8; 32]>, mpsc::Sender<Result<()>>),
     Forget(Option<String>, mpsc::Sender<Result<()>>),
     Prune,
-    #[cfg(windows)]
     Detached(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -172,7 +167,6 @@ pub fn start(settings: Arc<RwLock<Settings>>) -> Result<()> {
                         let Ok(db) = &journal else { continue };
                         db.apply(&ticket.0, at, change, &settings)
                     }
-                    #[cfg(windows)]
                     Message::Detached(done) => {
                         let result = journal
                             .as_ref()
@@ -213,8 +207,7 @@ pub fn forget(history_id: Option<String>) -> Result<()> {
     rx.recv().map_err(journal::error)?
 }
 
-#[derive(Debug, Clone, Copy)]
-#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) enum State {
     Verified,
     Completed,
@@ -248,6 +241,19 @@ tokio::task_local! { static CURRENT: Option<Ticket>; }
 
 pub(crate) fn current() -> Option<Ticket> {
     CURRENT.try_with(Clone::clone).ok().flatten()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn current_id() -> Option<String> {
+    CURRENT
+        .try_with(|t| t.as_ref().map(|ticket| ticket.0.to_string()))
+        .ok()
+        .flatten()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn with_ticket<T: Future>(id: Option<String>, future: T) -> T::Output {
+    CURRENT.scope(id.map(|s| Ticket(s.into())), future).await
 }
 
 pub(crate) fn scope<T: Future>(

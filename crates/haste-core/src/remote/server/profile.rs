@@ -1,7 +1,10 @@
 //! A read-only projection of retained counts and saved terms. Never serialize
 //! Settings, the full statistics report, or an underlying storage error.
-use super::{snapshot, transport::REPLY_LIMIT};
-use crate::storage::{events, Settings};
+use super::transport::REPLY_LIMIT;
+use crate::{
+    remote::snapshot,
+    storage::{events, Settings},
+};
 use serde_json::{json, Value};
 
 pub(super) const UNAVAILABLE: &str = "Could not read Profile on your Mac.";
@@ -89,8 +92,15 @@ mod tests {
                     input_tokens: 300,
                     cost: Some(2.0),
                     apps: [
-                        "chrome", "securityagent", "music", "code", "brave", "zed", "finder",
-                        "terminal", "cursor",
+                        "chrome",
+                        "securityagent",
+                        "music",
+                        "code",
+                        "brave",
+                        "zed",
+                        "finder",
+                        "terminal",
+                        "cursor",
                     ]
                     .into_iter()
                     .zip((1..=9).rev())
@@ -171,7 +181,10 @@ mod tests {
             Ok(Settings::default()),
         ] {
             let mut policy = [Ok(initial.clone()), changed].into_iter();
-            let result = capture(|| policy.next().unwrap(), |_| Ok(events::Profile::default()));
+            let result = capture(
+                || policy.next().unwrap(),
+                |_| Ok(events::Profile::default()),
+            );
             assert!(result.is_err());
         }
     }

@@ -22,7 +22,7 @@ async fn desktop_exit_keeps_the_owner_and_replay_claim() {
         Ok("first") => {
             let mut link = timeout(LIMIT, async {
                 loop {
-                    if let Some(pipe) = pipe::connect().unwrap() {
+                    if let Some(pipe) = client::open().await.unwrap() {
                         break Link::new(pipe);
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -52,7 +52,16 @@ async fn desktop_exit_keeps_the_owner_and_replay_claim() {
             // Leave the receipt open, as on a crash.
         }
         Ok("reopen") => {
-            let (_controls, mut status) = attach();
+            let (_controls, mut status) = attach(
+                #[cfg(target_os = "macos")]
+                watch::channel(Vec::new()).1,
+                #[cfg(target_os = "macos")]
+                mpsc::unbounded_channel().0,
+                #[cfg(target_os = "macos")]
+                Default::default(),
+                #[cfg(target_os = "macos")]
+                Default::default(),
+            );
             timeout(LIMIT, async {
                 loop {
                     status.changed().await.unwrap();

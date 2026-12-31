@@ -100,10 +100,7 @@ fn scan(roots: &[String], query: &str) -> Results {
             let Ok(name) = raw.to_str() else { continue };
             if name.starts_with('.')
                 || name.chars().any(char::is_control)
-                || matches!(
-                    name.as_str(),
-                    "node_modules" | "target" | "DerivedData" | "vendor"
-                )
+                || matches!(name, "node_modules" | "target" | "DerivedData" | "vendor")
             {
                 continue;
             }

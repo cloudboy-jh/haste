@@ -109,6 +109,10 @@ final class Remote: ObservableObject {
     @Published private(set) var intelligence = false
     @Published private(set) var profileAccess: Bool?
     @Published private(set) var activityAccess: Bool?
+    @Published private(set) var agentAnswers: Bool?
+    @Published private var agentAnswer: AgentAnswer?
+    private var answerReview: WorkRef?
+    private var answerTimeout: Task<Void, Never>?
     @Published private(set) var direct = false
     @Published private(set) var reviewPlans: Bool?
     private(set) var lastCommandID: String?
@@ -142,7 +146,43 @@ final class Remote: ObservableObject {
     private var reviewBarrier: UUID?
     @Published private(set) var feedError: String?
     @Published private(set) var workAlert: WorkAlert?
-    @Published private(set) var workReceipt: String?
+    private var confirmationExpiry: Task<Void, Never>?
+    @Published private var workReceipt: String? {
+        didSet {
+            confirmationExpiry?.cancel()
+            confirmationExpiry = nil
+        }
+    }
+    private var workTarget: WorkRef?
+    @Published private(set) var acceptedReply: WorkRef?
+
+    func receipt(for selection: WorkRef?) -> String? {
+        if let target = workTarget {
+            guard let selection, target.pairingID == selection.pairingID, target.machine == selection.machine,
+                  target.id == selection.id else { return nil }
+        }
+        return workReceipt
+    }
+
+    // Keep short acknowledgements beside the task. Problems stay visible
+    // until dismissed, even if they replace a confirmation mid-countdown.
+    func inlineReceipt(for selection: WorkRef?) -> String? {
+        guard workTarget != nil, sendingWork || confirmationExpiry != nil else { return nil }
+        return receipt(for: selection)
+    }
+
+    private func confirmWork(_ message: String) {
+        workReceipt = message
+        confirmationExpiry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            self?.workReceipt = nil
+        }
+    }
+
+    private func noticeForActivity(_ message: String?) {
+        workTarget = nil
+        workReceipt = message
+    }
     #if HASTE_PUSH
     weak var push: ActivityPush?
     private var pushVersion: Int?
@@ -232,6 +272,7 @@ final class Remote: ObservableObject {
     private static let previewQueue = ["Midnight City", "Reunion", "Wait"]
     private var previewSong = 0
     private var previewFeed: WorkFeed?
+    private var previewMissAnswer = ProcessInfo.processInfo.arguments.contains("-preview-missing-answer")
     private var previewReviewToken: String { "preview-\(computer ?? "Mac")" }
     #endif
 
@@ -350,7 +391,8 @@ final class Remote: ObservableObject {
             workID = nil
             pendingWork = nil
             remainingResults = []
-            workReceipt = nil
+            acceptedReply = nil
+            noticeForActivity(nil)
         }
         if status != "pending" && status != "approval" { pendingID = nil }
         notice = nil
@@ -388,10 +430,17 @@ final class Remote: ObservableObject {
     func previewActivity(_ sample: WorkFeed? = nil) {
         guard previewMode else { return }
         submittedWork.removeAll()
-        workReceipt = nil
+        acceptedReply = nil
+        noticeForActivity(nil)
         activityAccess = true
+        agentAnswers = true
         direct = true
         reviewPlans = true
+        #if HASTE_PUSH && targetEnvironment(simulator)
+        // Preview a compatible Mac without enrolling for notifications.
+        pushVersion = 1
+        liveVersion = 1
+        #endif
         previewFeed = sample ?? previewSample
         previewFeed?.pairingID = pairingID
         if active { watchActivity() }
@@ -404,6 +453,18 @@ final class Remote: ObservableObject {
         lastCommandID = nil
         let machine = previewFeed?.machine ?? "sample-mac"
         previewActivity(WorkFeed(machine: machine, items: [], sources: previewFeed?.sources ?? [], unavailable: [], cleanup: true))
+    }
+
+    func previewDisconnect() {
+        guard previewMode else { return }
+        connected = false
+        clearActivity()
+    }
+
+    func previewRevokeAnswers() {
+        guard previewMode else { return }
+        agentAnswers = false
+        clearAnswer()
     }
 
     func previewReadOnly() {
@@ -611,6 +672,7 @@ final class Remote: ObservableObject {
     }
 
     private func clearActivity() {
+        clearAnswer()
         activityTimeout?.cancel()
         activityTimeout = nil
         watchingActivity = false
@@ -626,6 +688,75 @@ final class Remote: ObservableObject {
         workAlert = nil
     }
 
+    // Unlike viewingWork (which also suppresses alerts for Home cards), only
+    // the open detail can request an answer. A fold doesn't change that target.
+    func reviewAnswer(_ ref: WorkRef?) {
+        answerReview = ref
+        synchronizeAnswer()
+    }
+
+    func answer(for ref: WorkRef) -> AgentAnswer.State? {
+        guard agentAnswer?.ref == ref, answerReview == ref else { return nil }
+        return agentAnswer?.state
+    }
+
+    func retryAnswer(_ ref: WorkRef) {
+        guard answerReview == ref, answer(for: ref) == .unavailable else { return }
+        clearAnswer()
+        synchronizeAnswer()
+    }
+
+    private func clearAnswer() {
+        answerTimeout?.cancel()
+        answerTimeout = nil
+        if agentAnswer != nil { agentAnswer = nil }
+    }
+
+    private func synchronizeAnswer() {
+        guard active, connected, watchingActivity, activityAccess == true, reviewBarrier == nil,
+              UIApplication.shared.isProtectedDataAvailable, UIApplication.shared.applicationState == .active,
+              let ref = answerReview, ref.pairingID == pairingID,
+              let source = AgentAnswer.source(for: ref, in: feed, allowed: agentAnswers) else {
+            clearAnswer()
+            return
+        }
+        if agentAnswer?.ref == ref, agentAnswer?.source == source { return }
+        clearAnswer()
+        let read = AgentAnswer(ref: ref, source: source)
+        agentAnswer = read
+        #if DEBUG
+        if previewMode {
+            let text = previewMissAnswer ? nil : PreviewAnswer.text(for: ref)
+            previewMissAnswer = false
+            receiveAnswer(Frame(type: "agent_answer", id: read.id, text: text,
+                                activityVersion: WorkFeed.version, work: ref.id, revision: ref.revision))
+            return
+        }
+        #endif
+        let id = read.id
+        answerTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            guard let self, agentAnswer?.id == id else { return }
+            agentAnswer?.expire()
+            answerTimeout = nil
+        }
+        write(Frame(type: "read_answer", id: id, activityVersion: WorkFeed.version,
+                    work: ref.id, revision: ref.revision), timeout: nil)
+    }
+
+    private func receiveAnswer(_ frame: Frame) {
+        guard let read = agentAnswer, read.state == .loading, read.ref == answerReview,
+              active, connected, watchingActivity, activityAccess == true, reviewBarrier == nil,
+              UIApplication.shared.isProtectedDataAvailable, UIApplication.shared.applicationState == .active,
+              AgentAnswer.source(for: read.ref, in: feed, allowed: agentAnswers) == read.source else { return }
+        agentAnswer?.receive(version: frame.activityVersion, id: frame.id, work: frame.work,
+                             revision: frame.revision, text: frame.message == nil ? frame.text : nil)
+        if agentAnswer?.state != .loading {
+            answerTimeout?.cancel()
+            answerTimeout = nil
+        }
+    }
+
     func dismissWorkAlert() {
         workAlert = nil
     }
@@ -636,6 +767,7 @@ final class Remote: ObservableObject {
 
     private func receiveActivity(_ next: WorkFeed?) {
         guard active, watchingActivity, activityAccess == true else { return }
+        defer { synchronizeAnswer() }
         guard var next, next.valid, direct || !next.items.contains(where: { $0.action != nil || !$0.choices.isEmpty }) else {
             feed = nil
             workAlert = nil
@@ -718,7 +850,7 @@ final class Remote: ObservableObject {
             guard let self, commandTap == key else { return }
             commandTap = nil
             planTap = nil
-            workReceipt = "Couldn’t verify this decision. Reconnect and check Activity."
+            noticeForActivity("Couldn’t verify this decision. Reconnect and check Activity.")
         }
         #if DEBUG
         if previewMode { resolveCommandTap(); return }
@@ -731,7 +863,7 @@ final class Remote: ObservableObject {
         if !deferred, let ref = commandReview { planTap?.submit(to: self, ref: ref) }
         planTap = nil
         commandReview = nil
-        if deferred { workReceipt = "Finish your current review, then open this decision in Activity." }
+        if deferred { noticeForActivity("Finish your current review, then open this decision in Activity.") }
     }
 
     private func resolveCommandTap() {
@@ -741,7 +873,7 @@ final class Remote: ObservableObject {
         commandTapDeadline?.cancel()
         guard let ref = reviewTarget(key), feed?.item(ref)?.source == "Haste" else {
             planTap = nil
-            workReceipt = "This decision changed or is no longer shared. Check Activity for the latest update."
+            noticeForActivity("This decision changed or is no longer shared. Check Activity for the latest update.")
             return
         }
         commandReview = ref
@@ -755,6 +887,7 @@ final class Remote: ObservableObject {
         #if HASTE_PUSH
         if supportsWorkLive { reviewBarrier = UUID() }
         #endif
+        clearAnswer()
         write(Frame(type: "unwatch_activity", id: reviewBarrier, activityVersion: WorkFeed.version), timeout: nil)
         watchingActivity = false
         watchActivity()
@@ -785,6 +918,7 @@ final class Remote: ObservableObject {
               UIApplication.shared.applicationState == .active, UIApplication.shared.isProtectedDataAvailable,
               let item = feed?.item(ref), item.revision == ref.revision, item.canWatchWorkers else { return }
         pendingWatch = ref
+        workTarget = ref
         workReceipt = Self.watchRequest
         write(Frame(type: "watch_workers", pushVersion: 1, work: ref.id, revision: ref.revision), timeout: nil)
         watchTimeout = Task { [weak self] in
@@ -825,7 +959,7 @@ final class Remote: ObservableObject {
         remainingResults = batches.dropFirst()
         if !respond(first.ref, action: .clear, text: first.text) {
             remainingResults = []
-            workReceipt = "Activity changed. Check the results before clearing them."
+            noticeForActivity("Activity changed. Check the results before clearing them.")
         }
     }
 
@@ -836,20 +970,22 @@ final class Remote: ObservableObject {
               feed?.permits(ref, action: action, text: text, direct: direct) == true else { return false }
         let id = UUID()
         let frame = Frame(type: "direct_work", id: id, text: text, work: ref.id, revision: ref.revision, action: action.rawValue)
+        workTarget = cleanup ? nil : ref
         guard let line = frame.line else {
             workReceipt = "This reply is too long. Shorten it before sending."
             return false
         }
         stopReading()
         if !cleanup { submittedWork[ref.id] = ref }
+        acceptedReply = nil
         pendingWork = action
         workID = id
         workPolls = 0
         workReceipt = switch action {
         case .dismiss: "Dismissing…"
         case .clear: "Clearing results…"
-        case .stop: "Stop requested · Waiting for the source…"
-        default: "Sent · Waiting for the source…"
+        case .stop: "Requesting stop…"
+        default: "Sending…"
         }
         #if DEBUG
         if previewMode {
@@ -877,6 +1013,8 @@ final class Remote: ObservableObject {
             guard let pairs = try? JSONDecoder().decode([[String]].self, from: Data(text.utf8)) else { return workResult("blocked") }
             let ids = Set(pairs.map { $0[0] })
             sample.items.removeAll { ids.contains($0.id) }
+        case .followUp where ref.id == "coffee" && ["coffee-1", "coffee-2"].contains(ref.revision):
+            sample.items[index] = PreviewAnswer.coffee(ref.revision == "coffee-1" ? "coffee-2" : "coffee-3")
         default:
             let native = sample.items[index].source == "Haste"
             let declined = native && action == .answer && text == sample.items[index].choices.first
@@ -935,18 +1073,15 @@ final class Remote: ObservableObject {
         remainingResults = []
         switch status {
         case "verified":
+            if action == .answer || action == .followUp { acceptedReply = workTarget }
             switch action {
-            case .dismiss: workReceipt = "Dismissed from Activity."
-            case .clear:
-                workReceipt = interruptedClear ? "Cleanup was interrupted. Check the remaining results." : "Results cleared."
-            default:
-                #if DEBUG
-                if previewMode {
-                    workReceipt = action == .stop ? "Preview · Stop request accepted." : "Preview · Reply accepted."
-                    return
-                }
-                #endif
-                workReceipt = action == .stop ? "Stop request accepted by the source." : "Reply accepted by the source."
+            case .dismiss: confirmWork("Dismissed from Activity.")
+            case .clear where interruptedClear:
+                workReceipt = "Cleanup was interrupted. Check the remaining results."
+            case .clear: confirmWork("Results cleared.")
+            case .stop: confirmWork("Stop requested")
+            case .answer: confirmWork("Answer sent")
+            case .followUp: confirmWork("Follow-up sent")
             }
         case "blocked":
             switch action {
@@ -1366,7 +1501,8 @@ final class Remote: ObservableObject {
         commandTap = nil
         commandTapDeadline?.cancel()
         submittedWork.removeAll()
-        workReceipt = nil
+        acceptedReply = nil
+        noticeForActivity(nil)
         credential = nil
         lastContact = nil
         request = nil
@@ -1650,6 +1786,8 @@ final class Remote: ObservableObject {
             authenticated(frame)
         case "braveTabs" where connected:
             updateTabs(BraveTabs(status: frame.braveTabs))
+        case "agent_answer" where connected:
+            receiveAnswer(frame)
         case "activity" where connected:
             guard active, watchingActivity, activityAccess == true else { return }
             armActivityTimeout()
@@ -1773,6 +1911,7 @@ final class Remote: ObservableObject {
         notice = nil
         lastContact = .now
         activityAccess = frame.activityVersion == WorkFeed.version ? frame.activity == true : nil
+        agentAnswers = frame.agentAnswers.map { activityAccess == true && $0 }
         direct = activityAccess == true && frame.direct == true
         reviewPlans = isPC ? false : frame.reviewPlans.map { direct && $0 }
         watchActivity()
@@ -1893,6 +2032,7 @@ final class Remote: ObservableObject {
         profileAccess = nil
         clearProfile()
         activityAccess = nil
+        agentAnswers = nil
         direct = false
         reviewPlans = nil
         clearActivity()
@@ -1978,6 +2118,7 @@ private struct Frame: Codable {
     var enabled: Bool?
     #endif
     var activity, direct: Bool?
+    var agentAnswers: Bool?
     var reviewPlans: Bool?
     var feed: WorkFeed?
     var work, revision, action: String?

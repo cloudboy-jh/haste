@@ -58,16 +58,9 @@ struct ActivityBoard<Tools: View>: View {
                 }
             }
         } label: {
-            if fleet.machines.count > 1 {
-                HStack(spacing: 5) {
-                    Text(filter.map(name) ?? "All machines").lineLimit(1).truncationMode(.middle)
-                    Image(systemName: "chevron.down").font(.caption.bold())
-                }
-                .font(.subheadline.weight(.medium)).foregroundStyle(Color.lilac)
-                .frame(minWidth: 44, minHeight: 44)
-            } else {
-                Image(systemName: "line.3.horizontal.decrease").frame(width: 44, height: 44)
-            }
+            Image(systemName: "line.3.horizontal.decrease")
+                .foregroundStyle(filter != nil || query.kind != .all ? Color.lilac : Color.porcelain)
+                .frame(width: 44, height: 44)
         }
         .accessibilityLabel("Filter tasks").accessibilityValue(filter.map(name) ?? "All machines")
         .accessibilityIdentifier("filterWork")
@@ -80,7 +73,6 @@ struct ActivityBoard<Tools: View>: View {
                 Text("Activity").font(.title.bold()).foregroundStyle(Color.porcelain).accessibilityAddTraits(.isHeader)
                     .layoutPriority(1)
                 Spacer(minLength: 8)
-                if fleet.machines.count > 1 { filters }
                 if machines.contains(where: { $0.connected && $0.activityAccess == true }) {
                     Button {
                         query.searching.toggle()
@@ -89,8 +81,8 @@ struct ActivityBoard<Tools: View>: View {
                         Image(systemName: "magnifyingglass").frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("Search tasks").accessibilityIdentifier("searchWork")
-                    if fleet.machines.count == 1 { filters }
                 }
+                if fleet.machines.count > 1 || machines.first?.activityAccess == true { filters }
                 tools()
             }
             .buttonStyle(.plain).font(.title3).foregroundStyle(.secondary)
@@ -108,11 +100,15 @@ struct ActivityBoard<Tools: View>: View {
                 .padding(.leading, 12).background(Color.workSurface, in: .rect(cornerRadius: 12))
                 .padding(.horizontal, 19)
             }
-            if query.kind != .all {
-                Button(query.kind.rawValue, systemImage: "xmark") { query.kind = .all }
-                    .font(.subheadline.weight(.medium)).foregroundStyle(Color.lilac)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.horizontal, 20)
-                    .accessibilityHint("Show all activity")
+            if query.kind != .all || filter != nil {
+                Button([filter.map(name), query.kind == .all ? nil : query.kind.rawValue].compactMap { $0 }.joined(separator: " · "),
+                       systemImage: "xmark") {
+                    query.kind = .all
+                    query.pairingID = nil
+                }
+                .font(.subheadline.weight(.medium)).foregroundStyle(Color.lilac)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.horizontal, 20)
+                .accessibilityHint("Clear filters")
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: compact ? 7 : 14) {
@@ -242,35 +238,25 @@ struct ActivityBoard<Tools: View>: View {
         }
     }
 
-    private func title(_ group: WorkItem.Group, items: [Row]) -> String {
-        switch group {
-        case .working: return "In progress"
-        case .finished:
-            let calendar = Calendar.current
-            if let newest = items.first, let oldest = items.last,
-               calendar.isDateInToday(Date(timeIntervalSince1970: Double(newest.item.updated_ms) / 1000)),
-               calendar.isDateInToday(Date(timeIntervalSince1970: Double(oldest.item.updated_ms) / 1000)) {
-                return "Finished today"
-            }
-            return "Finished"
-        default: return group.rawValue
-        }
-    }
-
     private func section(_ group: WorkItem.Group, items: [Row]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Text(title(group, items: items))
-                        .font(.callout.weight(.semibold))
-                    Text(items.count, format: .number).font(.caption.monospacedDigit().bold())
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color.porcelain.opacity(0.075), in: .capsule)
+                HStack(spacing: 6) {
+                    Text(group.rawValue).font(.subheadline.weight(.semibold))
+                    Text(items.count, format: .number).font(.footnote.monospacedDigit())
                 }
                 .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
                 .foregroundStyle(group == .needsYou ? Color.lilac : .secondary)
                 Spacer(minLength: 0)
-                if group == .finished { clearResults(items) }
+                if group == .finished {
+                    if compact && selected != nil {
+                        if items.contains(where: { $0.remote.canCleanUp }) {
+                            Menu { clearResults(items) } label: {
+                                Image(systemName: "ellipsis").frame(width: 44, height: 44)
+                            }.accessibilityLabel("Result actions")
+                        }
+                    } else { clearResults(items) }
+                }
             }
             .padding(.horizontal, 11).frame(minHeight: compact ? 32 : 44)
             LazyVStack(spacing: 0) {
@@ -283,10 +269,13 @@ struct ActivityBoard<Tools: View>: View {
                         searching = false
                         withAnimation(reduced ? nil : .smooth(duration: 0.24)) { selected = ref }
                     } label: {
-                        ActivityRow(item: row.item, machine: name(remote), compact: compact, selected: current)
+                        ActivityRow(item: row.item, machine: fleet.machines.count > 1 && filter == nil ? name(remote) : nil,
+                                    compact: compact, selected: current)
                             .environmentObject(remote)
                             .overlay(alignment: .bottom) {
-                                if !current, row.id != items.last?.id { Divider().padding(.leading, 60).padding(.trailing, 12) }
+                                if group != .needsYou, !current, row.id != items.last?.id {
+                                    Divider().padding(.leading, 62).padding(.trailing, 12)
+                                }
                             }
                     }
                     .buttonStyle(.plain)
@@ -315,12 +304,58 @@ struct ActivityReview<Tools: View>: View {
     let openActivity: (() -> Void)?
     let compact: Bool
     @Binding var selected: WorkRef?
-    @Binding var followUp: WorkDraft?
+    let sidebarHidden: Binding<Bool>?
     let history: () -> Void
     let newTask: () -> Void
     let runCommand: (String) -> Void
     @ViewBuilder let tools: () -> Tools
     @State private var stopping: WorkRef?
+    @State private var reading = ScrollPosition(edge: .top)
+    @State private var bookmark: Page?
+    @State private var choice: Int?
+
+    private struct Page: Equatable {
+        let width, height, offset, viewport: CGFloat
+        let answer: WorkRef?
+        init(_ geometry: ScrollGeometry, answer: WorkRef?) {
+            self.answer = answer
+            width = geometry.containerSize.width
+            height = geometry.contentSize.height
+            offset = geometry.contentOffset.y + geometry.contentInsets.top
+            viewport = geometry.containerSize.height
+        }
+    }
+
+    private var displayedAnswer: WorkRef? {
+        if case .received = remote.answer(for: ref) { return ref }
+        return nil
+    }
+
+    private func preserveReading(_ old: Page, _ new: Page) {
+        // The answer itself must disappear while offline. Keep only the
+        // position, and restore it only when this exact answer is visible.
+        if old.answer == ref, new.answer == nil {
+            if old.height > old.viewport { bookmark = old.offset > 0 ? old : nil }
+            return
+        }
+        guard new.answer == ref else { return }
+        if let bookmark, bookmark.answer != ref { self.bookmark = nil }
+        let page = bookmark ?? old
+        guard page.answer == ref, page.width != new.width || bookmark != nil,
+              page.offset > 0, page.height > page.viewport else { return }
+        // A wide layout may fit the entire answer. Keep the narrow position
+        // until there is somewhere to scroll again.
+        guard new.height > new.viewport else {
+            if bookmark == nil { bookmark = page }
+            return
+        }
+        bookmark = nil
+        if page.offset + page.viewport >= page.height - 1 {
+            reading.scrollTo(edge: .bottom)
+        } else {
+            reading.scrollTo(y: page.offset * new.height / page.height)
+        }
+    }
 
     private func back() {
         withAnimation(reduced ? nil : .smooth(duration: 0.24)) { selected = nil }
@@ -335,27 +370,51 @@ struct ActivityReview<Tools: View>: View {
         let item = remote.feed?.item(ref)
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Button(action: back) {
-                    HStack(spacing: 8) {
-                        Image(systemName: openActivity == nil ? "chevron.left" : "xmark").font(.subheadline.weight(.semibold))
-                        Text(openActivity == nil ? (machines ? "Machines" : "Activity") : "Close")
-                        if let item {
-                            Image(systemName: "chevron.right").font(.footnote)
-                            Text(item.origin).foregroundStyle(Color.porcelain.opacity(0.85))
+                if let sidebarHidden {
+                    Button {
+                        withAnimation(reduced ? nil : .smooth(duration: 0.24)) {
+                            sidebarHidden.wrappedValue.toggle()
                         }
+                    } label: {
+                        Image(systemName: "sidebar.leading").frame(width: 44, height: 44)
                     }
-                    .font(.callout.weight(.medium)).foregroundStyle(Color.lilac).lineLimit(1)
-                    .frame(minHeight: 44).contentShape(.rect)
+                    .buttonStyle(.plain).foregroundStyle(Color.lilac)
+                    .accessibilityLabel(sidebarHidden.wrappedValue ? "Show sidebar" : "Hide sidebar")
+                    .accessibilityIdentifier("activitySidebar")
                 }
-                .buttonStyle(.plain).accessibilityIdentifier("backToActivity").disabled(locked)
+                if sidebarHidden == nil {
+                    Button(action: back) {
+                        Label(openActivity == nil ? (machines ? "Machines" : "Activity") : "Close",
+                              systemImage: openActivity == nil ? "chevron.left" : "xmark")
+                            .font(.callout.weight(.medium)).foregroundStyle(Color.lilac).lineLimit(1)
+                            .frame(minHeight: 44).contentShape(.rect)
+                    }
+                    .buttonStyle(.plain).accessibilityIdentifier("backToActivity").disabled(locked)
+                }
                 Spacer(minLength: 0)
+                if let receipt = remote.inlineReceipt(for: ref) {
+                    Text(receipt)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(remote.sendingWork ? Color.secondary : Color.workFinished)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityIdentifier("workReceipt")
+                }
                 if let openActivity {
                     Button("View in Activity", action: openActivity)
                         .font(.subheadline.weight(.medium)).foregroundStyle(Color.lilac)
                         .disabled(locked).accessibilityIdentifier("viewInActivity")
                 }
                 Menu {
+                    if sidebarHidden != nil {
+                        Button("Close task", systemImage: "xmark", action: back)
+                    }
                     if let item, item.revision == ref.revision {
+                        if let model = item.model { Text(model) }
+                        #if HASTE_PUSH
+                        if remote.supportsWorkLive, item.state == "working" || item.state == "waiting" {
+                            WorkLiveControl(ref: ref)
+                        }
+                        #endif
                         if remote.canCleanUp {
                             Button("Dismiss", systemImage: "archivebox", action: dismiss)
                         }
@@ -367,7 +426,7 @@ struct ActivityReview<Tools: View>: View {
                     Button("View History", systemImage: "clock.arrow.circlepath", action: history)
                 } label: {
                     Image(systemName: "ellipsis").font(.title3.bold()).foregroundStyle(.secondary).frame(width: 44, height: 44)
-                }.accessibilityLabel("Task actions").disabled(locked)
+                }.accessibilityLabel("Task actions").accessibilityIdentifier("taskActions").disabled(locked)
                 tools()
             }
             .padding(.leading, 21).padding(.trailing, 12).frame(minHeight: 48)
@@ -375,13 +434,26 @@ struct ActivityReview<Tools: View>: View {
                 if let item {
                     WorkDetail(item: item, machine: fleet.displayName(remote), ref: ref, locked: locked,
                                compact: compact, select: { selected = $0 },
-                               surface: .review(start: { followUp = WorkDraft(ref: ref) }, dismiss: dismiss),
-                               stop: { stopping = ref }, newTask: newTask, runCommand: runCommand)
-                        .frame(maxWidth: 610)
-                        .padding(.horizontal, 21).padding(.vertical, compact ? 8 : 17)
+                               surface: .review(dismiss: dismiss),
+                               stop: { stopping = ref }, newTask: newTask, runCommand: runCommand, choice: $choice)
+                        .frame(maxWidth: 640)
+                        .padding(.horizontal, sidebarHidden == nil ? 21 : 30).padding(.vertical, compact ? 8 : 17)
+                } else if !remote.connected {
+                    emptyState("Connection lost", message: unavailableMessage)
+                    Button("Reconnect", systemImage: "arrow.clockwise", action: remote.reconnect)
+                        .buttonStyle(.bordered).controlSize(.large).tint(.lilac).accessibilityIdentifier("reconnectTask")
+                } else if remote.feed == nil && remote.activityAccess == true && remote.feedError == nil {
+                    ProgressView("Checking Activity…").padding()
                 } else {
-                    emptyState("Work unavailable", message: remote.connected ? "This item is no longer shared. Check the original session on your \(remote.hostKind)." : "Reconnect to check the original session.")
-                        .padding()
+                    emptyState("Work unavailable", message: remote.feedError ?? unavailableMessage).padding()
+                }
+            }
+            .scrollPosition($reading)
+            .onScrollGeometryChange(for: Page.self, of: { Page($0, answer: displayedAnswer) }, action: preserveReading)
+            .onChange(of: ref) { old, new in
+                bookmark = nil
+                if old.id != new.id || old.pairingID != new.pairingID || item?.finishedAgentTurn == true {
+                    reading.scrollTo(edge: .top)
                 }
             }
             .id(MachineTask.ID(pairing: remote.pairingID, task: ref.id))
@@ -389,9 +461,20 @@ struct ActivityReview<Tools: View>: View {
             .scrollBounceBehavior(.basedOnSize)
             .accessibilityIdentifier("workDetail")
         }
+        .frame(maxWidth: .infinity)
+        .onChange(of: ref) { _, _ in choice = nil }
+        .onChange(of: remote.activityAccess) { _, access in
+            if access == false { choice = nil }
+        }
         .accessibilityAction(.escape) { if !locked { back() } }
         .modifier(StopConfirmation(ref: ref, locked: locked, stopping: $stopping))
         .privacySensitive()
+    }
+
+    private var unavailableMessage: String {
+        guard remote.connected else { return "Reconnect to check the original session." }
+        guard remote.activityAccess == true else { return remote.activityHelp }
+        return "This item is no longer shared. Check the original session on your \(remote.hostKind)."
     }
 }
 

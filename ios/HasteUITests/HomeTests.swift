@@ -42,12 +42,12 @@ final class HomeTests: XCTestCase {
         let initial = hinge?.angle
         defer { if let initial { hinge?.angle = initial } }
 
-        func check(side: Bool, pending: Bool) {
-            if hinge != nil { waitForLayout(app, unfolded: !side) }
+        func check(unfolded: Bool, pending: Bool) {
+            if hinge != nil { waitForLayout(app, unfolded: unfolded) }
             XCTAssertTrue(mic.wait(for: \.isHittable, toEqual: true, timeout: 5))
             let center = mic.frame.midX
             XCTAssertEqual(type.frame.midX, center, accuracy: 1)
-            if side {
+            if hinge != nil {
                 XCTAssertLessThan(mic.frame.maxX, home.frame.minX)
                 XCTAssertEqual(home.frame.midX, more.frame.midX, accuracy: 1)
             } else {
@@ -62,24 +62,24 @@ final class HomeTests: XCTestCase {
                 XCTAssertEqual(decision.frame.width, carousel.frame.width, accuracy: 1)
             }
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-            shot.name = "Home \(side ? "side" : "bottom") \(pending ? "review" : "idle")"
+            shot.name = "Home \(unfolded ? "open" : "compact") \(pending ? "review" : "idle")"
             shot.lifetime = .keepAlways
             add(shot)
         }
 
         if let hinge {
             hinge.angle = 0
-            check(side: true, pending: false)
+            check(unfolded: false, pending: false)
             hinge.angle = .pi
         }
-        check(side: false, pending: false)
+        check(unfolded: hinge != nil, pending: false)
         app.buttons["previewMenu"].tap()
         app.buttons["preview-Activity"].tap()
         XCTAssertTrue(decision.waitForExistence(timeout: 3))
-        check(side: false, pending: true)
+        check(unfolded: hinge != nil, pending: true)
         if let hinge {
             hinge.angle = 0
-            check(side: true, pending: true)
+            check(unfolded: false, pending: true)
         }
     }
 
@@ -108,7 +108,8 @@ final class HomeTests: XCTestCase {
             XCTAssertGreaterThan(home.frame.minX, first.frame.maxX)
             hinge.angle = .pi
             XCTAssertTrue(first.wait(for: \.isHittable, toEqual: true, timeout: 5))
-            XCTAssertEqual(home.frame.midY, machines.frame.midY, accuracy: 2)
+            XCTAssertEqual(home.frame.midX, machines.frame.midX, accuracy: 2)
+            XCTAssertGreaterThan(home.frame.minX, first.frame.maxX)
             XCTAssertFalse(app.buttons["work-voice"].exists)
             XCTAssertFalse(app.buttons["sendAnswer"].exists)
         }
@@ -126,11 +127,14 @@ final class HomeTests: XCTestCase {
         navigate("history", in: app)
         let result = app.buttons["history-layout"]
         XCTAssertTrue(result.waitForExistence(timeout: 3))
+        XCTAssertFalse(app.descendants(matching: .any)["agentAnswer"].firstMatch.exists)
         XCTAssertFalse(app.buttons["history-idle"].exists)
         XCTAssertFalse(app.buttons["history-voice"].exists)
         result.tap()
         XCTAssertTrue(app.buttons["followUp"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.staticTexts["Sign-in now restores your last workspace."].exists)
+        let answer = app.descendants(matching: .any)["agentAnswer"].firstMatch
+        XCTAssertTrue(answer.waitForExistence(timeout: 3))
+        XCTAssertTrue(answer.label.hasPrefix("Sign-in now restores your last workspace."))
         XCTAssertFalse(app.staticTexts["workReceipt"].exists)
         navigate("home", in: app)
         XCTAssertTrue(first.wait(for: \.isHittable, toEqual: true, timeout: 3))
@@ -171,7 +175,10 @@ final class HomeTests: XCTestCase {
         XCTAssertTrue(app.buttons["backToActivity"].wait(for: \.isHittable, toEqual: true, timeout: 3))
         XCTAssertTrue(task.staticTexts["Review phone approvals"].exists)
         app.buttons["backToActivity"].tap()
-        XCTAssertTrue(app.buttons["work-restore"].waitForExistence(timeout: 3))
+        let list = app.scrollViews["activityList"]
+        XCTAssertTrue(list.buttons["work-review"].wait(for: \.isHittable, toEqual: true, timeout: 3))
+        list.swipeDown()
+        XCTAssertTrue(list.buttons["work-restore"].wait(for: \.isHittable, toEqual: true, timeout: 3))
         app.buttons["filterWork"].tap()
         app.buttons["Mac Studio"].tap()
         XCTAssertTrue(app.buttons["work-restore"].waitForNonExistence(timeout: 3))
@@ -301,6 +308,38 @@ final class HomeTests: XCTestCase {
         XCTAssertTrue(card.waitForExistence(timeout: 3))
         navigate("history", in: app)
         XCTAssertTrue(app.buttons["history-voice"].waitForExistence(timeout: 3))
+    }
+
+    func testMultilineDraftSurvivesKeyboardDismissalWithoutSending() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-preview-paired"]
+        app.launch()
+        navigate("keyboard", in: app)
+        let draft = app.descendants(matching: .any)["draft"].firstMatch
+        XCTAssertTrue(draft.waitForExistence(timeout: 3))
+        let send = app.buttons["send"]
+        XCTAssertFalse(send.isEnabled)
+        draft.tap()
+        let text = "Review the change.\nCheck both layouts."
+        draft.typeText(text)
+        XCTAssertEqual(draft.value as? String, text)
+        XCTAssertTrue(send.isHittable)
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "Multiline task"
+        shot.lifetime = .keepAlways
+        add(shot)
+        let toggle = app.buttons["draftKeyboard"]
+        toggle.tap()
+        XCTAssertTrue(toggle.wait(for: \.label, toEqual: "Edit draft", timeout: 3))
+        XCTAssertEqual(draft.value as? String, text)
+        XCTAssertFalse(app.staticTexts["request"].exists)
+        toggle.tap()
+        draft.typeText(" Report failures.")
+        XCTAssertEqual(draft.value as? String, text + " Report failures.")
+        app.buttons["cancel"].tap()
+        XCTAssertTrue(app.buttons["keyboard"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.staticTexts["request"].exists)
     }
 
     func testTypedTaskStaysOnHomeUntilNewTaskRestoresDispatch() {

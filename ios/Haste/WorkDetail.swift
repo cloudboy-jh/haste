@@ -22,15 +22,15 @@ struct WorkDetail: View {
     let select: (WorkRef) -> Void
     enum Surface {
         case home
-        case review(start: () -> Void, dismiss: () -> Void)
+        case review(dismiss: () -> Void)
     }
     let surface: Surface
     let stop: () -> Void
     let newTask: () -> Void
     let runCommand: (String) -> Void
     @State private var expanded: Bool?
-    @State private var choice: String?
-    @State private var answered: WorkRef?
+    @Binding var choice: Int?
+    @State private var following: WorkRef?
 
     private var live: Bool { item.state == "working" }
     private var waiting: Bool { item.state == "waiting" }
@@ -54,9 +54,13 @@ struct WorkDetail: View {
             if item.simpleResult && !home {
                 appResult
             } else {
-                if !home {
+                if !home && current && item.finishedAgentTurn {
+                    answerHeading
+                    Divider()
+                } else if !home {
                     WorkByline(item: item, machine: machine, size: 27)
-                    if item.source != "Haste", let project = item.project, project != item.title {
+                    if item.source != "Haste", let project = item.project, project != item.title,
+                       item.title != "\(project) · \(item.harness)" {
                         Text(verbatim: project).font(.subheadline).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -71,21 +75,39 @@ struct WorkDetail: View {
                         }
                     }
                 }
-                if waiting { decision } else { progress }
+                if !home && current && item.finishedAgentTurn {
+                    finalAnswer
+                    if let evidence = item.evidence {
+                        let steps = evidence.steps.filter { $0 != "Started" && $0 != "Finished" }
+                        if evidence.hasFiles || evidence.changes != nil || evidence.passed != nil ||
+                            evidence.artifact != nil || !steps.isEmpty {
+                            Divider()
+                            Text("Evidence").font(.headline).accessibilityAddTraits(.isHeader)
+                            report
+                            if !steps.isEmpty {
+                                Text(verbatim: steps.joined(separator: " → "))
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            pullRequest
+                        }
+                    }
+                } else if waiting {
+                    decision
+                } else {
+                    progress
+                }
                 if !home, let evidence = item.evidence, evidence.hasFiles {
                     WorkFiles(evidence: evidence, initiallyExpanded: live && item.workers.isEmpty && item.operation == nil)
                 }
-                if live { participants }
+                if !waiting { participants }
                 if !locked && current && (!home || waiting || live) { controls }
-                if !live { participants }
+                if waiting { participants }
             }
-            if !current {
+            if !current && !(waiting && item.operation == nil) && !locked {
                 Label("The session changed. Review the latest update before replying.", systemImage: "arrow.triangle.2.circlepath")
                     .font(.subheadline).foregroundStyle(Color.lilac)
-                if !locked {
-                    Button("Review update", action: reviewUpdate)
-                        .buttonStyle(.glass).accessibilityIdentifier("reviewChange")
-                }
+                Button("Review update", action: reviewUpdate)
+                    .buttonStyle(.glass).accessibilityIdentifier("reviewChange")
             }
             #if HASTE_PUSH
             if !remote.isPC, !locked, current, item.canWatchWorkers {
@@ -98,29 +120,114 @@ struct WorkDetail: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            if current, live || waiting { WorkLiveControl(ref: ref, locked: locked) }
+            if !home, current, remote.supportsWorkLive, live || waiting {
+                WorkLiveStatus(ref: ref)
+            }
             #endif
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .animation(reduced ? nil : .smooth(duration: 0.22), value: item.state)
         .onChange(of: item.revision) { _, _ in
             choice = nil
-            // Haste IDs name one request, even when the Mac answered it.
-            // Agent sessions can start a different turn under the same ID.
-            if !locked && !waiting && (answered == ref || item.source == "Haste") {
-                reviewUpdate()
-            }
-            answered = nil
+            followReply()
         }
+        .onChange(of: remote.acceptedReply) { _, _ in followReply() }
         .onChange(of: item.state) { _, _ in expanded = nil }
         .onChange(of: item.choices) { _, _ in choice = nil }
         .onChange(of: item.detail) { _, _ in choice = nil }
         .onChange(of: ref) { _, _ in choice = nil }
     }
 
+    // The feed can arrive before the acknowledgement. Follow display updates
+    // through this turn, never carry a choice or draft into the next one.
+    private func followReply() {
+        guard !locked, !waiting, !current, let feed = remote.feed,
+              feed.item(ref)?.revision == item.revision,
+              item.source == "Haste" || remote.acceptedReply == ref || following == ref else {
+            if waiting || locked { following = nil }
+            return
+        }
+        let next = feed.ref(item)
+        following = live ? next : nil
+        select(next)
+    }
+
     private func reviewUpdate() {
         guard !locked, let feed = remote.feed, feed.item(ref)?.revision == item.revision else { return }
         select(feed.ref(item))
+    }
+
+    private var answerHeading: some View {
+        let title = item.activityTitle
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 10))
+        return VStack(alignment: .leading, spacing: 7) {
+            layout {
+                Text(verbatim: title).font(.title.bold()).accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                WorkState(state: item.state).fixedSize()
+            }
+            layout {
+                Text(verbatim: item.identity)
+                Label(machine, systemImage: remote.hostSymbol)
+            }
+            .font(.subheadline).foregroundStyle(.secondary)
+        }
+    }
+
+    private var finalAnswer: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            switch remote.answer(for: ref) {
+            case .received(let text):
+                Text(verbatim: text)
+                    .font(.body).lineSpacing(4).lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .privacySensitive()
+                    .accessibilityIdentifier("agentAnswer")
+                CopyResult(text: text, dictation: false, expanded: true)
+                    .id(ref.revision)
+                    .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+            case .loading,
+                 nil where remote.agentAnswers == true && remote.feed?.unavailable.contains(item.source) == false:
+                ProgressView("Getting the answer…").font(.subheadline)
+            case .unavailable, nil:
+                if remote.agentAnswers == true {
+                    Text("The answer didn’t load").font(.title3.weight(.semibold))
+                }
+                Text(answerHelp).font(.body).lineSpacing(3).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("answerUnavailable")
+                if remote.answer(for: ref) == .unavailable {
+                    Button("Try again", systemImage: "arrow.clockwise") { remote.retryAnswer(ref) }
+                        .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.large).tint(.lilac)
+                        .accessibilityIdentifier("retryAnswer")
+                }
+            }
+            if !item.detail.isEmpty && item.detail != "Turn finished" && item.detail != "Turn ended" && item.detail != item.title &&
+                item.detail != item.testOutcome {
+                Text(verbatim: item.detail).font(.subheadline).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .transaction { $0.animation = nil }
+    }
+
+    private var answerHelp: String {
+        if remote.agentAnswers == nil {
+            return "Update Haste on your \(remote.hostKind) to read agent answers here."
+        }
+        if remote.agentAnswers == false {
+            let section = remote.isPC ? "iPhone access" : "Advanced access"
+            return "On your \(remote.hostKind), go to Haste → Settings → Devices → \(section) and turn on Agent answers for this iPhone."
+        }
+        let original = item.source == "OMP" ? "the original OMP terminal" : "Compi"
+        if remote.feed?.unavailable.contains(item.source) == true {
+            return "Check \(original) on \(machine). Haste can’t reach it right now."
+        }
+        return "Try loading the answer again or check \(original) on \(machine)."
     }
 
     private var decision: some View {
@@ -151,8 +258,8 @@ struct WorkDetail: View {
                     Divider()
                     ForEach(item.choices.indices, id: \.self) { index in
                         let answer = item.choices[index]
-                        let checked = choice == answer
-                        Button { choice = answer } label: {
+                        let checked = choice == index
+                        Button { choice = index } label: {
                             HStack(spacing: 14) {
                                 Image(systemName: checked ? "circle.inset.filled" : "circle")
                                     .font(.title3).foregroundStyle(checked ? Color.lilac : .porcelain.opacity(0.6))
@@ -195,15 +302,19 @@ struct WorkDetail: View {
                 }
             }
             if !live { report }
-            if let url = item.evidence?.pullRequest {
-                Link(destination: url) {
-                    Label(item.projectLabel ?? "Open PR", systemImage: "arrow.up.right")
-                        .font(.callout.weight(.medium)).frame(minHeight: 44)
-                }
-                .foregroundStyle(Color.lilac).accessibilityIdentifier("openPR")
-            }
+            pullRequest
         }
         .padding(.top, compact ? 4 : 8)
+    }
+
+    @ViewBuilder private var pullRequest: some View {
+        if let url = item.evidence?.pullRequest {
+            Link(destination: url) {
+                Label(item.projectLabel ?? "Open PR", systemImage: "arrow.up.right")
+                    .font(.callout.weight(.medium)).frame(minHeight: 44)
+            }
+            .foregroundStyle(Color.lilac).accessibilityIdentifier("openPR")
+        }
     }
 
     @ViewBuilder private var report: some View {
@@ -250,11 +361,20 @@ struct WorkDetail: View {
     }
 
     private var unavailable: String? {
+        if item.finishedAgentTurn && item.operation == nil {
+            if !remote.direct {
+                return "To follow up, allow Direct work in Haste → Settings → Devices on your \(remote.hostKind)."
+            }
+            if item.source == "OMP" {
+                return "Check OMP replies for this iPhone or continue in the original terminal."
+            }
+            return "This session isn’t accepting follow-ups here. Continue in Compi on your \(remote.hostKind)."
+        }
         if remote.isPC {
             if waiting {
                 return item.source == "Compi" ? "Continue in Compi on your PC." : "Review this request on your PC."
             }
-            let chat = item.source == "Compi" && item.harness != "Terminal" && (item.state == "idle" || item.state == "finished")
+            let chat = item.source == "Compi" && item.harness != "Terminal" && item.state == "idle"
             if !remote.direct && (live || chat) {
                 return "View only. Allow Direct work in Haste → Settings → Devices → iPhone access on your PC."
             }
@@ -299,7 +419,7 @@ struct WorkDetail: View {
     }
 
     @ViewBuilder private var dismissButton: some View {
-        if case .review(_, let dismiss) = surface, canDismiss {
+        if case .review(let dismiss) = surface, canDismiss, !item.finishedAgentTurn {
             Button(action: dismiss) {
                 Text("Dismiss").frame(minHeight: 46).contentShape(.rect)
             }
@@ -310,7 +430,7 @@ struct WorkDetail: View {
     }
 
     private func answer(_ text: String) {
-        if remote.respond(ref, action: .answer, text: text) { answered = ref }
+        remote.respond(ref, action: .answer, text: text)
     }
 
     @ViewBuilder private var actions: some View {
@@ -336,18 +456,13 @@ struct WorkDetail: View {
                 }
             case .answer:
                 Button(item.isChoice ? "Continue" : "Send answer", systemImage: item.isChoice ? "checkmark" : "paperplane.fill") {
-                    if let choice { answer(choice) }
+                    if let choice, item.choices.indices.contains(choice) { answer(item.choices[choice]) }
                 }
                 .buttonStyle(TaskButtonStyle(primary: true)).disabled(choice == nil)
                 .accessibilityIdentifier("sendAnswer")
             case .stop:
                 Button("Stop task", systemImage: "stop.fill", action: stop)
                     .buttonStyle(TaskButtonStyle()).accessibilityIdentifier("stopWork")
-            case .followUp:
-                if case .review(let start, _) = surface {
-                    Button("Follow up", systemImage: "arrowshape.turn.up.left", action: start)
-                        .buttonStyle(TaskButtonStyle(primary: true)).accessibilityIdentifier("followUp")
-                }
             default: EmptyView()
             }
         }
@@ -363,7 +478,7 @@ struct WorkDetail: View {
             if !locked && current {
                 let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))
                 layout {
-                    if case .review(_, let dismiss) = surface, canDismiss {
+                    if case .review(let dismiss) = surface, canDismiss {
                         Button("Dismiss", action: dismiss).buttonStyle(TaskButtonStyle()).accessibilityIdentifier("dismissWork")
                     }
                     if item.state == "finished", remote.expanded, let player = item.project,

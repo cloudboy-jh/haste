@@ -183,6 +183,8 @@ pub enum UiAction {
     },
     #[cfg(any(windows, target_os = "macos"))]
     DismissActivity(Vec<[u8; 32]>),
+    #[cfg(any(windows, target_os = "macos"))]
+    ReadAnswer(crate::activity::AnswerRequest),
     #[cfg(target_os = "macos")]
     HomeSpeech {
         ticket: Arc<()>,

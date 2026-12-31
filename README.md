@@ -2,7 +2,7 @@
 
 **Lightning-fast local dictation and a voice remote for the agents you already use.**
 
-Speak into a draft on Windows or Mac. Haste types your words without pressing Send. In development builds, you can also check an agent’s progress from your iPhone and speak a follow-up to the same session. Your agent keeps the conversation and runs the work.
+Speak into a draft on Windows or Mac. Haste types your words without pressing Send. In development builds, you can also read your agent’s answer on iPhone and speak a follow-up to the same session. Your agent keeps the conversation and runs the work.
 
 [Download for Windows or Mac](https://github.com/cloudboy-jh/haste/releases/latest) · [Get started](#get-started) · [Pair an iPhone](#pair-your-iphone) · [Build from source](#development)
 
@@ -28,7 +28,7 @@ The [0.2.1 iPhone companion](https://github.com/cloudboy-jh/haste/tree/v0.2.1#tr
 
 ## In development
 
-**Unreleased work after 0.4.2.** Use matching desktop and iPhone builds from this checkout. These features aren’t in the public download.
+**Agent Remote · 0.5.0 · iPhone build 25.** Use matching development builds. The public download doesn’t include the changes below. [What’s ready to try and what still needs device testing](docs/next-steps.md)
 
 Haste Dev gives dictation and commands separate shortcuts. Hold **Left Alt** (**Left Option** on Mac) to type, even if you say “Haste, open Spotify”. Hold **Left Alt+Win** (**Option+Command** on Mac) to run a command. Double-tap either shortcut for hands-free recording. [Voice shortcuts and live dictation](docs/getting-started.md#voice-and-the-pill)
 
@@ -36,21 +36,29 @@ Haste Dev gives dictation and commands separate shortcuts. Hold **Left Alt** (**
 
 1. [Install the iPhone app from Xcode](docs/haste-remote-ios.md#try-haste-for-iphone-development). On the same private Wi-Fi, open **Settings → Devices** on your computer. Turn on **Share this PC** or **Share this Mac**, then choose **Pair iPhone**.
 2. Select the computer on iPhone and confirm the codes match. Tap the computer name on **Home** to [add a Windows PC](docs/haste-remote-ios.md#add-a-windows-pc) alongside your Mac or change the destination for new requests.
-3. On each computer, enable **View Activity** for that iPhone to see Haste and Compi work. **Direct work** and **File names** are separate opt-ins. Turning off **View Activity** turns both off. Existing pairings gain no new access.
+3. On each computer, enable **View Activity** for that iPhone. Choose **Agent answers** to read final responses, **Direct work** to reply and **File names** for file details. Turning off **View Activity** clears all three. Existing pairings gain no new access.
 
 **Hardware checks still pending:** pairing one iPhone with both a PC and a Mac, voice input, and sending a reply while folding iPhone Duo or losing Wi-Fi. [Device checklist](docs/layer-2.md#build-order-and-proof)
 
 ### Follow up in the original session
 
+Open **Activity** on desktop or iPhone. **Needs you** shows decisions, **Working** shows progress and **Recently finished** shows results. Open a finished turn to read the answer above the checks and changes. A finished turn doesn’t mean the tests passed.
+
+Answers come from the current [OMP extension](docs/haste-remote-ios.md#test-activity-and-machines) or a compatible Compi daemon. Restart older OMP sessions with the updated extension for new turns. If the source can’t return that exact answer, check the original session. Haste doesn’t copy the conversation into History.
+
 > “Try it with three panes on a second display.”
 
-**Windows and Mac:** With **Direct work** enabled, open a ready Compi session in Activity, speak or type your follow-up, check the computer, session and text, then tap **Send**. Replies stay with the original session even if you switch computers on Home. Compi questions and approvals stay in Compi.
+**Windows and Mac:** With **Direct work** enabled, open a ready session in Activity. Tap the hare to speak or **Follow up** to type. Check the computer, session and text, then tap **Send**. Replies stay with the original session even if you switch computers on Home. **Open Compi** means the question or approval must be handled there.
 
 **On Mac:** [Connect an Oh My Pi (OMP) terminal](docs/haste-remote-ios.md#test-activity-and-machines) to answer a shared choice like the one pictured above. Select **Layout and folder** and tap **Send answer**. Tool approvals stay in the terminal. The Mac-only **Review plans** permission lets you accept or decline Haste plans on iPhone.
 
 On Windows, you can also [link an OMP terminal without Compi](docs/haste-remote-ios.md#link-a-standalone-omp-terminal-on-windows). **OMP replies** is a separate phone permission. Approvals stay in the terminal. System readings and media controls have their own permissions. Dictating from iPhone into a desktop text field is Mac only.
 
-**Share this PC** keeps the phone connected after you quit the desktop app. The background host runs without the microphone or hotkeys. Turn sharing off in Devices to disconnect. The `cargo dev` host exits with the app so the runner can replace the build.
+### Leave work running
+
+With **Share this Mac** or **Share this PC** on, quit the desktop app and keep following Compi and linked OMP sessions on iPhone. The background host keeps Activity and permitted replies available without listening to the microphone or registering hotkeys. Keep the computer awake and unlocked. Reopen Haste for Mac dictation, desktop commands and Haste tasks.
+
+Turn sharing off in **Settings → Devices** to disconnect. To stop the host after quitting without forgetting your phone, run `haste host --stop` from the same build and profile. The `cargo dev` runner stops its host on exit or rebuild.
 
 ### Around the app
 

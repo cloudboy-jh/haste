@@ -238,7 +238,7 @@ struct VoiceSettings: View {
             }
             .pickerStyle(.segmented)
             .accessibilityIdentifier("dockPlacement")
-            hint("Automatic puts navigation on the side when Duo is closed and at the bottom otherwise.")
+            hint("Automatic puts navigation on the right on iPhone Duo and at the bottom on other iPhones.")
         }
         Divider()
         Toggle("Haptics", isOn: $hapticsEnabled)
@@ -288,7 +288,7 @@ struct VoiceSettings: View {
             Toggle("Lock Screen notifications", isOn: Binding(get: { push.optedIn }, set: push.setOptIn))
                 .disabled(!push.optedIn && !remote.supportsPush)
                 .accessibilityIdentifier("activityPush")
-            hint("Your Mac sends status updates through Apple’s sandbox. Titles, questions and answers stay private. Unlock to review. Track individual tasks from Activity.")
+            hint("Your Mac sends status only through Apple’s sandbox. Unlock to review the task. Follow up opens a draft and never sends it.")
             if push.denied {
                 Button("Allow notifications in iPhone Settings") {
                     if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
@@ -375,6 +375,7 @@ struct VoiceSettings: View {
                     if let allowed = remote.activityAccess {
                         access("View Activity", on: allowed, id: "activityAccess")
                         hint("Shares task titles, projects, workers, changes and results, not transcripts or logs.")
+                        answerAccess
                         access("Direct work", on: remote.direct, id: "directAccess")
                         hint("Allows replies, follow-ups, dismissals and stopping supported tasks. Review plans needs both permissions.")
                     } else {
@@ -401,10 +402,18 @@ struct VoiceSettings: View {
         }
     }
 
+    @ViewBuilder private var answerAccess: some View {
+        if let allowed = remote.agentAnswers {
+            access("Agent answers", on: allowed, id: "agentAnswers")
+            hint("Shows the final answer when you open a finished turn. Answers aren’t saved in History.")
+        }
+    }
+
     @ViewBuilder private var pcAccess: some View {
         if let allowed = remote.activityAccess {
             access("View Activity", on: allowed, id: "activityAccess")
             hint("Shares task titles, projects, workers, progress and results. File names are optional. Transcripts and logs stay on your PC.")
+            answerAccess
             access("Direct work", on: remote.direct, id: "directAccess")
             hint("Send follow-ups to Compi, stop Haste tasks and dismiss or clear results. Approvals and decisions stay on your PC.")
         } else {

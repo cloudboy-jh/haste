@@ -11,7 +11,15 @@ use cards::Card;
 use rune::{col, el, icon, row, spacer, text, Color, Cx, El, Icon, ScrollSpec, TextStyle, Tx};
 use rune_theme_opencode::icons;
 
-const SECTIONS: [&str; 3] = ["Needs you", "Working", "Recent results"];
+const SECTIONS: [&str; 3] = ["Needs you", "Working", "Recently finished"];
+
+pub(super) fn computer_icon() -> &'static Icon {
+    if cfg!(windows) {
+        &crate::settings::controls::MONITOR
+    } else {
+        &LAPTOP
+    }
+}
 
 pub(super) static LAPTOP: Icon = Icon {
     name: "activity-laptop", view: 24.0,
@@ -30,7 +38,11 @@ pub(crate) fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     let p = Paint::new(cx.env(), s.settings.theme);
     let (width, height) = cx.window_size();
     let available = width - sidebar_width(s);
-    let list_width = (available * 0.34).clamp(288.0, 354.0);
+    let list_width = if s.tab == Tab::Activity {
+        (available * 0.44).clamp(316.0, 520.0)
+    } else {
+        (available * 0.34).clamp(288.0, 354.0)
+    };
     let width = available - list_width;
     #[cfg(target_os = "macos")]
     let height = height - mercury_height(height);
@@ -52,7 +64,7 @@ pub(crate) fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         };
         (machines::list(s, p), right)
     } else {
-        (list(s, p), detail(s, p, width, height))
+        (list(s, p, list_width), detail(s, p, width, height))
     };
     let rule = || el().w(p.hair).fill(p.k.c.border_muted).a11y_hidden();
     let detail = col()
@@ -146,12 +158,8 @@ fn group_title(p: Paint, name: &str, count: usize, highlight: bool) -> El {
         .child(heading(p, name).color(color))
         .child(
             text(count.to_string())
-                .font(TextStyle::new(12.0, 580.0).lh(16.0))
-                .color(color)
-                .px(7.0)
-                .py(2.0)
-                .radius(10.0)
-                .fill(color.alpha(0.1)),
+                .font(TextStyle::new(13.0, 480.0).lh(18.0))
+                .color(color),
         )
 }
 
@@ -190,9 +198,10 @@ fn tool(
         )
 }
 
-fn list(s: &SettingsState, p: Paint) -> El {
+fn list(s: &SettingsState, p: Paint, width: f32) -> El {
     let w = &s.workspace;
-    let inset = 11.0;
+    let wide = width >= 410.0;
+    let inset = if wide { 16.0 } else { 10.0 };
     let header = row()
         .h(72.0)
         .pl(inset + 12.0)
@@ -326,13 +335,13 @@ fn list(s: &SettingsState, p: Paint) -> El {
                 for card in group {
                     let active = w.id() == Some(&card.item.id);
                     if let Some(was_active) = previous {
-                        let mut rule = el().h(p.hair).ml(57.0).mr(14.0).a11y_hidden();
+                        let mut rule = el().h(p.hair).ml(60.0).mr(12.0).a11y_hidden();
                         if !was_active && !active {
                             rule = rule.fill(p.k.c.border_muted);
                         }
                         block = block.child(rule);
                     }
-                    block = block.child(card.row(w, p, active));
+                    block = block.child(card.row(w, p, active, wide));
                     previous = Some(active);
                 }
                 body = body.child(block);
@@ -341,10 +350,14 @@ fn list(s: &SettingsState, p: Paint) -> El {
     }
     pane = pane.child(body);
     let mut foot = row()
-        .h(36.0)
-        .gap(9.0)
+        .h(42.0)
+        .gap(8.0)
         .center_y()
-        .child(icon(&LAPTOP, 17.0).color(p.k.c.icon_muted))
+        .child(
+            icon(computer_icon(), 17.0)
+                .color(p.k.c.icon_muted)
+                .a11y_hidden(),
+        )
         .child(
             text(crate::activity::this_computer())
                 .font(TextStyle::new(13.0, 520.0))
@@ -353,12 +366,15 @@ fn list(s: &SettingsState, p: Paint) -> El {
     if w.snapshot()
         .is_some_and(|feed| feed.sources.iter().any(|name| name == "Haste"))
     {
-        foot = foot.child(spacer()).child(
-            el().size(8.0, 8.0)
-                .radius(4.0)
-                .fill(p.success())
-                .label("Connected"),
-        );
+        foot = foot
+            .child(spacer())
+            .child(
+                el().size(7.0, 7.0)
+                    .radius(3.5)
+                    .fill(p.success())
+                    .a11y_hidden(),
+            )
+            .child(p.caption("Connected"));
     }
     pane.child(col().px(22.0).child(p.divider()).child(foot))
 }
@@ -502,7 +518,11 @@ pub(super) fn dismiss_button(p: Paint, item: &Item) -> El {
 fn detail(s: &SettingsState, p: Paint, width: f32, height: f32) -> El {
     let w = &s.workspace;
     let margin = ((width - 390.0) * 0.15).clamp(22.0, 42.0);
-    let mut body = scroll(&format!("detail-{}", w.id().unwrap_or_default())).px(margin);
+    let key = match w.item().filter(|i| agent_result(i)) {
+        Some(item) => format!("answer-{}-{}", item.id, item.revision),
+        None => format!("detail-{}", w.id().unwrap_or_default()),
+    };
+    let mut body = scroll(&key).px(margin);
     let Some(item) = w.item() else {
         if let Some(id) = w.id() {
             // The feed intentionally omits one-shot commands. An explicit
@@ -559,13 +579,17 @@ fn detail(s: &SettingsState, p: Paint, width: f32, height: f32) -> El {
         );
     }
     let mut source = row().center_y().gap(7.0).child(
-        text(card.app)
+        text(card.byline())
             .font(p.k.ty.ui_medium)
             .color(p.k.c.text_base)
             .min_w(0.0)
             .truncate(),
     );
-    if let Some(project) = item.project.as_deref().filter(|name| *name != card.app) {
+    if let Some(project) = item
+        .project
+        .as_deref()
+        .filter(|name| *name != card.app && *name != item.source)
+    {
         source = source
             .child(p.caption("/"))
             .child(p.caption(project).min_w(0.0).truncate());
@@ -574,10 +598,14 @@ fn detail(s: &SettingsState, p: Paint, width: f32, height: f32) -> El {
     if let Some(model) = &item.model {
         byline = byline.child(p.caption(model).truncate());
     }
-    header = header.child(app_tile(w, card.app, 26.0)).child(byline);
+    header = header.child(app_tile(w, card.app, 32.0)).child(byline);
     if !w.machines {
         header = header
-            .child(icon(&LAPTOP, 17.0).color(p.k.c.icon_muted).a11y_hidden())
+            .child(
+                icon(computer_icon(), 17.0)
+                    .color(p.k.c.icon_muted)
+                    .a11y_hidden(),
+            )
             .child(p.caption(crate::activity::this_computer()));
     }
     header = header.child(tool(p, "Task actions", &icons::OUTLINE_DOTS, w.more, |s| {
@@ -613,16 +641,26 @@ fn detail(s: &SettingsState, p: Paint, width: f32, height: f32) -> El {
         body = body.child(p.notice(note));
     }
     if is_simple(item) {
-        body.child(simple(s, p, card, height))
-    } else {
-        body.child(
-            work::content(s, p, item, width - 2.0 * margin, height < 540.0).pt(if height < 540.0 {
-                2.0
-            } else {
-                22.0
-            }),
-        )
+        return body.child(simple(s, p, card, height));
     }
+    let inner = width - 2.0 * margin;
+    let short = height < 540.0;
+    body = body.child(work::content(s, p, item, inner, short).pt(if short { 2.0 } else { 14.0 }));
+    if !agent_result(item) {
+        return body;
+    }
+    // A long answer scrolls independently from the addressed reply and Mercury.
+    let footer = col()
+        .key(format!("follow-up-{}-{}", item.id, item.revision))
+        .max_h(height * 0.64)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .px(margin)
+        .pb(10.0)
+        .child(p.divider())
+        .child(work::reply(s, p, item, inner, short || inner < 460.0));
+    col().grow(1.0).min_h(0.0).child(body).child(footer)
 }
 
 fn is_simple(item: &Item) -> bool {

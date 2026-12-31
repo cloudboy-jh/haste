@@ -135,10 +135,22 @@ impl Phone {
         self.send(json!({"type":"command","id":id,"text":text}))
             .await;
         assert_eq!(self.receive().await["status"], "pending");
-        self.send(json!({"type":"lookup","id":id})).await;
-        let reply = self.receive().await;
-        assert_eq!(reply["id"], id);
-        reply
+        self.result(&id).await
+    }
+
+    async fn result(&mut self, id: &str) -> Value {
+        timeout(WAIT, async {
+            loop {
+                self.send(json!({"type":"lookup","id":id})).await;
+                let reply = self.receive().await;
+                assert_eq!(reply["id"], id);
+                if reply["status"] != "pending" {
+                    return reply;
+                }
+            }
+        })
+        .await
+        .unwrap()
     }
 
     async fn send(&mut self, mut value: Value) {
@@ -306,8 +318,7 @@ async fn tls_disconnect_keeps_execution_and_revoke_ends_access() {
             .send(json!({"type":"command","id":id,"text":text,"automatic":true}))
             .await;
         assert_eq!(phone.receive().await["status"], "pending");
-        phone.send(json!({"type":"lookup","id":id})).await;
-        let reply = phone.receive().await;
+        let reply = phone.result(&id).await;
         assert_eq!(reply["status"], "blocked", "{text}");
         let message = reply["message"].as_str().unwrap();
         assert!(message.contains(expected), "{message}");
@@ -354,8 +365,7 @@ async fn tls_disconnect_keeps_execution_and_revoke_ends_access() {
     task.result
         .send(Ok("Completed on your Mac.".into()))
         .unwrap();
-    phone.send(json!({"type":"lookup", "id":ID})).await;
-    let result = phone.receive().await;
+    let result = phone.result(ID).await;
     assert_eq!(result["id"], ID);
     assert_eq!(result["status"], "verified");
     phone
@@ -370,6 +380,7 @@ async fn tls_disconnect_keeps_execution_and_revoke_ends_access() {
         .send(json!({"type":"command","id":lost,"text":"Hello"}))
         .await;
     assert_eq!(phone.receive().await["status"], "pending");
+    assert_eq!(phone.result(&lost).await["status"], "verified");
     assert_eq!(phone.ask("Who are you?").await["status"], "verified");
     drop(phone);
     mac.wait(|s| s.device.as_ref().is_some_and(|d| !d.connected))
@@ -644,7 +655,7 @@ pub(super) mod activity;
 #[tokio::test]
 async fn chat_reads_use_desktop_intelligence_without_background_tabs() {
     let (desktop, mut commands) = Desktop::test();
-    let mut conversation = PhoneConversation::default();
+    let mut conversation = Conversation::default();
     let response = desktop.respond(
         &mut conversation,
         "Show the response from ChatGPT".into(),
@@ -684,7 +695,7 @@ async fn discover_requires_live_tabs_even_when_browser_access_is_enabled() {
     }
     let (tx, rx) = watch::channel(BraveTabs::NotPaired);
     mac.tabs = Some(rx);
-    let mut conversation = PhoneConversation::default();
+    let mut conversation = Conversation::default();
     for status in [BraveTabs::NotPaired, BraveTabs::Ready, BraveTabs::Offline] {
         tx.send_replace(status);
         let response = mac

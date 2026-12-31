@@ -66,6 +66,56 @@ fn answers_are_exact_and_session_scoped() {
     assert!(evidence.passed.is_none() && evidence.failed.is_none());
 }
 
+#[test]
+fn answer_reads_reject_stale_or_ambiguous_envelopes_without_echoing_content() {
+    let target = choice();
+    let decode = |reply| {
+        decode_answer(
+            &serde_json::to_vec(&reply).unwrap(),
+            &target.instance,
+            &target.revision,
+        )
+    };
+    let reply = json!({
+        "v": 1, "instance": target.instance, "revision": target.revision,
+        "answer": "private result"
+    });
+    assert_eq!(decode(reply.clone()).unwrap(), "private result");
+    for (field, value) in [
+        ("v", json!(2)),
+        ("instance", json!("other")),
+        ("revision", json!("other")),
+        ("messages", json!([{"text": "private history"}])),
+        ("answer", json!({"text": "private result"})),
+        ("answer", json!("\n  ")),
+        ("answer", json!("private\0result")),
+        ("answer", json!("é".repeat(MAX_ANSWER / 2 + 1))),
+    ] {
+        let mut invalid = reply.clone();
+        invalid[field] = value;
+        assert!(!decode(invalid).unwrap_err().contains("private"));
+    }
+    // Older extensions reject the operation as an unknown action.
+    assert!(decode(json!({"status": "stale"})).is_err());
+}
+
+#[test]
+fn answer_frame_holds_full_utf8_even_when_json_expands_control_characters() {
+    let target = choice();
+    for answer in ["é".repeat(MAX_ANSWER / 2), "\u{1}".repeat(MAX_ANSWER)] {
+        let mut line = serde_json::to_vec(&json!({
+            "v": 1, "instance": target.instance, "revision": target.revision, "answer": answer
+        }))
+        .unwrap();
+        line.push(b'\n');
+        assert!(line.len() as u64 <= MAX_ANSWER_LINE);
+        assert_eq!(
+            decode_answer(&line, &target.instance, &target.revision).unwrap(),
+            answer
+        );
+    }
+}
+
 fn running() -> Snapshot {
     let mut session = choice();
     session.state = "working".into();

@@ -232,9 +232,8 @@ pub(super) struct Listing {
     pub metadata: Option<Vec<metadata::Thread>>,
 }
 
-pub(super) async fn inspect(client: &mut CompiClient) -> Result<Listing, String> {
-    let mut reports = Reports::default();
-    let workspace = reports
+pub(super) async fn workspace(client: &mut CompiClient) -> Result<Workspace, String> {
+    let workspace = Reports::default()
         .request(client, "get_workspace", "workspace")
         .await?
         .workspace
@@ -242,9 +241,15 @@ pub(super) async fn inspect(client: &mut CompiClient) -> Result<Listing, String>
     if workspace.server_id.is_empty() || workspace.server_generation.is_empty() {
         return Err(UNAVAILABLE.into());
     }
+    Ok(workspace)
+}
+
+pub(super) async fn inspect(client: &mut CompiClient) -> Result<Listing, String> {
+    let mut reports = Reports::default();
+    let workspace = workspace(client).await?;
     // A v51 error is not permission to fall back to unguarded v50 writes.
     let metadata = if client.protocol_version >= 51 {
-        Some(metadata::read(client).await?)
+        Some(metadata::read(client, true).await?.0)
     } else {
         None
     };

@@ -1,6 +1,6 @@
 //! The extension spawns this copy of Haste on private stdio. Only another
 //! verified copy in the same Windows logon can reach the profile's pipe.
-use super::{inventory, ProcessId, OFFLINE, STALE};
+use super::{inventory, ProcessId, MAX_ANSWER_LINE, OFFLINE, STALE};
 use crate::daemon::pipe;
 use crate::error::{Error, Result};
 use crate::integrations::extension::security::Identity;
@@ -92,7 +92,7 @@ pub async fn bridge() -> Result<()> {
                 let mut line = Vec::new();
                 if input
                     .by_ref()
-                    .take(MAX)
+                    .take(MAX_ANSWER_LINE)
                     .read_until(b'\n', &mut line)
                     .is_err()
                     || line.last() != Some(&b'\n')

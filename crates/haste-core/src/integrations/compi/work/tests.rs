@@ -475,6 +475,158 @@ fn same_repository_threads_do_not_share_a_reply_and_closed_chats_are_not_targets
         .is_err());
 }
 
+#[test]
+fn review_requires_the_exact_permitted_local_finished_turn_not_write_access() {
+    let mut policy = Settings::default();
+    let mut row = snapshot_row();
+    row["follow_up_available"] = json!(false);
+    row["reply_id"] = Value::Null;
+    row["decision"] = Value::Null;
+    let current = item(&modern(&row), &policy);
+    let resolves = |list: &Listing, settings: &Settings| {
+        metadata::resolve(
+            list.metadata.as_ref().unwrap(),
+            &list.workspace,
+            ENDPOINT,
+            settings,
+            &current.id,
+            &current.revision,
+        )
+        .is_ok()
+    };
+    assert!(current.action.is_none() && resolves(&modern(&row), &policy));
+    for (path, value) in [
+        ("/thread_id", json!("another")),
+        ("/session_id", json!("replacement")),
+        ("/turn/id", json!("turn-2")),
+        ("/turn/started_ms", json!(30)),
+        ("/turn/ended_ms", Value::Null),
+        ("/turn/outcome", json!("cancelled")),
+        ("/turn/outcome", json!("failed")),
+        ("/turn/outcome", json!("interrupted")),
+        ("/decision", json!("permission")),
+        ("/state", json!("working")),
+        ("/state", json!("closed")),
+    ] {
+        let mut changed = row.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(!resolves(&modern(&changed), &policy), "{path}");
+    }
+    let mut detached = modern(&row);
+    detached.workspace.sessions.clear();
+    assert!(!resolves(&detached, &policy));
+    let mut restarted = modern(&row);
+    restarted.workspace.server_generation = "boot-2".into();
+    assert!(!resolves(&restarted, &policy));
+    let mut duplicate = modern(&row);
+    duplicate
+        .metadata
+        .as_mut()
+        .unwrap()
+        .push(serde_json::from_value(row.clone()).unwrap());
+    assert!(!resolves(&duplicate, &policy));
+    policy.excluded_apps.push("OMP".into());
+    assert!(!resolves(&modern(&row), &policy));
+}
+
+async fn review_preflight(server: &mut DuplexStream, version: Option<u32>) {
+    assert_eq!(request(server).await["type"], "get_workspace");
+    frame(
+        server,
+        json!({"request_id":1,"type":"workspace","workspace":chat_workspace()}),
+    )
+    .await;
+    assert_eq!(
+        request(server).await,
+        json!({"request_id":2,"type":"read_thread_metadata","version":1,"include_files":false})
+    );
+    let mut reply = json!({"request_id":2,"type":"thread_metadata","version":1,
+        "threads":[snapshot_row()]});
+    if let Some(version) = version {
+        reply["answer_version"] = json!(version);
+    }
+    frame(server, reply).await;
+}
+
+#[tokio::test]
+async fn review_never_probes_an_unadvertised_operation() {
+    use tokio::io::AsyncReadExt;
+    let policy = Settings::default();
+    let item = item(&modern(&snapshot_row()), &policy);
+    for (protocol, version) in [(50, None), (51, None), (51, Some(2))] {
+        let (mut client, mut server) = connection();
+        client.protocol_version = protocol;
+        let daemon = async {
+            if protocol == 51 {
+                review_preflight(&mut server, version).await;
+            }
+            assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+        };
+        let reader = async {
+            assert!(
+                metadata::review(&mut client, &policy, &item.id, &item.revision)
+                    .await
+                    .is_err()
+            );
+            drop(client);
+        };
+        tokio::join!(daemon, reader);
+    }
+}
+
+#[tokio::test]
+async fn review_correlates_answer_and_rejects_ambiguous_or_invalid_text_without_echoes() {
+    let policy = Settings::default();
+    let item = item(&modern(&snapshot_row()), &policy);
+    let boundary = "é".repeat(12 * 1024);
+    for (field, value) in [
+        ("text", json!(boundary)),
+        ("text", json!(format!("{boundary}x"))),
+        ("text", json!("  \n")),
+        ("text", json!("ok\0tail")),
+        ("version", json!(2)),
+        ("type", json!("error")),
+        ("transcript", json!("PRIVATE")),
+        ("session_id", json!("other")),
+        ("turn_id", json!("next")),
+        ("thread_id", json!("another")),
+    ] {
+        let (mut client, mut server) = connection();
+        client.protocol_version = 51;
+        let daemon = async {
+            review_preflight(&mut server, Some(1)).await;
+            let mut reply = request(&mut server).await;
+            assert_eq!(
+                reply,
+                json!({"request_id":3,"type":"read_thread_answer",
+                    "version":1,"thread_id":"chat-1","session_id":"a".repeat(64),"turn_id":"turn-1"})
+            );
+            frame(&mut server, json!({"type":"workspace_changed","revision":8})).await;
+            frame(
+                &mut server,
+                json!({"request_id":99,"type":"thread_answer","text":"PRIVATE"}),
+            )
+            .await;
+            reply["type"] = json!("thread_answer");
+            reply["text"] = json!("PRIVATE");
+            reply[field] = value.clone();
+            frame(&mut server, reply).await;
+        };
+        let reader = async {
+            let review = metadata::review(&mut client, &policy, &item.id, &item.revision)
+                .await
+                .unwrap();
+            review.read(&mut client).await
+        };
+        let (_, result) = tokio::join!(daemon, reader);
+        if field == "text" && value.as_str() == Some(boundary.as_str()) {
+            assert_eq!(result.unwrap(), boundary);
+        } else {
+            assert!(!result.unwrap_err().contains("PRIVATE"));
+        }
+    }
+}
+
 #[tokio::test]
 async fn unsupported_metadata_cannot_downgrade_to_a_legacy_prompt() {
     let (mut client, mut server) = connection();

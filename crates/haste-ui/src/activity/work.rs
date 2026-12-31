@@ -27,7 +27,7 @@ static SEND: Icon = Icon {
 pub(super) struct Review {
     selected: Option<Choice>,
     composing: bool,
-    workers_collapsed: bool,
+    workers_collapsed: Option<bool>,
     files_expanded: bool,
 }
 
@@ -220,6 +220,58 @@ fn decision(p: Paint, item: &Item, compact: bool) -> El {
     panel
 }
 
+fn answer(s: &SettingsState, p: Paint, item: &Item, compact: bool) -> El {
+    let w = &s.workspace;
+    let c = &p.k.c;
+    let mut header = row()
+        .center_y()
+        .gap(7.0)
+        .child(section_label(p, "Answer"))
+        .child(spacer())
+        .child(
+            icon(cards::glyph("finished"), 16.0)
+                .color(p.success())
+                .a11y_hidden(),
+        )
+        .child(p.caption("Turn finished"));
+    let age = cards::age(item);
+    if !age.is_empty() {
+        header = header.child(p.caption("·")).child(p.caption(&age));
+    }
+    let content = match &w.answer {
+        Some(Answer {
+            text: Some(body), ..
+        }) => text(body)
+            .key("agent-answer")
+            .font(if compact {
+                TextStyle::new(15.5, 435.0).lh(23.0)
+            } else {
+                TextStyle::new(17.0, 435.0).lh(26.0)
+            })
+            .color(c.text_base)
+            .wrap_anywhere()
+            .selectable(true),
+        None if !s.preview && w.visible => p
+            .caption("Loading answer…")
+            .role("status")
+            .on_mount(|s: &mut SettingsState, _| s.read_answer()),
+        _ if w.reading.stop.is_some() => p.caption("Loading answer…").role("status"),
+        _ => {
+            let note = if item.source == "Compi" {
+                "Answer unavailable. Check this session in Compi."
+            } else {
+                "Answer unavailable. Check this session in the OMP terminal."
+            };
+            p.caption(note).role("status").wrap_anywhere()
+        }
+    };
+    col()
+        .gap(9.0)
+        .pt(if compact { 14.0 } else { 20.0 })
+        .child(header)
+        .child(content)
+}
+
 fn evidence(p: Paint, item: &Item, mut body: El) -> El {
     let Some(report) = &item.evidence else {
         return body;
@@ -232,20 +284,22 @@ fn evidence(p: Paint, item: &Item, mut body: El) -> El {
     if item.state == "working" || (report.passed.is_none() && report.failed.is_none()) {
         return body;
     }
-    let mut counts = row().center_y().gap(12.0).py(18.0).flex_wrap();
+    let mut counts = row().center_y().gap(12.0).py(12.0).flex_wrap();
     if let Some(passed) = report.passed {
-        counts = counts
-            .child(
-                icon(&icons::CIRCLE_CHECK, 20.0)
+        let passed_all = passed > 0 && report.failed == Some(0);
+        if passed_all {
+            counts = counts.child(
+                icon(&icons::CIRCLE_CHECK, 19.0)
                     .color(p.success())
                     .a11y_hidden(),
-            )
-            .child(copy(
-                &format!("{} passed", quantity(passed as usize, "test")),
-                16.0,
-                580.0,
-                p.success(),
-            ));
+            );
+        }
+        counts = counts.child(copy(
+            &format!("{} passed", quantity(passed as usize, "test")),
+            15.5,
+            555.0,
+            p.k.c.text_base,
+        ));
     }
     if let Some(failed) = report.failed {
         let color = if failed == 0 {
@@ -253,9 +307,18 @@ fn evidence(p: Paint, item: &Item, mut body: El) -> El {
         } else {
             p.k.c.danger.fg
         };
-        counts = counts.child(copy(&format!("{failed} failed"), 15.0, 510.0, color));
+        let label = if report.passed.is_none() {
+            format!("{} failed", quantity(failed as usize, "test"))
+        } else {
+            format!("{failed} failed")
+        };
+        counts = counts.child(copy(&label, 15.0, 510.0, color));
     }
-    body.child(rule(p).mt(24.0)).child(counts).child(rule(p))
+    if agent_result(item) {
+        body.child(counts)
+    } else {
+        body.child(rule(p).mt(18.0)).child(counts).child(rule(p))
+    }
 }
 
 fn metric(p: Paint, report: &feed::Evidence, compact: bool) -> Option<El> {
@@ -535,7 +598,7 @@ fn workers(p: Paint, item: &Item, width: f32, collapsed: bool) -> El {
         },
         move |s| {
             if s.workspace.id() == Some(&id) {
-                s.workspace.work.workers_collapsed = !collapsed;
+                s.workspace.work.workers_collapsed = Some(!collapsed);
             }
         },
     )
@@ -545,7 +608,14 @@ fn workers(p: Paint, item: &Item, width: f32, collapsed: bool) -> El {
     .child(section_label(p, "Workers"))
     .child(copy(&list.len().to_string(), 15.0, 445.0, p.k.c.text_muted))
     .child(chevron(p, !collapsed));
-    let mut body = col().child(rule(p)).child(row().child(toggle).pt(12.0));
+    let mut header = row().center_y().child(toggle).pt(12.0);
+    if collapsed {
+        header = header.child(spacer()).gap(6.0);
+        for worker in list.iter().take(3) {
+            header = header.child(cards::worker_tile(worker, p, 25.0));
+        }
+    }
+    let mut body = col().child(rule(p)).child(header);
     if collapsed {
         return body;
     }
@@ -590,7 +660,28 @@ fn details(s: &SettingsState, p: Paint, item: &Item, width: f32, compact: bool) 
     let w = &s.workspace;
     let report = item.evidence.as_ref().filter(|r| !r.files.is_empty());
     let mut body = col().min_w(0.0);
-    if item.state == "waiting" {
+    let agent = agent_result(item) && matches!(s.tab, Tab::Activity | Tab::Machines);
+    if agent {
+        body = body.child(answer(s, p, item, compact));
+        // Only supplemental metadata belongs here. In particular, never use
+        // the feed's "Turn ended" status as a substitute for a missing answer.
+        let (_, detail) = parts(&item.detail);
+        if !detail.is_empty()
+            || artifact(item).is_some()
+            || item.evidence.as_ref().is_some_and(|r| {
+                r.passed.is_some()
+                    || r.failed.is_some()
+                    || (r.files.is_empty() && r.changes.is_some())
+            })
+        {
+            body = body
+                .child(rule(p).mt(22.0))
+                .child(section_label(p, "Evidence").pt(16.0));
+            if !detail.is_empty() {
+                body = body.child(context(p, detail).pt(10.0));
+            }
+        }
+    } else if item.state == "waiting" {
         body = body.child(decision(p, item, compact).pt(if compact { 12.0 } else { 30.0 }));
     } else {
         let gap = if compact || report.is_some() {
@@ -601,12 +692,22 @@ fn details(s: &SettingsState, p: Paint, item: &Item, width: f32, compact: bool) 
         body = body.child(activity(p, item, width).pt(gap));
     }
     body = evidence(p, item, body);
-    // Keep live decisions and replies above potentially long file and worker lists.
-    let controls = item.available_action().is_some() || artifact(item).is_some();
-    let with_actions =
-        |body| outcome(w, p, &item.id, body).child(actions(s, p, item, width, compact));
-    if controls {
-        body = with_actions(body);
+    if let Some(url) = artifact(item) {
+        body = body.child(pull_request(p, item, url, s.preview).mt(4.0));
+        if let Some(error) = &w.open_error {
+            body = body.child(
+                p.caption(error)
+                    .color(p.k.c.danger.fg)
+                    .role("status")
+                    .wrap_anywhere(),
+            );
+        }
+    }
+    // Live decisions stay above long file and worker lists. For a finished
+    // agent turn the reply is pinned outside the answer's scroll viewport.
+    let controls = item.available_action().is_some();
+    if controls && !agent {
+        body = body.child(reply(s, p, item, width, compact));
     }
     if let Some(report) = report {
         body = body.child(files(p, item, report, w.work.files_expanded).pt(16.0));
@@ -620,13 +721,17 @@ fn details(s: &SettingsState, p: Paint, item: &Item, width: f32, compact: bool) 
         }
     }
     if !item.workers.is_empty() {
-        body = body.child(workers(p, item, width, w.work.workers_collapsed).pt(16.0));
+        let collapsed = w.work.workers_collapsed.unwrap_or(agent);
+        body = body.child(workers(p, item, width, collapsed).pt(16.0));
     }
-    if controls {
-        body
-    } else {
-        with_actions(body)
+    if !controls && !agent {
+        body = body.child(reply(s, p, item, width, compact));
     }
+    body
+}
+
+pub(super) fn reply(s: &SettingsState, p: Paint, item: &Item, width: f32, compact: bool) -> El {
+    outcome(&s.workspace, p, &item.id, col()).child(actions(s, p, item, width, compact))
 }
 
 pub(super) fn outcome(w: &Workspace, p: Paint, id: &str, mut body: El) -> El {
@@ -816,9 +921,10 @@ fn send_answer(p: Paint, choice: Option<&Choice>, preview: bool) -> El {
     .press(p.k.c.text_accent.alpha(0.8))
 }
 
-fn follow_up(p: Paint, item: &Item, edit: &TextEdit) -> El {
+fn follow_up(s: &SettingsState, p: Paint, item: &Item, edit: &TextEdit) -> El {
     let (id, revision) = (item.id.clone(), item.revision.clone());
-    let target = format!("To: {} · {}", identity(item), item.title);
+    let card = cards::Card::new(s, item);
+    let target = format!("To: {} · {}", card.byline(), this_computer());
     let field = rune_kit::TextArea::new(edit)
         .label("Follow-up")
         .placeholder("Ask for a follow-up…")
@@ -837,10 +943,10 @@ fn follow_up(p: Paint, item: &Item, edit: &TextEdit) -> El {
         })
         .build(p.k);
     let mut panel = col()
-        .gap(10.0)
-        .child(section_label(p, "Follow up"))
-        .child(copy(&target, 15.0, 520.0, p.k.c.text_base));
-    if let Some(project) = &item.project {
+        .gap(7.0)
+        .child(copy(&target, 15.0, 550.0, p.k.c.text_base))
+        .child(copy(&item.title, 15.0, 485.0, p.k.c.text_base));
+    if let Some(project) = item.project.as_deref().filter(|name| *name != item.source) {
         panel = panel.child(p.caption(project).wrap_anywhere());
     }
     panel = panel.child(field);
@@ -980,7 +1086,6 @@ fn actions(s: &SettingsState, p: Paint, item: &Item, width: f32, compact: bool) 
         .get(&item.id)
         .is_some_and(|r| r.blocks(&item.revision));
     let action = item.available_action().filter(|_| !blocked);
-    let pr = artifact(item);
     let draft = w.drafts.get(&item.id);
     let mut panel = col()
         .key(format!("reply-{}-{}", item.id, item.revision))
@@ -1043,7 +1148,7 @@ fn actions(s: &SettingsState, p: Paint, item: &Item, width: f32, compact: bool) 
                 if let Some(edit) = draft.filter(|d| {
                     !s.preview && (w.work.composing || item.state == "idle" || !d.text.is_empty())
                 }) {
-                    panel = panel.pt(24.0).child(follow_up(p, item, edit));
+                    panel = panel.pt(14.0).child(follow_up(s, p, item, edit));
                 } else {
                     let (id, revision) = (item.id.clone(), item.revision.clone());
                     let button = send_button(p, "Follow up", true);
@@ -1074,33 +1179,24 @@ fn actions(s: &SettingsState, p: Paint, item: &Item, width: f32, compact: bool) 
             _ => {}
         }
     }
-    if let Some(url) = pr {
-        panel = panel
-            .child(pull_request(p, item, url, s.preview).mt(10.0))
-            .child(rule(p));
-        if let Some(error) = &w.open_error {
-            panel = panel.child(
-                p.caption(error)
-                    .color(p.k.c.danger.fg)
-                    .role("status")
-                    .wrap_anywhere(),
-            );
-        }
-    }
     if submit.is_some() || s.tab == Tab::Activity {
         let mut bar = row().center_y().gap(10.0);
         if s.tab == Tab::Activity {
             bar = bar.child(panes::dismiss_button(p, item));
         }
         if let Some(button) = submit {
-            bar = if width < 390.0 || w.confirming(item) {
-                col()
+            if (width < 390.0 && action != Some("follow_up")) || w.confirming(item) {
+                bar = col()
                     .gap(10.0)
                     .child(bar)
-                    .child(row().child(spacer()).child(button))
+                    .child(row().child(spacer()).child(button));
             } else {
-                bar.child(spacer()).child(button)
-            };
+                bar = bar.child(spacer());
+                if action == Some("follow_up") && width >= 400.0 {
+                    bar = bar.child(p.caption(&cards::Card::new(s, item).byline()).truncate());
+                }
+                bar = bar.child(button);
+            }
         }
         panel = panel.child(bar.pt(if compact {
             12.0

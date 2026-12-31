@@ -1,14 +1,16 @@
 # Layer 2: Dictation and an agent remote
 
-**Proposed after 0.4.2** · [Product spec](../spec.md) · [Activity and Machines](activity.md) · [iPhone testing](haste-remote-ios.md)
+**0.5.0 Agent Remote and proposed next steps** · [Product spec](../spec.md) · [Activity and Machines](activity.md) · [iPhone testing](haste-remote-ios.md)
 
 **Hold Left Alt to type. Hold Left Alt + Win to ask.** “Ask Codex on my PC why the build failed.” If two sessions match, ask which one. Show the destination before sending. Bring the answer back to Mercury on desktop or iPhone. “Try the failing test again” stays with that session, even if the user selects a different computer for new requests.
 
 The harness owns the conversation and execution. Haste connects the user to it. No task setup, workflow engine, automatic handoffs or second chat history.
 
+**In 0.5.0:** select existing work in Activity. Read the latest completed answer from a linked OMP terminal or a compatible Compi session. On iPhone, **Agent answers** is a separate opt-in on each computer. A follow-up still needs **Direct work**. Asking by agent name, starting new sessions and choosing between matching projects are design goals, not automatic routing in this build.
+
 ## One owner per user and profile
 
-On Windows, **Share this PC** keeps the [background host](../crates/haste-core/src/daemon/host.rs) available after quitting the desktop. Reopen Haste to reconnect. The Mac still runs its host inside the desktop app.
+**Share this Mac** and **Share this PC** keep the [background host](../crates/haste-core/src/daemon/host.rs) available after quitting the desktop. Reopen Haste to reconnect. The desktop owns the microphone and hotkeys. On Mac it also owns the selected field, app controls, model access and approval prompts.
 
 | Component | Responsibility |
 | --- | --- |
@@ -16,7 +18,7 @@ On Windows, **Share this PC** keeps the [background host](../crates/haste-core/s
 | Per-user daemon | Hold the existing profile lock. Own pairing, grants, request receipts, the [Activity feed](../crates/haste-core/src/daemon/feed.rs) and agent connections. Keep supported sessions available when the UI exits or the phone disconnects. |
 | [iPhone fleet](../ios/Haste/MachineFleet.swift) | One authenticated connection per computer. Combine active sessions in Activity. Keep idle sessions in Machines. Record and transcribe locally. |
 
-The Windows desktop connects through a versioned, same-user named pipe. The Mac equivalent needs a Unix socket. Desktop and CLI reconnect as clients, never as a second writer or listener. Keep interactive operations unavailable when the desktop disconnects or locks. After restart, rediscover sessions from their source. Never replay prompts or relaunch work automatically.
+The desktop connects through a same-user named pipe on Windows or a private Unix socket on Mac. A second desktop cannot take over a connection. When the Mac app quits, the host drops pending desktop controls and keeps the phone connection and agent sessions. After restart, rediscover sessions from their source. Never replay prompts or relaunch work automatically.
 
 ## A common contract, different capabilities
 

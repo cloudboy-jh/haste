@@ -19,14 +19,25 @@ extension WorkItem {
 
     var origin: String { project ?? source }
 
+    var activityTitle: String {
+        if let project, title == "\(project) · \(harness)" { return project }
+        return title
+    }
+
     var progressTitle: String {
         switch state {
         case "waiting":
             if isPlan { return "Plan ready" }
             if isChoice && operation == .answer { return "Choose an option" }
             if source == "Haste" && operation == .answer { return "Needs permission" }
-            return operation == .answer ? "Needs an answer" : "Needs review"
-        case "finished", "failed": return testOutcome ?? step
+            if operation == .answer { return "Answer here" }
+            if source == "Compi" { return "Open Compi" }
+            if source == "OMP" { return "Open terminal" }
+            return "Needs review"
+        case "finished": return testOutcome ?? step
+        case "failed": return (evidence?.failed ?? 0) > 0 ? (testOutcome ?? step) : "Failed"
+        case "cancelled": return "Stopped"
+        case "unknown": return "Outcome unknown"
         default: return step
         }
     }
@@ -104,6 +115,7 @@ struct HarnessTile: View {
 }
 
 struct WorkByline: View {
+    @EnvironmentObject private var remote: Remote
     let item: WorkItem
     let machine: String
     var size: CGFloat = 26
@@ -114,7 +126,7 @@ struct WorkByline: View {
         layout {
             HStack(spacing: 6) {
                 SessionIcon(item: item, size: size)
-                let name = item.isApp ? item.origin : item.harness == "Terminal" ? item.identity : item.harness.isEmpty ? item.source : item.harness
+                let name = item.isApp ? item.origin : item.identity
                 let agent = Text(name).font(.callout.weight(.semibold))
                 if let model = item.model {
                     Text("\(agent)\(Text("  ·  \(model)").foregroundStyle(.secondary))")
@@ -123,7 +135,10 @@ struct WorkByline: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Text(machine).foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Image(systemName: remote.hostSymbol).accessibilityHidden(true)
+                Text(machine)
+            }.foregroundStyle(.secondary)
         }
         .font(size < 26 ? .caption : .footnote)
         .lineLimit(typeSize.isAccessibilitySize ? nil : 1).minimumScaleFactor(0.82)
@@ -168,53 +183,48 @@ struct ChangeCounts: View {
 }
 
 struct ActivityRow: View {
+    @EnvironmentObject private var remote: Remote
+    @Environment(\.dynamicTypeSize) private var typeSize
     let item: WorkItem
-    let machine: String
+    let machine: String?
     let compact: Bool
     let selected: Bool
-    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var context: String {
+        if item.isPlan { return "Review plan" }
+        if item.finishedAgentTurn { return item.testOutcome ?? item.identity }
+        return item.progressTitle
+    }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
+        let large = typeSize.isAccessibilitySize
+        let layout = large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 8))
         HStack(spacing: 12) {
-            if item.harness == "Terminal" && item.source != "Compi" {
-                Image(systemName: "terminal.fill").font(.title).frame(width: 36, height: 36).accessibilityHidden(true)
+            if item.source == "Compi", remote.snapshot?.apps.contains(where: { $0.name == "Compi" && remote.icons[$0.pid] != nil }) == true {
+                CompiIcon(size: 35)
+            } else if item.harness == "Terminal" {
+                Image(systemName: "terminal.fill").font(.title).frame(width: 35, height: 35).accessibilityHidden(true)
             } else {
-                SessionIcon(item: item, size: 36)
+                SessionIcon(item: item, size: 35)
             }
             VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(item.title).font(.headline)
-                    Spacer(minLength: 0)
+                layout {
+                    Text(verbatim: item.activityTitle).font(.callout.weight(.semibold))
+                        .lineLimit(large ? nil : compact ? 1 : 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     WorkTime(item: item).font(.footnote).foregroundStyle(.secondary).fixedSize()
                 }
-                let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 6))
-                layout {
-                    HStack(spacing: 5) {
-                        WorkState(state: item.state).labelStyle(.iconOnly)
-                        Text(item.progressTitle)
-                            .foregroundStyle(item.state == "waiting" || item.state == "failed" ? item.tint : Color.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    if let changes = item.evidence?.changes {
-                        ChangeCounts(changes: changes, showFiles: false).font(.footnote).layoutPriority(1)
-                    }
-                    Text(machine).font(.caption).truncationMode(.middle)
-                        .frame(maxWidth: typeSize.isAccessibilitySize ? nil : 93, alignment: .trailing)
-                }
-                .font(.subheadline).foregroundStyle(.secondary)
+                Text(verbatim: machine.map { "\($0) · \(context)" } ?? context)
+                    .font(.subheadline).lineLimit(large ? nil : 1).truncationMode(.middle)
+                    .foregroundStyle(item.state == "failed" || (item.evidence?.failed ?? 0) > 0 ? Color.workFailed :
+                                     selected ? Color.lilac : Color.secondary)
             }
         }
-        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
         .multilineTextAlignment(.leading)
-        .padding(.horizontal, 12).padding(.vertical, compact ? 11 : 14)
-        .frame(maxWidth: .infinity, minHeight: compact ? 69 : 76, alignment: .leading)
-        .background {
-            if selected {
-                shape.fill(Color.mercury.opacity(0.13))
-                shape.strokeBorder(Color.lilac.opacity(0.42), lineWidth: 0.8)
-            }
-        }
+        .padding(.horizontal, 12).padding(.vertical, compact ? 10 : 13)
+        .frame(maxWidth: .infinity, minHeight: compact ? 64 : 72, alignment: .leading)
+        .background { if selected { shape.fill(Color.mercury.opacity(0.17)) } }
         .contentShape(shape).accessibilityElement(children: .combine)
     }
 }

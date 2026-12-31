@@ -28,6 +28,7 @@ impl Server {
             activity: None,
             subscribe_activity: Box::new(daemon::feed::subscribe),
             respond,
+            read_answer: activity::read_answer,
             directing: None,
             last_direction: None,
             latest: None,
@@ -69,8 +70,8 @@ impl Server {
                         None => self.disconnect(),
                     }
                 }
-                open = async { self.activity.as_mut().unwrap().next().await }, if self.activity.is_some() => {
-                    self.send_activity(open, &mut controls).await
+                event = async { self.activity.as_mut().unwrap().next().await }, if self.activity.is_some() => {
+                    self.send_activity(event, &mut controls).await
                 }
                 hello = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
                     if let Some(Ok(Some((peer, request)))) = hello {

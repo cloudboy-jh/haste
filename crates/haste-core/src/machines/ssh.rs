@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 #[cfg(unix)]
-use std::os::{fd::AsRawFd, unix::process::CommandExt};
+use std::{os::{fd::AsRawFd, unix::process::CommandExt}, time::Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Host {
