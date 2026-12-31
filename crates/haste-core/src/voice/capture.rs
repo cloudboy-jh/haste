@@ -70,6 +70,15 @@ impl Microphone {
         let marks = input.marks.clone();
         let mut retries = 0;
         let stream = loop {
+            if marks
+                .as_deref()
+                .is_some_and(CaptureMarks::ended_before_audio)
+            {
+                return Err(Error::new(format!(
+                    "Recording ended before microphone “{}” could start",
+                    self.name
+                )));
+            }
             let on_error = move |e| errors.report(e);
             macro_rules! stream {
                 ($sample:ty, $bits:expr) => {
@@ -229,17 +238,26 @@ impl Recorder {
         input.marks = self.marks.clone();
         let stream = open(input, errors, &mut audio)?;
         audio.last_packet = Instant::now();
-        // Starting a stream doesn't mean the headset is delivering audio yet.
-        // ActiveCapture cancels this wait on startup timeout or abandoned holds.
-        while audio.queue.packets[0].len.load(Ordering::Acquire) == 0 {
+        // A late first callback must not turn speech after release into a command.
+        loop {
             audio.check_errors()?;
-            audio.check_fresh()?;
             if self.cancel.is_cancelled() {
                 return Ok(0);
             }
+            let received = audio.queue.packets[0].len.load(Ordering::Acquire) != 0;
+            if self
+                .marks
+                .as_deref()
+                .is_some_and(CaptureMarks::ended_before_audio)
+            {
+                return Err(audio.no_audio());
+            }
+            if received {
+                break;
+            }
+            audio.check_fresh()?;
             thread::sleep(Duration::from_millis(2));
         }
-        audio.check_errors()?;
         if self.cancel.is_cancelled() || self.ready.send(()).is_err() {
             return Ok(0);
         }
@@ -510,15 +528,19 @@ impl Audio {
         Ok(())
     }
 
+    fn no_audio(&self) -> Error {
+        Error::with_fix(
+            format!("Microphone “{}” opened but sent no audio", self.name),
+            "check the device's privacy switch or select another input in Settings → Voice",
+        )
+    }
+
     // A stalled driver may not post a CPAL error. Silence is still a stream
     // of packets, so use arrival time, not RMS, to reject a truncated hold.
     fn check_fresh(&self) -> Result<()> {
         let elapsed = self.last_packet.elapsed();
         if !self.received && elapsed >= FIRST_PACKET {
-            return Err(Error::with_fix(
-                format!("Microphone “{}” opened but sent no audio", self.name),
-                "check the device's privacy switch or select another input in Settings → Voice",
-            ));
+            return Err(self.no_audio());
         }
         if self.received && elapsed >= STALE {
             return Err(Error::with_fix(

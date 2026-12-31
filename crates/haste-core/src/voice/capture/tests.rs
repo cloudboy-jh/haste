@@ -312,6 +312,41 @@ async fn consecutive_captures_drain_on_stop_and_discard_on_cancel() {
     }
 }
 
+#[test]
+fn releasing_a_sleeping_input_closes_it_without_accepting_late_audio() {
+    for late_packet in [false, true] {
+        let marks = Arc::new(CaptureMarks::default());
+        let (ready, mut started) = oneshot::channel();
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        let recorder = Recorder {
+            isolate: false,
+            marks: Some(marks.clone()),
+            ready,
+            stop: std_mpsc::channel().1,
+            cancel: CancelToken::new(),
+            updates: mpsc::unbounded_channel().0,
+        };
+        let submitted = Instant::now();
+        let error = recorder
+            .record(&tx, 16_000, 1, SampleFormat::F32, |mut input, _, audio| {
+                audio.name = "Camera".into();
+                marks.submitted.set(submitted - POLL).unwrap();
+                if late_packet {
+                    input.push(&[0.5; 320], f32::to_bits);
+                }
+                Ok(input)
+            })
+            .unwrap_err();
+        assert!(error.message.contains("Camera") && error.message.contains("no audio"));
+        assert!(submitted.elapsed() < FIRST_PACKET);
+        assert!(matches!(
+            started.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 #[tokio::test]
 async fn short_hold_marks_the_first_packet_and_speech_even_after_preview_closes() {
     let marks = Arc::new(CaptureMarks::default());
@@ -343,6 +378,7 @@ async fn short_hold_marks_the_first_packet_and_speech_even_after_preview_closes(
                         gain * (std::f32::consts::TAU * i as f32 / 80.0).sin()
                     });
                     input.push(&syllable, f32::to_bits);
+                    observed.submitted.set(Instant::now()).unwrap();
                     Ok(input)
                 },
             )?;

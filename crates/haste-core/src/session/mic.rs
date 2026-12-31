@@ -736,6 +736,9 @@ impl Mic {
                 Act::Stop(_) => {
                     let sent_at = *capture.sent_at.get_or_insert(now);
                     if let Some(submit) = capture.submit.take() {
+                        // stop() can't run until startup returns. Wake a stalled input
+                        // on final submission, not during the double-tap grace period.
+                        let _ = capture.marks.audio.submitted.set(now);
                         let route = capture.route;
                         let destination = capture
                             .tap_target

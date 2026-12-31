@@ -83,11 +83,18 @@ pub struct ModelStatus {
 #[derive(Default)]
 pub struct CaptureMarks {
     pub(crate) retries: std::sync::atomic::AtomicU8,
+    pub(crate) submitted: OnceLock<Instant>,
     pub first_audio: OnceLock<Instant>,
     pub speech: OnceLock<Instant>,
 }
 
 impl CaptureMarks {
+    fn ended_before_audio(&self) -> bool {
+        self.submitted
+            .get()
+            .is_some_and(|end| self.first_audio.get().is_none_or(|first| first > end))
+    }
+
     fn detected(pending: &mut Option<&Self>) {
         if let Some(marks) = pending.take() {
             let _ = marks.speech.set(Instant::now());
